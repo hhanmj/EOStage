@@ -15938,3 +15938,178 @@ fn planning_per_range_wait_allowance_ignores_slow_active_io_time() {
     let stats = output.ledger.statistics().unwrap();
     assert!(stats.charged_failure_requests() >= 1);
 }
+
+#[test]
+fn final_plan_invalid_and_binding_diagnostics_preserve_exact_reason() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let case = crate::nisar_subset_writer::tests::validated_asymmetric_dual_frequency_ready_case(
+        "final-plan-diagnostic-v2",
+    );
+    let work = asymmetric_dual_frequency_work(&case);
+    let prepared_envelope = super::read_prepared_intent(&work).unwrap();
+    let prepared_intent = prepared_envelope.intent().unwrap();
+    let source_validator = NisarSubsetSourceValidatorV1 {
+        kind: NisarSubsetValidatorKind::StrongEtag,
+        value: format!("\"sha256-{}\"", test_file_sha256(&case.source_path)),
+        content_length: case.source_before.len() as u64,
+    };
+    let inventory =
+        crate::nisar_subset_writer::NisarSubsetVerifiedMetadataInventoryV2::from_verified_live_metadata_hdf5(
+            &prepared_intent,
+            source_validator,
+            &case.source_path,
+            &|| false,
+        )
+        .unwrap();
+
+    // 1. Valid dual-frequency build_proposed_plan_v2 + validate_plan_binding succeed.
+    let valid_plan = super::build_proposed_plan_v2(prepared_intent.clone(), &inventory).unwrap();
+    super::validate_plan_binding(&valid_plan, &prepared_envelope).unwrap();
+
+    // 2. When build_from_prepared_intent fails inside build_proposed_plan_v2,
+    //    FinalPlanInvalid must preserve the exact inner validation reason.
+    super::clear_nisar_v2_planning_diagnostic();
+    let mut bad_intent = prepared_intent.clone();
+    bad_intent.selected_frequencies = vec![NisarSubsetFrequency::B, NisarSubsetFrequency::A];
+    let err = super::build_proposed_plan_v2(bad_intent, &inventory).unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::FinalPlanInvalid);
+    let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("FinalPlanInvalid must record the specific inner failure reason");
+    assert!(
+        diagnostic.contains("plan build failed") && diagnostic.contains("NISAR_SUBSET_PLAN_V2_"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+
+    // 3. When validate_plan_binding fails on plan.validate() or field mismatch,
+    //    the exact reason / mismatched field name must be preserved.
+    super::clear_nisar_v2_planning_diagnostic();
+    let mut tampered_plan = valid_plan.clone();
+    tampered_plan.selected_frequencies = vec![NisarSubsetFrequency::A];
+    let err = super::validate_plan_binding(&tampered_plan, &prepared_envelope).unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::FrozenPlanInvalid);
+    let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("validate_plan_binding failure must record the specific reason");
+    assert!(
+        diagnostic.contains("plan validate failed"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+
+    let mut mismatched_envelope = prepared_envelope.clone();
+    mismatched_envelope.effective_geometry_sha256 = "0".repeat(64);
+    super::clear_nisar_v2_planning_diagnostic();
+    let err = super::validate_plan_binding(&valid_plan, &mismatched_envelope).unwrap_err();
+    assert_eq!(err, NisarSubsetPlanningErrorV2::FrozenPlanInvalid);
+    let diagnostic = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("validate_plan_binding mismatch must record the mismatched field");
+    assert!(
+        diagnostic.contains("effective_geometry_sha256"),
+        "unexpected diagnostic: {diagnostic}"
+    );
+
+    // 4. Verify ProductionDownloadWorker failure formatting appends the diagnostic
+    //    while retaining fallback_disclosure.
+    super::clear_nisar_v2_planning_diagnostic();
+    let mut bad_intent_2 = prepared_intent;
+    bad_intent_2.selected_frequencies = vec![NisarSubsetFrequency::B, NisarSubsetFrequency::A];
+    let _ = super::build_proposed_plan_v2(bad_intent_2, &inventory).unwrap_err();
+    let failure_result = crate::production_worker::nisar_v2_planning_failure_after(
+        &work,
+        case._root.0.join("out.h5"),
+        NisarSubsetPlanningErrorV2::FinalPlanInvalid,
+        &[],
+        &WorkerControl::default(),
+    );
+    let reason = failure_result.failure.unwrap().reason_zh;
+    assert!(
+        reason.contains("NISAR V2 final plan is invalid")
+            && reason.contains("plan build failed")
+            && reason.contains("fallback_disclosure"),
+        "worker failure must surface exact diagnostic: {reason}"
+    );
+}
+
+#[test]
+fn dual_frequency_diagonal_footprint_crossing_aoi_builds_and_validates_v2_plan() {
+    let _hdf5_guard = crate::hdf5_plugin_isolation::HDF5_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::establish_hdf5_plugin_isolation().unwrap();
+    let case = crate::nisar_subset_writer::tests::validated_asymmetric_dual_frequency_ready_case(
+        "dual-freq-diagonal-crossing-v2",
+    );
+    let base_work = asymmetric_dual_frequency_work(&case);
+    let base_intent = super::read_prepared_intent(&base_work)
+        .unwrap()
+        .intent()
+        .unwrap();
+
+    let scene1_footprint = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.64106, 30.16086],
+            [92.98793, 28.03302],
+            [95.47107, 27.41496],
+            [96.21365, 29.51744],
+            [93.64106, 30.16086]
+        ]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let nyingchi_aoi = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.7793, 29.4192],
+            [95.2082, 29.4192],
+            [95.2082, 29.8398],
+            [94.7793, 29.8398],
+            [94.7793, 29.4192]
+        ]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let diagonal_intent =
+        NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+            source_product_identity: base_intent.source_product_identity.clone(),
+            source_asset_identity: base_intent.source_asset_identity.clone(),
+            source_capability: base_intent.source_capability.clone(),
+            source_footprint: scene1_footprint,
+            requested_geometry: nyingchi_aoi,
+            selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .unwrap();
+    let mut work = direct_validated_work(&case, &diagonal_intent);
+    if let Some(access) = work.item.asset_access.as_mut() {
+        access.expected_size_bytes = Some(case.source_before.len() as u64);
+    }
+    let envelope = super::read_prepared_intent(&work).unwrap();
+    let source_validator = NisarSubsetSourceValidatorV1 {
+        kind: NisarSubsetValidatorKind::StrongEtag,
+        value: format!("\"sha256-{}\"", test_file_sha256(&case.source_path)),
+        content_length: case.source_before.len() as u64,
+    };
+    let inventory =
+        crate::nisar_subset_writer::NisarSubsetVerifiedMetadataInventoryV2::from_verified_live_metadata_hdf5(
+            &diagonal_intent,
+            source_validator,
+            &case.source_path,
+            &|| false,
+        )
+        .unwrap();
+    let proposed = super::build_proposed_plan_v2(diagonal_intent, &inventory)
+        .expect("dual-frequency diagonal footprint crossing AOI must build a valid V2 plan");
+    super::validate_plan_binding(&proposed, &envelope)
+        .expect("built V2 plan must pass binding and validation checks");
+    assert_eq!(
+        proposed.selected_frequencies,
+        [NisarSubsetFrequency::A, NisarSubsetFrequency::B]
+    );
+    assert_eq!(proposed.selected_polarizations, ["HH"]);
+}

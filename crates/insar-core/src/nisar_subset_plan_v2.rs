@@ -11,7 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
-use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon, Relate};
+use geo::{
+    Area, BooleanOps, BoundingRect, Coord, Distance, Euclidean, InteriorPoint, LineString,
+    MultiPolygon, Point, Polygon, Relate,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
@@ -840,12 +843,22 @@ impl NisarSubsetPlanV2 {
                 "source footprint digest".to_owned(),
             ));
         }
-        if !source.geometry.relate(&effective.geometry).is_covers() {
+        let containment_tolerance =
+            intersection_quantization_tolerance(&source.geometry, &requested.geometry);
+        if !geometry_covers_within_tolerance(
+            &source.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry extends outside the frozen source footprint".to_owned(),
             ));
         }
-        if !requested.geometry.relate(&effective.geometry).is_covers() {
+        if !geometry_covers_within_tolerance(
+            &requested.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry extends outside the requested geometry".to_owned(),
             ));
@@ -858,18 +871,20 @@ impl NisarSubsetPlanV2 {
             &expected.effective_geometry.canonical_geojson,
             NisarSubsetGeometryRoleV2::Effective,
         )?;
-        // Boolean intersection coordinates can vary at native floating-point
-        // boundaries. Require exact topological equality plus both containment
-        // invariants instead of making persisted validity platform-byte-specific.
-        if !expected_effective
-            .geometry
-            .relate(&effective.geometry)
-            .is_covers()
-            || !effective
-                .geometry
-                .relate(&expected_effective.geometry)
-                .is_covers()
-        {
+        // Boolean intersection coordinates can vary at native floating-point /
+        // overlay-grid quantization boundaries. Require bidirectional containment
+        // within that quantization bound instead of exact RobustKernel zero-slack
+        // predicates that fail when a rounded intersection vertex sits ~1e-9 deg
+        // outside a diagonal swath edge.
+        if !geometry_covers_within_tolerance(
+            &expected_effective.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? || !geometry_covers_within_tolerance(
+            &effective.geometry,
+            &expected_effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry is not the source/request intersection".to_owned(),
             ));
@@ -1040,6 +1055,91 @@ pub fn derive_nisar_subset_geometry_authority_v2(
         effective_geometry: effective.contract,
         canonical_geometry_digest,
     })
+}
+
+fn intersection_quantization_tolerance(
+    source: &MultiPolygon<f64>,
+    requested: &MultiPolygon<f64>,
+) -> f64 {
+    // `geo::BooleanOps` (`i_overlay`) snaps coordinates to a 29-bit integer
+    // grid over the combined half-extent of both polygons, so diagonal edge
+    // intersections can round outward by ~1-2 grid steps. Bound the tolerance
+    // directly from that grid scale.
+    let Some(source_rect) = source.bounding_rect() else {
+        return 1e-12;
+    };
+    let Some(requested_rect) = requested.bounding_rect() else {
+        return 1e-12;
+    };
+    let min_x = source_rect.min().x.min(requested_rect.min().x);
+    let min_y = source_rect.min().y.min(requested_rect.min().y);
+    let max_x = source_rect.max().x.max(requested_rect.max().x);
+    let max_y = source_rect.max().y.max(requested_rect.max().y);
+    let max_half = ((max_x - min_x) * 0.5).max((max_y - min_y) * 0.5);
+    if !max_half.is_finite() || max_half <= 0.0 {
+        return 1e-12;
+    }
+    let exponent = 29 - (max_half.log2().trunc() as i32);
+    let grid_step = 2.0_f64.powi(-exponent);
+    (4.0 * grid_step).clamp(1e-12, 1e-6)
+}
+
+fn geometry_covers_within_tolerance(
+    container: &MultiPolygon<f64>,
+    candidate: &MultiPolygon<f64>,
+    tol: f64,
+) -> Result<bool, NisarSubsetPlanV2Error> {
+    if container.relate(candidate).is_covers() {
+        return Ok(true);
+    }
+    let excess = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        candidate.difference(container)
+    }))
+    .map_err(|_| {
+        geometry_error(
+            NisarSubsetGeometryRoleV2::Effective,
+            NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+        )
+    })?;
+    if excess.0.is_empty() {
+        return Ok(true);
+    }
+    let candidate_perimeter: f64 = candidate
+        .0
+        .iter()
+        .flat_map(|polygon| std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()))
+        .flat_map(|ring| ring.0.windows(2))
+        .map(|edge| (edge[1].x - edge[0].x).hypot(edge[1].y - edge[0].y))
+        .sum();
+    let excess_area = excess.unsigned_area();
+    if !excess_area.is_finite()
+        || !candidate_perimeter.is_finite()
+        || excess_area > 2.0 * tol * candidate_perimeter
+    {
+        return Ok(false);
+    }
+    for polygon in &excess.0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
+            for coord in &ring.0 {
+                if Euclidean::distance(container, &Point::from(*coord)) > tol {
+                    return Ok(false);
+                }
+            }
+            for edge in ring.0.windows(2) {
+                let midpoint =
+                    Point::new(0.5 * (edge[0].x + edge[1].x), 0.5 * (edge[0].y + edge[1].y));
+                if Euclidean::distance(container, &midpoint) > tol {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(interior) = polygon.interior_point() {
+            if Euclidean::distance(container, &interior) > tol {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub fn canonicalize_nisar_subset_geojson_v2(

@@ -1584,3 +1584,198 @@ fn js_roundtrip_integer_lat_lon_coordinates_preserve_intent_and_plan_validity_an
         Err(NisarSubsetPlanV2Error::IdentityMismatch(_))
     ));
 }
+
+#[test]
+fn real_diagonal_nisar_footprints_with_nyingchi_aoi_validate_after_plan_build() {
+    let scene1_footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.64106, 30.16086],
+            [92.98793, 28.03302],
+            [95.47107, 27.41496],
+            [96.21365, 29.51744],
+            [93.64106, 30.16086]
+        ]]
+    }));
+    let scene2_footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.70879, 30.17986],
+            [93.03285, 28.05746],
+            [95.4835, 27.44703],
+            [96.22441, 29.55],
+            [93.70879, 30.17986]
+        ]]
+    }));
+    let nyingchi_aoi = rectangle(94.7793, 29.4192, 95.2082, 29.8398);
+
+    for (label, footprint) in [
+        ("scene1-4005-dhdh", scene1_footprint.clone()),
+        ("scene2-2005-qpdh", scene2_footprint),
+    ] {
+        let intent = NisarSubsetPreparedIntentV2::build(NisarSubsetPreparedIntentBuildInputV2 {
+            source_product_identity: validated_product_identity(),
+            source_asset_identity: asset_identity(),
+            source_capability: source_capability(),
+            source_footprint: footprint.clone(),
+            requested_geometry: nyingchi_aoi.clone(),
+            selected_frequency: NisarSubsetFrequency::A,
+            selected_frequencies: vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .unwrap();
+        intent.validate().unwrap();
+        let intent_roundtrip: NisarSubsetPreparedIntentV2 =
+            serde_json::from_str(&intent.canonical_json().unwrap()).unwrap();
+        intent_roundtrip
+            .validate()
+            .unwrap_or_else(|err| panic!("{label} intent roundtrip validate failed: {err}"));
+        assert_eq!(intent_roundtrip, intent);
+        let plan = NisarSubsetPlanV2::build_from_prepared_intent(
+            intent,
+            dependency_graph(),
+            metadata_evidence(vec![
+                "Physical subset byte estimates are deferred.".to_owned()
+            ]),
+        )
+        .unwrap_or_else(|err| panic!("{label} plan build failed: {err}"));
+        plan.validate()
+            .unwrap_or_else(|err| panic!("{label} plan validate failed: {err}"));
+        let json_str = plan.canonical_json().unwrap();
+        let roundtrip: NisarSubsetPlanV2 = serde_json::from_str(&json_str).unwrap();
+        roundtrip
+            .validate()
+            .unwrap_or_else(|err| panic!("{label} roundtrip validate failed: {err}"));
+        assert_eq!(roundtrip, plan);
+    }
+
+    // Rotated diagonal AOI and concave L-shaped AOI crossing a diagonal swath edge.
+    let diagonal_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.7, 29.4],
+            [95.3, 29.6],
+            [95.1, 30.0],
+            [94.5, 29.8],
+            [94.7, 29.4]
+        ]]
+    }));
+    let concave_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.5, 29.2],
+            [95.5, 29.2],
+            [95.5, 29.9],
+            [95.1, 29.9],
+            [95.1, 29.5],
+            [94.8, 29.5],
+            [94.8, 29.9],
+            [94.5, 29.9],
+            [94.5, 29.2]
+        ]]
+    }));
+    for (label, aoi) in [("diagonal-aoi", diagonal_aoi), ("concave-aoi", concave_aoi)] {
+        let mut plan_draft = draft(scene1_footprint.clone(), aoi);
+        plan_draft.selected_frequencies = vec![NisarSubsetFrequency::A, NisarSubsetFrequency::B];
+        plan_draft.selected_polarizations = vec!["HH".to_owned()];
+        let plan = NisarSubsetPlanV2::build(plan_draft)
+            .unwrap_or_else(|err| panic!("{label} build failed: {err}"));
+        plan.validate()
+            .unwrap_or_else(|err| panic!("{label} validate failed: {err}"));
+    }
+}
+
+#[test]
+fn tampered_effective_geometry_beyond_quantization_tolerance_and_concave_bridge_fail_closed() {
+    let footprint = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [93.64106, 30.16086],
+            [92.98793, 28.03302],
+            [95.47107, 27.41496],
+            [96.21365, 29.51744],
+            [93.64106, 30.16086]
+        ]]
+    }));
+    let nyingchi_aoi = rectangle(94.7793, 29.4192, 95.2082, 29.8398);
+    let mut outside_source =
+        NisarSubsetPlanV2::build(draft(footprint.clone(), nyingchi_aoi)).unwrap();
+    // Perturb an intersection vertex outward from source_footprint by 1e-4 deg (~11 m).
+    let mut coords = outside_source.effective_geometry.canonical_geojson["coordinates"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let ring = coords[0].as_array_mut().unwrap();
+    for pt in ring.iter_mut() {
+        let pair = pt.as_array_mut().unwrap();
+        let x = pair[0].as_f64().unwrap();
+        let y = pair[1].as_f64().unwrap();
+        if (x - 95.2082).abs() < 1e-6 && y > 29.6 {
+            pair[1] = json!(y + 1e-4);
+        }
+    }
+    let last_pt = ring[0].clone();
+    let last_idx = ring.len() - 1;
+    ring[last_idx] = last_pt;
+    outside_source
+        .effective_geometry
+        .canonical_geojson
+        .insert("coordinates".to_owned(), Value::Array(coords));
+    outside_source.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &outside_source.effective_geometry.canonical_geojson,
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        outside_source.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the frozen source footprint".to_owned(),
+        ))
+    );
+
+    // Extending beyond requested_geometry by 1e-4 deg must also fail closed.
+    let mut outside_request = NisarSubsetPlanV2::build(draft(
+        rectangle(93.0, 27.0, 97.0, 31.0),
+        rectangle(94.7793, 29.4192, 95.2082, 29.8398),
+    ))
+    .unwrap();
+    outside_request.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &rectangle(94.7793, 29.4192, 95.2083, 29.8398),
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        outside_request.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned(),
+        ))
+    );
+
+    // Bridging across a concave notch where all vertices lie on the requested boundary must fail.
+    let u_shaped_aoi = geometry(json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [94.0, 28.0],
+            [95.0, 28.0],
+            [95.0, 29.0],
+            [94.7, 29.0],
+            [94.7, 28.3],
+            [94.3, 28.3],
+            [94.3, 29.0],
+            [94.0, 29.0],
+            [94.0, 28.0]
+        ]]
+    }));
+    let mut bridged = NisarSubsetPlanV2::build(draft(footprint, u_shaped_aoi)).unwrap();
+    bridged.effective_geometry = canonicalize_nisar_subset_geojson_v2(
+        &rectangle(94.0, 28.0, 95.0, 29.0),
+        NisarSubsetGeometryRoleV2::Effective,
+    )
+    .unwrap();
+    assert_eq!(
+        bridged.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(
+            "effective geometry extends outside the requested geometry".to_owned(),
+        ))
+    );
+}
