@@ -28955,6 +28955,30 @@ fn scan_local_slc_dates_in_directory(dir: &Path) -> Result<Value, String> {
     }))
 }
 
+fn settle_nisar_subset_batch_granule_in_store(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    item_result: &insar_core::DownloadItemResult,
+) -> bool {
+    service
+        .finalize_pending_external_download_batch_item("nisar_hdf5_subset", task_id, item_result)
+        .unwrap_or_else(|_| {
+            service.report_pending_external_download_progress(
+                "nisar_hdf5_subset",
+                task_id,
+                &item_result.item_id,
+                if matches!(item_result.outcome, insar_core::DownloadOutcome::Completed) {
+                    item_result.bytes_written
+                } else {
+                    0
+                },
+                None,
+                0.0,
+            );
+            false
+        })
+}
+
 fn build_nisar_subset_progress_callback(
     service: std::sync::Arc<insar_application_service::ApplicationService>,
     task_id: String,
@@ -29350,8 +29374,8 @@ pub fn submit_nisar_subset_download_batch_background(
                 })),
             ) {
                 Ok(result) => {
-                    completed_paths.push(result.output_path.clone());
-                    results.push(insar_core::DownloadItemResult {
+                    let output_path = result.output_path.clone();
+                    let item_result = insar_core::DownloadItemResult {
                         task_id: task_id_for_job.clone(),
                         item_id: request.granule_id.clone(),
                         outcome: insar_core::DownloadOutcome::Completed,
@@ -29362,12 +29386,20 @@ pub fn submit_nisar_subset_download_batch_background(
                         finished_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
-                    });
+                    };
+                    if !settle_nisar_subset_batch_granule_in_store(
+                        &service,
+                        &task_id_for_job,
+                        &item_result,
+                    ) {
+                        completed_paths.push(output_path);
+                    }
+                    results.push(item_result);
                 }
                 Err(error) => {
                     // Partial `.part` cleanup is handled by the RAII guard inside
                     // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
-                    results.push(insar_core::DownloadItemResult {
+                    let item_result = insar_core::DownloadItemResult {
                         task_id: task_id_for_job.clone(),
                         item_id: request.granule_id.clone(),
                         outcome: insar_core::DownloadOutcome::Failed,
@@ -29382,7 +29414,13 @@ pub fn submit_nisar_subset_download_batch_background(
                         finished_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
-                    });
+                    };
+                    settle_nisar_subset_batch_granule_in_store(
+                        &service,
+                        &task_id_for_job,
+                        &item_result,
+                    );
+                    results.push(item_result);
                 }
             }
             let _ = app.emit("nisar:subset-download-done", serde_json::json!({
@@ -46793,6 +46831,132 @@ mod raster_probe_source_tests {
         assert_eq!(stalled_row.active_bytes, 500_000);
         assert_eq!(stalled_row.bytes_per_second, 0.0);
         assert_eq!(emitted.lock().unwrap().len(), 2);
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_granule_stall_clears_previous_granule_speed_and_drops_displayed_speed_to_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-nisar-batch-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let store_path = root.join("store.sqlite3");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(&store_path),
+        ));
+        let batch_reqs = [
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_BATCH_G1".to_owned(),
+                display_name: "NISAR_BATCH_G1".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            },
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_BATCH_G2".to_owned(),
+                display_name: "NISAR_BATCH_G2".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root: out_dir,
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            },
+        ];
+        let recorded = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap();
+
+        let cb1 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            "NISAR_BATCH_G1".to_owned(),
+            Some(1_000_000),
+            |_| {},
+        );
+        // Granule 1 reports positive live speed.
+        cb1(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 600_000,
+                bytes_per_second: 1_800_000.0,
+                stalled: false,
+            },
+        );
+        let mid_g1 = service.task_overview().unwrap();
+        let row_g1 = mid_g1
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_g1.bytes_per_second, 1_800_000.0);
+
+        // Granule 1 completes inside batch loop -> clears/zeros its active speed and settles its result
+        // before Granule 2 starts (freeing the concurrency=1 slot cleanly).
+        let g1_file = root.join("out/NISAR_BATCH_G1_SUBSET.h5");
+        fs::write(&g1_file, vec![0_u8; 16]).unwrap();
+        let g1_result = insar_core::DownloadItemResult {
+            task_id: recorded.task_id.clone(),
+            item_id: "NISAR_BATCH_G1".to_owned(),
+            outcome: insar_core::DownloadOutcome::Completed,
+            destination: g1_file,
+            bytes_written: 950_000,
+            attempt_count: 1,
+            failure: None,
+            finished_at: "2026-12-18T00:00:00Z".to_owned(),
+        };
+        assert!(settle_nisar_subset_batch_granule_in_store(
+            &service,
+            &recorded.task_id,
+            &g1_result
+        ));
+
+        // Granule 2 runs and then stalls with 0.0 B/s.
+        let cb2 = build_nisar_subset_progress_callback(
+            std::sync::Arc::clone(&service),
+            recorded.task_id.clone(),
+            "NISAR_BATCH_G2".to_owned(),
+            Some(1_000_000),
+            |_| {},
+        );
+        cb2(
+            insar_download::nisar_multilevel_subset::NisarMultilevelProgressEvent {
+                bytes_fetched: 200_000,
+                bytes_per_second: 0.0,
+                stalled: true,
+            },
+        );
+
+        let stalled = service.task_overview().unwrap();
+        let row_stalled = stalled
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .unwrap();
+        assert_eq!(row_stalled.bytes_per_second, 0.0);
+        assert_eq!(row_stalled.terminal_bytes, 950_000);
+        assert_eq!(row_stalled.active_bytes, 200_000);
+        assert_eq!(row_stalled.transferred_bytes, 1_150_000);
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);

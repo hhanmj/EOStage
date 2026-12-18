@@ -626,6 +626,32 @@ impl ApplicationService {
         })
     }
 
+    pub fn finalize_pending_external_download_batch_item(
+        &self,
+        dataset: &str,
+        task_id: &str,
+        result: &insar_core::DownloadItemResult,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
+        let mut normalized_result = result.clone();
+        normalized_result.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store.finalize_external_download_item_atomic(
+                task_id,
+                &normalized_result,
+                &now_sec,
+            )?)
+        })
+    }
+
     pub fn finalize_pending_external_download_batch(
         &self,
         task_id: &str,

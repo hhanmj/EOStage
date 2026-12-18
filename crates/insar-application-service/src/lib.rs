@@ -1308,6 +1308,12 @@ impl ApplicationNetworkSettings {
     pub fn normalized(&self) -> Self {
         let mode = self.effective_global_mode();
         let mut out = self.clone();
+        if let Some(canonical) = (!self.proxy_url.trim().is_empty())
+            .then(|| insar_core::ManualProxy::from_url(&self.proxy_url).ok())
+            .flatten()
+        {
+            out.proxy_url = canonical.url();
+        }
         out.global_mode = Some(mode);
         out.proxy_enabled = mode != insar_core::GlobalProxyMode::Direct;
         for ch in insar_core::NetworkSourceChannel::ALL {

@@ -159,7 +159,26 @@ export function assembleManualProxyUrl(
   return `${scheme}://${cleanHost}:${trimmedPort}`;
 }
 
-export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: string } {
+function isValidDnsHostname(host: string): boolean {
+  const lowered = host.trim().toLowerCase();
+  const normalized = lowered.endsWith(".") ? lowered.slice(0, -1) : lowered;
+  if (normalized.length === 0 || normalized.length > 253) {
+    return false;
+  }
+  const labels = normalized.split(".");
+  return labels.every(
+    (label) =>
+      label.length >= 1 &&
+      label.length <= 63 &&
+      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+  );
+}
+
+export function validateProxyUrl(rawUrl: string): {
+  ok: boolean;
+  normalizedUrl?: string;
+  error_zh?: string;
+} {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     return { ok: false, error_zh: t("shared.networkSettings.emptyProxyError") };
@@ -173,38 +192,71 @@ export function validateProxyUrl(rawUrl: string): { ok: boolean; error_zh?: stri
     };
   }
 
-  // 2. 检查协议及显式端口（仅支持 http:// / https://，与后端 reqwest HTTP 代理校验保持一致）
+  // 2. 检查协议、RFC 1123/IP 主机名、显式端口及可选单根路径 `/`（与后端 ManualProxy::from_url 保持完全一致）
   const schemeMatch = trimmed.match(/^([a-z][a-z0-9+.-]*):\/\/(.*)$/i);
   const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : "http";
   if (!SUPPORTED_PROXY_SCHEMES.has(scheme)) {
     return { ok: false, error_zh: t("shared.networkSettings.unsupportedSchemeError") };
   }
-  const authority = schemeMatch ? schemeMatch[2] : trimmed;
+  const rest = schemeMatch ? schemeMatch[2] : trimmed;
+  if (!rest || /[?#]/.test(rest)) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx !== -1 && slashIdx !== rest.length - 1) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+  }
+  const authority = slashIdx === rest.length - 1 ? rest.slice(0, -1) : rest;
   if (!authority) {
     return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
   }
 
-  const explicitPortMatch = authority.match(/^(?:\[[^\]]+\]|[^/:]+):(\d+)$/);
-  try {
-    const parsed = new URL(`http://${authority}`);
-    const portText = explicitPortMatch?.[1] || parsed.port;
-    if (!portText) {
-      return {
-        ok: false,
-        error_zh: t("shared.networkSettings.missingPortError"),
-      };
-    }
-    const portNum = Number(portText);
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      return { ok: false, error_zh: t("shared.networkSettings.invalidPortRangeError") };
-    }
-    if (parsed.pathname !== "/" || parsed.search || parsed.hash) {
+  const explicitPortMatch = authority.match(/^(?:\[([^\]]+)\]|([^/:]+)):(\d+)$/);
+  if (!explicitPortMatch) {
+    const bareHost = authority.replace(/^\[|\]$/g, "");
+    if (!bareHost) {
       return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
     }
-    return { ok: true };
+    return {
+      ok: false,
+      error_zh: t("shared.networkSettings.missingPortError"),
+    };
+  }
+
+  const portNum = Number(explicitPortMatch[3]);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return { ok: false, error_zh: t("shared.networkSettings.invalidPortRangeError") };
+  }
+
+  try {
+    const parsed = new URL(`${scheme}://${authority}`);
+    if (
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash ||
+      !parsed.hostname
+    ) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+    }
+    const hostname = parsed.hostname;
+    const isBracketedIpv6 = hostname.startsWith("[") && hostname.endsWith("]");
+    if (!isBracketedIpv6 && !isValidDnsHostname(hostname)) {
+      return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
+    }
+    return {
+      ok: true,
+      normalizedUrl: `${scheme}://${hostname}:${portNum}`,
+    };
   } catch (_e) {
     return { ok: false, error_zh: t("shared.networkSettings.invalidProxyFormatError") };
   }
+}
+
+export function normalizeProxyUrl(rawUrl: string): string | null {
+  const checked = validateProxyUrl(rawUrl);
+  return checked.ok ? (checked.normalizedUrl ?? null) : null;
 }
 
 export const PROXY_MODE_OPTIONS: { value: GlobalProxyMode; label_zh: string }[] = [

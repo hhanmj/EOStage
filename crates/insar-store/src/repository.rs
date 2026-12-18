@@ -4532,6 +4532,81 @@ impl TaskStore {
         }))
     }
 
+    /// Persist one finished item inside an active external subset batch task in place
+    /// so completed/failed items immediately leave the active state, release the
+    /// concurrency slot for the next item, and clear active throughput from Store.
+    pub fn finalize_external_download_item_atomic(
+        &mut self,
+        task_id: &str,
+        result: &insar_core::DownloadItemResult,
+        now_sec: &str,
+    ) -> Result<bool, StoreError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        if matches!(
+            runtime.status,
+            TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
+        ) {
+            return Ok(false);
+        }
+        if runtime
+            .completed_item_ids
+            .iter()
+            .any(|id| id == &result.item_id)
+            || runtime
+                .failed_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+            || runtime
+                .cancelled_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+            || runtime
+                .skipped_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+        {
+            return Ok(true);
+        }
+        let revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM download_engine_state WHERE task_id = ?1",
+                [task_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let revision = u64::try_from(revision)
+            .map_err(|_| StoreError::invalid("negative download revision"))?;
+        crate::download::persist_download_result(&transaction, result, revision, false)?;
+        let kind = match result.outcome {
+            insar_core::DownloadOutcome::Completed => {
+                insar_core::TaskStateCommandKind::MarkCompleted
+            }
+            insar_core::DownloadOutcome::Failed | insar_core::DownloadOutcome::Interrupted => {
+                insar_core::TaskStateCommandKind::MarkFailed
+            }
+            insar_core::DownloadOutcome::Cancelled => insar_core::TaskStateCommandKind::CancelItems,
+            insar_core::DownloadOutcome::Skipped => insar_core::TaskStateCommandKind::MarkSkipped,
+        };
+        let mut request = insar_core::StoreUpdateTaskRequest {
+            task_id: task_id.to_owned(),
+            expected_revision: runtime.revision,
+            command: insar_core::StoreTaskCommand {
+                kind,
+                item_ids: vec![result.item_id.clone()],
+            },
+            event_id: format!("geodata:{task_id}:{}:item", result.item_id),
+            occurred_at: now_sec.to_owned(),
+        };
+        crate::runtime::update_scheduler_runtime_in_transaction(&transaction, &mut request, None)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Finalize a multi-item external subset task atomically. Each item result
     /// is persisted in place and the single parent task settles only after all
     /// items have reached a terminal state.
@@ -4559,6 +4634,28 @@ impl TaskStore {
         }
         let mut total_bytes = 0_u64;
         for result in results {
+            total_bytes = total_bytes
+                .checked_add(result.bytes_written)
+                .ok_or_else(|| StoreError::invalid("external batch byte total overflow"))?;
+            let already_settled = runtime
+                .completed_item_ids
+                .iter()
+                .any(|id| id == &result.item_id)
+                || runtime
+                    .failed_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .cancelled_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id)
+                || runtime
+                    .skipped_item_ids
+                    .iter()
+                    .any(|id| id == &result.item_id);
+            if already_settled {
+                continue;
+            }
             let revision: i64 = transaction
                 .query_row(
                     "SELECT revision FROM download_engine_state WHERE task_id = ?1",
@@ -4570,9 +4667,6 @@ impl TaskStore {
             let revision = u64::try_from(revision)
                 .map_err(|_| StoreError::invalid("negative download revision"))?;
             crate::download::persist_download_result(&transaction, result, revision, false)?;
-            total_bytes = total_bytes
-                .checked_add(result.bytes_written)
-                .ok_or_else(|| StoreError::invalid("external batch byte total overflow"))?;
             let kind = match result.outcome {
                 insar_core::DownloadOutcome::Completed => {
                     insar_core::TaskStateCommandKind::MarkCompleted

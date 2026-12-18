@@ -742,13 +742,24 @@ mod tests {
         assert_eq!(https.url(), "https://proxy.example:8443");
         let v6 = ManualProxy::new_with_scheme("HTTPS", "[::1]", 8443).unwrap();
         assert_eq!(v6.url(), "https://[::1]:8443");
-        // Explicit default ports (443 on https://, 80 on http://) must pass validation cleanly.
+        // Explicit default ports (443 on https://, 80 on http://) and single optional trailing root `/`
+        // must pass validation and normalize cleanly without trailing slash.
         let https_default = ManualProxy::from_url("https://proxy.example:443").unwrap();
         assert_eq!(https_default.url(), "https://proxy.example:443");
         let http_default = ManualProxy::from_url("http://proxy.example:80").unwrap();
         assert_eq!(http_default.url(), "http://proxy.example:80");
-        let v6_default = ManualProxy::from_url("https://[::1]:443").unwrap();
+        let http_trailing_slash = ManualProxy::from_url("http://proxy.example:80/").unwrap();
+        assert_eq!(http_trailing_slash.url(), "http://proxy.example:80");
+        let v6_default = ManualProxy::from_url("https://[::1]:443/").unwrap();
         assert_eq!(v6_default.url(), "https://[::1]:443");
+        assert_eq!(
+            ManualProxy::from_url("http://my_proxy:7890").unwrap_err(),
+            "invalid_proxy_host"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://proxy.example:80/foo").unwrap_err(),
+            "invalid_proxy_url"
+        );
         assert_eq!(
             ManualProxy::from_url("https://proxy.example").unwrap_err(),
             "invalid_proxy_port"

@@ -227,11 +227,13 @@ export function NetworkProxySettingsTab() {
             Boolean(fresh.proxy_url?.trim());
           let nextProxyUrl = "";
           if (needsManualUrl) {
-            nextProxyUrl = assembleManualProxyUrl(hostVal, portVal, schemeVal);
+            const candidate = assembleManualProxyUrl(hostVal, portVal, schemeVal);
+            nextProxyUrl = validateProxyUrl(candidate).normalizedUrl || candidate;
           } else if (keepManualUrl && hostVal.trim() && portVal.trim()) {
             const candidate = assembleManualProxyUrl(hostVal, portVal, schemeVal);
-            if (validateProxyUrl(candidate).ok) {
-              nextProxyUrl = candidate;
+            const checked = validateProxyUrl(candidate);
+            if (checked.ok) {
+              nextProxyUrl = checked.normalizedUrl || candidate;
             }
           }
           const signature = `${targetMode}|${nextProxyEnabled}|${nextProxyUrl}|${serializeOverridesKey(cleanOverrides)}`;
