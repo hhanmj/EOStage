@@ -77,7 +77,6 @@ const MIN_BHOONIDHI_PACE: Duration = Duration::from_millis(2300);
 const PERSISTENT_CACHE_DIR_NAME: &str = ".eostage-nisar-cache";
 const PERSISTENT_CACHE_SCHEMA_VERSION: u32 = 2;
 const PERSISTENT_CACHE_BLOCKS_FILE: &str = "blocks.bin";
-const PERSISTENT_CACHE_PROMOTE_LOCK: &str = ".eostage-nisar-promote.lock";
 const PERSISTENT_CACHE_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const PERSISTENT_CACHE_CHECKPOINT_RANGES: usize = 8;
 const PERSISTENT_CACHE_STALE_SECS: u64 = 7 * 24 * 3600;
@@ -1265,51 +1264,53 @@ fn should_fallback_from_no_replace_errno(err: &std::io::Error) -> bool {
     ) {
         return true;
     }
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
-    )
+    err.raw_os_error().is_some_and(|code| {
+        code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+            || code == libc::EINVAL
+    })
 }
 
 #[cfg(unix)]
-fn acquire_promote_lock_with_retry(lock_path: &Path) -> Result<File, String> {
-    for attempt in 0..40 {
-        match acquire_sibling_cache_lock_verified(lock_path, true) {
-            Ok(file) => return Ok(file),
-            Err(err) if err == "NISAR_CACHE_BUSY" && attempt + 1 < 40 => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err("NISAR_CACHE_BUSY".to_owned())
-}
-
-#[cfg(unix)]
-fn try_promote_no_clobber_locked_fallback(
+fn try_promote_no_clobber_exclusive_create_fallback(
     part_path: &Path,
     target_path: &Path,
 ) -> Result<NoClobberPromoteOutcome, String> {
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| "HDF5_SUBSET_RENAME_FAILED: missing target parent directory".to_owned())?;
-    if !matches!(verify_real_directory(parent), Ok(true)) {
-        return Err("HDF5_SUBSET_RENAME_FAILED: unsafe target directory".to_owned());
-    }
-    let lock_path = parent.join(PERSISTENT_CACHE_PROMOTE_LOCK);
-    let lock_file = acquire_promote_lock_with_retry(&lock_path)
-        .map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))?;
-    let outcome = match fs::symlink_metadata(target_path) {
-        Ok(_) => Ok(NoClobberPromoteOutcome::TargetExists),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::rename(part_path, target_path)
-                .map(|()| NoClobberPromoteOutcome::Promoted)
-                .map_err(|rename_err| format!("HDF5_SUBSET_RENAME_FAILED: {rename_err}"))
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut dst = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(target_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(NoClobberPromoteOutcome::TargetExists);
         }
-        Err(err) => Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
+        Err(err) => return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
     };
-    let _ = cleanup_verified_sibling_lock_file(&lock_path, lock_file);
-    outcome
+    let mut src = match File::open(part_path) {
+        Ok(file) => file,
+        Err(err) => {
+            drop(dst);
+            let _ = fs::remove_file(target_path);
+            return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+        }
+    };
+    if let Err(err) = std::io::copy(&mut src, &mut dst)
+        .and_then(|_| dst.flush())
+        .and_then(|_| dst.sync_all())
+    {
+        drop(dst);
+        let _ = fs::remove_file(target_path);
+        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+    }
+    drop(src);
+    drop(dst);
+    let _ = fs::remove_file(part_path);
+    Ok(NoClobberPromoteOutcome::Promoted)
 }
 
 #[cfg(unix)]
@@ -1348,7 +1349,7 @@ fn try_promote_no_clobber_once(
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
         if should_fallback_from_no_replace_errno(&err) {
-            return try_promote_no_clobber_locked_fallback(part_path, target_path);
+            return try_promote_no_clobber_exclusive_create_fallback(part_path, target_path);
         }
         Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
@@ -1380,7 +1381,7 @@ fn try_promote_no_clobber_once(
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
         if should_fallback_from_no_replace_errno(&err) {
-            return try_promote_no_clobber_locked_fallback(part_path, target_path);
+            return try_promote_no_clobber_exclusive_create_fallback(part_path, target_path);
         }
         Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
@@ -1392,7 +1393,7 @@ fn try_promote_no_clobber_once(
         not(target_os = "android")
     ))]
     {
-        try_promote_no_clobber_locked_fallback(part_path, target_path)
+        try_promote_no_clobber_exclusive_create_fallback(part_path, target_path)
     }
 }
 
@@ -13941,42 +13942,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn locked_promotion_fallback_promotes_and_refuses_clobber_without_leaving_lockfile() {
-        assert!(should_fallback_from_no_replace_errno(
-            &std::io::Error::from_raw_os_error(libc::ENOTSUP)
-        ));
-        let root = test_temp_root("locked_promote_fallback");
+    fn exclusive_create_promotion_fallback_promotes_and_refuses_clobber() {
+        for raw in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS, libc::EINVAL] {
+            assert!(should_fallback_from_no_replace_errno(
+                &std::io::Error::from_raw_os_error(raw)
+            ));
+        }
+        let root = test_temp_root("exclusive_create_promote_fallback");
         fs::create_dir_all(&root).unwrap();
-        let lock_path = root.join(PERSISTENT_CACHE_PROMOTE_LOCK);
 
         let part_1 = root.join(".first.part");
         let target_1 = root.join("first_SUBSET.h5");
-        fs::write(&part_1, b"PROMOTED_VIA_LOCKED_FALLBACK").unwrap();
+        fs::write(&part_1, b"PROMOTED_VIA_EXCLUSIVE_CREATE").unwrap();
         assert!(matches!(
-            try_promote_no_clobber_locked_fallback(&part_1, &target_1).unwrap(),
+            try_promote_no_clobber_exclusive_create_fallback(&part_1, &target_1).unwrap(),
             NoClobberPromoteOutcome::Promoted
         ));
         assert_eq!(
             fs::read(&target_1).unwrap(),
-            b"PROMOTED_VIA_LOCKED_FALLBACK"
+            b"PROMOTED_VIA_EXCLUSIVE_CREATE"
         );
         assert!(!part_1.exists());
-        assert!(!lock_path.exists());
 
-        // When target already exists, locked fallback must return TargetExists
+        // When target already exists, atomic O_CREAT|O_EXCL must return TargetExists
         // and leave existing bytes untouched.
         let part_2 = root.join(".second.part");
         fs::write(&part_2, b"DO_NOT_CLOBBER").unwrap();
         assert!(matches!(
-            try_promote_no_clobber_locked_fallback(&part_2, &target_1).unwrap(),
+            try_promote_no_clobber_exclusive_create_fallback(&part_2, &target_1).unwrap(),
             NoClobberPromoteOutcome::TargetExists
         ));
         assert_eq!(
             fs::read(&target_1).unwrap(),
-            b"PROMOTED_VIA_LOCKED_FALLBACK"
+            b"PROMOTED_VIA_EXCLUSIVE_CREATE"
         );
         assert_eq!(fs::read(&part_2).unwrap(), b"DO_NOT_CLOBBER");
-        assert!(!lock_path.exists());
+
+        // Dangling symlink at target_sym must also return TargetExists without following.
+        let target_sym = root.join("dangling_SUBSET.h5");
+        let victim_target = root.join("victim_never_created.h5");
+        std::os::unix::fs::symlink(&victim_target, &target_sym).unwrap();
+        assert!(matches!(
+            try_promote_no_clobber_exclusive_create_fallback(&part_2, &target_sym).unwrap(),
+            NoClobberPromoteOutcome::TargetExists
+        ));
+        assert!(!victim_target.exists());
+        assert_eq!(fs::read(&part_2).unwrap(), b"DO_NOT_CLOBBER");
 
         let _ = fs::remove_dir_all(&root);
     }
