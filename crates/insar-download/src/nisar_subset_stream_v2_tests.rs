@@ -150,9 +150,24 @@ fn uint16_mask_extent_budgets_two_bytes_per_sample_and_enforces_bound() {
 }
 
 #[test]
-fn the_output_bound_admits_the_june29_window_and_refuses_beyond_two_gib() {
+fn the_output_bound_admits_above_two_gib_and_refuses_beyond_sixteen_gib() {
+    assert_eq!(V2_OUTPUT_LOGICAL_LIMIT_BYTES, 16 * 1024 * 1024 * 1024);
+    assert_eq!(V2_STREAM_BAND_BUDGET_BYTES, 32 * 1024 * 1024);
+    assert_eq!(V2_STREAM_TILE_LIMIT_BYTES, 64 * 1024 * 1024);
+    assert_eq!(V2_DISK_HEADROOM_BYTES, 64 * 1024 * 1024);
+
     let june29 = v2_derived_output_logical_bytes_of([extent(0, 0, 14_848, 8_192)]).unwrap();
     assert_eq!(v2_check_output_bytes(Some(june29)), Ok(june29));
+
+    // > 2 GiB and > 4 GiB derived outputs (e.g. ~5.27 GiB) are admitted without 32-bit overflow.
+    let over_four_gib = v2_derived_output_logical_bytes_of([extent(0, 0, 30_720, 20_480)]).unwrap();
+    assert!(over_four_gib > 4 * 1024 * 1024 * 1024);
+    assert!(over_four_gib < V2_OUTPUT_LOGICAL_LIMIT_BYTES);
+    assert_eq!(
+        v2_check_output_bytes(Some(over_four_gib)),
+        Ok(over_four_gib)
+    );
+
     assert_eq!(
         v2_check_output_bytes(Some(V2_OUTPUT_LOGICAL_LIMIT_BYTES)),
         Ok(V2_OUTPUT_LOGICAL_LIMIT_BYTES)
@@ -171,6 +186,23 @@ fn the_output_bound_admits_the_june29_window_and_refuses_beyond_two_gib() {
             limit: V2_OUTPUT_LOGICAL_LIMIT_BYTES,
         })
     );
+}
+
+#[test]
+fn streaming_tiles_cover_above_four_gib_windows_within_band_budget_without_overflow() {
+    // 30_720 x 20_480 CFloat32 (~4.69 GiB science alone) streamed with 512 x 512 chunks.
+    let tiles =
+        v2_stream_tiles([30_720, 20_480], [512, 512], 8, V2_STREAM_BAND_BUDGET_BYTES).unwrap();
+    assert!(!tiles.is_empty());
+    assert!(v2_largest_tile_bytes(&tiles, 8) <= V2_STREAM_BAND_BUDGET_BYTES);
+    let covered_cells: u64 = tiles
+        .iter()
+        .map(|tile| {
+            u64::try_from(tile.row_end - tile.row_start).unwrap()
+                * u64::try_from(tile.col_end - tile.col_start).unwrap()
+        })
+        .sum();
+    assert_eq!(covered_cells, 30_720_u64 * 20_480_u64);
 }
 
 #[test]

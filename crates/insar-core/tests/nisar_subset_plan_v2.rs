@@ -1428,3 +1428,159 @@ fn legacy_single_frequency_json_remains_valid_and_dual_frequency_is_bound() {
         serde_json::from_str(&dual.canonical_json().unwrap()).unwrap();
     assert_eq!(restored, dual);
 }
+
+fn strip_trailing_dot_zero_in_json(value: Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64() {
+                if float.is_finite() && float.fract() == 0.0 {
+                    if float == 0.0 {
+                        return Value::Number(serde_json::Number::from(0_u64));
+                    }
+                    if float > 0.0 && float <= (u64::MAX as f64) {
+                        return Value::Number(serde_json::Number::from(float as u64));
+                    }
+                    if float < 0.0 && float >= (i64::MIN as f64) {
+                        return Value::Number(serde_json::Number::from(float as i64));
+                    }
+                }
+            }
+            Value::Number(number)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(strip_trailing_dot_zero_in_json)
+                .collect(),
+        ),
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| (key, strip_trailing_dot_zero_in_json(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+#[test]
+fn js_roundtrip_integer_lat_lon_coordinates_preserve_intent_and_plan_validity_and_digests() {
+    for (footprint, requested) in [
+        // Positive integers (e.g. 32, 94) + zero (0, -0.0) across all three geometries
+        (
+            rectangle(0.0, -0.0, 96.0, 34.0),
+            rectangle(32.0, 0.0, 94.0, 32.0),
+        ),
+        // Negative + zero + positive integers intersecting across all three geometries
+        (
+            rectangle(-120.0, 0.0, -10.0, 32.0),
+            rectangle(-122.0, -2.0, -110.0, 30.0),
+        ),
+        // Mixed sign longitudes/latitudes crossing zero with fractional + integral edges
+        (
+            rectangle(-10.0, -5.0, 32.0, 15.0),
+            rectangle(-12.0, 0.0, 10.0, 16.0),
+        ),
+    ] {
+        let intent = prepared_intent(footprint.clone(), requested.clone());
+        let plan = NisarSubsetPlanV2::build(draft(footprint, requested)).unwrap();
+
+        // Simulate JS JSON.parse / JSON.stringify stripping `.0` from integral coordinates
+        // inside source_footprint_geometry, requested_geometry, and effective_geometry.
+        let mut js_intent_value = serde_json::to_value(&intent).unwrap();
+        for field in [
+            "source_footprint_geometry",
+            "requested_geometry",
+            "effective_geometry",
+        ] {
+            js_intent_value[field]["canonical_geojson"] =
+                strip_trailing_dot_zero_in_json(js_intent_value[field]["canonical_geojson"].take());
+        }
+        let js_intent_json = serde_json::to_string(&js_intent_value).unwrap();
+        assert!(
+            !js_intent_json.contains(".0,"),
+            "simulated JS JSON should strip .0: {js_intent_json}"
+        );
+
+        let roundtrip_intent: NisarSubsetPreparedIntentV2 =
+            serde_json::from_str(&js_intent_json).unwrap();
+        roundtrip_intent.validate().unwrap();
+        assert_eq!(roundtrip_intent, intent);
+        assert_eq!(
+            roundtrip_intent.canonical_geometry_digest,
+            intent.canonical_geometry_digest
+        );
+        assert_eq!(
+            roundtrip_intent.source_footprint_sha256,
+            intent.source_footprint_sha256
+        );
+        assert_eq!(
+            roundtrip_intent.canonical_intent_sha256,
+            intent.canonical_intent_sha256
+        );
+        assert_eq!(
+            roundtrip_intent.canonical_json().unwrap(),
+            intent.canonical_json().unwrap()
+        );
+
+        let mut js_plan_value = serde_json::to_value(&plan).unwrap();
+        for field in [
+            "source_footprint_geometry",
+            "requested_geometry",
+            "effective_geometry",
+        ] {
+            js_plan_value[field]["canonical_geojson"] =
+                strip_trailing_dot_zero_in_json(js_plan_value[field]["canonical_geojson"].take());
+        }
+        let js_plan_json = serde_json::to_string(&js_plan_value).unwrap();
+        let roundtrip_plan: NisarSubsetPlanV2 = serde_json::from_str(&js_plan_json).unwrap();
+        roundtrip_plan.validate().unwrap();
+        assert_eq!(roundtrip_plan, plan);
+        assert_eq!(
+            roundtrip_plan.canonical_geometry_digest,
+            plan.canonical_geometry_digest
+        );
+        assert_eq!(
+            roundtrip_plan.source_footprint_sha256,
+            plan.source_footprint_sha256
+        );
+        assert_eq!(
+            roundtrip_plan.canonical_semantic_plan_digest,
+            plan.canonical_semantic_plan_digest
+        );
+        assert_eq!(
+            roundtrip_plan.canonical_json().unwrap(),
+            plan.canonical_json().unwrap()
+        );
+
+        // In-memory geometry mutation with integer JSON numbers also normalizes consistently.
+        let mut in_memory_intent = intent.clone();
+        in_memory_intent.requested_geometry.canonical_geojson = strip_trailing_dot_zero_in_json(
+            Value::Object(in_memory_intent.requested_geometry.canonical_geojson),
+        )
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(in_memory_intent, intent);
+        in_memory_intent.validate().unwrap();
+        assert_eq!(
+            in_memory_intent.canonical_json().unwrap(),
+            intent.canonical_json().unwrap()
+        );
+    }
+
+    // Tampering a coordinate after JS round-trip must still fail closed.
+    let intent = prepared_intent(
+        rectangle(0.0, 0.0, 96.0, 34.0),
+        rectangle(32.0, 0.0, 94.0, 32.0),
+    );
+    let mut tampered = serde_json::to_value(&intent).unwrap();
+    tampered["requested_geometry"]["canonical_geojson"] =
+        strip_trailing_dot_zero_in_json(tampered["requested_geometry"]["canonical_geojson"].take());
+    tampered["requested_geometry"]["canonical_geojson"]["coordinates"][0][2][1] = json!(33);
+    let tampered_intent: NisarSubsetPreparedIntentV2 = serde_json::from_value(tampered).unwrap();
+    assert!(matches!(
+        tampered_intent.validate(),
+        Err(NisarSubsetPlanV2Error::IdentityMismatch(_))
+    ));
+}

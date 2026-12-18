@@ -6558,12 +6558,12 @@ mod tests {
         for (error, code, retryable, sizes) in [
             (
                 crate::NisarSubsetPlanningErrorV2::OutputLimitExceeded {
-                    required: 3_000_000_000,
-                    limit: 2_147_483_648,
+                    required: 18 * 1024 * 1024 * 1024,
+                    limit: crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES,
                 },
                 "NISAR_SUBSET_V2_WRITER_CAPTURE_LIMIT",
                 false,
-                "required=3000000000 limit=2147483648]",
+                "required=19327352832 limit=17179869184]",
             ),
             (
                 crate::NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient {

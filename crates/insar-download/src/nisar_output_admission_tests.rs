@@ -292,3 +292,78 @@ fn production_route_v2_check_before_science_refuses_a_frozen_plan_without_scienc
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn planning_admission_accepts_above_two_gib_enforces_headroom_and_rejects_above_sixteen_gib() {
+    let (case, intent, bootstrap, _source_path) =
+        concrete_fixture("planning-admission-16gib", NisarSubsetFrequency::A, &["HH"]);
+    let work = work(&case, &intent);
+    let froze = AtomicBool::new(false);
+    let completed = plan_with_freeze_probe(&work, bootstrap.as_ref(), &froze).unwrap();
+    let mut plan = completed.physical_execution_plan().clone();
+    let pending_transfer_bytes = plan.estimated_execution_transfer_response_bytes().unwrap();
+
+    // 1) > 4 GiB logical output (~5.27 GiB) is accepted by planning admission when disk has room.
+    plan.dataset_mappings[0].windows[0].line_start = 0;
+    plan.dataset_mappings[0].windows[0].line_end_exclusive = 30_720;
+    plan.dataset_mappings[0].windows[0].sample_start = 0;
+    plan.dataset_mappings[0].windows[0].sample_end_exclusive = 20_480;
+    let derived_over_4gib =
+        crate::nisar_subset_stream_v2::v2_derived_output_logical_bytes(&plan).unwrap();
+    assert!(derived_over_4gib > 4 * 1024 * 1024 * 1024);
+    assert!(derived_over_4gib < crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES);
+    {
+        let _disk = V2AvailableDiskForTest::set(
+            derived_over_4gib
+                + pending_transfer_bytes
+                + crate::nisar_subset_stream_v2::V2_DISK_HEADROOM_BYTES,
+        );
+        admit_planned_output_v2(&work, &plan).expect("> 4 GiB logical output should be admitted");
+    }
+    // Missing 1 byte of the 64 MiB disk headroom must still refuse.
+    {
+        let _disk = V2AvailableDiskForTest::set(
+            derived_over_4gib
+                + pending_transfer_bytes
+                + crate::nisar_subset_stream_v2::V2_DISK_HEADROOM_BYTES
+                - 1,
+        );
+        let refused = admit_planned_output_v2(&work, &plan).unwrap_err();
+        assert!(matches!(
+            refused,
+            NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient { .. }
+        ));
+    }
+
+    // 2) > 16 GiB logical output (~20.95 GiB) is rejected at planning admission with 16 GiB diagnostics.
+    plan.dataset_mappings[0].windows[0].line_end_exclusive = 50_000;
+    plan.dataset_mappings[0].windows[0].sample_end_exclusive = 50_000;
+    let derived_over_16gib =
+        crate::nisar_subset_stream_v2::v2_derived_output_logical_bytes(&plan).unwrap();
+    assert!(derived_over_16gib > crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES);
+    let refused = admit_planned_output_v2(&work, &plan).unwrap_err();
+    assert_eq!(
+        refused,
+        NisarSubsetPlanningErrorV2::OutputLimitExceeded {
+            required: derived_over_16gib,
+            limit: crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES,
+        }
+    );
+    let refusal = crate::nisar_subset_stream_v2::v2_output_refusal_of(refused).unwrap();
+    let diag = crate::nisar_output_diagnostics_v2::nisar_v2_output_refusal(
+        "planning_admission",
+        refusal,
+        "计划未冻结，没有发起科学数据请求；",
+    );
+    assert_eq!(diag.code, "NISAR_SUBSET_V2_WRITER_CAPTURE_LIMIT");
+    assert!(
+        diag.reason_zh.contains("上限 16384.0 MiB"),
+        "{}",
+        diag.reason_zh
+    );
+    assert!(
+        diag.reason_zh.contains("limit=17179869184]"),
+        "{}",
+        diag.reason_zh
+    );
+}
