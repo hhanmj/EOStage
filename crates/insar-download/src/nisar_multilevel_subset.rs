@@ -724,19 +724,21 @@ fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
     Ok(file)
 }
 
+fn open_and_try_lock_cache_file(lock_path: &Path, create: bool) -> Result<File, String> {
+    let file = open_cache_lock_file(lock_path, create)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err("NISAR_CACHE_BUSY".to_owned()),
+        Err(TryLockError::Error(err)) => Err(format!("NISAR_CACHE_LOCK_FAILED: {err}")),
+    }
+}
+
 fn acquire_sibling_cache_lock_verified(lock_path: &Path, create: bool) -> Result<File, String> {
-    for _ in 0..5 {
-        let file = open_cache_lock_file(lock_path, create)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err("NISAR_CACHE_BUSY".to_owned()),
-            Err(TryLockError::Error(err)) => {
-                return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..5 {
+            let file = open_and_try_lock_cache_file(lock_path, create)?;
             match fs::symlink_metadata(lock_path) {
                 Ok(path_md) => {
                     if path_md.file_type().is_symlink() || !path_md.is_file() {
@@ -750,24 +752,22 @@ fn acquire_sibling_cache_lock_verified(lock_path: &Path, create: bool) -> Result
                     }
                     // Inode was replaced concurrently; drop stale lock and retry.
                     drop(file);
-                    continue;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     drop(file);
                     if !create {
                         return Err("NISAR_CACHE_LOCK_OPEN_FAILED: not found".to_owned());
                     }
-                    continue;
                 }
                 Err(err) => return Err(format!("NISAR_CACHE_LOCK_STAT_FAILED: {err}")),
             }
         }
-        #[cfg(not(unix))]
-        {
-            return Ok(file);
-        }
+        Err("NISAR_CACHE_BUSY".to_owned())
     }
-    Err("NISAR_CACHE_BUSY".to_owned())
+    #[cfg(not(unix))]
+    {
+        open_and_try_lock_cache_file(lock_path, create)
+    }
 }
 
 #[cfg(windows)]
@@ -894,7 +894,7 @@ fn verify_real_directory(path: &Path) -> Result<bool, String> {
 
 fn remove_verified_cache_dir_under_lock(
     cache_dir: &Path,
-    lock_path: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] lock_path: &Path,
     lock_file: File,
 ) -> Result<(), String> {
     match fs::symlink_metadata(cache_dir) {
@@ -1248,7 +1248,7 @@ fn try_promote_no_clobber_once(
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
-        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+        Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1277,7 +1277,7 @@ fn try_promote_no_clobber_once(
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
-        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+        Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
 
     #[cfg(all(
@@ -12850,14 +12850,16 @@ mod tests {
         cancel_after_requests: Option<(usize, Arc<AtomicBool>)>,
     }
 
-    fn spawn_configurable_range_server(
-        opts: ConfigurableRangeServerOpts,
-    ) -> (
+    type SpawnedConfigurableRangeServer = (
         String,
         Arc<AtomicU64>,
         Arc<Mutex<Vec<(u64, u64)>>>,
         std::thread::JoinHandle<()>,
-    ) {
+    );
+
+    fn spawn_configurable_range_server(
+        opts: ConfigurableRangeServerOpts,
+    ) -> SpawnedConfigurableRangeServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).expect("set nonblocking");
@@ -13619,7 +13621,7 @@ mod tests {
             (unix_now_secs().saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600)) as i64,
             0,
         );
-        filetime::set_file_mtime(&victim_sub.join("meta.json"), old_time).unwrap();
+        filetime::set_file_mtime(victim_sub.join("meta.json"), old_time).unwrap();
         filetime::set_file_mtime(&victim_sub, old_time).unwrap();
 
         std::os::unix::fs::symlink(

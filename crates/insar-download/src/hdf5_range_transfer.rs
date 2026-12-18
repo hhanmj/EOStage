@@ -6272,10 +6272,7 @@ mod coverage_tests {
         drop(lock);
         drop(ws);
 
-        assert_eq!(
-            super::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_dir).unwrap(),
-            true
-        );
+        assert!(super::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_dir).unwrap());
         assert!(!ws_dir.exists());
         assert!(!recovery_parent.exists());
 
