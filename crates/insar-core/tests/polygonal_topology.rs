@@ -1,5 +1,8 @@
 use insar_core::polygonal_topology::{MAX_POLYGONAL_COMPONENTS, MAX_POLYGONAL_COORDS_PER_RING};
-use insar_core::{validated_authoritative_polygonal_geojson, validated_polygonal_geojson};
+use insar_core::{
+    validated_already_canonical_polygonal_geojson, validated_authoritative_polygonal_geojson,
+    validated_polygonal_geojson,
+};
 use serde_json::{json, Map, Value};
 
 fn dense_polygon(position_count: usize) -> Map<String, Value> {
@@ -115,4 +118,288 @@ fn catalogue_query_validation_scales_linearly_on_twenty_thousand_vertex_aoi_and_
         .validate()
         .unwrap_err()
         .contains("three distinct positions"));
+}
+
+fn densified_asymmetric_bowtie(minimum_vertices: usize) -> Map<String, Value> {
+    // Asymmetric bow-tie with bbox [110.0, 30.0, 120.0, 40.0] and strictly
+    // positive net area (large right lobe vs small left lobe).
+    let corners = [
+        [110.0, 30.0],
+        [120.0, 40.0],
+        [120.0, 30.0],
+        [110.0, 35.0],
+        [110.0, 30.0],
+    ];
+    let subdivisions = minimum_vertices.div_ceil(corners.len() - 1).max(1);
+    let mut ring = Vec::with_capacity((corners.len() - 1) * subdivisions + 1);
+    for pair in corners.windows(2) {
+        for step in 0..subdivisions {
+            let t = step as f64 / subdivisions as f64;
+            ring.push(json!([
+                pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                pair[0][1] + (pair[1][1] - pair[0][1]) * t
+            ]));
+        }
+    }
+    ring.push(json!(corners[0]));
+    json!({"type": "Polygon", "coordinates": [ring]})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+fn densified_circle(segments: usize) -> Map<String, Value> {
+    let mut ring = Vec::with_capacity(segments + 1);
+    for index in 0..segments {
+        let angle = std::f64::consts::TAU * index as f64 / segments as f64;
+        ring.push(json!([114.3 + 0.5 * angle.cos(), 30.5 + 0.5 * angle.sin()]));
+    }
+    ring.push(ring[0].clone());
+    json!({"type": "Polygon", "coordinates": [ring]})
+        .as_object()
+        .unwrap()
+        .clone()
+}
+
+fn subdivided_coords(points: &[[f64; 2]], minimum_edges: usize) -> Vec<Value> {
+    let edge_count = points.len() - 1;
+    let subdivisions = minimum_edges.div_ceil(edge_count).max(1);
+    let mut ring = Vec::with_capacity(edge_count * subdivisions + 1);
+    for pair in points.windows(2) {
+        for step in 0..subdivisions {
+            let t = step as f64 / subdivisions as f64;
+            ring.push(json!([
+                pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                pair[0][1] + (pair[1][1] - pair[0][1]) * t
+            ]));
+        }
+    }
+    ring.push(json!(points[0]));
+    ring
+}
+
+#[test]
+fn already_canonical_rejects_densified_asymmetric_bowtie_with_matching_bbox() {
+    let bowtie = densified_asymmetric_bowtie(MAX_POLYGONAL_COORDS_PER_RING + 100);
+    let coords = bowtie["coordinates"][0].as_array().unwrap();
+    assert!(coords.len() > MAX_POLYGONAL_COORDS_PER_RING);
+
+    // Sanity-check that the adversarial ring really has the target bbox and
+    // nonzero net area before testing rejection.
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    let mut signed_area = 0.0;
+    for pair in coords.windows(2) {
+        let ax = pair[0][0].as_f64().unwrap();
+        let ay = pair[0][1].as_f64().unwrap();
+        let bx = pair[1][0].as_f64().unwrap();
+        let by = pair[1][1].as_f64().unwrap();
+        min_x = min_x.min(ax);
+        min_y = min_y.min(ay);
+        max_x = max_x.max(ax);
+        max_y = max_y.max(ay);
+        signed_area += (ax - 110.0) * (by - 30.0) - (bx - 110.0) * (ay - 30.0);
+    }
+    assert_eq!([min_x, min_y, max_x, max_y], [110.0, 30.0, 120.0, 40.0]);
+    assert!(signed_area.abs() > 1.0);
+
+    assert!(validated_already_canonical_polygonal_geojson(&bowtie).is_none());
+}
+
+#[test]
+fn already_canonical_validates_ten_thousand_vertex_ring_fast() {
+    let circle = densified_circle(10_000);
+    let started = std::time::Instant::now();
+    let validated = validated_already_canonical_polygonal_geojson(&circle)
+        .expect("valid 10,000-vertex ring must pass");
+    let elapsed = started.elapsed();
+    println!("10,000-vertex already-canonical validation: {elapsed:?}");
+    assert!(validated.bbox[0] < validated.bbox[2]);
+    assert!(validated.bbox[1] < validated.bbox[3]);
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "10,000-vertex validation took {elapsed:?} (limit 50ms)"
+    );
+}
+
+#[test]
+fn already_canonical_validates_oversized_inter_ring_and_multipolygon_topology() {
+    let min_edges = MAX_POLYGONAL_COORDS_PER_RING + 1;
+    let outer = subdivided_coords(
+        &[
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [20.0, 20.0],
+            [0.0, 20.0],
+            [0.0, 0.0],
+        ],
+        min_edges,
+    );
+
+    // Hole outside exterior (> 2,048 vertices).
+    let outside_hole = json!({
+        "type": "Polygon",
+        "coordinates": [
+            outer,
+            subdivided_coords(
+                &[[30.0, 30.0], [32.0, 30.0], [32.0, 32.0], [30.0, 32.0], [30.0, 30.0]],
+                min_edges,
+            )
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(outside_hole.as_object().unwrap()).is_none()
+    );
+
+    // Hole nested inside another hole (> 2,048 vertices).
+    let nested_hole = json!({
+        "type": "Polygon",
+        "coordinates": [
+            outer,
+            subdivided_coords(
+                &[[2.0, 2.0], [18.0, 2.0], [18.0, 18.0], [2.0, 18.0], [2.0, 2.0]],
+                min_edges,
+            ),
+            subdivided_coords(
+                &[[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0], [5.0, 5.0]],
+                min_edges,
+            )
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(nested_hole.as_object().unwrap()).is_none()
+    );
+
+    // Hole touching exterior at a single vertex (> 2,048 vertices).
+    let touching_hole = json!({
+        "type": "Polygon",
+        "coordinates": [
+            outer,
+            subdivided_coords(
+                &[[0.0, 10.0], [4.0, 8.0], [4.0, 12.0], [0.0, 10.0]],
+                min_edges,
+            )
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(touching_hole.as_object().unwrap()).is_none()
+    );
+
+    // Inside-out hole wrapping the exterior (> 2,048 vertices).
+    let inside_out = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[5.0, 5.0], [10.0, 5.0], [10.0, 10.0], [5.0, 10.0], [5.0, 5.0]],
+            outer,
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(inside_out.as_object().unwrap()).is_none()
+    );
+
+    // Valid island polygon inside a lake hole (> 2,048 vertices).
+    let island_in_lake = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                outer,
+                subdivided_coords(
+                    &[[2.0, 2.0], [18.0, 2.0], [18.0, 18.0], [2.0, 18.0], [2.0, 2.0]],
+                    min_edges,
+                )
+            ],
+            [
+                subdivided_coords(
+                    &[[6.0, 6.0], [14.0, 6.0], [14.0, 14.0], [6.0, 14.0], [6.0, 6.0]],
+                    min_edges,
+                )
+            ]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(island_in_lake.as_object().unwrap())
+            .is_some()
+    );
+
+    // Invalid polygon strictly inside another polygon's exterior (> 2,048 vertices).
+    let nested_polygons = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [outer],
+            [
+                subdivided_coords(
+                    &[[6.0, 6.0], [14.0, 6.0], [14.0, 14.0], [6.0, 14.0], [6.0, 6.0]],
+                    min_edges,
+                )
+            ]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(nested_polygons.as_object().unwrap())
+            .is_none()
+    );
+
+    // Invalid MultiPolygon sharing a collinear boundary edge (> 2,048 vertices).
+    let shared_edge = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [outer],
+            [
+                subdivided_coords(
+                    &[[20.0, 0.0], [30.0, 0.0], [30.0, 20.0], [20.0, 20.0], [20.0, 0.0]],
+                    min_edges,
+                )
+            ]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(shared_edge.as_object().unwrap()).is_none()
+    );
+
+    // Valid MultiPolygon touching at a single isolated vertex.
+    let corner_touch = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0], [10.0, 10.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(corner_touch.as_object().unwrap()).is_some()
+    );
+
+    // Valid C-shape opening left with a sibling square inside its mouth.
+    let c_shape_siblings = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 8.0], [8.0, 8.0], [8.0, 2.0], [0.0, 2.0], [0.0, 0.0]]],
+            [[[0.0, 4.0], [2.0, 4.0], [2.0, 6.0], [0.0, 6.0], [0.0, 4.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(c_shape_siblings.as_object().unwrap())
+            .is_some()
+    );
+
+    // Valid island touching its enclosing lake hole at a single vertex.
+    let island_touching_lake = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+                [[2.0, 2.0], [18.0, 2.0], [18.0, 18.0], [2.0, 18.0], [2.0, 2.0]]
+            ],
+            [
+                [[2.0, 10.0], [6.0, 8.0], [6.0, 12.0], [2.0, 10.0]]
+            ]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        island_touching_lake.as_object().unwrap()
+    )
+    .is_some());
 }
