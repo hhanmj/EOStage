@@ -56,7 +56,8 @@ fn next_verified_release_cache_seq() -> u64 {
     VERIFIED_RELEASE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-fn update_verified_release_cache(
+fn update_verified_release_cache_state(
+    state: &mut VerifiedReleaseCacheState,
     seq: u64,
     status: &str,
     has_update: bool,
@@ -66,17 +67,23 @@ fn update_verified_release_cache(
     if status == "offline_error" {
         return;
     }
+    if seq < state.latest_seq {
+        return;
+    }
+    state.latest_seq = seq;
+    // Advance latest_seq and overwrite record even when verified is None (e.g. unverified-asset release)
+    // so an older in-flight check cannot repopulate stale installer metadata.
+    state.record = if has_update { verified } else { None };
+}
+
+fn update_verified_release_cache(
+    seq: u64,
+    status: &str,
+    has_update: bool,
+    verified: Option<VerifiedReleaseRecord>,
+) {
     if let Ok(mut guard) = verified_release_cache().lock() {
-        if seq < guard.latest_seq {
-            return;
-        }
-        if !has_update {
-            guard.latest_seq = seq;
-            guard.record = None;
-        } else if let Some(record) = verified {
-            guard.latest_seq = seq;
-            guard.record = Some(record);
-        }
+        update_verified_release_cache_state(&mut guard, seq, status, has_update, verified);
     }
 }
 
@@ -427,6 +434,7 @@ fn remaining_budget(deadline: Instant, timeout_code: &str) -> Result<Duration, S
     Ok(deadline.saturating_duration_since(now))
 }
 
+#[cfg(test)]
 fn run_with_hard_deadline<T, F>(
     deadline: Instant,
     timeout_code: &str,
@@ -437,8 +445,22 @@ where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
 {
-    let budget = remaining_budget(deadline, timeout_code)?;
-    let (tx, rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    run_with_hard_deadline_err::<T, String, F>(deadline, timeout_code, cancelled, task)
+}
+
+fn run_with_hard_deadline_err<T, E, F>(
+    deadline: Instant,
+    timeout_code: &str,
+    cancelled: &Arc<AtomicBool>,
+    task: F,
+) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<String> + Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, E> + Send + 'static,
+{
+    let budget = remaining_budget(deadline, timeout_code).map_err(E::from)?;
+    let (tx, rx) = mpsc::sync_channel::<Result<T, E>>(1);
     let worker_cancel = Arc::clone(cancelled);
     std::thread::Builder::new()
         .name("app-update-net".to_owned())
@@ -448,13 +470,15 @@ where
                 let _ = tx.try_send(res);
             }
         })
-        .map_err(|e| format!("启动更新网络线程失败: {e}"))?;
+        .map_err(|e| E::from(format!("启动更新网络线程失败: {e}")))?;
 
     match rx.recv_timeout(budget) {
         Ok(res) => res,
         Err(_) => {
             cancelled.store(true, Ordering::SeqCst);
-            Err(format!("{timeout_code}: 更新网络操作超出总时间预算"))
+            Err(E::from(format!(
+                "{timeout_code}: 更新网络操作超出总时间预算"
+            )))
         }
     }
 }
@@ -888,7 +912,7 @@ fn resolve_host_with_deadline_using<F>(
     timeout_code: &str,
     allow_unresolved_for_proxy: bool,
     resolver: F,
-) -> Result<Option<Vec<SocketAddr>>, String>
+) -> Result<Option<Vec<SocketAddr>>, DirectFetchError>
 where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
@@ -909,16 +933,16 @@ where
                 if allow_unresolved_for_proxy {
                     return Ok(None);
                 }
-                return Err(format!(
-                    "UPDATE_DIRECT_DNS_EMPTY: DNS 解析返回空地址 ({lookup_host})"
-                ));
+                return Err(DirectFetchError::RetryableTransport(format!(
+                    "DNS 解析返回空地址 ({lookup_host})"
+                )));
             }
             for addr in &addrs {
                 if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
-                    return Err(format!(
+                    return Err(DirectFetchError::Terminal(format!(
                         "SSRF_FORBIDDEN_RESOLVED_IP: 拒绝连接内网或保留 IP ({})",
                         addr.ip()
-                    ));
+                    )));
                 }
             }
             Ok(Some(addrs))
@@ -928,16 +952,18 @@ where
                 let _ = remaining_budget(deadline, timeout_code)?;
                 Ok(None)
             } else {
-                Err(format!(
-                    "UPDATE_DIRECT_DNS_FAILED: DNS 解析失败 ({lookup_host}): {e}"
-                ))
+                Err(DirectFetchError::RetryableTransport(format!(
+                    "DNS 解析失败 ({lookup_host}): {e}"
+                )))
             }
         }
         Err(_) => {
             if allow_unresolved_for_proxy && Instant::now() < deadline {
                 Ok(None)
             } else {
-                Err(format!("{timeout_code}: DNS 解析超时 ({lookup_host})"))
+                Err(DirectFetchError::RetryableTransport(format!(
+                    "{timeout_code}: DNS 解析超时 ({lookup_host})"
+                )))
             }
         }
     }
@@ -948,11 +974,13 @@ fn resolve_host_with_deadline(
     port: u16,
     deadline: Instant,
     timeout_code: &str,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, DirectFetchError> {
     resolve_host_with_deadline_using(lookup_host, port, deadline, timeout_code, false, |h, p| {
         (h.as_str(), p).to_socket_addrs().map(|it| it.collect())
     })?
-    .ok_or_else(|| format!("UPDATE_DIRECT_DNS_EMPTY: DNS 解析返回空地址 ({lookup_host})"))
+    .ok_or_else(|| {
+        DirectFetchError::RetryableTransport(format!("DNS 解析返回空地址 ({lookup_host})"))
+    })
 }
 
 fn screen_proxy_target_ips_with_resolver<F>(
@@ -965,14 +993,9 @@ fn screen_proxy_target_ips_with_resolver<F>(
 where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    let _ = resolve_host_with_deadline_using(
-        lookup_host,
-        port,
-        deadline,
-        timeout_code,
-        true,
-        resolver,
-    )?;
+    let _ =
+        resolve_host_with_deadline_using(lookup_host, port, deadline, timeout_code, true, resolver)
+            .map_err(DirectFetchError::into_message)?;
     Ok(())
 }
 
@@ -1002,20 +1025,61 @@ enum HopRouteMode {
     ForceSystemProxy,
 }
 
-fn is_retryable_direct_transport_error(err: &str) -> bool {
-    // Allowlist strictly genuine direct DNS/connect/TLS/stream transport & timeout errors.
-    // Never retry SSRF/allowlist rejections, malformed redirects, HTTP 4xx/5xx, SHA-256 errors, or local disk I/O errors.
-    const RETRYABLE_PREFIXES: &[&str] = &[
-        "UPDATE_DIRECT_DNS_EMPTY:",
-        "UPDATE_DIRECT_DNS_FAILED:",
-        "UPDATE_TRANSPORT_ERROR:",
-        "UPDATE_TRANSPORT_READ_ERROR:",
-        "UPDATE_CHECK_TIMEOUT:",
-        "UPDATE_DOWNLOAD_TIMEOUT:",
-    ];
-    RETRYABLE_PREFIXES
-        .iter()
-        .any(|prefix| err.starts_with(prefix))
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectFetchError {
+    RetryableTransport(String),
+    Terminal(String),
+}
+
+impl DirectFetchError {
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::RetryableTransport(_))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::RetryableTransport(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::RetryableTransport(msg) | Self::Terminal(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for DirectFetchError {
+    fn from(msg: String) -> Self {
+        Self::Terminal(msg)
+    }
+}
+
+fn is_retryable_reqwest_transport_error(e: &reqwest::Error) -> bool {
+    e.is_timeout()
+        || e.is_connect()
+        || (e.is_request()
+            && !e.is_builder()
+            && !e.is_redirect()
+            && !e.is_status()
+            && !e.is_decode())
+}
+
+fn classify_reqwest_direct_error(
+    e: &reqwest::Error,
+    attempt_deadline: Instant,
+    timeout_code: &str,
+) -> DirectFetchError {
+    if e.is_builder() || e.is_redirect() || e.is_status() || e.is_decode() {
+        return DirectFetchError::Terminal(format!("网络请求失败: {e}"));
+    }
+    if e.is_timeout() || Instant::now() >= attempt_deadline {
+        DirectFetchError::RetryableTransport(format!("{timeout_code}: 更新网络请求超时"))
+    } else if is_retryable_reqwest_transport_error(e) {
+        DirectFetchError::RetryableTransport(format!("网络请求失败: {e}"))
+    } else {
+        DirectFetchError::Terminal(format!("网络请求失败: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -1034,6 +1098,7 @@ fn build_pinned_client_for_hop(
         false,
         &SystemProxyLookup::OsAndEnv,
     )
+    .map_err(DirectFetchError::into_message)
 }
 
 fn build_pinned_client_for_hop_with_resolver(
@@ -1044,11 +1109,11 @@ fn build_pinned_client_for_hop_with_resolver(
     route_mode: HopRouteMode,
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
-) -> Result<reqwest::blocking::Client, String> {
+) -> Result<reqwest::blocking::Client, DirectFetchError> {
     let settings = application
         .0
         .get_network_settings()
-        .map_err(|_| "网络配置不可用".to_owned())?;
+        .map_err(|_| DirectFetchError::Terminal("网络配置不可用".to_owned()))?;
     let user_agent = format!("EOStage/{}", env!("CARGO_PKG_VERSION"));
     let _ = remaining_budget(deadline, timeout_code)?;
 
@@ -1066,10 +1131,9 @@ fn build_pinned_client_for_hop_with_resolver(
             HopRouteMode::ForceSystemProxy => {
                 if let Some(raw) = system_proxy_lookup.resolve(&hop.scheme, &hop.host, hop.port)? {
                     let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
-                    proxy_override = Some(
-                        reqwest::Proxy::all(&clean_proxy)
-                            .map_err(|e| format!("系统代理地址无效: {e}"))?,
-                    );
+                    proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                        DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                    })?);
                 }
             }
             HopRouteMode::UseConfiguredSettings => match settings.proxy_mode() {
@@ -1077,10 +1141,9 @@ fn build_pinned_client_for_hop_with_resolver(
                     let raw = settings.proxy_url.trim();
                     if !raw.is_empty() {
                         let clean_proxy = validate_proxy_url_scheme_and_host(raw)?;
-                        proxy_override = Some(
-                            reqwest::Proxy::all(&clean_proxy)
-                                .map_err(|e| format!("代理地址无效: {e}"))?,
-                        );
+                        proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                            DirectFetchError::Terminal(format!("代理地址无效: {e}"))
+                        })?);
                     }
                 }
                 NetworkProxyMode::Auto => {
@@ -1088,10 +1151,9 @@ fn build_pinned_client_for_hop_with_resolver(
                         system_proxy_lookup.resolve(&hop.scheme, &hop.host, hop.port)?
                     {
                         let clean_proxy = validate_proxy_url_scheme_and_host(&raw)?;
-                        proxy_override = Some(
-                            reqwest::Proxy::all(&clean_proxy)
-                                .map_err(|e| format!("系统代理地址无效: {e}"))?,
-                        );
+                        proxy_override = Some(reqwest::Proxy::all(&clean_proxy).map_err(|e| {
+                            DirectFetchError::Terminal(format!("系统代理地址无效: {e}"))
+                        })?);
                     }
                 }
                 NetworkProxyMode::Direct => {}
@@ -1138,7 +1200,7 @@ fn build_pinned_client_for_hop_with_resolver(
 
     builder
         .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+        .map_err(|e| DirectFetchError::Terminal(format!("创建 HTTP 客户端失败: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1151,7 +1213,7 @@ fn send_validated_hop_with_resolver(
     route_mode: HopRouteMode,
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
-) -> Result<reqwest::blocking::Response, String> {
+) -> Result<reqwest::blocking::Response, DirectFetchError> {
     let client = build_pinned_client_for_hop_with_resolver(
         application,
         validated,
@@ -1161,19 +1223,17 @@ fn send_validated_hop_with_resolver(
         allow_loopback_proxy_in_test,
         system_proxy_lookup,
     )?;
-    let _ = remaining_budget(attempt_deadline, timeout_code)?;
+    remaining_budget(attempt_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
     let mut req = client.get(&validated.canonical_url);
     if let Some(accept) = accept_header {
         req = req.header("Accept", accept);
     }
-    let resp = req.send().map_err(|e| {
-        if e.is_timeout() || Instant::now() >= attempt_deadline {
-            format!("{timeout_code}: 更新网络请求超时")
-        } else {
-            format!("UPDATE_TRANSPORT_ERROR: 网络请求失败: {e}")
-        }
-    })?;
-    let _ = remaining_budget(attempt_deadline, timeout_code)?;
+    let resp = req
+        .send()
+        .map_err(|e| classify_reqwest_direct_error(&e, attempt_deadline, timeout_code))?;
+    remaining_budget(attempt_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
     Ok(resp)
 }
 
@@ -1191,7 +1251,7 @@ fn fetch_with_validated_redirects_with_resolver(
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
     proxy_fallback_attempted: Option<&AtomicBool>,
-) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), String> {
+) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
     let initial_parsed =
         validate_url_against_allowlist(initial_url, initial_kind, allow_test_loopback)?;
     let mut current_url = initial_parsed.canonical_url.clone();
@@ -1212,7 +1272,9 @@ fn fetch_with_validated_redirects_with_resolver(
         let validated =
             validate_url_against_allowlist(&current_url, hop_kind, allow_test_loopback)?;
         if validated.is_loopback != initial_parsed.is_loopback {
-            return Err("SSRF_CROSS_ZONE_REDIRECT: 禁止公网与回环地址跨区重定向".to_owned());
+            return Err(DirectFetchError::Terminal(
+                "SSRF_CROSS_ZONE_REDIRECT: 禁止公网与回环地址跨区重定向".to_owned(),
+            ));
         }
 
         let can_fallback_this_hop = !use_system_proxy
@@ -1260,7 +1322,7 @@ fn fetch_with_validated_redirects_with_resolver(
             Err(err)
                 if can_fallback_this_hop
                     && fallback_proxy.is_some()
-                    && is_retryable_direct_transport_error(&err)
+                    && err.is_retryable()
                     && Instant::now() < deadline =>
             {
                 use_system_proxy = true;
@@ -1283,7 +1345,9 @@ fn fetch_with_validated_redirects_with_resolver(
 
         if resp.status().is_redirection() {
             if hop_idx >= MAX_REDIRECT_HOPS {
-                return Err("TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned());
+                return Err(DirectFetchError::Terminal(
+                    "TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned(),
+                ));
             }
             let loc = resp
                 .headers()
@@ -1291,12 +1355,16 @@ fn fetch_with_validated_redirects_with_resolver(
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "REDIRECT_MISSING_LOCATION: 重定向缺少目标地址".to_owned())?;
+                .ok_or_else(|| {
+                    DirectFetchError::Terminal(
+                        "REDIRECT_MISSING_LOCATION: 重定向缺少目标地址".to_owned(),
+                    )
+                })?;
             let base = reqwest::Url::parse(&validated.canonical_url)
-                .map_err(|e| format!("解析基准 URL 失败: {e}"))?;
+                .map_err(|e| DirectFetchError::Terminal(format!("解析基准 URL 失败: {e}")))?;
             let joined = base
                 .join(loc)
-                .map_err(|e| format!("解析重定向地址失败: {e}"))?;
+                .map_err(|e| DirectFetchError::Terminal(format!("解析重定向地址失败: {e}")))?;
             current_url = joined.to_string();
             continue;
         }
@@ -1304,7 +1372,9 @@ fn fetch_with_validated_redirects_with_resolver(
         return Ok((resp, validated, use_system_proxy));
     }
 
-    Err("TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned())
+    Err(DirectFetchError::Terminal(
+        "TOO_MANY_REDIRECTS: 更新重定向次数过多".to_owned(),
+    ))
 }
 
 fn reject_unexpected_encoding(resp: &reqwest::blocking::Response) -> Result<(), String> {
@@ -1328,9 +1398,11 @@ fn read_limited_bytes(
     max_bytes: u64,
     deadline: Instant,
     cancelled: Option<&Arc<AtomicBool>>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, DirectFetchError> {
     if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err("UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned());
+        return Err(DirectFetchError::RetryableTransport(
+            "UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned(),
+        ));
     }
     if let Some(cl) = resp
         .headers()
@@ -1339,23 +1411,27 @@ fn read_limited_bytes(
         .and_then(|s| s.trim().parse::<u64>().ok())
     {
         if cl > max_bytes {
-            return Err(format!(
+            return Err(DirectFetchError::Terminal(format!(
                 "UPDATE_METADATA_TOO_LARGE: 响应体积超过上限 ({cl} > {max_bytes})"
-            ));
+            )));
         }
     }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
         if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned());
+            return Err(DirectFetchError::RetryableTransport(
+                "UPDATE_CHECK_TIMEOUT: 更新检查已超时取消".to_owned(),
+            ));
         }
         remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
         let n = resp.read(&mut chunk).map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-                "UPDATE_CHECK_TIMEOUT: 读取更新响应超时".to_owned()
+                DirectFetchError::RetryableTransport(
+                    "UPDATE_CHECK_TIMEOUT: 读取更新响应超时".to_owned(),
+                )
             } else {
-                format!("UPDATE_TRANSPORT_READ_ERROR: 读取更新响应失败: {e}")
+                DirectFetchError::RetryableTransport(format!("读取更新响应失败: {e}"))
             }
         })?;
         remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
@@ -1363,9 +1439,9 @@ fn read_limited_bytes(
             break;
         }
         if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
-            return Err(format!(
+            return Err(DirectFetchError::Terminal(format!(
                 "UPDATE_METADATA_TOO_LARGE: 响应体超过上限 ({max_bytes} bytes)"
-            ));
+            )));
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -1650,13 +1726,13 @@ fn check_latest_release_from_url_inner(
 
     let proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
     let run_metadata_fetch =
-        |force_system_proxy: bool| -> Result<(MetadataFetchResult, bool), String> {
+        |force_system_proxy: bool| -> Result<(MetadataFetchResult, bool), DirectFetchError> {
             let app_clone = AgentApplication(Arc::clone(&application.0));
             let url_owned = check_url.to_owned();
             let lookup_clone = system_proxy_lookup.clone();
             let proxy_attempted_clone = Arc::clone(&proxy_fallback_attempted);
             let cancel_flag = Arc::new(AtomicBool::new(false));
-            run_with_hard_deadline(
+            run_with_hard_deadline_err(
                 deadline,
                 "UPDATE_CHECK_TIMEOUT",
                 &cancel_flag,
@@ -1676,7 +1752,9 @@ fn check_latest_release_from_url_inner(
                         Some(proxy_attempted_clone.as_ref()),
                     )?;
                     if cancelled.load(Ordering::Acquire) {
-                        return Err("UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned());
+                        return Err(DirectFetchError::RetryableTransport(
+                            "UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned(),
+                        ));
                     }
                     if resp.status().as_u16() == 404 {
                         return Ok((MetadataFetchResult::NotFound, used_proxy));
@@ -1712,7 +1790,7 @@ fn check_latest_release_from_url_inner(
         Ok(outcome) => outcome,
         Err(err)
             if proxy_mode == NetworkProxyMode::Direct
-                && is_retryable_direct_transport_error(&err)
+                && err.is_retryable()
                 && Instant::now() < deadline
                 && !proxy_fallback_attempted.swap(true, Ordering::AcqRel)
                 && validate_url_against_allowlist(
@@ -1732,7 +1810,7 @@ fn check_latest_release_from_url_inner(
         {
             match run_metadata_fetch(true) {
                 Ok(outcome) => outcome,
-                Err(retry_err) if retry_err.contains("UPDATE_CHECK_TIMEOUT") => {
+                Err(retry_err) if retry_err.message().contains("UPDATE_CHECK_TIMEOUT") => {
                     return (
                         make_offline("检查更新失败：请求超时，请检查网络或代理设置。".to_owned()),
                         None,
@@ -1749,7 +1827,7 @@ fn check_latest_release_from_url_inner(
                 }
             }
         }
-        Err(err) if err.contains("UPDATE_CHECK_TIMEOUT") => {
+        Err(err) if err.message().contains("UPDATE_CHECK_TIMEOUT") => {
             return (
                 make_offline("检查更新失败：请求超时，请检查网络或代理设置。".to_owned()),
                 None,
@@ -3863,239 +3941,271 @@ fn download_and_apply_app_update_inner_with_resolver(
         .unwrap_or(NetworkProxyMode::Auto);
 
     let download_proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
-    let run_download_stage = |force_system_proxy: bool| -> Result<StagedDownload, String> {
-        let dl_cancel = Arc::new(AtomicBool::new(false));
-        let app_clone = AgentApplication(Arc::clone(&application.0));
-        let url_owned = initial_url.canonical_url.clone();
-        let updates_dir_w = updates_dir.clone();
-        let stage_dir_w = stage_dir.clone();
-        let asset_name_w = asset_name.clone();
-        let expected_sha_w = expected_sha256.clone();
-        let lookup_clone = system_proxy_lookup.clone();
-        let proxy_attempted_clone = Arc::clone(&download_proxy_fallback_attempted);
+    let run_download_stage =
+        |force_system_proxy: bool| -> Result<StagedDownload, DirectFetchError> {
+            let dl_cancel = Arc::new(AtomicBool::new(false));
+            let app_clone = AgentApplication(Arc::clone(&application.0));
+            let url_owned = initial_url.canonical_url.clone();
+            let updates_dir_w = updates_dir.clone();
+            let stage_dir_w = stage_dir.clone();
+            let asset_name_w = asset_name.clone();
+            let expected_sha_w = expected_sha256.clone();
+            let lookup_clone = system_proxy_lookup.clone();
+            let proxy_attempted_clone = Arc::clone(&download_proxy_fallback_attempted);
 
-        run_with_hard_deadline(
-            deadline,
-            "UPDATE_DOWNLOAD_TIMEOUT",
-            &dl_cancel,
-            move |cancelled| {
-                // Check upstream headers BEFORE creating updates_dir/stage_dir or temp file if rejected up front.
-                let (mut resp, _, _) = fetch_with_validated_redirects_with_resolver(
-                    &app_clone,
-                    &url_owned,
-                    UrlAllowlistKind::InstallerInitial,
-                    UrlAllowlistKind::InstallerRedirect,
-                    None,
-                    deadline,
-                    "UPDATE_DOWNLOAD_TIMEOUT",
-                    allow_test_loopback,
-                    force_system_proxy,
-                    allow_loopback_proxy_in_test,
-                    &lookup_clone,
-                    Some(proxy_attempted_clone.as_ref()),
-                )?;
-                if cancelled.load(Ordering::Acquire) {
-                    return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-                }
-                if !resp.status().is_success() {
-                    return Err(format!(
-                        "UPDATE_DOWNLOAD_HTTP_ERROR: 下载安装包失败（HTTP {}）",
-                        resp.status().as_u16()
-                    ));
-                }
-                reject_unexpected_encoding(&resp)?;
-                if let Some(ct_raw) = resp
-                    .headers()
-                    .get(CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                {
-                    let mime = ct_raw
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_lowercase();
-                    if !mime.is_empty()
-                        && !matches!(
-                            mime.as_str(),
-                            "application/octet-stream"
-                                | "binary/octet-stream"
-                                | "application/x-apple-diskimage"
-                                | "application/x-newton-compatible-pkg"
-                                | "application/vnd.apple.installer+xml"
-                                | "application/x-msdownload"
-                                | "application/x-msi"
-                                | "application/x-dosexec"
-                                | "application/vnd.microsoft.portable-executable"
-                                | "application/x-executable"
-                                | "application/x-msdos-program"
-                                | "application/zip"
-                                | "application/x-zip-compressed"
-                                | "application/octet"
-                        )
+            run_with_hard_deadline_err(
+                deadline,
+                "UPDATE_DOWNLOAD_TIMEOUT",
+                &dl_cancel,
+                move |cancelled| {
+                    // Check upstream headers BEFORE creating updates_dir/stage_dir or temp file if rejected up front.
+                    let (mut resp, _, _) = fetch_with_validated_redirects_with_resolver(
+                        &app_clone,
+                        &url_owned,
+                        UrlAllowlistKind::InstallerInitial,
+                        UrlAllowlistKind::InstallerRedirect,
+                        None,
+                        deadline,
+                        "UPDATE_DOWNLOAD_TIMEOUT",
+                        allow_test_loopback,
+                        force_system_proxy,
+                        allow_loopback_proxy_in_test,
+                        &lookup_clone,
+                        Some(proxy_attempted_clone.as_ref()),
+                    )?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(DirectFetchError::RetryableTransport(
+                            "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                        ));
+                    }
+                    if !resp.status().is_success() {
+                        return Err(DirectFetchError::Terminal(format!(
+                            "UPDATE_DOWNLOAD_HTTP_ERROR: 下载安装包失败（HTTP {}）",
+                            resp.status().as_u16()
+                        )));
+                    }
+                    reject_unexpected_encoding(&resp)?;
+                    if let Some(ct_raw) = resp
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
                     {
-                        return Err(format!(
-                            "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({mime})"
-                        ));
+                        let mime = ct_raw
+                            .split(';')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !mime.is_empty()
+                            && !matches!(
+                                mime.as_str(),
+                                "application/octet-stream"
+                                    | "binary/octet-stream"
+                                    | "application/x-apple-diskimage"
+                                    | "application/x-newton-compatible-pkg"
+                                    | "application/vnd.apple.installer+xml"
+                                    | "application/x-msdownload"
+                                    | "application/x-msi"
+                                    | "application/x-dosexec"
+                                    | "application/vnd.microsoft.portable-executable"
+                                    | "application/x-executable"
+                                    | "application/x-msdos-program"
+                                    | "application/zip"
+                                    | "application/x-zip-compressed"
+                                    | "application/octet"
+                            )
+                        {
+                            return Err(DirectFetchError::Terminal(format!(
+                                "UPDATE_UNEXPECTED_CONTENT_TYPE: 拒绝非二进制响应类型 ({mime})"
+                            )));
+                        }
                     }
-                }
-                let expected_len = resp
-                    .headers()
-                    .get(CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok());
-                if let Some(cl) = expected_len {
-                    if cl == 0 || cl > max_bytes {
-                        return Err(format!(
-                            "UPDATE_SIZE_OUT_OF_RANGE: 安装包声明体积异常 ({cl} bytes)"
-                        ));
+                    let expected_len = resp
+                        .headers()
+                        .get(CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+                    if let Some(cl) = expected_len {
+                        if cl == 0 || cl > max_bytes {
+                            return Err(DirectFetchError::Terminal(format!(
+                                "UPDATE_SIZE_OUT_OF_RANGE: 安装包声明体积异常 ({cl} bytes)"
+                            )));
+                        }
                     }
-                }
 
-                if updates_dir_w.exists() {
-                    ensure_not_symlink(&updates_dir_w)?;
+                    if updates_dir_w.exists() {
+                        ensure_not_symlink(&updates_dir_w)?;
+                        #[cfg(unix)]
+                        fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!("解锁更新目录权限失败: {e}"))
+                            })?;
+                    }
+                    fs::create_dir_all(&updates_dir_w).map_err(|e| {
+                        DirectFetchError::Terminal(format!("创建更新目录失败: {e}"))
+                    })?;
                     #[cfg(unix)]
                     fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
-                        .map_err(|e| format!("解锁更新目录权限失败: {e}"))?;
-                }
-                fs::create_dir_all(&updates_dir_w).map_err(|e| format!("创建更新目录失败: {e}"))?;
-                #[cfg(unix)]
-                fs::set_permissions(&updates_dir_w, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("设置更新目录访问权限失败: {e}"))?;
-                ensure_not_symlink(&updates_dir_w)?;
+                        .map_err(|e| {
+                            DirectFetchError::Terminal(format!("设置更新目录访问权限失败: {e}"))
+                        })?;
+                    ensure_not_symlink(&updates_dir_w)?;
 
-                if stage_dir_w.exists() {
-                    ensure_not_symlink(&stage_dir_w)?;
-                    #[cfg(unix)]
-                    fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
-                        .map_err(|e| format!("解锁暂存目录权限失败: {e}"))?;
-                }
-                fs::create_dir_all(&stage_dir_w).map_err(|e| format!("创建暂存目录失败: {e}"))?;
-                #[cfg(unix)]
-                fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| format!("设置暂存目录访问权限失败: {e}"))?;
-                ensure_not_symlink(&stage_dir_w)?;
-
-                let unique_suffix = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let temp_path = stage_dir_w.join(format!(
-                    ".part-{}-{}-{asset_name_w}",
-                    std::process::id(),
-                    unique_suffix
-                ));
-                let mut temp_opts = OpenOptions::new();
-                temp_opts.read(true).write(true).create_new(true);
-                #[cfg(unix)]
-                temp_opts.mode(0o600);
-                let mut temp_file = temp_opts
-                    .open(&temp_path)
-                    .map_err(|e| format!("创建独占临时更新文件失败: {e}"))?;
-                let cleanup = TempFileCleanupGuard::new(temp_path.clone());
-
-                let mut hasher = Sha256::new();
-                let mut written: u64 = 0;
-                let mut chunk = [0u8; 64 * 1024];
-                loop {
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
+                    if stage_dir_w.exists() {
+                        ensure_not_symlink(&stage_dir_w)?;
+                        #[cfg(unix)]
+                        fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700))
+                            .map_err(|e| {
+                                DirectFetchError::Terminal(format!("解锁暂存目录权限失败: {e}"))
+                            })?;
                     }
-                    remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
-                    let n = resp.read(&mut chunk).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
-                            "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned()
-                        } else {
-                            format!("UPDATE_TRANSPORT_READ_ERROR: 读取安装包流失败: {e}")
-                        }
+                    fs::create_dir_all(&stage_dir_w).map_err(|e| {
+                        DirectFetchError::Terminal(format!("创建暂存目录失败: {e}"))
                     })?;
-                    if cancelled.load(Ordering::Acquire) {
-                        return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-                    }
-                    remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
-                    if n == 0 {
-                        break;
-                    }
-                    written = written
-                        .checked_add(n as u64)
-                        .ok_or_else(|| "UPDATE_SIZE_OVERFLOW: 安装包体积溢出".to_owned())?;
-                    if written > max_bytes {
-                        return Err(format!(
+                    #[cfg(unix)]
+                    fs::set_permissions(&stage_dir_w, fs::Permissions::from_mode(0o700)).map_err(
+                        |e| DirectFetchError::Terminal(format!("设置暂存目录访问权限失败: {e}")),
+                    )?;
+                    ensure_not_symlink(&stage_dir_w)?;
+
+                    let unique_suffix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let temp_path = stage_dir_w.join(format!(
+                        ".part-{}-{}-{asset_name_w}",
+                        std::process::id(),
+                        unique_suffix
+                    ));
+                    let mut temp_opts = OpenOptions::new();
+                    temp_opts.read(true).write(true).create_new(true);
+                    #[cfg(unix)]
+                    temp_opts.mode(0o600);
+                    let mut temp_file = temp_opts.open(&temp_path).map_err(|e| {
+                        DirectFetchError::Terminal(format!("创建独占临时更新文件失败: {e}"))
+                    })?;
+                    let cleanup = TempFileCleanupGuard::new(temp_path.clone());
+
+                    let mut hasher = Sha256::new();
+                    let mut written: u64 = 0;
+                    let mut chunk = [0u8; 64 * 1024];
+                    loop {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(DirectFetchError::RetryableTransport(
+                                "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                            ));
+                        }
+                        remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
+                        let n = resp.read(&mut chunk).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::TimedOut
+                                || Instant::now() >= deadline
+                            {
+                                DirectFetchError::RetryableTransport(
+                                    "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                                )
+                            } else {
+                                DirectFetchError::RetryableTransport(format!(
+                                    "读取安装包流失败: {e}"
+                                ))
+                            }
+                        })?;
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(DirectFetchError::RetryableTransport(
+                                "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                            ));
+                        }
+                        remaining_budget(deadline, "UPDATE_DOWNLOAD_TIMEOUT")?;
+                        if n == 0 {
+                            break;
+                        }
+                        written = written.checked_add(n as u64).ok_or_else(|| {
+                            DirectFetchError::Terminal(
+                                "UPDATE_SIZE_OVERFLOW: 安装包体积溢出".to_owned(),
+                            )
+                        })?;
+                        if written > max_bytes {
+                            return Err(DirectFetchError::Terminal(format!(
                             "UPDATE_STREAM_QUOTA_EXCEEDED: 安装包超出流式上限 ({max_bytes} bytes)"
+                        )));
+                        }
+                        temp_file.write_all(&chunk[..n]).map_err(|e| {
+                            DirectFetchError::Terminal(format!("写入临时安装包失败: {e}"))
+                        })?;
+                        hasher.update(&chunk[..n]);
+                    }
+                    temp_file.sync_all().map_err(|e| {
+                        DirectFetchError::Terminal(format!("刷新临时安装包落盘失败: {e}"))
+                    })?;
+
+                    if written == 0 {
+                        return Err(DirectFetchError::Terminal(
+                            "UPDATE_EMPTY_PAYLOAD: 下载的安装包为空文件".to_owned(),
                         ));
                     }
-                    temp_file
-                        .write_all(&chunk[..n])
-                        .map_err(|e| format!("写入临时安装包失败: {e}"))?;
-                    hasher.update(&chunk[..n]);
-                }
-                temp_file
-                    .sync_all()
-                    .map_err(|e| format!("刷新临时安装包落盘失败: {e}"))?;
-
-                if written == 0 {
-                    return Err("UPDATE_EMPTY_PAYLOAD: 下载的安装包为空文件".to_owned());
-                }
-                if let Some(cl) = expected_len {
-                    if written != cl {
-                        return Err(format!(
-                        "UPDATE_TRUNCATED_DOWNLOAD: 下载字节数 ({written}) 与 Content-Length ({cl}) 不一致"
-                    ));
+                    if let Some(cl) = expected_len {
+                        if written != cl {
+                            return Err(DirectFetchError::Terminal(format!(
+                            "UPDATE_TRUNCATED_DOWNLOAD: 下载字节数 ({written}) 与 Content-Length ({cl}) 不一致"
+                        )));
+                        }
                     }
-                }
 
-                let actual_sha256 = format!("{:x}", hasher.finalize());
-                if actual_sha256 != expected_sha_w {
-                    return Err(format!(
-                        "UPDATE_SHA256_MISMATCH: 安装包 SHA-256 校验失败（期望 {}，实际 {}）",
-                        expected_sha_w, actual_sha256
-                    ));
-                }
+                    let actual_sha256 = format!("{:x}", hasher.finalize());
+                    if actual_sha256 != expected_sha_w {
+                        return Err(DirectFetchError::Terminal(format!(
+                            "UPDATE_SHA256_MISMATCH: 安装包 SHA-256 校验失败（期望 {}，实际 {}）",
+                            expected_sha_w, actual_sha256
+                        )));
+                    }
 
-                // Validate binary tables using the SAME open exclusive file handle before atomic rename.
-                validate_installer_binary_structure(&mut temp_file, written, &asset_name_w)?;
-                #[cfg(unix)]
-                temp_file
-                    .set_permissions(fs::Permissions::from_mode(0o400))
-                    .map_err(|e| format!("锁定临时安装包只读权限失败: {e}"))?;
-                let pre_meta = temp_file
-                    .metadata()
-                    .map_err(|e| format!("读取临时安装包属性失败: {e}"))?;
-                #[cfg(unix)]
-                let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
-                #[cfg(not(unix))]
-                {
-                    let mut perms = pre_meta.permissions();
-                    perms.set_readonly(true);
+                    // Validate binary tables using the SAME open exclusive file handle before atomic rename.
+                    validate_installer_binary_structure(&mut temp_file, written, &asset_name_w)?;
+                    #[cfg(unix)]
                     temp_file
-                        .set_permissions(perms)
-                        .map_err(|e| format!("锁定临时安装包只读权限失败: {e}"))?;
-                    // Windows requires closing the open handle before replacing an existing destination.
-                    drop(temp_file);
-                }
+                        .set_permissions(fs::Permissions::from_mode(0o400))
+                        .map_err(|e| {
+                            DirectFetchError::Terminal(format!("锁定临时安装包只读权限失败: {e}"))
+                        })?;
+                    let pre_meta = temp_file.metadata().map_err(|e| {
+                        DirectFetchError::Terminal(format!("读取临时安装包属性失败: {e}"))
+                    })?;
+                    #[cfg(unix)]
+                    let pre_dev_ino = (pre_meta.dev(), pre_meta.ino());
+                    #[cfg(not(unix))]
+                    {
+                        let mut perms = pre_meta.permissions();
+                        perms.set_readonly(true);
+                        temp_file.set_permissions(perms).map_err(|e| {
+                            DirectFetchError::Terminal(format!("锁定临时安装包只读权限失败: {e}"))
+                        })?;
+                        // Windows requires closing the open handle before replacing an existing destination.
+                        drop(temp_file);
+                    }
 
-                if cancelled.load(Ordering::SeqCst) {
-                    return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
-                }
-                Ok(StagedDownload {
-                    temp_path,
-                    cleanup,
-                    #[cfg(unix)]
-                    temp_file,
-                    #[cfg(unix)]
-                    pre_dev_ino,
-                    written,
-                    actual_sha256,
-                })
-            },
-        )
-    };
+                    if cancelled.load(Ordering::SeqCst) {
+                        return Err(DirectFetchError::RetryableTransport(
+                            "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned(),
+                        ));
+                    }
+                    Ok(StagedDownload {
+                        temp_path,
+                        cleanup,
+                        #[cfg(unix)]
+                        temp_file,
+                        #[cfg(unix)]
+                        pre_dev_ino,
+                        written,
+                        actual_sha256,
+                    })
+                },
+            )
+        };
 
     let mut staged = match run_download_stage(false) {
         Ok(staged) => staged,
         Err(err)
             if proxy_mode == NetworkProxyMode::Direct
-                && is_retryable_direct_transport_error(&err)
+                && err.is_retryable()
                 && Instant::now() < deadline
                 && !download_proxy_fallback_attempted.swap(true, Ordering::AcqRel)
                 && (!initial_url.is_loopback || allow_loopback_proxy_in_test)
@@ -4105,9 +4215,9 @@ fn download_and_apply_app_update_inner_with_resolver(
                     .flatten()
                     .is_some() =>
         {
-            run_download_stage(true)?
+            run_download_stage(true).map_err(DirectFetchError::into_message)?
         }
-        Err(err) => return Err(err),
+        Err(err) => return Err(err.into_message()),
     };
 
     ensure_not_symlink(&updates_dir)?;
@@ -6427,30 +6537,91 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn non_transport_errors_do_not_trigger_system_proxy_fallback() {
-        assert!(!is_retryable_direct_transport_error(
-            "解析重定向地址失败: invalid IPv6 address"
-        ));
-        assert!(!is_retryable_direct_transport_error(
-            "创建更新目录失败: Permission denied"
-        ));
-        assert!(!is_retryable_direct_transport_error(
-            "SSRF_FORBIDDEN_RESOLVED_IP: 127.0.0.1"
-        ));
-        assert!(!is_retryable_direct_transport_error(
-            "UPDATE_DOWNLOAD_HTTP_ERROR: HTTP 500"
-        ));
-        assert!(!is_retryable_direct_transport_error(
-            "UPDATE_SHA256_MISMATCH: mismatch"
-        ));
-        assert!(is_retryable_direct_transport_error(
-            "UPDATE_TRANSPORT_ERROR: connection refused"
-        ));
-        assert!(is_retryable_direct_transport_error(
-            "UPDATE_DIRECT_DNS_FAILED: nxdomain"
-        ));
-        assert!(is_retryable_direct_transport_error(
-            "UPDATE_CHECK_TIMEOUT: 更新网络请求超时"
-        ));
+        // Typed DirectFetchError & reqwest::Error predicate checks
+        assert!(DirectFetchError::RetryableTransport("dns".to_owned()).is_retryable());
+        assert!(
+            !DirectFetchError::Terminal("SSRF_FORBIDDEN_RESOLVED_IP".to_owned()).is_retryable()
+        );
+        assert!(!DirectFetchError::from("磁盘写入失败".to_owned()).is_retryable());
+
+        // Real reqwest::Error variants: builder / redirect / status / decode must NEVER be retryable
+        let builder_client = reqwest::blocking::Client::builder()
+            .redirect(Policy::limited(0))
+            .build()
+            .unwrap();
+        let builder_err = builder_client.get("http://[invalid").build().unwrap_err();
+        assert!(builder_err.is_builder());
+        assert!(!is_retryable_reqwest_transport_error(&builder_err));
+        assert!(!classify_reqwest_direct_error(
+            &builder_err,
+            Instant::now() - Duration::from_secs(1),
+            "UPDATE_CHECK_TIMEOUT",
+        )
+        .is_retryable());
+
+        let status_listener = TcpListener::bind("127.0.0.1:0").expect("bind status server");
+        let status_port = status_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = status_listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("GET /redir") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else if req.contains("GET /bad-json") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json",
+                        );
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 500 Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+
+        let redir_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/redir"))
+            .send()
+            .unwrap_err();
+        assert!(redir_err.is_redirect());
+        assert!(!is_retryable_reqwest_transport_error(&redir_err));
+
+        let status_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/err"))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap_err();
+        assert!(status_err.is_status());
+        assert!(!is_retryable_reqwest_transport_error(&status_err));
+
+        let decode_err = builder_client
+            .get(format!("http://127.0.0.1:{status_port}/bad-json"))
+            .send()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .unwrap_err();
+        assert!(decode_err.is_decode());
+        assert!(!is_retryable_reqwest_transport_error(&decode_err));
+
+        let closed_port = reserve_closed_loopback_port();
+        let connect_err = builder_client
+            .get(format!("http://127.0.0.1:{closed_port}/"))
+            .send()
+            .unwrap_err();
+        assert!(connect_err.is_connect());
+        assert!(is_retryable_reqwest_transport_error(&connect_err));
+        assert!(classify_reqwest_direct_error(
+            &connect_err,
+            Instant::now() + Duration::from_secs(5),
+            "UPDATE_CHECK_TIMEOUT",
+        )
+        .is_retryable());
 
         let tmp = TestTempDir::new("upd-no-proxy-non-transport");
         let app = test_application(tmp.path());
@@ -6578,8 +6749,9 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
 
     #[test]
     fn verified_release_cache_ignores_out_of_order_and_offline_updates() {
-        let older_seq = next_verified_release_cache_seq();
-        let newer_seq = next_verified_release_cache_seq();
+        let mut state = VerifiedReleaseCacheState::default();
+        let older_seq = 1;
+        let newer_seq = 2;
         let newer_record = VerifiedReleaseRecord {
             tag_name: "v9.9.9".to_owned(),
             normalized_version: "9.9.9".to_owned(),
@@ -6592,38 +6764,83 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             },
             fetched_at: Instant::now(),
         };
-        update_verified_release_cache(
+        update_verified_release_cache_state(
+            &mut state,
             newer_seq,
             "update_available",
             true,
             Some(newer_record.clone()),
         );
         // Out-of-order older completion reporting up_to_date must not clear newer record
-        update_verified_release_cache(older_seq, "up_to_date", false, None);
-        {
-            let guard = verified_release_cache().lock().unwrap();
-            assert_eq!(
-                guard.record.as_ref().map(|r| r.tag_name.as_str()),
-                Some("v9.9.9")
-            );
-        }
+        update_verified_release_cache_state(&mut state, older_seq, "up_to_date", false, None);
+        assert_eq!(
+            state.record.as_ref().map(|r| r.tag_name.as_str()),
+            Some("v9.9.9")
+        );
         // Transient offline_error even with higher sequence must not clear verified record
-        let offline_seq = next_verified_release_cache_seq();
-        update_verified_release_cache(offline_seq, "offline_error", false, None);
-        {
-            let guard = verified_release_cache().lock().unwrap();
-            assert_eq!(
-                guard.record.as_ref().map(|r| r.tag_name.as_str()),
-                Some("v9.9.9")
-            );
-        }
-        // Definitive newer up_to_date cleans cache back up so other tests remain isolated
-        let clear_seq = next_verified_release_cache_seq();
-        update_verified_release_cache(clear_seq, "up_to_date", false, None);
-        {
-            let guard = verified_release_cache().lock().unwrap();
-            assert!(guard.record.is_none());
-        }
+        update_verified_release_cache_state(&mut state, 3, "offline_error", false, None);
+        assert_eq!(
+            state.record.as_ref().map(|r| r.tag_name.as_str()),
+            Some("v9.9.9")
+        );
+        // Definitive newer up_to_date clears cache
+        update_verified_release_cache_state(&mut state, 4, "up_to_date", false, None);
+        assert!(state.record.is_none());
+    }
+
+    #[test]
+    fn verified_release_cache_unverified_newer_release_clears_stale_and_blocks_older_seq() {
+        let mut state = VerifiedReleaseCacheState::default();
+        let stale_old_in_flight_seq = 1;
+        let seed_seq = 2;
+        let newer_unverified_seq = 3;
+        let stale_record = VerifiedReleaseRecord {
+            tag_name: "v9.9.8".to_owned(),
+            normalized_version: "9.9.8".to_owned(),
+            asset: SelectedInstallerAsset {
+                asset_name: "EOStage_9.9.8_x64-setup.exe".to_owned(),
+                download_url: "https://github.com/hhanmj/EOStage/releases/download/v9.9.8/EOStage_9.9.8_x64-setup.exe".to_owned(),
+                sha256: Some("b".repeat(64)),
+                size_bytes: Some(2048),
+                install_strategy: "windows_installer".to_owned(),
+            },
+            fetched_at: Instant::now(),
+        };
+
+        // Seed stale verified release record at seed_seq
+        update_verified_release_cache_state(
+            &mut state,
+            seed_seq,
+            "update_available",
+            true,
+            Some(stale_record.clone()),
+        );
+        // Newer release completes without a verified asset (e.g., digest missing -> verified=None)
+        update_verified_release_cache_state(
+            &mut state,
+            newer_unverified_seq,
+            "update_available",
+            true,
+            None,
+        );
+        assert!(
+            state.record.is_none(),
+            "newer unverified-asset release must clear previously cached installer metadata"
+        );
+        assert_eq!(state.latest_seq, newer_unverified_seq);
+
+        // An older in-flight check finishing late must not repopulate the cleared cache
+        update_verified_release_cache_state(
+            &mut state,
+            stale_old_in_flight_seq,
+            "update_available",
+            true,
+            Some(stale_record),
+        );
+        assert!(
+            state.record.is_none(),
+            "older seq must not repopulate stale verified metadata after newer unverified result"
+        );
     }
 
     #[test]
