@@ -1273,10 +1273,26 @@ fn should_fallback_from_no_replace_errno(err: &std::io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn try_promote_no_clobber_exclusive_create_fallback(
+fn target_matches_open_handle(dst: &File, target_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(dst_md), Ok(path_md)) = (dst.metadata(), fs::symlink_metadata(target_path)) else {
+        return false;
+    };
+    !path_md.file_type().is_symlink()
+        && path_md.is_file()
+        && path_md.dev() == dst_md.dev()
+        && path_md.ino() == dst_md.ino()
+}
+
+#[cfg(unix)]
+fn try_promote_no_clobber_exclusive_create_with_transfer<F>(
     part_path: &Path,
     target_path: &Path,
-) -> Result<NoClobberPromoteOutcome, String> {
+    transfer: F,
+) -> Result<NoClobberPromoteOutcome, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+{
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut dst = match OpenOptions::new()
@@ -1291,26 +1307,37 @@ fn try_promote_no_clobber_exclusive_create_fallback(
         }
         Err(err) => return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
     };
-    let mut src = match File::open(part_path) {
-        Ok(file) => file,
-        Err(err) => {
-            drop(dst);
+    if let Err(err) = transfer(&mut dst) {
+        if target_matches_open_handle(&dst, target_path) {
             let _ = fs::remove_file(target_path);
-            return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
         }
-    };
-    if let Err(err) = std::io::copy(&mut src, &mut dst)
-        .and_then(|_| dst.flush())
-        .and_then(|_| dst.sync_all())
-    {
         drop(dst);
-        let _ = fs::remove_file(target_path);
-        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+        return Err(err);
     }
-    drop(src);
+    if !target_matches_open_handle(&dst, target_path) {
+        drop(dst);
+        return Err(
+            "HDF5_SUBSET_RENAME_FAILED: exclusive target replaced before commit".to_owned(),
+        );
+    }
     drop(dst);
     let _ = fs::remove_file(part_path);
     Ok(NoClobberPromoteOutcome::Promoted)
+}
+
+#[cfg(unix)]
+fn try_promote_no_clobber_exclusive_create_fallback(
+    part_path: &Path,
+    target_path: &Path,
+) -> Result<NoClobberPromoteOutcome, String> {
+    try_promote_no_clobber_exclusive_create_with_transfer(part_path, target_path, |dst| {
+        let mut src =
+            File::open(part_path).map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))?;
+        std::io::copy(&mut src, dst)
+            .and_then(|_| dst.flush())
+            .and_then(|_| dst.sync_all())
+            .map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
+    })
 }
 
 #[cfg(unix)]
@@ -13988,6 +14015,71 @@ mod tests {
         ));
         assert!(!victim_target.exists());
         assert_eq!(fs::read(&part_2).unwrap(), b"DO_NOT_CLOBBER");
+
+        // Rollback on copy failure unlinks target_path when still owned by dst.
+        let owned_fail_part = root.join(".owned_fail.part");
+        let owned_fail_target = root.join("owned_fail_SUBSET.h5");
+        fs::write(&owned_fail_part, b"KEEP_PART_ON_COPY_FAIL").unwrap();
+        let err = try_promote_no_clobber_exclusive_create_with_transfer(
+            &owned_fail_part,
+            &owned_fail_target,
+            |_| Err("FORCED_COPY_ERROR".to_owned()),
+        )
+        .err()
+        .expect("forced copy failure must fail");
+        assert_eq!(err, "FORCED_COPY_ERROR");
+        assert!(!owned_fail_target.exists());
+        assert_eq!(
+            fs::read(&owned_fail_part).unwrap(),
+            b"KEEP_PART_ON_COPY_FAIL"
+        );
+
+        // If another writer replaces target_path during a failing copy, rollback
+        // must NOT unlink the replacement file.
+        let replaced_fail_part = root.join(".replaced_fail.part");
+        let replaced_fail_target = root.join("replaced_fail_SUBSET.h5");
+        let replacement_src = root.join("external_replacement.tmp");
+        fs::write(&replaced_fail_part, b"SOURCE_PART").unwrap();
+        fs::write(&replacement_src, b"EXTERNAL_REPLACEMENT_BYTES").unwrap();
+        let err = try_promote_no_clobber_exclusive_create_with_transfer(
+            &replaced_fail_part,
+            &replaced_fail_target,
+            |_| {
+                fs::rename(&replacement_src, &replaced_fail_target).unwrap();
+                Err("FORCED_COPY_ERROR_AFTER_SWAP".to_owned())
+            },
+        )
+        .err()
+        .expect("forced copy failure must fail");
+        assert_eq!(err, "FORCED_COPY_ERROR_AFTER_SWAP");
+        assert_eq!(
+            fs::read(&replaced_fail_target).unwrap(),
+            b"EXTERNAL_REPLACEMENT_BYTES"
+        );
+
+        // If target_path is substituted before commit, fail closed without
+        // returning Promoted and without unlinking part_path or replacement.
+        let replaced_ok_part = root.join(".replaced_ok.part");
+        let replaced_ok_target = root.join("replaced_ok_SUBSET.h5");
+        let replacement_ok_src = root.join("external_replacement_ok.tmp");
+        fs::write(&replaced_ok_part, b"SOURCE_PART_OK").unwrap();
+        fs::write(&replacement_ok_src, b"SUBSTITUTED_BEFORE_COMMIT").unwrap();
+        let err = try_promote_no_clobber_exclusive_create_with_transfer(
+            &replaced_ok_part,
+            &replaced_ok_target,
+            |_| {
+                fs::rename(&replacement_ok_src, &replaced_ok_target).unwrap();
+                Ok(())
+            },
+        )
+        .err()
+        .expect("substituted target must fail closed");
+        assert!(err.contains("HDF5_SUBSET_RENAME_FAILED"));
+        assert_eq!(
+            fs::read(&replaced_ok_target).unwrap(),
+            b"SUBSTITUTED_BEFORE_COMMIT"
+        );
+        assert_eq!(fs::read(&replaced_ok_part).unwrap(), b"SOURCE_PART_OK");
 
         let _ = fs::remove_dir_all(&root);
     }
