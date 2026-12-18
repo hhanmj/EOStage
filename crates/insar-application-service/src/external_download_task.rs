@@ -134,10 +134,10 @@ fn build_pending_external_metadata(
         metadata.insert("bbox".to_owned(), json!(bbox));
     }
     if let Some(cache_key) = request.cache_key.as_deref().map(str::trim).filter(|value| {
-        (16..=64).contains(&value.len())
+        value.len() == 32
             && value
                 .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }) {
         metadata.insert(
             "nisar_subset_cache_key".to_owned(),
@@ -810,29 +810,82 @@ impl ApplicationService {
     }
 }
 
-pub(crate) fn cleanup_cancelled_external_nisar_caches(
+fn is_v2_nisar_subset_item(item: &insar_core::SnapshotItem) -> bool {
+    item.metadata.get("delivery_kind").and_then(Value::as_str)
+        == Some(insar_download::NISAR_SUBSET_V2_DELIVERY_KIND)
+        || item
+            .metadata
+            .contains_key("nisar_subset_prepared_intent_v2_envelope")
+}
+
+pub(crate) fn cleanup_cancelled_task_temporary_workspaces(
     record: &insar_store::StoredTask,
     command: &insar_core::StoreTaskCommand,
+    has_active_recovery_dep: bool,
 ) {
-    if record.snapshot.provider_id != "open_geodata.nisar_hdf5_subset" {
+    let cancel_all = matches!(command.kind, insar_core::TaskStateCommandKind::CancelTask);
+    if record.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
+        for item in &record.snapshot.candidates {
+            if !cancel_all && !command.item_ids.iter().any(|id| id == &item.item_id) {
+                continue;
+            }
+            if !record.runtime.cancelled_item_ids.contains(&item.item_id)
+                && record.runtime.status != insar_core::TaskLifecycleStatus::Cancelled
+            {
+                continue;
+            }
+            if let Some(cache_key) = item
+                .metadata
+                .get("nisar_subset_cache_key")
+                .and_then(Value::as_str)
+            {
+                let _ =
+                    insar_download::nisar_multilevel_subset::cleanup_nisar_multilevel_cache_if_unlocked(
+                        &record.snapshot.output_root,
+                        cache_key,
+                    );
+            }
+        }
         return;
     }
-    let cancel_all = matches!(command.kind, insar_core::TaskStateCommandKind::CancelTask);
+    if has_active_recovery_dep {
+        return;
+    }
+    let mut has_v2 = false;
     for item in &record.snapshot.candidates {
-        if !cancel_all && !command.item_ids.iter().any(|id| id == &item.item_id) {
+        let is_v2 = is_v2_nisar_subset_item(item);
+        has_v2 |= is_v2;
+        if !is_v2 {
             continue;
         }
-        if let Some(cache_key) = item
-            .metadata
-            .get("nisar_subset_cache_key")
-            .and_then(Value::as_str)
+        let targeted = cancel_all || command.item_ids.iter().any(|id| id == &item.item_id);
+        let item_cancelled = record.runtime.cancelled_item_ids.contains(&item.item_id);
+        if !targeted || !item_cancelled || record.runtime.completed_item_ids.contains(&item.item_id)
         {
-            let _ =
-                insar_download::nisar_multilevel_subset::cleanup_nisar_multilevel_cache_if_unlocked(
-                    &record.snapshot.output_root,
-                    cache_key,
-                );
+            continue;
         }
+        let ws_root = insar_download::nisar_subset_v2_recovery_workspace_root_for(
+            &record.snapshot.output_root,
+            &record.snapshot.task_id,
+            &item.item_id,
+        );
+        // Fails closed with WorkspaceBusy if an active worker or recovery
+        // reader still holds the workspace lock.
+        let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&ws_root);
+    }
+    if !has_v2
+        && record.runtime.status == insar_core::TaskLifecycleStatus::Cancelled
+        && record.runtime.completed_item_ids.is_empty()
+        && record.runtime.paused_item_ids.is_empty()
+        && record.runtime.queued_item_ids.is_empty()
+        && record.runtime.active_item_ids.is_empty()
+    {
+        let v1_ws_root = record
+            .snapshot
+            .output_root
+            .join(".insar-nisar-range")
+            .join(&record.snapshot.task_id);
+        let _ = insar_download::Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&v1_ws_root);
     }
 }
 
@@ -853,12 +906,7 @@ pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::St
         return;
     }
     for item in &record.snapshot.candidates {
-        let is_v2 = item.metadata.get("delivery_kind").and_then(Value::as_str)
-            == Some(insar_download::NISAR_SUBSET_V2_DELIVERY_KIND)
-            || item
-                .metadata
-                .contains_key("nisar_subset_prepared_intent_v2_envelope");
-        if is_v2 {
+        if is_v2_nisar_subset_item(item) {
             let ws_root = insar_download::nisar_subset_v2_recovery_workspace_root_for(
                 &record.snapshot.output_root,
                 &record.snapshot.task_id,

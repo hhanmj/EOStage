@@ -526,8 +526,8 @@ impl SparseCacheState {
     fn cleanup_backing(&mut self) {
         self.file.take();
         if let Some(mut backing) = self.persistent.take() {
-            backing.lock_file.take();
-            let _ = fs::remove_dir_all(&backing.cache_dir);
+            let lock_file = backing.lock_file.take();
+            let _ = remove_verified_cache_dir_under_lock(&backing.cache_dir, lock_file);
             remove_dir_if_empty(&backing.cache_root);
         }
         if let Some(path) = self.ephemeral_path.take() {
@@ -615,6 +615,12 @@ fn unix_now_secs() -> u64 {
 }
 
 fn remove_dir_if_empty(dir: &Path) {
+    let Ok(md) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return;
+    }
     if let Ok(mut entries) = fs::read_dir(dir) {
         if entries.next().is_none() {
             let _ = fs::remove_dir(dir);
@@ -623,10 +629,7 @@ fn remove_dir_if_empty(dir: &Path) {
 }
 
 fn is_valid_cache_key(key: &str) -> bool {
-    (16..=64).contains(&key.len())
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    key.len() == 32 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Compute a deterministic, path-safe cache key for persistent sparse Range caching.
@@ -684,6 +687,47 @@ fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
         .map_err(|err| format!("NISAR_CACHE_LOCK_OPEN_FAILED: {err}"))
 }
 
+#[cfg(windows)]
+fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let src_w = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let dst_w = target_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("CACHE_META_RENAME: {err}"));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    if let Err(err) = fs::rename(tmp_path, target_path) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(format!("CACHE_META_RENAME: {err}"));
+    }
+    Ok(())
+}
+
 fn write_meta_json_atomic(
     cache_dir: &Path,
     meta_seq: &mut u64,
@@ -713,20 +757,7 @@ fn write_meta_json_atomic(
             return Err(format!("CACHE_META_TMP_WRITE: {err}"));
         }
     }
-    if let Err(err) = fs::rename(&tmp_path, &meta_path) {
-        #[cfg(windows)]
-        {
-            if meta_path.exists() {
-                let _ = fs::remove_file(&meta_path);
-                if fs::rename(&tmp_path, &meta_path).is_ok() {
-                    return Ok(());
-                }
-            }
-        }
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("CACHE_META_RENAME: {err}"));
-    }
-    Ok(())
+    replace_file_atomic(&tmp_path, &meta_path)
 }
 
 fn validate_loaded_meta(
@@ -738,6 +769,7 @@ fn validate_loaded_meta(
         || meta.granule_id != expected_granule_id
         || meta.total_size == 0
         || sparse_len > meta.total_size
+        || (meta.etag.is_none() && meta.last_modified.is_none())
     {
         return None;
     }
@@ -769,6 +801,78 @@ fn read_persistent_meta_bounded(meta_path: &Path) -> Option<PersistentSparseCach
     serde_json::from_slice::<PersistentSparseCacheMeta>(&bytes).ok()
 }
 
+fn verify_real_directory(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => Ok(!md.file_type().is_symlink() && md.is_dir()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err("NOT_FOUND".to_owned()),
+        Err(err) => Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+    }
+}
+
+fn remove_verified_cache_dir_under_lock(
+    cache_dir: &Path,
+    lock_file: Option<File>,
+) -> Result<(), String> {
+    match fs::symlink_metadata(cache_dir) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {}
+        Ok(_) => return Err("NISAR_CACHE_DIR_INVALID".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_dir_all(cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        drop(lock_file);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        };
+
+        let entries =
+            fs::read_dir(cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy() == "cache.lock" {
+                continue;
+            }
+            let entry_path = entry.path();
+            if let Ok(md) = fs::symlink_metadata(&entry_path) {
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&entry_path);
+                } else {
+                    let _ = fs::remove_file(&entry_path);
+                }
+            }
+        }
+        let mut disposition_marked = false;
+        if let Some(ref file) = lock_file {
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            disposition_marked = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as _,
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+                )
+            } != 0;
+        }
+        drop(lock_file);
+        if !disposition_marked {
+            let _ = fs::remove_file(cache_dir.join("cache.lock"));
+        }
+        match fs::remove_dir(cache_dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => {
+                fs::remove_dir_all(cache_dir).map_err(|e| format!("NISAR_CACHE_REMOVE_FAILED: {e}"))
+            }
+        }
+    }
+}
+
 /// Remove a single scene's persistent cache directory if present and not locked.
 pub fn cleanup_nisar_multilevel_cache_if_unlocked(
     output_dir: &Path,
@@ -778,35 +882,41 @@ pub fn cleanup_nisar_multilevel_cache_if_unlocked(
         return Err("NISAR_CACHE_KEY_INVALID".to_owned());
     }
     let cache_root = output_dir.join(PERSISTENT_CACHE_DIR_NAME);
+    match verify_real_directory(&cache_root) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(err) if err == "NOT_FOUND" => return Ok(false),
+        Err(err) => return Err(err),
+    }
     let cache_dir = cache_root.join(cache_key);
-    let md = match fs::symlink_metadata(&cache_dir) {
-        Ok(md) => md,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    match verify_real_directory(&cache_dir) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(err) if err == "NOT_FOUND" => {
             remove_dir_if_empty(&cache_root);
             return Ok(false);
         }
-        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
-    };
-    if md.file_type().is_symlink() || !md.is_dir() {
-        return Err("NISAR_CACHE_DIR_INVALID".to_owned());
+        Err(err) => return Err(err),
     }
     let lock_path = cache_dir.join("cache.lock");
-    if let Ok(lock_md) = fs::symlink_metadata(&lock_path) {
-        if lock_md.is_file() {
+    let held_lock = match fs::symlink_metadata(&lock_path) {
+        Ok(lock_md) => {
+            if lock_md.file_type().is_symlink() || !lock_md.is_file() {
+                return Ok(false);
+            }
             let lock_file = open_cache_lock_file(&lock_path, false)?;
             match lock_file.try_lock() {
-                Ok(()) => {
-                    let _ = lock_file.unlock();
-                    drop(lock_file);
-                }
+                Ok(()) => Some(lock_file),
                 Err(TryLockError::WouldBlock) => return Ok(false),
                 Err(TryLockError::Error(err)) => {
                     return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
                 }
             }
         }
-    }
-    fs::remove_dir_all(&cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+    };
+    remove_verified_cache_dir_under_lock(&cache_dir, held_lock)?;
     remove_dir_if_empty(&cache_root);
     Ok(true)
 }
@@ -819,12 +929,15 @@ fn entry_mtime_age_secs(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|md| !md.file_type().is_symlink() && md.is_file())
+}
+
 fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
     let cache_root = output_dir.join(PERSISTENT_CACHE_DIR_NAME);
-    let Ok(root_md) = fs::symlink_metadata(&cache_root) else {
-        return;
-    };
-    if root_md.file_type().is_symlink() || !root_md.is_dir() {
+    if !matches!(verify_real_directory(&cache_root), Ok(true)) {
         return;
     }
     let Ok(entries) = fs::read_dir(&cache_root) else {
@@ -834,6 +947,9 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
+        if !is_valid_cache_key(name_str.as_ref()) {
+            continue;
+        }
         if skip_cache_key.is_some_and(|skip| skip == name_str.as_ref()) {
             continue;
         }
@@ -845,42 +961,258 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
             continue;
         }
         let meta_path = path.join("meta.json");
+        let sparse_path = path.join("ranges.sparse");
+        let lock_path = path.join("cache.lock");
         let stale = match read_persistent_meta_bounded(&meta_path) {
             Some(meta) if meta.schema_version == PERSISTENT_CACHE_SCHEMA_VERSION => {
                 now_secs.saturating_sub(meta.updated_at_unix_secs) > PERSISTENT_CACHE_STALE_SECS
             }
             _ => {
+                // Never delete empty or unrecognized subdirectories; require at
+                // least one recognized regular non-symlink EOStage cache file.
+                let recognized = is_regular_non_symlink_file(&meta_path)
+                    || is_regular_non_symlink_file(&sparse_path)
+                    || is_regular_non_symlink_file(&lock_path);
+                if !recognized {
+                    continue;
+                }
                 let dir_age = entry_mtime_age_secs(&path).unwrap_or(0);
-                let meta_age = entry_mtime_age_secs(&meta_path).unwrap_or(dir_age);
-                dir_age.min(meta_age) > PERSISTENT_CACHE_CORRUPT_STALE_SECS
+                let min_artifact_age = [&meta_path, &sparse_path, &lock_path]
+                    .into_iter()
+                    .filter(|p| is_regular_non_symlink_file(p))
+                    .filter_map(|p| entry_mtime_age_secs(p))
+                    .min()
+                    .unwrap_or(dir_age);
+                dir_age.min(min_artifact_age) > PERSISTENT_CACHE_CORRUPT_STALE_SECS
             }
         };
         if !stale {
             continue;
         }
-        let lock_path = path.join("cache.lock");
         if let Ok(lock_md) = fs::symlink_metadata(&lock_path) {
-            if lock_md.is_file() {
-                let Ok(lock_file) = open_cache_lock_file(&lock_path, false) else {
-                    continue;
-                };
-                match lock_file.try_lock() {
-                    Ok(()) => {
-                        let _ = lock_file.unlock();
-                        drop(lock_file);
-                    }
-                    Err(_) => continue,
-                }
+            if lock_md.file_type().is_symlink() || !lock_md.is_file() {
+                continue;
             }
         }
-        let _ = fs::remove_dir_all(&path);
+        let Ok(lock_file) = open_cache_lock_file(&lock_path, true) else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            continue;
+        }
+        let _ = remove_verified_cache_dir_under_lock(&path, Some(lock_file));
     }
     remove_dir_if_empty(&cache_root);
 }
 
 static VFD_DRIVER_ID: OnceLock<Result<hid_t, String>> = OnceLock::new();
 static VFD_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+static SUBSET_PART_SEQ: AtomicU64 = AtomicU64::new(1);
 static VFD_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<HttpRangeSession>>>> = OnceLock::new();
+
+fn ensure_real_directory(dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(dir) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => Ok(()),
+        Ok(_) => Err("NISAR_CACHE_DIR_UNSAFE".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("NISAR_CACHE_DIR_CREATE_FAILED: {e}")),
+            }
+            let md = fs::symlink_metadata(dir)
+                .map_err(|err| format!("NISAR_CACHE_DIR_STAT_FAILED: {err}"))?;
+            if md.file_type().is_symlink() || !md.is_dir() {
+                Err("NISAR_CACHE_DIR_UNSAFE".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+        Err(err) => Err(format!("NISAR_CACHE_DIR_STAT_FAILED: {err}")),
+    }
+}
+
+fn create_part_file_exclusive(
+    output_dir: &Path,
+    final_name: &str,
+) -> Result<(PathBuf, PartFileCleanupGuard), String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = SUBSET_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = output_dir.join(format!(".{final_name}.{pid}.{seq}.part"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                let guard = PartFileCleanupGuard::new(candidate.clone());
+                return Ok((candidate, guard));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("HDF5_SUBSET_PART_CREATE_FAILED: {err}")),
+        }
+    }
+    Err("HDF5_SUBSET_PART_CREATE_FAILED: exhausted unique part names".to_owned())
+}
+
+fn derive_subset_collision_digest(req: &NisarMultilevelSubsetRequest) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(req.granule_id.as_bytes());
+    for coord in req.bbox_wgs84 {
+        hasher.update(coord.to_bits().to_le_bytes());
+    }
+    hasher.update(req.band.as_bytes());
+    if let Some(freq) = &req.frequency {
+        hasher.update(b"|");
+        hasher.update(freq.as_bytes());
+    }
+    if let Some(freqs) = &req.frequencies {
+        for freq in freqs {
+            hasher.update(b"|");
+            hasher.update(freq.as_bytes());
+        }
+    }
+    if let Some(datasets) = &req.datasets {
+        for ds in datasets {
+            hasher.update(b"|");
+            hasher.update(ds.as_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+enum NoClobberPromoteOutcome {
+    Promoted,
+    TargetExists,
+}
+
+#[cfg(windows)]
+fn try_promote_no_clobber_once(
+    part_path: &Path,
+    target_path: &Path,
+) -> Result<NoClobberPromoteOutcome, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let src_w = part_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let dst_w = target_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    // Omit MOVEFILE_REPLACE_EXISTING so Windows never clobbers an existing file.
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) } != 0 {
+        return Ok(NoClobberPromoteOutcome::Promoted);
+    }
+    let code = unsafe { GetLastError() };
+    if code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS {
+        return Ok(NoClobberPromoteOutcome::TargetExists);
+    }
+    Err(format!(
+        "HDF5_SUBSET_RENAME_FAILED: {}",
+        std::io::Error::from_raw_os_error(code as i32)
+    ))
+}
+
+#[cfg(unix)]
+fn try_promote_no_clobber_once(
+    part_path: &Path,
+    target_path: &Path,
+) -> Result<NoClobberPromoteOutcome, String> {
+    match fs::hard_link(part_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(part_path);
+            return Ok(NoClobberPromoteOutcome::Promoted);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(NoClobberPromoteOutcome::TargetExists);
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) => {}
+        Err(err) => return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
+    }
+
+    // Fallback for filesystems without hard links (e.g. exFAT / FAT32).
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let src_c = CString::new(part_path.as_os_str().as_bytes())
+            .map_err(|_| "HDF5_SUBSET_RENAME_FAILED: interior NUL in part path".to_owned())?;
+        let dst_c = CString::new(target_path.as_os_str().as_bytes())
+            .map_err(|_| "HDF5_SUBSET_RENAME_FAILED: interior NUL in target path".to_owned())?;
+        if unsafe { libc::renamex_np(src_c.as_ptr(), dst_c.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(NoClobberPromoteOutcome::Promoted);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Ok(NoClobberPromoteOutcome::TargetExists);
+        }
+        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        match fs::symlink_metadata(target_path) {
+            Ok(_) => Ok(NoClobberPromoteOutcome::TargetExists),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(part_path, target_path)
+                    .map_err(|e| format!("HDF5_SUBSET_RENAME_FAILED: {e}"))?;
+                Ok(NoClobberPromoteOutcome::Promoted)
+            }
+            Err(err) => Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
+        }
+    }
+}
+
+fn promote_part_no_clobber(
+    part_path: &Path,
+    output_dir: &Path,
+    granule_id: &str,
+    preferred_name: &str,
+    digest: &str,
+) -> Result<PathBuf, String> {
+    let preferred_path = output_dir.join(preferred_name);
+    if matches!(
+        try_promote_no_clobber_once(part_path, &preferred_path)?,
+        NoClobberPromoteOutcome::Promoted
+    ) {
+        return Ok(preferred_path);
+    }
+    let collision_first =
+        insar_core::derive_canonical_nisar_subset_collision_file_name(granule_id, digest);
+    if collision_first != preferred_name {
+        let candidate = output_dir.join(&collision_first);
+        if matches!(
+            try_promote_no_clobber_once(part_path, &candidate)?,
+            NoClobberPromoteOutcome::Promoted
+        ) {
+            return Ok(candidate);
+        }
+    }
+    let stem = insar_core::sanitize_nisar_subset_source_stem(granule_id);
+    for attempt in 2..=200_usize {
+        let candidate = output_dir.join(format!("{stem}_SUBSET-{}-{attempt}.h5", &digest[..8]));
+        if matches!(
+            try_promote_no_clobber_once(part_path, &candidate)?,
+            NoClobberPromoteOutcome::Promoted
+        ) {
+            return Ok(candidate);
+        }
+    }
+    Err("HDF5_SUBSET_RENAME_FAILED: exhausted non-clobbering output filenames".to_owned())
+}
 
 fn vfd_sessions_map() -> &'static Mutex<HashMap<String, Arc<HttpRangeSession>>> {
     VFD_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1154,10 +1486,23 @@ impl HttpRangeSession {
                     return Err(err);
                 }
             };
+            let has_consistent_etag = match (&meta.etag, &probe.etag) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            let has_consistent_last_modified = match (&meta.last_modified, &probe.last_modified) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            let has_concrete_validator = (meta.etag.is_some() && probe.etag.is_some())
+                || (meta.last_modified.is_some() && probe.last_modified.is_some());
             let validator_matches = meta.total_size == probe.total_size
                 && !probe.bytes.is_empty()
-                && meta.etag == probe.etag
-                && meta.last_modified == probe.last_modified
+                && has_consistent_etag
+                && has_consistent_last_modified
+                && has_concrete_validator
                 && session.cached_byte_zero_matches(probe.bytes[0]);
             if validator_matches {
                 session.total_size = probe.total_size;
@@ -1260,17 +1605,12 @@ impl HttpRangeSession {
         if !is_valid_cache_key(&spec.cache_key) {
             return Err("NISAR_CACHE_KEY_INVALID".to_owned());
         }
-        let cache_root = spec.output_dir.join(PERSISTENT_CACHE_DIR_NAME);
-        let cache_dir = cache_root.join(&spec.cache_key);
-        fs::create_dir_all(&cache_dir)
+        fs::create_dir_all(&spec.output_dir)
             .map_err(|err| format!("NISAR_CACHE_DIR_CREATE_FAILED: {err}"))?;
-        for dir in [&cache_root, &cache_dir] {
-            let md = fs::symlink_metadata(dir)
-                .map_err(|err| format!("NISAR_CACHE_DIR_STAT_FAILED: {err}"))?;
-            if md.file_type().is_symlink() || !md.is_dir() {
-                return Err("NISAR_CACHE_DIR_UNSAFE".to_owned());
-            }
-        }
+        let cache_root = spec.output_dir.join(PERSISTENT_CACHE_DIR_NAME);
+        ensure_real_directory(&cache_root)?;
+        let cache_dir = cache_root.join(&spec.cache_key);
+        ensure_real_directory(&cache_dir)?;
         let lock_path = cache_dir.join("cache.lock");
         let lock_file = open_cache_lock_file(&lock_path, true)?;
         match lock_file.try_lock() {
@@ -5294,40 +5634,19 @@ fn run_subset_with_guard(
     fs::create_dir_all(&req.output_dir)
         .map_err(|err| format!("NISAR_OUTPUT_DIR_CREATE_FAILED: {err}"))?;
     let base_name = insar_core::derive_canonical_nisar_subset_file_name(&req.granule_id);
+    let collision_digest = derive_subset_collision_digest(req);
     let final_name = if req.output_dir.join(&base_name).exists() {
-        use sha2::Digest;
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(req.granule_id.as_bytes());
-        for coord in req.bbox_wgs84 {
-            hasher.update(coord.to_bits().to_le_bytes());
-        }
-        hasher.update(req.band.as_bytes());
-        if let Some(freq) = &req.frequency {
-            hasher.update(b"|");
-            hasher.update(freq.as_bytes());
-        }
-        if let Some(freqs) = &req.frequencies {
-            for freq in freqs {
-                hasher.update(b"|");
-                hasher.update(freq.as_bytes());
-            }
-        }
-        if let Some(datasets) = &req.datasets {
-            for ds in datasets {
-                hasher.update(b"|");
-                hasher.update(ds.as_bytes());
-            }
-        }
-        let digest = format!("{:x}", hasher.finalize());
-        let candidate =
-            insar_core::derive_canonical_nisar_subset_collision_file_name(&req.granule_id, &digest);
+        let candidate = insar_core::derive_canonical_nisar_subset_collision_file_name(
+            &req.granule_id,
+            &collision_digest,
+        );
         if !req.output_dir.join(&candidate).exists() {
             candidate
         } else {
             let mut attempt = 2_usize;
             loop {
                 let stem = insar_core::sanitize_nisar_subset_source_stem(&req.granule_id);
-                let alt = format!("{stem}_SUBSET-{}-{attempt}.h5", &digest[..8]);
+                let alt = format!("{stem}_SUBSET-{}-{attempt}.h5", &collision_digest[..8]);
                 if !req.output_dir.join(&alt).exists() {
                     break alt;
                 }
@@ -5337,12 +5656,7 @@ fn run_subset_with_guard(
     } else {
         base_name
     };
-    let final_path = req.output_dir.join(&final_name);
-    let part_path = req.output_dir.join(format!("{final_name}.part"));
-    if part_path.exists() {
-        let _ = fs::remove_file(&part_path);
-    }
-    let mut part_guard = PartFileCleanupGuard::new(part_path.clone());
+    let (part_path, mut part_guard) = create_part_file_exclusive(&req.output_dir, &final_name)?;
 
     let mut copied_datasets = Vec::new();
     let mut copied_scale_paths = Vec::new();
@@ -5803,11 +6117,13 @@ fn run_subset_with_guard(
     if cancel.as_ref().is_some_and(|check| check()) {
         return Err("NISAR_SUBSET_CANCELLED".to_owned());
     }
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path)
-        .map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))?;
+    let final_path = promote_part_no_clobber(
+        &part_path,
+        &req.output_dir,
+        &req.granule_id,
+        &final_name,
+        &collision_digest,
+    )?;
     part_guard.disarm();
     let out_bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
 
@@ -13003,7 +13319,7 @@ mod tests {
         let now = unix_now_secs();
 
         // 1. Expired (> 7 days old) valid meta.json -> MUST be removed.
-        let stale_dir = cache_root.join("0000000000000001");
+        let stale_dir = cache_root.join("00000000000000000000000000000001");
         fs::create_dir_all(&stale_dir).unwrap();
         fs::write(stale_dir.join("ranges.sparse"), b"stale").unwrap();
         let mut stale_seq = 0;
@@ -13014,7 +13330,7 @@ mod tests {
                 schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
                 granule_id: "STALE_GRANULE".to_owned(),
                 total_size: 1024,
-                etag: None,
+                etag: Some("\"stale-etag\"".to_owned()),
                 last_modified: None,
                 cached_ranges: vec![[0, 5]],
                 updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
@@ -13022,8 +13338,8 @@ mod tests {
         )
         .unwrap();
 
-        // 2. Corrupt meta.json older than 1 hour -> MUST be removed.
-        let corrupt_dir = cache_root.join("0000000000000002");
+        // 2. Corrupt meta.json inside a recognized 32-hex cache dir older than 1 hour -> MUST be removed.
+        let corrupt_dir = cache_root.join("00000000000000000000000000000002");
         fs::create_dir_all(&corrupt_dir).unwrap();
         let corrupt_meta = corrupt_dir.join("meta.json");
         fs::write(&corrupt_meta, b"{corrupt").unwrap();
@@ -13033,7 +13349,7 @@ mod tests {
         filetime::set_file_mtime(&corrupt_dir, two_hours_ago).unwrap();
 
         // 3. Fresh valid meta.json -> MUST be preserved.
-        let fresh_dir = cache_root.join("0000000000000003");
+        let fresh_dir = cache_root.join("00000000000000000000000000000003");
         fs::create_dir_all(&fresh_dir).unwrap();
         let mut fresh_seq = 0;
         write_meta_json_atomic(
@@ -13043,7 +13359,7 @@ mod tests {
                 schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
                 granule_id: "FRESH_GRANULE".to_owned(),
                 total_size: 1024,
-                etag: None,
+                etag: Some("\"fresh-etag\"".to_owned()),
                 last_modified: None,
                 cached_ranges: vec![[0, 5]],
                 updated_at_unix_secs: now.saturating_sub(60),
@@ -13052,7 +13368,7 @@ mod tests {
         .unwrap();
 
         // 4. Stale (> 7 days old) BUT actively locked -> MUST be skipped.
-        let locked_dir = cache_root.join("0000000000000004");
+        let locked_dir = cache_root.join("00000000000000000000000000000004");
         fs::create_dir_all(&locked_dir).unwrap();
         let mut locked_seq = 0;
         write_meta_json_atomic(
@@ -13062,7 +13378,7 @@ mod tests {
                 schema_version: PERSISTENT_CACHE_SCHEMA_VERSION,
                 granule_id: "LOCKED_GRANULE".to_owned(),
                 total_size: 1024,
-                etag: None,
+                etag: Some("\"locked-etag\"".to_owned()),
                 last_modified: None,
                 cached_ranges: vec![[0, 5]],
                 updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
@@ -13072,15 +13388,191 @@ mod tests {
         let lock_handle = open_cache_lock_file(&locked_dir.join("cache.lock"), true).unwrap();
         lock_handle.try_lock().unwrap();
 
+        // 5. Foreign / non-cache-key directory older than 2 hours -> MUST be preserved.
+        let foreign_dir = cache_root.join("not-an-eostage-cache-key");
+        fs::create_dir_all(&foreign_dir).unwrap();
+        let foreign_note = foreign_dir.join("keep.txt");
+        fs::write(&foreign_note, b"foreign").unwrap();
+        filetime::set_file_mtime(&foreign_note, two_hours_ago).unwrap();
+        filetime::set_file_mtime(&foreign_dir, two_hours_ago).unwrap();
+
+        // 6. Unrecognized 32-hex folder without any cache files older than 2 hours -> MUST be preserved.
+        let empty_hex_dir = cache_root.join("00000000000000000000000000000005");
+        fs::create_dir_all(&empty_hex_dir).unwrap();
+        let empty_note = empty_hex_dir.join("custom.dat");
+        fs::write(&empty_note, b"custom").unwrap();
+        filetime::set_file_mtime(&empty_note, two_hours_ago).unwrap();
+        filetime::set_file_mtime(&empty_hex_dir, two_hours_ago).unwrap();
+
         sweep_stale_nisar_cache(&root, None);
 
         assert!(!stale_dir.exists(), "expired 7-day cache must be swept");
         assert!(!corrupt_dir.exists(), "old corrupt cache must be swept");
         assert!(fresh_dir.exists(), "fresh cache must be preserved");
         assert!(locked_dir.exists(), "locked cache must never be deleted");
+        assert!(
+            foreign_note.is_file(),
+            "non-cache-key folder must never be deleted by orphan GC"
+        );
+        assert!(
+            empty_note.is_file(),
+            "unrecognized folder without cache artifacts must never be deleted by orphan GC"
+        );
 
         let _ = lock_handle.unlock();
         drop(lock_handle);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persistent_sparse_cache_refuses_resume_when_both_etag_and_last_modified_absent() {
+        let _lock = crate::HDF5_TEST_LOCK.lock().expect("hdf5 lock");
+        let root = test_temp_root("absent_validators");
+        let src_path = root.join("src_no_validators.h5");
+        let (_, _, grid_vals) = build_large_gslc_resume_fixture(&src_path, 0.0);
+        let bytes = Arc::new(fs::read(&src_path).unwrap());
+
+        let out_dir = root.join("out_no_validators");
+        let (url_1, _, _, srv_1) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
+            bytes: Arc::clone(&bytes),
+            etag: None,
+            last_modified: None,
+            fail_after_requests: Some(1),
+            cancel_after_requests: None,
+        });
+        let req_1 = NisarMultilevelSubsetRequest {
+            url: url_1,
+            granule_id: "NISAR_NO_VALIDATORS".to_owned(),
+            product_level: "GSLC".to_owned(),
+            band: "S".to_owned(),
+            bbox_wgs84: [117.265, 31.865, 117.305, 31.905],
+            output_dir: out_dir.clone(),
+            frequency: Some("frequencyA".to_owned()),
+            datasets: None,
+            estimated_subset_bytes: None,
+            frequencies: None,
+        };
+        assert!(execute_remote_nisar_subset(&req_1).is_err());
+        let _ = srv_1.join();
+
+        let (url_2, served_2, _, srv_2) =
+            spawn_configurable_range_server(ConfigurableRangeServerOpts {
+                bytes: Arc::clone(&bytes),
+                etag: None,
+                last_modified: None,
+                fail_after_requests: None,
+                cancel_after_requests: None,
+            });
+        let res_2 = execute_remote_nisar_subset(&NisarMultilevelSubsetRequest {
+            url: url_2,
+            ..req_1
+        })
+        .expect("attempt 2 must fail closed on absent validators and complete fresh fetch");
+        let _ = srv_2.join();
+        assert!(
+            served_2.load(Ordering::Relaxed) >= INITIAL_PREFIX_BYTES,
+            "absent validators must reset cache and re-fetch prefix cleanly"
+        );
+        let out_h5 = H5File::open(&res_2.output_path).unwrap();
+        let out_hh = out_h5
+            .dataset("/science/SSAR/GSLC/grids/frequencyA/HH")
+            .unwrap()
+            .read_2d::<TestCplx32>()
+            .unwrap();
+        assert_eq!(
+            out_hh,
+            grid_vals.slice(ndarray::s![
+                res_2.row_range[0]..res_2.row_range[1],
+                res_2.col_range[0]..res_2.col_range[1]
+            ])
+        );
+        assert!(!out_dir.join(PERSISTENT_CACHE_DIR_NAME).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_and_gc_refuse_symlinked_cache_root_and_subdir() {
+        let root = test_temp_root("symlink_cache_refusal");
+        let out_symlink_root = root.join("out_sym_root");
+        let victim_dir = root.join("victim_dir");
+        fs::create_dir_all(&out_symlink_root).unwrap();
+        fs::create_dir_all(&victim_dir).unwrap();
+        let key = "0123456789abcdef0123456789abcdef";
+        let victim_sub = victim_dir.join(key);
+        fs::create_dir_all(&victim_sub).unwrap();
+        fs::write(victim_sub.join("meta.json"), b"{bad").unwrap();
+        let old_time = filetime::FileTime::from_unix_time(
+            (unix_now_secs().saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600)) as i64,
+            0,
+        );
+        filetime::set_file_mtime(&victim_sub.join("meta.json"), old_time).unwrap();
+        filetime::set_file_mtime(&victim_sub, old_time).unwrap();
+
+        std::os::unix::fs::symlink(
+            &victim_dir,
+            out_symlink_root.join(PERSISTENT_CACHE_DIR_NAME),
+        )
+        .unwrap();
+        assert!(!cleanup_nisar_multilevel_cache_if_unlocked(&out_symlink_root, key).unwrap());
+        sweep_stale_nisar_cache(&out_symlink_root, None);
+        assert!(victim_sub.join("meta.json").is_file());
+
+        // Also test a symlinked cache subdirectory inside a real cache root.
+        let out_symlink_sub = root.join("out_sym_sub");
+        fs::create_dir_all(out_symlink_sub.join(PERSISTENT_CACHE_DIR_NAME)).unwrap();
+        let victim_leaf = root.join("victim_leaf");
+        fs::create_dir_all(&victim_leaf).unwrap();
+        fs::write(victim_leaf.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(
+            &victim_leaf,
+            out_symlink_sub.join(PERSISTENT_CACHE_DIR_NAME).join(key),
+        )
+        .unwrap();
+        assert!(!cleanup_nisar_multilevel_cache_if_unlocked(&out_symlink_sub, key).unwrap());
+        sweep_stale_nisar_cache(&out_symlink_sub, None);
+        assert!(victim_leaf.join("keep.txt").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn part_creation_and_promotion_never_clobber_concurrent_files() {
+        let root = test_temp_root("no_clobber_promote");
+        fs::create_dir_all(&root).unwrap();
+        let preferred_name = "NISAR_NOCLOBBER_SUBSET.h5";
+        let unowned_part = root.join(format!("{preferred_name}.part"));
+        fs::write(&unowned_part, b"OTHER_RUN_ACTIVE_PART").unwrap();
+
+        let (our_part, mut guard) = create_part_file_exclusive(&root, preferred_name).unwrap();
+        assert_ne!(our_part, unowned_part);
+        assert_eq!(fs::read(&unowned_part).unwrap(), b"OTHER_RUN_ACTIVE_PART");
+        fs::write(&our_part, b"OUR_COMPLETED_HDF5_BYTES").unwrap();
+
+        // Simulate a concurrent run winning `preferred_name` before we promote.
+        let winner_path = root.join(preferred_name);
+        fs::write(&winner_path, b"CONCURRENT_WINNER_DO_NOT_OVERWRITE").unwrap();
+
+        let promoted = promote_part_no_clobber(
+            &our_part,
+            &root,
+            "NISAR_NOCLOBBER",
+            preferred_name,
+            "abcdef0123456789",
+        )
+        .expect("no-clobber promote must move to collision filename");
+        guard.disarm();
+
+        assert_ne!(promoted, winner_path);
+        assert_eq!(
+            fs::read(&winner_path).unwrap(),
+            b"CONCURRENT_WINNER_DO_NOT_OVERWRITE"
+        );
+        assert_eq!(fs::read(&promoted).unwrap(), b"OUR_COMPLETED_HDF5_BYTES");
+        assert_eq!(fs::read(&unowned_part).unwrap(), b"OTHER_RUN_ACTIVE_PART");
+        assert!(!our_part.exists());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

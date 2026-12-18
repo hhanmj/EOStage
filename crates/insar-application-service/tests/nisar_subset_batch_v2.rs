@@ -2845,6 +2845,223 @@ fn deleting_cancelled_or_failed_v2_task_reclaims_recovery_workspace_safely() {
 }
 
 #[test]
+fn cancelling_idle_paused_v2_task_reclaims_recovery_workspace_preserving_sibling_and_completed() {
+    let database = TempStore::new("v2-idle-cancel-reclaim");
+    freeze_source(&database.0);
+    let service = fixture_service(&database.0);
+
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-v2-idle-cancel-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&output_root).unwrap();
+    let completed_h5 = output_root.join("completed_scene_SUBSET.h5");
+    fs::write(&completed_h5, b"FINALIZED_H5_PROTECTED").unwrap();
+
+    let prepared = service
+        .prepare_nisar_subset_batch_v2(&NisarPrepareSubsetBatchV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            source_item_ids: vec![ITEM_1.to_owned(), ITEM_2.to_owned()],
+            expected_workbench_revision: 0,
+            subset_draft_geometry: rectangle(-1.0, -1.0, 25.0, 25.0),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .expect("prepare two-item V2 batch");
+    let task_id = "v2-idle-cancel-task";
+    let created = service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared.workbench_revision,
+            items: prepared
+                .intents
+                .iter()
+                .map(|entry| NisarConfirmSubsetBatchItemV2 {
+                    source_item_id: entry.source_item_id.clone(),
+                    prepared_intent: entry.intent.clone(),
+                })
+                .collect(),
+            task_id: task_id.to_owned(),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-09-21T10:00:01Z".to_owned(),
+        })
+        .expect("confirm V2 batch");
+
+    let ws_item1 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_1);
+    let ws_item2 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_2);
+    for ws in [&ws_item1, &ws_item2] {
+        fs::create_dir_all(ws).unwrap();
+        fs::write(ws.join("ranges.part"), b"sparse-part-data").unwrap();
+        fs::write(ws.join("science-checkpoint-v2.json"), b"{}").unwrap();
+    }
+
+    let _ = created;
+    let initial_rev = TaskStore::open(&database.0)
+        .unwrap()
+        .load_task_record(task_id)
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+
+    // Cancel idle paused ITEM_1: must reclaim ws_item1 while keeping paused ws_item2 & completed .h5.
+    let after_item_cancel = service
+        .task_item_action(
+            task_id.to_owned(),
+            Some(initial_rev),
+            ITEM_1.to_owned(),
+            insar_application_service::UnifiedTaskItemAction::Cancel,
+        )
+        .expect("cancel idle paused item");
+    assert!(
+        !ws_item1.exists(),
+        "cancelled idle item workspace must be reclaimed"
+    );
+    assert!(
+        ws_item2.join("ranges.part").is_file(),
+        "sibling paused item workspace must remain intact"
+    );
+    assert_eq!(fs::read(&completed_h5).unwrap(), b"FINALIZED_H5_PROTECTED");
+
+    // Cancel whole idle paused task: must reclaim remaining ws_item2 & remove empty parent.
+    service
+        .task_action(
+            task_id.to_owned(),
+            after_item_cancel.revision,
+            insar_application_service::UnifiedTaskAction::Cancel,
+        )
+        .expect("cancel remaining idle paused task");
+    assert!(
+        !ws_item2.exists(),
+        "cancelled idle task workspace must be reclaimed"
+    );
+    assert!(!output_root.join(".nisar-subset-v2-recovery").exists());
+    assert_eq!(fs::read(&completed_h5).unwrap(), b"FINALIZED_H5_PROTECTED");
+
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
+}
+
+#[test]
+fn deleting_v2_task_skips_locked_workspace_and_cleans_idle_workspace() {
+    let database = TempStore::new("v2-delete-skip-locked");
+    freeze_source(&database.0);
+    let service = fixture_service(&database.0);
+
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-v2-delete-locked-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&output_root).unwrap();
+    let completed_h5 = output_root.join("completed_scene_SUBSET.h5");
+    fs::write(&completed_h5, b"FINALIZED_H5_PROTECTED").unwrap();
+
+    let prepared = service
+        .prepare_nisar_subset_batch_v2(&NisarPrepareSubsetBatchV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            source_item_ids: vec![ITEM_1.to_owned(), ITEM_2.to_owned()],
+            expected_workbench_revision: 0,
+            subset_draft_geometry: rectangle(-1.0, -1.0, 25.0, 25.0),
+            selected_frequency: "A".to_owned(),
+            selected_frequencies: vec!["A".to_owned()],
+            selected_polarizations: vec!["HH".to_owned()],
+        })
+        .expect("prepare two-item V2 batch");
+    let task_id = "v2-delete-locked-task";
+    let created = service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared.workbench_revision,
+            items: prepared
+                .intents
+                .iter()
+                .map(|entry| NisarConfirmSubsetBatchItemV2 {
+                    source_item_id: entry.source_item_id.clone(),
+                    prepared_intent: entry.intent.clone(),
+                })
+                .collect(),
+            task_id: task_id.to_owned(),
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-09-21T10:00:01Z".to_owned(),
+        })
+        .expect("confirm V2 batch");
+
+    let _ = created;
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        let rev = store
+            .load_task_record(task_id)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: rev,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-task-before-delete".to_owned(),
+                occurred_at: "2026-09-21T10:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+
+    let ws_item1 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_1);
+    let ws_item2 =
+        insar_download::nisar_subset_v2_recovery_workspace_root_for(&output_root, task_id, ITEM_2);
+    for ws in [&ws_item1, &ws_item2] {
+        fs::create_dir_all(ws).unwrap();
+        fs::write(ws.join("ranges.part"), b"sparse-part-data").unwrap();
+    }
+
+    // Hold lock on ws_item1 (simulating active worker / archived recovery reader).
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(ws_item1.join("range-workspace-v1.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    service
+        .task_delete_history(task_id.to_owned())
+        .expect("deleting terminal task skips active locked workspace");
+    assert!(
+        ws_item1.join("ranges.part").is_file(),
+        "locked workspace must never be deleted during task history deletion"
+    );
+    assert!(
+        !ws_item2.exists(),
+        "unlocked idle workspace must be reclaimed during task history deletion"
+    );
+    assert_eq!(fs::read(&completed_h5).unwrap(), b"FINALIZED_H5_PROTECTED");
+
+    drop(lock_file);
+    service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
+}
+
+#[test]
 fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
     let database = TempStore::new("ext-nisar-cache-cleanup");
     let service = fixture_service(&database.0);
