@@ -12,8 +12,8 @@ use std::{
 };
 
 use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon, Relate};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -129,14 +129,25 @@ impl NisarSubsetQualityStatusV2 {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NisarSubsetGeometryV2 {
     pub crs: String,
+    #[serde(deserialize_with = "deserialize_canonical_geojson")]
     pub canonical_geojson: Map<String, Value>,
     pub component_count: u16,
     pub ring_count: u16,
     pub vertex_count: u32,
+}
+
+impl PartialEq for NisarSubsetGeometryV2 {
+    fn eq(&self, other: &Self) -> bool {
+        self.crs == other.crs
+            && self.component_count == other.component_count
+            && self.ring_count == other.ring_count
+            && self.vertex_count == other.vertex_count
+            && canonical_geojson_maps_eq(&self.canonical_geojson, &other.canonical_geojson)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1118,6 +1129,7 @@ fn canonicalize_valid_geometry(
                 NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
             )
         })?;
+    let canonical_geojson = normalize_geojson_map(canonical_geojson);
     let geometry = validated_subset_polygonal_geojson(&canonical_geojson, role)
         .ok_or_else(|| geometry_error(role, NisarSubsetGeometryInvalidReasonV2::InvalidTopology))?;
     let ring_count = geometry
@@ -2238,12 +2250,107 @@ fn canonical_json_bytes(
     Ok(bytes)
 }
 
+fn normalize_geojson_number(number: Number) -> Number {
+    // Normalize integral JSON numbers (e.g. 32, -120, 0 from JS JSON.stringify)
+    // and -0.0 to canonical finite f64 JSON representation (32.0, -120.0, 0.0)
+    // so Rust->JS->Rust round-trips preserve existing canonical digests and
+    // persisted Store V2 plans without changing legacy hashes.
+    let float = if let Some(value) = number.as_u64() {
+        (value <= MAX_SAFE_INTEGER).then_some(value as f64)
+    } else if let Some(value) = number.as_i64() {
+        (value.unsigned_abs() <= MAX_SAFE_INTEGER).then_some(value as f64)
+    } else {
+        number.as_f64()
+    };
+    let Some(float) = float.filter(|value| value.is_finite()) else {
+        return number;
+    };
+    let normalized = if float == 0.0 { 0.0 } else { float };
+    Number::from_f64(normalized).unwrap_or(number)
+}
+
+fn normalize_geojson_value(value: Value) -> Value {
+    match value {
+        Value::Number(number) => Value::Number(normalize_geojson_number(number)),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_geojson_value).collect())
+        }
+        Value::Object(object) => Value::Object(normalize_geojson_map(object)),
+        other => other,
+    }
+}
+
+fn normalize_geojson_map(object: Map<String, Value>) -> Map<String, Value> {
+    object
+        .into_iter()
+        .map(|(key, value)| (key, normalize_geojson_value(value)))
+        .collect()
+}
+
+fn deserialize_canonical_geojson<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Map::<String, Value>::deserialize(deserializer).map(normalize_geojson_map)
+}
+
+fn canonical_geojson_values_eq(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            normalize_geojson_number(left.clone()) == normalize_geojson_number(right.clone())
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| canonical_geojson_values_eq(left, right))
+        }
+        (Value::Object(left), Value::Object(right)) => canonical_geojson_maps_eq(left, right),
+        _ => left == right,
+    }
+}
+
+fn canonical_geojson_maps_eq(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(key, left_value)| {
+            right
+                .get(key)
+                .is_some_and(|right_value| canonical_geojson_values_eq(left_value, right_value))
+        })
+}
+
+fn canonicalize_geojson_json(value: Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries = object
+                .into_iter()
+                .map(|(key, value)| (key, canonicalize_geojson_json(value)))
+                .collect::<Vec<_>>();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            Value::Object(Map::from_iter(entries))
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(canonicalize_geojson_json).collect())
+        }
+        Value::Number(number) => Value::Number(normalize_geojson_number(number)),
+        other => other,
+    }
+}
+
 fn canonicalize_json(value: Value) -> Value {
     match value {
         Value::Object(object) => {
             let mut entries = object
                 .into_iter()
-                .map(|(key, value)| (key, canonicalize_json(value)))
+                .map(|(key, value)| {
+                    let value = if key == "canonical_geojson" {
+                        canonicalize_geojson_json(value)
+                    } else {
+                        canonicalize_json(value)
+                    };
+                    (key, value)
+                })
                 .collect::<Vec<_>>();
             entries.sort_by(|left, right| left.0.cmp(&right.0));
             Value::Object(Map::from_iter(entries))

@@ -4175,10 +4175,12 @@ export function createTauriDesktopShellBridge(
         return tauriInvoke("application_open_geodata_query", { request });
       },
       nisarSubsetSubmitBackground: async (request: any): Promise<any> => {
-        return tauriInvoke("application_nisar_subset_submit_background", { request });
+        return dependencies.invoke("application_nisar_subset_submit_background", { request });
       },
       nisarSubsetSubmitBackgroundBatch: async (request: any): Promise<any> => {
-        return tauriInvoke("application_nisar_subset_submit_background_batch", request);
+        return dependencies.invoke("application_nisar_subset_submit_background_batch", {
+          request,
+        });
       },
       fetchGeodataPreviewDataUrl: async (
         url: string,

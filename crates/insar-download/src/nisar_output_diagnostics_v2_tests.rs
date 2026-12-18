@@ -5,8 +5,8 @@ fn an_output_above_the_bound_is_a_local_non_retryable_refusal_with_its_sizes() {
     let failure = nisar_v2_output_refusal(
         "planning_admission",
         V2OutputAdmissionRefusal::OutputLimit {
-            required: 3 * 1024 * 1024 * 1024,
-            limit: 2 * 1024 * 1024 * 1024,
+            required: 18 * 1024 * 1024 * 1024,
+            limit: crate::nisar_subset_stream_v2::V2_OUTPUT_LOGICAL_LIMIT_BYTES,
         },
         "计划未冻结，没有发起科学数据请求；",
     );
@@ -14,11 +14,11 @@ fn an_output_above_the_bound_is_a_local_non_retryable_refusal_with_its_sizes() {
     assert!(!failure.retryable);
     for expected in [
         "裁剪结果超出本机输出上限",
-        "派生数据约 3072.0 MiB，上限 2048.0 MiB",
+        "派生数据约 18432.0 MiB，上限 16384.0 MiB",
         "计划未冻结，没有发起科学数据请求；已下载数据与断点已保留",
         "升级后重试只重新生成文件、不重新下载",
         "[stage=planning_admission source=local code=NISAR_SUBSET_V2_WRITER_CAPTURE_LIMIT \
-         required=3221225472 limit=2147483648]",
+         required=19327352832 limit=17179869184]",
     ] {
         assert!(
             failure.reason_zh.contains(expected),

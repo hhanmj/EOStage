@@ -343,7 +343,8 @@ pub use nisar_subset_writer::{
 #[doc(hidden)]
 pub use production_worker::NisarSubsetV2BodyInterruptionHook;
 pub use production_worker::{
-    EarthdataSessionOwner, ProductionDownloadWorker, ProductionWorkerError,
+    nisar_subset_v2_recovery_workspace_root_for, EarthdataSessionOwner, ProductionDownloadWorker,
+    ProductionWorkerError,
 };
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,

@@ -27,9 +27,10 @@ use crate::nisar_planning_v2::NisarSubsetPhysicalExecutionPlanV2;
 pub(crate) const V2_STREAM_BAND_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// No streamed tile, not even one output chunk, may exceed this.
 pub(crate) const V2_STREAM_TILE_LIMIT_BYTES: usize = 64 * 1024 * 1024;
-/// Logical bytes of all derived windows of one artifact: the V1 output bound
-/// (`MAX_OUTPUT_LOGICAL_BYTES`), now independent of the writer working set.
-pub(crate) const V2_OUTPUT_LOGICAL_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Logical bytes of all derived windows of one artifact (16 GiB), independent
+/// of the V1 in-memory bound (`MAX_OUTPUT_LOGICAL_BYTES`) and of the bounded
+/// streaming working set (`V2_STREAM_BAND_BUDGET_BYTES` / `V2_STREAM_TILE_LIMIT_BYTES`).
+pub(crate) const V2_OUTPUT_LOGICAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Free space kept beyond the computed requirement for HDF5 structure, the
 /// sidecar and allocation rounding.
 pub(crate) const V2_DISK_HEADROOM_BYTES: u64 = 64 * 1024 * 1024;
