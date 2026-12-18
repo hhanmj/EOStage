@@ -642,3 +642,95 @@ fn already_canonical_scales_on_two_thousand_stacked_rectangles_with_shared_min_x
         "2,000 stacked rectangles took {elapsed:?}"
     );
 }
+
+#[test]
+fn already_canonical_rejects_disconnected_interiors_and_allows_acyclic_touches() {
+    // 1. Square [0,10]x[0,10] with diamond hole touching exterior at (5,0) and
+    //    (5,10) splits the polygon interior into two disconnected halves.
+    let diamond_split = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[5.0, 0.0], [4.0, 5.0], [5.0, 10.0], [6.0, 5.0], [5.0, 0.0]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(diamond_split.as_object().unwrap()).is_none(),
+        "diamond hole touching exterior at two vertices must be rejected"
+    );
+
+    // 2a. Chain of two touching holes where both also touch the exterior.
+    let hole_chain_to_exterior = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[5.0, 0.0], [4.0, 2.5], [5.0, 5.0], [6.0, 2.5], [5.0, 0.0]],
+            [[5.0, 5.0], [4.0, 7.5], [5.0, 10.0], [6.0, 7.5], [5.0, 5.0]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(hole_chain_to_exterior.as_object().unwrap())
+            .is_none(),
+        "chain of two touching holes anchored to exterior at both ends must be rejected"
+    );
+
+    // 2b. Three mutually touching holes forming a cycle (enclosing an isolated
+    //     interior island inside the same polygon).
+    let three_hole_cycle = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+            [[6.0, 6.0], [10.0, 6.0], [8.0, 4.0], [6.0, 6.0]],
+            [[10.0, 6.0], [12.0, 10.0], [14.0, 6.0], [10.0, 6.0]],
+            [[6.0, 6.0], [8.0, 12.0], [12.0, 10.0], [6.0, 6.0]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(three_hole_cycle.as_object().unwrap())
+            .is_none(),
+        "cycle of three mutually touching holes must be rejected"
+    );
+
+    // 3a. Isolated single-vertex touch between hole and exterior (acyclic).
+    let single_hole_exterior_touch = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[5.0, 0.0], [3.0, 4.0], [7.0, 4.0], [5.0, 0.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        single_hole_exterior_touch.as_object().unwrap()
+    )
+    .is_some());
+
+    // 3b. Two holes touching at one point with no cycle.
+    let single_hole_pair_touch = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+            [[10.0, 10.0], [6.0, 8.0], [6.0, 12.0], [10.0, 10.0]],
+            [[10.0, 10.0], [14.0, 12.0], [14.0, 8.0], [10.0, 10.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        single_hole_pair_touch.as_object().unwrap()
+    )
+    .is_some());
+
+    // 3c. Three holes all meeting at ONE shared vertex (bipartite star/tree,
+    //     zero cycles, interior remains connected).
+    let three_holes_star_touch = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+            [[10.0, 10.0], [14.0, 9.0], [14.0, 11.0], [10.0, 10.0]],
+            [[10.0, 10.0], [9.0, 14.0], [11.0, 14.0], [10.0, 10.0]],
+            [[10.0, 10.0], [6.0, 11.0], [6.0, 9.0], [10.0, 10.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        three_holes_star_touch.as_object().unwrap()
+    )
+    .is_some());
+}

@@ -1009,6 +1009,85 @@ fn coord_key(coord: Coord<f64>) -> (u64, u64) {
     (coord.x.to_bits(), coord.y.to_bits())
 }
 
+/// Checks OGC Simple Features interior connectivity for every polygon by
+/// building the bipartite incidence graph between each polygon's rings and
+/// its intra-polygon contact points and rejecting any cycle via union-find.
+///
+/// - Double touch between a hole and exterior forms a 4-cycle -> rejected.
+/// - Double touch between two holes forms a 4-cycle -> rejected.
+/// - A chain of holes touching each other and the exterior at two points, or
+///   a closed ring of touching holes, forms a cycle -> rejected.
+/// - Isolated single-point touches (including three holes meeting at one
+///   shared vertex) form a forest with zero cycles -> accepted.
+fn intra_polygon_interiors_are_connected(
+    total_rings: usize,
+    rings: &[AuthoritativeRingMeta<'_>],
+    contacts: &HashMap<(u64, u64), HashSet<LocalRingVisit>>,
+) -> bool {
+    let mut parent: Vec<usize> = (0..total_rings).collect();
+    let mut rank: Vec<u8> = vec![0; total_rings];
+
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    fn union_no_cycle(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) -> bool {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra == rb {
+            return false;
+        }
+        match rank[ra].cmp(&rank[rb]) {
+            Ordering::Less => parent[ra] = rb,
+            Ordering::Greater => parent[rb] = ra,
+            Ordering::Equal => {
+                parent[rb] = ra;
+                rank[ra] = rank[ra].saturating_add(1);
+            }
+        }
+        true
+    }
+
+    let mut per_poly_rings: Vec<(usize, usize)> = Vec::new();
+    for visits in contacts.values() {
+        per_poly_rings.clear();
+        for &visit in visits {
+            let ring_id = match visit {
+                LocalRingVisit::Corner { ring_id, .. }
+                | LocalRingVisit::EdgeInterior { ring_id, .. } => ring_id,
+            };
+            per_poly_rings.push((rings[ring_id].polygon_id, ring_id));
+        }
+        per_poly_rings.sort_unstable();
+        per_poly_rings.dedup();
+
+        let mut start = 0usize;
+        while start < per_poly_rings.len() {
+            let polygon_id = per_poly_rings[start].0;
+            let mut end = start + 1;
+            while end < per_poly_rings.len() && per_poly_rings[end].0 == polygon_id {
+                end += 1;
+            }
+            if end - start >= 2 {
+                let contact_node = parent.len();
+                parent.push(contact_node);
+                rank.push(0);
+                for &(_, ring_id) in &per_poly_rings[start..end] {
+                    if !union_no_cycle(&mut parent, &mut rank, ring_id, contact_node) {
+                        return false;
+                    }
+                }
+            }
+            start = end;
+        }
+    }
+    true
+}
+
 /// Validates exact local interior sectors at every shared contact point and
 /// verifies the full laminar containment hierarchy in strictly O(n log n) time:
 ///
@@ -1092,6 +1171,13 @@ fn authoritative_topology_is_valid(
         if !local_sectors_are_valid(origin, visits, &rings) {
             return false;
         }
+    }
+
+    // Reject any polygon whose interior is disconnected by a cycle in its
+    // bipartite ring-to-contact-point incidence graph.
+    if !contacts.is_empty() && !intra_polygon_interiors_are_connected(total_rings, &rings, contacts)
+    {
+        return false;
     }
 
     if total_rings <= 1 {
