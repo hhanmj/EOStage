@@ -90,6 +90,8 @@ export function NetworkProxySettingsTab() {
   const mountedRef = useRef<boolean>(true);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const probeEpochRef = useRef<number>(0);
+  const pendingSaveRef = useRef<Promise<void> | null>(null);
 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -100,6 +102,12 @@ export function NetworkProxySettingsTab() {
   const [probeStatus, setProbeStatus] = useState<ProbeStatus | null>(null);
   const showSavingSpinner = useDelayedFlag(isSaving);
   const showTestingSpinner = useDelayedFlag(testingConnection);
+
+  const invalidateStaleProbeState = useCallback(() => {
+    probeEpochRef.current += 1;
+    setProbeStatus(null);
+    setTestingConnection(false);
+  }, []);
 
   const showToast = useCallback((kind: "success" | "error", message: string) => {
     if (!mountedRef.current) return;
@@ -199,7 +207,7 @@ export function NetworkProxySettingsTab() {
       const nextProxyEnabled = targetMode !== "direct";
       const cleanOverrides = { ...targetOverrides };
 
-      await enqueueNetworkSettingsMutation(async () => {
+      const saveTask = enqueueNetworkSettingsMutation(async () => {
         if (mountedRef.current) {
           setValidationError(null);
           setIsSaving(true);
@@ -296,6 +304,14 @@ export function NetworkProxySettingsTab() {
           if (mountedRef.current) setIsSaving(false);
         }
       });
+      pendingSaveRef.current = saveTask;
+      try {
+        await saveTask;
+      } finally {
+        if (pendingSaveRef.current === saveTask) {
+          pendingSaveRef.current = null;
+        }
+      }
     },
     [showToast],
   );
@@ -305,6 +321,7 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    invalidateStaleProbeState();
     proxyModeDirtyRef.current = true;
     setGlobalMode(nextMode);
     setValidationError(null);
@@ -321,6 +338,7 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    invalidateStaleProbeState();
     overridesDirtyRef.current = true;
     const nextOverrides: Record<SourceChannelId, SourceProxyOverride> = {
       ...sourceOverrides,
@@ -338,6 +356,7 @@ export function NetworkProxySettingsTab() {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    invalidateStaleProbeState();
     proxyModeDirtyRef.current = true;
     overridesDirtyRef.current = true;
     const defaults = getDefaultSourceOverrides();
@@ -383,10 +402,32 @@ export function NetworkProxySettingsTab() {
   };
 
   const handleRunConnectionTest = async () => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+      if (manualProxyDirtyRef.current || anyRouteUsesManual(globalMode, sourceOverrides)) {
+        void persistNetworkSettings(globalMode, manualHost, manualPort, sourceOverrides, {
+          reportInvalid: true,
+          forceIncludeManualUrl: true,
+        });
+      }
+    }
+    probeEpochRef.current += 1;
+    const epoch = probeEpochRef.current;
     setTestingConnection(true);
     setProbeStatus(null);
+    setValidationError(null);
     try {
+      while (pendingSaveRef.current && epoch === probeEpochRef.current) {
+        await pendingSaveRef.current;
+      }
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
       const outcome = await probeProviderConnectivity();
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
       if (outcome.ok) {
         setProbeStatus({
           results: outcome.results,
@@ -396,13 +437,18 @@ export function NetworkProxySettingsTab() {
         setValidationError(t("settings.network.probeFailed", { error: outcome.error }));
       }
     } catch (err: any) {
+      if (!mountedRef.current || epoch !== probeEpochRef.current) {
+        return;
+      }
       setValidationError(
         t("settings.network.probeFailed", {
           error: err?.message || t("settings.network.probeServiceError"),
         }),
       );
     } finally {
-      setTestingConnection(false);
+      if (mountedRef.current && epoch === probeEpochRef.current) {
+        setTestingConnection(false);
+      }
     }
   };
 
@@ -526,6 +572,7 @@ export function NetworkProxySettingsTab() {
                         manualSchemeRef.current = normalizedScheme;
                         setManualScheme(normalizedScheme);
                       }
+                      invalidateStaleProbeState();
                       manualProxyDirtyRef.current = true;
                       setManualHost(next);
                       setValidationError(null);
@@ -553,6 +600,7 @@ export function NetworkProxySettingsTab() {
                     value={manualPort}
                     onChange={(e) => {
                       const next = e.target.value;
+                      invalidateStaleProbeState();
                       manualProxyDirtyRef.current = true;
                       setManualPort(next);
                       setValidationError(null);

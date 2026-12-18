@@ -268,3 +268,113 @@ test("preserves https proxy scheme across edits and rejects port 0 on blur", asy
   });
   assert.equal(savedPayloads.length, 1);
 });
+
+test("invalidates stale probe results on route change/reset, discards late in-flight probe responses, and awaits in-flight save before probing", async () => {
+  let persisted: Record<string, unknown> = {
+    ...directSettings,
+    global_mode: "direct",
+  };
+  let resolvePendingSave: (() => void) | null = null;
+  let holdNextSave = false;
+  let probeCalls = 0;
+  let resolveDelayedProbe: ((results: Record<string, unknown>[]) => void) | null = null;
+  const callOrder: string[] = [];
+
+  const application = {
+    getNetworkSettings: async () => ({ ...persisted }),
+    saveNetworkSettings: async (settings: Record<string, unknown>) => {
+      callOrder.push("save:start");
+      if (holdNextSave) {
+        await new Promise<void>((resolve) => {
+          resolvePendingSave = resolve;
+        });
+      }
+      persisted = { ...settings };
+      callOrder.push("save:done");
+      return settings;
+    },
+    probeProviderConnectivity: async () => {
+      probeCalls += 1;
+      callOrder.push(`probe:${probeCalls}`);
+      if (probeCalls === 2) {
+        return await new Promise<Record<string, unknown>[]>((resolve) => {
+          resolveDelayedProbe = resolve;
+        });
+      }
+      return [
+        { id: "cdse", site: "https://dataspace.copernicus.eu/", ok: true, latency_ms: probeCalls === 1 ? 111 : 333, http_status: 200, error_code: "http_reached" },
+      ];
+    },
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application,
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("network-channel-row-cdse"));
+  });
+
+  // 1. Initial probe succeeds and shows latency; changing a channel route immediately clears stale latency & timestamp
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await waitFor(() => {
+    assert.match(view.getByTestId("network-probe-status-cdse").textContent || "", /111 ms/);
+    assert.ok(view.getByTestId("network-probe-timestamp"));
+  });
+
+  fireEvent.click(view.getByTestId("network-channel-select-cdse"));
+  fireEvent.click(await view.findByRole("option", { name: "系统代理" }));
+  await waitFor(() => {
+    assert.match(view.getByTestId("network-probe-status-cdse").textContent || "", /未探测/);
+    assert.equal(view.queryByTestId("network-probe-timestamp"), null);
+  });
+
+  // 2. Start a delayed probe, reset defaults mid-flight, then resolve the obsolete probe -> discarded & not stuck loading
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await waitFor(() => {
+    assert.equal(probeCalls, 2);
+    assert.ok(resolveDelayedProbe !== null);
+    assert.equal((view.getByTestId("network-test-connection") as HTMLButtonElement).disabled, true);
+  });
+
+  fireEvent.click(view.getByTestId("network-reset-channel-defaults"));
+  await waitFor(() => {
+    assert.equal((view.getByTestId("network-test-connection") as HTMLButtonElement).disabled, false);
+    assert.match(view.getByTestId("network-probe-status-cdse").textContent || "", /未探测/);
+  });
+
+  await act(async () => {
+    resolveDelayedProbe!([
+      { id: "cdse", site: "https://dataspace.copernicus.eu/", ok: true, latency_ms: 999, http_status: 200, error_code: "http_reached" },
+    ]);
+    await Promise.resolve();
+  });
+  assert.match(view.getByTestId("network-probe-status-cdse").textContent || "", /未探测/);
+  assert.equal(view.queryByTestId("network-probe-timestamp"), null);
+  assert.equal((view.getByTestId("network-test-connection") as HTMLButtonElement).disabled, false);
+
+  // 3. Clicking "测试连接" while a save is still in flight awaits the save BEFORE invoking probeProviderConnectivity
+  callOrder.length = 0;
+  holdNextSave = true;
+  fireEvent.click(view.getByTestId("network-channel-select-cdse"));
+  fireEvent.click(await view.findByRole("option", { name: "手动代理" }));
+  await waitFor(() => {
+    assert.ok(resolvePendingSave !== null);
+  });
+
+  fireEvent.click(view.getByTestId("network-test-connection"));
+  await Promise.resolve();
+  assert.equal(probeCalls, 2, "probe RPC must wait until in-flight save completes");
+
+  await act(async () => {
+    holdNextSave = false;
+    resolvePendingSave!();
+  });
+
+  await waitFor(() => {
+    assert.equal(probeCalls, 3);
+    assert.match(view.getByTestId("network-probe-status-cdse").textContent || "", /333 ms/);
+  });
+  assert.deepEqual(callOrder, ["save:start", "save:done", "probe:3"]);
+});
