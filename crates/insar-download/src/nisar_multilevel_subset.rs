@@ -454,6 +454,7 @@ struct PersistentCacheBacking {
     granule_id: String,
     lock_file: Option<File>,
     meta_seq: u64,
+    has_saved_meta: bool,
     unflushed_bytes: u64,
     unflushed_ranges: usize,
 }
@@ -484,6 +485,9 @@ impl SparseCacheState {
         let Some(backing) = self.persistent.as_mut() else {
             return Ok(());
         };
+        if backing.has_saved_meta && backing.unflushed_bytes == 0 && backing.unflushed_ranges == 0 {
+            return Ok(());
+        }
         if !force
             && backing.unflushed_bytes < PERSISTENT_CACHE_CHECKPOINT_BYTES
             && backing.unflushed_ranges < PERSISTENT_CACHE_CHECKPOINT_RANGES
@@ -506,6 +510,7 @@ impl SparseCacheState {
             updated_at_unix_secs: unix_now_secs(),
         };
         write_meta_json_atomic(&backing.cache_dir, &mut backing.meta_seq, &meta)?;
+        backing.has_saved_meta = true;
         backing.unflushed_bytes = 0;
         backing.unflushed_ranges = 0;
         Ok(())
@@ -526,6 +531,7 @@ impl SparseCacheState {
                 .map_err(|err| format!("VFD_CACHE_SYNC_FAILED: {err}"))?;
         }
         if let Some(backing) = self.persistent.as_mut() {
+            backing.has_saved_meta = false;
             backing.unflushed_bytes = 0;
             backing.unflushed_ranges = 0;
             let meta_path = backing.cache_dir.join("meta.json");
@@ -1924,6 +1930,7 @@ impl HttpRangeSession {
                     granule_id: spec.granule_id.clone(),
                     lock_file: Some(lock_file),
                     meta_seq: 0,
+                    has_saved_meta: meta_opt.is_some(),
                     unflushed_bytes: 0,
                     unflushed_ranges: 0,
                 }),
@@ -5315,8 +5322,19 @@ fn run_subset_internal(
             } else {
                 // Keep CacheDisposition::Preserve on non-cancel errors so Drop
                 // flushes blocks.bin and atomically saves meta.json for resume.
+                let vfd_detail = guard
+                    .session
+                    .last_error
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .filter(|detail| !err.contains(detail.as_str()));
                 drop(guard);
-                Err(err)
+                let surfaced = match vfd_detail {
+                    Some(detail) => format!("{err}: {detail}"),
+                    None => err,
+                };
+                Err(surfaced)
             }
         }
     }
@@ -6541,29 +6559,48 @@ mod tests {
         }
     }
 
+    struct LoopbackRangeServerHandle {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LoopbackRangeServerHandle {
+        fn join(mut self) -> std::thread::Result<()> {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                handle.join()
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for LoopbackRangeServerHandle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     fn spawn_range_http_server(
         bytes: Arc<Vec<u8>>,
-    ) -> (String, Arc<AtomicU64>, std::thread::JoinHandle<()>) {
+    ) -> (String, Arc<AtomicU64>, LoopbackRangeServerHandle) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).expect("set nonblocking");
         let served = Arc::new(AtomicU64::new(0));
         let served_ref = Arc::clone(&served);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let stop_ref = Arc::clone(&stop);
 
-        // Store stop flag by returning handle that stops via connection after done?
-        // Simpler: serve for up to 120 connections or until client reads all needed data + idle 80ms timeout after first request!
         let handle = thread::spawn(move || {
             let start_t = Instant::now();
-            let mut last_req = Instant::now();
-            let mut had_req = false;
-            while start_t.elapsed() < Duration::from_secs(15) {
+            while !stop_ref.load(Ordering::Relaxed) && start_t.elapsed() < Duration::from_secs(60) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        had_req = true;
-                        last_req = Instant::now();
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -6611,22 +6648,22 @@ mod tests {
                         let _ = stream.write_all(hdr.as_bytes());
                         let _ = stream.write_all(slice);
                         let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if had_req && last_req.elapsed() > Duration::from_millis(250) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
-                let _ = &stop_ref;
             }
         });
         (
             format!("http://127.0.0.1:{port}/granule.h5"),
             served,
-            handle,
+            LoopbackRangeServerHandle {
+                stop,
+                handle: Some(handle),
+            },
         )
     }
 
@@ -13074,7 +13111,7 @@ mod tests {
         String,
         Arc<AtomicU64>,
         Arc<Mutex<Vec<(u64, u64)>>>,
-        std::thread::JoinHandle<()>,
+        LoopbackRangeServerHandle,
     );
 
     fn spawn_configurable_range_server(
@@ -13087,18 +13124,16 @@ mod tests {
         let bytes_served_ref = Arc::clone(&bytes_served);
         let requested_ranges = Arc::new(Mutex::new(Vec::<(u64, u64)>::new()));
         let requested_ranges_ref = Arc::clone(&requested_ranges);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop);
 
         let handle = thread::spawn(move || {
             let start_t = Instant::now();
-            let mut last_req = Instant::now();
-            let mut had_req = false;
             let mut req_count = 0usize;
-            while start_t.elapsed() < Duration::from_secs(15) {
+            while !stop_ref.load(Ordering::Relaxed) && start_t.elapsed() < Duration::from_secs(60) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        had_req = true;
-                        last_req = Instant::now();
                         req_count += 1;
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -13129,6 +13164,7 @@ mod tests {
                             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                             let _ = stream.write_all(resp.as_bytes());
                             let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                             continue;
                         }
                         let total = opts.bytes.len();
@@ -13169,15 +13205,13 @@ mod tests {
                         let _ = stream.flush();
                         if let Some((limit, ref flag)) = opts.cancel_after_requests {
                             if req_count >= limit {
-                                flag.store(true, Ordering::Relaxed);
+                                flag.store(true, Ordering::SeqCst);
                             }
                         }
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if had_req && last_req.elapsed() > Duration::from_millis(250) {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => break,
                 }
@@ -13187,7 +13221,10 @@ mod tests {
             format!("http://127.0.0.1:{port}/granule.h5"),
             bytes_served,
             requested_ranges,
-            handle,
+            LoopbackRangeServerHandle {
+                stop,
+                handle: Some(handle),
+            },
         )
     }
 
@@ -13321,6 +13358,10 @@ mod tests {
             .expect_err("attempt 1 must fail after request budget");
         let _ = srv_1.join();
         assert!(!err_1.contains("CANCELLED"));
+        assert!(
+            err_1.contains("HTTP 404"),
+            "VFD read error must surface HTTP root cause, got: {err_1}"
+        );
         // Incomplete .part must not linger, while persistent cache must remain.
         assert!(
             !out_dir
