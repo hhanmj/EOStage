@@ -1,4 +1,7 @@
-import type { DesktopCoreRestoreSnapshot } from "./desktopShellBridge.ts";
+import type {
+  DesktopCoreRestoreSnapshot,
+  DesktopNisarConfirmSubsetBatchTaskV2Request,
+} from "./desktopShellBridge.ts";
 import { projectCoreRestore } from "./coreRestoreProjection.ts";
 import type { ApplicationTask } from "../shell/api/types.ts";
 
@@ -44,8 +47,9 @@ function outcomeForStatus(status: string): NisarSubsetSubmissionOutcome {
 
 /**
  * Confirm that a newly created/started NISAR subset task is present in the
- * returned CoreRestore snapshot (or Download Center overview if CoreRestore
- * projection rejects an unrelated record) and not cancelled.
+ * returned CoreRestore snapshot (or a genuinely fresh Download Center overview
+ * query if CoreRestore projection rejects an unrelated record) and not
+ * cancelled. Never trusts cached overview rows after a failed refresh.
  */
 export async function verifyNisarSubsetTaskEnteredQueue(params: {
   snapshot: DesktopCoreRestoreSnapshot;
@@ -53,8 +57,7 @@ export async function verifyNisarSubsetTaskEnteredQueue(params: {
   expectedOutputRoot: string;
   minSelectedCount: number;
   maxSelectedCount: number;
-  refreshOverview: () => Promise<void>;
-  getLatestOverviewTasks: () => ApplicationTask[] | null;
+  readFreshOverviewTasks: () => Promise<ApplicationTask[]>;
 }): Promise<NisarSubsetSubmissionOutcome> {
   const {
     snapshot,
@@ -62,8 +65,7 @@ export async function verifyNisarSubsetTaskEnteredQueue(params: {
     expectedOutputRoot,
     minSelectedCount,
     maxSelectedCount,
-    refreshOverview,
-    getLatestOverviewTasks,
+    readFreshOverviewTasks,
   } = params;
   const projected = projectCoreRestore(snapshot);
   const readyTask = projected.ok
@@ -80,8 +82,13 @@ export async function verifyNisarSubsetTaskEnteredQueue(params: {
     return outcomeForStatus(readyTask.status);
   }
   if (!projected.ok) {
-    await refreshOverview().catch(() => {});
-    const overviewTask = getLatestOverviewTasks()?.find((task) => task.task_id === taskId) ?? null;
+    let freshTasks: ApplicationTask[];
+    try {
+      freshTasks = await readFreshOverviewTasks();
+    } catch {
+      return { ready: false };
+    }
+    const overviewTask = freshTasks.find((task) => task.task_id === taskId) ?? null;
     if (
       overviewTask &&
       (overviewTask.output_dir === undefined ||
@@ -94,4 +101,104 @@ export async function verifyNisarSubsetTaskEnteredQueue(params: {
     }
   }
   return { ready: false };
+}
+
+export interface UnstartedNisarSubmission {
+  sessionKey: string;
+  taskId: string;
+  createdAt: string;
+  confirmedRequest: DesktopNisarConfirmSubsetBatchTaskV2Request | null;
+}
+
+export type AbandonNisarSubmissionResult =
+  | { outcome: "none" }
+  | { outcome: "cancelled"; noticeText: string }
+  | { outcome: "already_active"; noticeText: string }
+  | { outcome: "cancel_failed"; errorText: string };
+
+/**
+ * Clean up or reconcile a confirmed-but-unstarted NISAR subset retry task when
+ * the user edits parameters or closes the modal. Only cancels tasks whose fresh
+ * backend state is still `paused`; never cancels a task that has already
+ * entered the queue/running/completed state and never silently discards a task
+ * when fresh state lookup or cancellation fails.
+ */
+export async function abandonUnstartedNisarSubmission(params: {
+  submission: UnstartedNisarSubmission | null;
+  readFreshOverviewTasks: () => Promise<ApplicationTask[]>;
+  cancelTask: (taskId: string, revision: number) => Promise<void>;
+  refreshOverview: () => Promise<void>;
+  onError?: (err: unknown) => string;
+}): Promise<AbandonNisarSubmissionResult> {
+  const { submission, readFreshOverviewTasks, cancelTask, refreshOverview, onError } = params;
+  if (!submission?.confirmedRequest) {
+    return { outcome: "none" };
+  }
+  const { taskId } = submission;
+  let freshTasks: ApplicationTask[];
+  try {
+    freshTasks = await readFreshOverviewTasks();
+  } catch (err) {
+    await refreshOverview().catch(() => {});
+    const reason = onError ? onError(err) : String(err);
+    return {
+      outcome: "cancel_failed",
+      errorText: `无法确认已创建但未启动的 NISAR 裁剪任务状态（${reason}），请在下载中心检查后再试。`,
+    };
+  }
+  const task = freshTasks.find((candidate) => candidate.task_id === taskId) ?? null;
+  if (!task) {
+    await refreshOverview().catch(() => {});
+    return { outcome: "none" };
+  }
+  if (task.status === "cancelled") {
+    await refreshOverview().catch(() => {});
+    return {
+      outcome: "cancelled",
+      noticeText: "已清理未启动的 NISAR AOI 裁剪任务。",
+    };
+  }
+  if (task.status === "queued" || task.status === "running" || task.status === "completed") {
+    await refreshOverview().catch(() => {});
+    return {
+      outcome: "already_active",
+      noticeText: "上一笔 NISAR AOI 裁剪任务已进入下载队列，请在下载中心查看。",
+    };
+  }
+  if (task.status === "failed") {
+    await refreshOverview().catch(() => {});
+    return {
+      outcome: "already_active",
+      noticeText: "上一笔 NISAR AOI 裁剪任务已存在，请在下载中心查看当前状态。",
+    };
+  }
+  if (task.status === "paused") {
+    if (typeof task.revision !== "number" || !Number.isInteger(task.revision) || task.revision < 0) {
+      await refreshOverview().catch(() => {});
+      return {
+        outcome: "cancel_failed",
+        errorText: "无法自动取消已确认但未启动的 NISAR 裁剪任务（缺少有效修订号），请在下载中心手动处理。",
+      };
+    }
+    try {
+      await cancelTask(taskId, task.revision);
+      await refreshOverview().catch(() => {});
+      return {
+        outcome: "cancelled",
+        noticeText: "已取消未启动的 NISAR AOI 裁剪任务。",
+      };
+    } catch (err) {
+      await refreshOverview().catch(() => {});
+      const reason = onError ? onError(err) : String(err);
+      return {
+        outcome: "cancel_failed",
+        errorText: `无法自动取消已确认但未启动的 NISAR 裁剪任务（${reason}），请在下载中心手动处理。`,
+      };
+    }
+  }
+  await refreshOverview().catch(() => {});
+  return {
+    outcome: "cancel_failed",
+    errorText: "无法确认已创建但未启动的 NISAR 裁剪任务状态，请在下载中心手动处理。",
+  };
 }

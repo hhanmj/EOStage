@@ -394,4 +394,62 @@ test("W5-8 R1 - TaskOverviewSource 单一任务总览订阅源测试套件", asy
       );
     }
   );
+
+  await suite.test(
+    "8. refreshFresh() 绕过缓存并在失败时抛错，且乱序旧轮询不得覆盖较新的新鲜快照",
+    async () => {
+      const { timers } = createFakeTimers();
+      let resolveStalePoll!: (tasks: ApplicationTask[]) => void;
+      let resolveFreshRead!: (tasks: ApplicationTask[]) => void;
+      let rejectNextFresh!: (err: Error) => void;
+      let callNum = 0;
+
+      const staleTask = makeSampleTask({ revision: 1, status: "queued" });
+      const freshTask = makeSampleTask({ revision: 2, status: "cancelled" });
+
+      const source = createTaskOverviewSource({
+        fetchTasks: () => {
+          callNum += 1;
+          if (callNum === 1) return Promise.resolve([staleTask]);
+          if (callNum === 2) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveStalePoll = resolve;
+            });
+          }
+          if (callNum === 3) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveFreshRead = resolve;
+            });
+          }
+          return new Promise<ApplicationTask[]>((_resolve, reject) => {
+            rejectNextFresh = reject;
+          });
+        },
+        timers,
+      });
+
+      await source.refreshNow();
+      assert.strictEqual(source.getLatest()?.[0]?.status, "queued");
+
+      const slowPoll = source.refreshNow();
+      const freshPromise = source.refreshFresh();
+      resolveFreshRead([freshTask]);
+      const freshResult = await freshPromise;
+      assert.strictEqual(freshResult[0]?.status, "cancelled");
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+      assert.strictEqual(source.getLastError(), null);
+
+      // Late completion of older in-flight poll must not overwrite newer fresh snapshot.
+      resolveStalePoll([staleTask]);
+      await slowPoll;
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+
+      // Failed refreshFresh must reject instead of returning cached rows.
+      const failingFresh = source.refreshFresh();
+      rejectNextFresh(new Error("overview offline"));
+      await assert.rejects(failingFresh, /overview offline/);
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+      assert.ok(source.getLastError() instanceof Error);
+    }
+  );
 });

@@ -17,6 +17,210 @@ import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenc
 import type { SourceDescriptor } from "../../shell/api/types";
 import { updateWorkbenchToolOptions } from "./ManualConditionsPanel";
 
+function stubScrollIntoView(): () => void {
+  const candidates = [
+    globalThis.HTMLElement?.prototype,
+    globalThis.Element?.prototype,
+    window.HTMLElement?.prototype,
+    window.Element?.prototype,
+  ].filter((proto): proto is Element => Boolean(proto));
+  const targets = Array.from(new Set(candidates));
+  const saved = targets.map((proto) => ({
+    proto,
+    descriptor: Object.getOwnPropertyDescriptor(proto, "scrollIntoView"),
+  }));
+  for (const proto of targets) {
+    Object.defineProperty(proto, "scrollIntoView", {
+      value: () => {},
+      configurable: true,
+      writable: true,
+    });
+  }
+  return () => {
+    for (const { proto, descriptor } of saved.reverse()) {
+      if (descriptor) {
+        Object.defineProperty(proto, "scrollIntoView", descriptor);
+      } else {
+        delete (proto as unknown as Record<string, unknown>).scrollIntoView;
+      }
+    }
+  };
+}
+
+function buildPausedNisarTaskSummary(taskId: string, outputRoot: string, revision = 1) {
+  return {
+    task_id: taskId,
+    batch_id: `batch-${taskId}`,
+    provider_id: "asf.nasa.earthdata",
+    dataset_id: "sar.nisar.l.rslc.validated.v1",
+    task_type: "nisar_subset",
+    created_at: "2026-12-06T22:57:43Z",
+    updated_at: "2026-12-06T22:57:44Z",
+    status: "paused" as const,
+    revision,
+    selected_count: 1,
+    delivery_requested_count: 1,
+    delivery_rejected_count: 0,
+    checked_count: 0,
+    active_count: 0,
+    paused_count: 1,
+    queued_count: 0,
+    completed_count: 0,
+    failed_count: 0,
+    skipped_count: 0,
+    cancelled_count: 0,
+    terminal_bytes: 0,
+    active_bytes: 0,
+    other_bytes: 0,
+    transferred_bytes: 0,
+    total_bytes: 1024,
+    bytes_per_second: 0,
+    transfer_active_millis: 0,
+    network_bytes_received: 0,
+    source_total_bytes: 1024,
+    reusable_verified_bytes: 0,
+    reused_verified_bytes: 0,
+    active_item: null,
+    output_root: outputRoot,
+    layout: "direct" as const,
+    operation: null,
+    actionable: true,
+  };
+}
+
+function buildBatchNisarStoreItem() {
+  const providerId = "asf.nasa.earthdata";
+  const collectionId = "C2853145197-ASF";
+  const profileId = "asf.nisar.l.rslc.provisional.v1";
+  const identityRuleId = "asf.nisar.cmr-granule.v1";
+  const filenameRuleId = "asf.nisar.rslc-hdf5.v1";
+  const resolverPolicyId = "asf.nisar.earthdata-complete-hdf5.v2";
+  const productId = "G9900000001-ASF";
+  const displayName = "NISAR_L1_PR_RSLC_BATCH_01";
+  const itemId = `PROVIDER::${providerId}::COLLECTION::${collectionId}::ITEM::${productId}`;
+  const primaryKey = "science-rslc-hdf5";
+  const primaryFile = `${displayName}.h5`;
+  const primaryUrl = `https://nisar.asf.earthdatacloud.nasa.gov/products/${primaryFile}`;
+  return {
+    item_id: itemId,
+    provider_id: providerId,
+    display_name: displayName,
+    acquisition_datetime: "2026-06-18T10:00:00Z",
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[117.0, 31.5], [117.5, 31.5], [117.5, 32.0], [117.0, 32.0], [117.0, 31.5]]],
+    },
+    metadata: {
+      dataset: "sar.nisar.l.rslc.provisional.v1",
+      logical_dataset: "sar.nisar.l.rslc.provisional.v1",
+      native_collection_id: collectionId,
+      collection_profile_id: profileId,
+      identity_rule_id: identityRuleId,
+      filename_rule_id: filenameRuleId,
+      delivery_model: "archive_first",
+      resolver_policy_id: resolverPolicyId,
+      provider_product_id: productId,
+      provider_product_key: itemId,
+      product_family: "NISAR_L1_RSLC_PROVISIONAL_V1",
+      processing_level: "RSLC",
+      quality_status: "Provisional",
+      source_kind: "sar",
+      product_kind: "sar_product",
+      properties: {
+        provider_product_key: itemId,
+        provider_product_id: productId,
+        cmr_granule_concept_id: productId,
+        producer_granule_id: displayName,
+        asf_product_id: displayName,
+        logical_dataset: "sar.nisar.l.rslc.provisional.v1",
+        collection_concept_id: collectionId,
+        collection_short_name: "NISAR_L1_RSLC_PROVISIONAL_V1",
+        collection_version: "1",
+        collection_profile_id: profileId,
+        identity_rule_id: identityRuleId,
+        filename_rule_id: filenameRuleId,
+        resolver_policy_id: resolverPolicyId,
+        processing_level: "RSLC",
+        science_level: "L1",
+        quality_status: "Provisional",
+        production_configuration: "PR",
+        band: "L",
+        crid: "P05023",
+        product_specification_version: "1.5.0",
+        product_specification_profile_registry_version: 1,
+        pge_version: "5.0.23",
+        frame_coverage: "PARTIAL",
+        frame: 112,
+        track: 37,
+        relative_orbit: 37,
+        flight_direction: "ASCENDING",
+        look_direction: "RIGHT",
+        range_bandwidth: "20+5",
+        joint_observation: true,
+        acquisition_end_utc: "2026-06-18T10:01:30Z",
+        primary_asset_key: primaryKey,
+        preview_available: false,
+        full_product: true,
+        frequency_a_polarization: "HH+HV",
+        frequency_b_polarization: "HH",
+      },
+      assets: [
+        {
+          asset_key: primaryKey,
+          stable_asset_key: `${itemId}::ASSET::${primaryKey}`,
+          role: "primary",
+          native_roles: ["ARCHIVE:HDF5", "GET DATA", "GET DATA VIA DIRECT ACCESS"],
+          file_name: primaryFile,
+          media_type: "application/x-hdf5",
+          size_bytes: 12_000_000_000,
+          checksum: {
+            algorithm: "SHA-256",
+            value: "f2c78f09a49e5f1f304b19f930dfed10f197d235e383075e8377ddaa7c33d181",
+          },
+          routes: [{ scheme: "https", locator: primaryUrl }],
+          native_evidence: {
+            archive_name: primaryFile,
+            product_match: true,
+            url_types: ["GET DATA", "GET DATA VIA DIRECT ACCESS"],
+            url_subtypes: [],
+            formats: ["HDF5"],
+          },
+        },
+      ],
+    },
+    payload: {},
+    asset_access: {
+      reference: {
+        provider_id: providerId,
+        collection_id: collectionId,
+        provider_product_id: productId,
+        provider_product_key: itemId,
+        canonical_product_key: null,
+        asset_key: primaryKey,
+        stable_asset_key: `${itemId}::ASSET::${primaryKey}`,
+      },
+      descriptor: {
+        resolver_id: "earthdata_https",
+        scheme: "earthdata_https",
+        stable_href: primaryUrl,
+        requires_credentials: true,
+        credential_profile: "earthdata-default",
+        resolver_parameters: {},
+      },
+      role: "primary",
+      file_name: primaryFile,
+      expected_size_bytes: 12_000_000_000,
+      checksum_algorithm: "SHA256",
+      checksum_value: "f2c78f09a49e5f1f304b19f930dfed10f197d235e383075e8377ddaa7c33d181",
+    },
+    execution_policy: {
+      authority: "resolver_authoritative",
+      policy_id: resolverPolicyId,
+      collection_profile_id: profileId,
+    },
+  };
+}
+
 
 test("two validated NISAR full scenes create one Store-backed task and preserve Earthdata auth failures on retry", async () => {
   const scopedSource = (url: string): string =>
@@ -148,8 +352,7 @@ test("two validated NISAR full scenes create one Store-backed task and preserve 
     } as typeof base.application,
   });
 
-  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
-  HTMLElement.prototype.scrollIntoView = () => {};
+  const restoreScrollIntoView = stubScrollIntoView();
   try {
     setCurrentLocale("zh-CN");
     updateWorkbenchToolOptions({
@@ -262,7 +465,7 @@ test("two validated NISAR full scenes create one Store-backed task and preserve 
       assert.doesNotMatch(text, /建任务失败，请检查所选数据及输出路径/);
     });
   } finally {
-    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    restoreScrollIntoView();
     cleanup();
     clearTestDesktopShellBridge();
     window.localStorage.clear();
@@ -423,8 +626,7 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     } as typeof base.application,
   });
 
-  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
-  HTMLElement.prototype.scrollIntoView = () => {};
+  const restoreScrollIntoView = stubScrollIntoView();
   try {
     setCurrentLocale("zh-CN");
     updateWorkbenchToolOptions({
@@ -519,7 +721,7 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     await waitFor(() => assert.equal(view.queryByTestId("nisar-multilevel-subset-modal"), null));
     assert.doesNotMatch(view.container.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
   } finally {
-    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    restoreScrollIntoView();
     cleanup();
     clearTestDesktopShellBridge();
     window.localStorage.clear();
@@ -748,11 +950,7 @@ test("NISAR RSLC Windows subset submit closes cleanly when CoreRestore includes 
     } as unknown as typeof base.application,
   });
 
-  const elementProto = window.Element?.prototype;
-  const originalScrollIntoView = elementProto?.scrollIntoView;
-  if (elementProto) {
-    elementProto.scrollIntoView = () => {};
-  }
+  const restoreScrollIntoView = stubScrollIntoView();
   let view: ReturnType<typeof render> | null = null;
   try {
     updateWorkbenchToolOptions({
@@ -824,8 +1022,266 @@ test("NISAR RSLC Windows subset submit closes cleanly when CoreRestore includes 
     cleanup();
     clearTestDesktopShellBridge();
     window.location.hash = "";
-    if (elementProto) {
-      elementProto.scrollIntoView = originalScrollIntoView;
-    }
+    restoreScrollIntoView();
   }
 });
+
+for (const scenario of ["edit_and_resubmit", "close_modal"] as const) {
+  test(`batch-mode NISAR RSLC cancels confirmed paused retry task on ${scenario} after start failure`, async () => {
+    cleanup();
+    setCurrentLocale("zh-CN");
+    const scopedSource = (url: string): string =>
+      `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+    const hooks = registerHooks({
+      load(url, context, nextLoad) {
+        if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+          return {
+            format: "module",
+            shortCircuit: true,
+            source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+          };
+        }
+        return nextLoad(url, context);
+      },
+    });
+    const { DesktopWorkbench } = await import("./DesktopWorkbench");
+    hooks.deregister();
+
+    const resourceId = "science.nisar.l.rslc.provisional.v1";
+    const batchId = "nisar-batch-abandon-test";
+    const source: SourceDescriptor = {
+      resource_id: resourceId,
+      group_id: "nisar",
+      display_name_zh: "NISAR L-Band Validated",
+      family: "sar",
+      search_mode: "sar",
+      filter_schema_id: null,
+      filter_schema_revision: null,
+      result_cap: 50,
+      accounts: [],
+      network_default: "direct",
+      availability: "available",
+      availability_reason_zh: null,
+    };
+
+    const callLog: string[] = [];
+    const confirmedTaskIds: string[] = [];
+    const cancelCalls: Array<{ taskId: string; revision: number; action: string }> = [];
+    let overviewTasks: Array<Record<string, unknown>> = [];
+    let failFirstStart = true;
+
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        getWorkingAoi: async () => ({
+          source_kind: "drawn" as const,
+          geometry: {
+            type: "Polygon" as const,
+            coordinates: [[[117.1, 31.7], [117.3, 31.7], [117.3, 31.9], [117.1, 31.9], [117.1, 31.7]]],
+          },
+          bbox: { west: 117.1, south: 31.7, east: 117.3, north: 31.9 },
+          crs: "EPSG:4326",
+          display_name: "Abandon Test AOI",
+        }),
+        getSarDownloadPolicySettings: async () => ({
+          mode: "default",
+          default_output_root: "/opt/eostage_test/nisar_out",
+          max_concurrent_items: 2,
+          include_orbit_by_default: false,
+          include_dem_by_default: false,
+          include_gacos_by_default: false,
+        }) as never,
+        prepareNisarSubsetBatchV2: async (request: Record<string, unknown>) => {
+          callLog.push("prepare");
+          return {
+            ok: true,
+            prepared: {
+              source_batch_id: String(request.source_batch_id),
+              workbench_revision: Number(request.expected_workbench_revision),
+              intents: [
+                {
+                  source_item_id: "PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000001-ASF",
+                  intent: { canonical_intent_sha256: "abc" },
+                },
+              ],
+            },
+          };
+        },
+        confirmNisarSubsetBatchTaskV2: async (request: Record<string, unknown>) => {
+          const taskId = String(request.task_id);
+          callLog.push(`confirm:${taskId}`);
+          confirmedTaskIds.push(taskId);
+          overviewTasks = [buildPausedNisarTaskSummary(taskId, String(request.output_root), 1)];
+          return {
+            ok: true,
+            readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+            core: {
+              readiness: { schema_version: 11, ready: true },
+              workspace_context: null,
+              region_aoi: null,
+              region_aois: [],
+              dem_source_identity: null,
+              legacy_task_warnings: [],
+              workbench: null,
+              tasks: overviewTasks,
+            },
+          };
+        },
+        startNewlyConfirmedTask: async (taskId: string) => {
+          callLog.push(`start:${taskId}`);
+          if (failFirstStart) {
+            failFirstStart = false;
+            return {
+              ok: false,
+              error: "磁盘预检失败，请修改目录或重试",
+              code: "V3_APPLICATION_INVALID_REQUEST",
+            };
+          }
+          overviewTasks = [{
+            ...buildPausedNisarTaskSummary(taskId, "/opt/eostage_test/nisar_out_2", 2),
+            status: "running",
+            active_count: 1,
+            paused_count: 0,
+          }];
+          return {
+            ok: true,
+            readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+            core: {
+              readiness: { schema_version: 11, ready: true },
+              workspace_context: null,
+              region_aoi: null,
+              region_aois: [],
+              dem_source_identity: null,
+              legacy_task_warnings: [],
+              workbench: null,
+              tasks: overviewTasks,
+            },
+          };
+        },
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [source],
+          sourceViews: async () => [
+            {
+              resource_id: resourceId,
+              batch_id: batchId,
+              revision: 2,
+              item_count: 1,
+              searched_at: "2026-12-06T22:57:43Z",
+              pending_request_id: null,
+              last_error: null,
+            },
+          ],
+          batchPage: async (reqBatchId: string, revision: number, page: number, pageSize: number) => ({
+            batch_id: reqBatchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 1,
+            loaded_count: 1,
+            state: "complete" as const,
+            items: [buildBatchNisarStoreItem()],
+            rows: [],
+          }),
+          taskOverview: async () => ({
+            queue: overviewTasks,
+            history_page: { items: [], page_size: 20, has_more: false, next_cursor: null },
+          }),
+          taskAction: async (taskId: string, revision: number, action: string) => {
+            callLog.push(`action:${action}:${taskId}:${revision}`);
+            cancelCalls.push({ taskId, revision, action });
+            overviewTasks = overviewTasks.map((task) =>
+              task.task_id === taskId ? { ...task, status: "cancelled", revision: revision + 1, paused_count: 0, cancelled_count: 1 } : task,
+            );
+            return { task_id: taskId, revision: revision + 1, status: "cancelled", created: false, warning: null };
+          },
+        },
+      } as unknown as typeof base.application,
+    });
+
+    const restoreScrollIntoView = stubScrollIntoView();
+    let view: ReturnType<typeof render> | null = null;
+    try {
+      updateWorkbenchToolOptions({
+        openGeodataOutputDir: "/opt/eostage_test/nisar_out",
+        nisarProductLevel: "RSLC",
+        nisarReleaseTiers: ["validated"],
+      });
+      window.location.hash = "#/workbench";
+      view = render(
+        <I18nProvider>
+          <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+        </I18nProvider>,
+      );
+      const sourceSelect = await waitFor(() => {
+        const select = view!.getByTestId("manual-workbench").querySelector(
+          `select:has(option[value="${resourceId}"])`,
+        ) as HTMLSelectElement | null;
+        assert.ok(select);
+        return select;
+      });
+      await act(async () => fireEvent.change(sourceSelect, { target: { value: resourceId } }));
+      const row = await waitFor(() => {
+        const el = view!.container.querySelector('[data-scene-id="PROVIDER::asf.nasa.earthdata::COLLECTION::C2853145197-ASF::ITEM::G9900000001-ASF"]');
+        assert.ok(el);
+        return el;
+      });
+      await act(async () => fireEvent.click(row.querySelector('button[aria-label="勾选"]')!));
+      const subsetButton = await waitFor(() => {
+        const btn = Array.from(view!.container.querySelectorAll("button")).find((candidate) =>
+          candidate.textContent?.includes("AOI 裁剪下载"),
+        ) as HTMLButtonElement | undefined;
+        assert.ok(btn);
+        assert.equal(btn.disabled, false);
+        return btn;
+      });
+      await act(async () => fireEvent.click(subsetButton));
+      const modal = await waitFor(() => view!.getByTestId("nisar-multilevel-subset-modal"));
+
+      // First submit: confirm succeeds (creating paused task T1 at revision 1), start fails.
+      await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-submit-btn")));
+      await waitFor(() => {
+        assert.ok(modal.textContent?.includes("磁盘预检失败"));
+      });
+      assert.equal(confirmedTaskIds.length, 1);
+      const firstTaskId = confirmedTaskIds[0]!;
+      assert.equal(cancelCalls.length, 0);
+
+      if (scenario === "edit_and_resubmit") {
+        // Edit outputDir and resubmit: T1 MUST be cancelled at revision 1 before T2 is confirmed.
+        const outInput = view!.getByTestId("nisar-multilevel-output-input") as HTMLInputElement;
+        await act(async () => fireEvent.change(outInput, { target: { value: "/opt/eostage_test/nisar_out_2" } }));
+        await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-submit-btn")));
+        await waitFor(() => {
+          assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+        });
+        assert.equal(confirmedTaskIds.length, 2);
+        const secondTaskId = confirmedTaskIds[1]!;
+        assert.notEqual(secondTaskId, firstTaskId);
+        assert.deepEqual(cancelCalls, [{ taskId: firstTaskId, revision: 1, action: "cancel" }]);
+        const cancelIdx = callLog.indexOf(`action:cancel:${firstTaskId}:1`);
+        const secondConfirmIdx = callLog.indexOf(`confirm:${secondTaskId}`);
+        assert.ok(cancelIdx > -1 && secondConfirmIdx > cancelIdx, `expected cancel before second confirm, got ${callLog.join(" -> ")}`);
+      } else {
+        // Close modal: T1 MUST be cancelled at revision 1 and surfaced clearly.
+        await act(async () => fireEvent.click(view!.getByTestId("nisar-multilevel-close-btn")));
+        await waitFor(() => {
+          assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+        });
+        await waitFor(() => {
+          assert.deepEqual(cancelCalls, [{ taskId: firstTaskId, revision: 1, action: "cancel" }]);
+          assert.ok((view!.container.textContent ?? "").includes("已取消未启动的 NISAR AOI 裁剪任务"));
+        });
+      }
+    } finally {
+      view?.unmount();
+      cleanup();
+      clearTestDesktopShellBridge();
+      window.localStorage.clear();
+      window.location.hash = "";
+      restoreScrollIntoView();
+    }
+  });
+}

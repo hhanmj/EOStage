@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  abandonUnstartedNisarSubmission,
   sameNisarOutputRoot,
   verifyNisarSubsetTaskEnteredQueue,
+  type UnstartedNisarSubmission,
 } from "./nisarSubsetSubmission.ts";
+import { createTaskOverviewSource } from "../shell/api/taskOverviewSource.ts";
 import type { DesktopCoreRestoreSnapshot } from "./desktopShellBridge.ts";
 import type { ApplicationTask } from "../shell/api/types.ts";
 
@@ -85,10 +88,10 @@ test("verifyNisarSubsetTaskEnteredQueue accepts queued/running/completed/paused/
       expectedOutputRoot: "e:/downloads/nisar/",
       minSelectedCount: 2,
       maxSelectedCount: 2,
-      refreshOverview: async () => {
+      readFreshOverviewTasks: async () => {
         refreshed += 1;
+        return [];
       },
-      getLatestOverviewTasks: () => null,
     });
     assert.deepEqual(outcome, {
       ready: true,
@@ -105,8 +108,7 @@ test("verifyNisarSubsetTaskEnteredQueue accepts queued/running/completed/paused/
       expectedOutputRoot: "E:\\downloads\\nisar",
       minSelectedCount: 2,
       maxSelectedCount: 2,
-      refreshOverview: async () => {},
-      getLatestOverviewTasks: () => null,
+      readFreshOverviewTasks: async () => [],
     });
     assert.deepEqual(outcome, {
       ready: true,
@@ -127,18 +129,17 @@ test("verifyNisarSubsetTaskEnteredQueue accepts queued/running/completed/paused/
       expectedOutputRoot: "E:\\downloads\\nisar",
       minSelectedCount: 2,
       maxSelectedCount: 2,
-      refreshOverview: async () => {
+      readFreshOverviewTasks: async () => {
         refreshed += 1;
+        return [];
       },
-      getLatestOverviewTasks: () => null,
     });
     assert.deepEqual(outcome, { ready: false }, JSON.stringify(invalid));
   }
   assert.equal(refreshed, 0);
 });
 
-test("verifyNisarSubsetTaskEnteredQueue falls back to task overview when an unrelated CoreRestore record fails projection", async () => {
-  let overviewTasks: ApplicationTask[] | null = null;
+test("verifyNisarSubsetTaskEnteredQueue falls back to fresh task overview when an unrelated CoreRestore record fails projection", async () => {
   let refreshed = 0;
   const corruptedSnapshot = buildSnapshot([
     {
@@ -154,9 +155,9 @@ test("verifyNisarSubsetTaskEnteredQueue falls back to task overview when an unre
     expectedOutputRoot: "E:\\downloads\\nisar",
     minSelectedCount: 1,
     maxSelectedCount: 2,
-    refreshOverview: async () => {
+    readFreshOverviewTasks: async () => {
       refreshed += 1;
-      overviewTasks = [
+      return [
         {
           task_id: "nisar-subset-1",
           batch_id: "nisar-batch-1",
@@ -173,7 +174,6 @@ test("verifyNisarSubsetTaskEnteredQueue falls back to task overview when an unre
         },
       ];
     },
-    getLatestOverviewTasks: () => overviewTasks,
   });
 
   assert.equal(refreshed, 1);
@@ -182,4 +182,182 @@ test("verifyNisarSubsetTaskEnteredQueue falls back to task overview when an unre
     noticeTone: "neutral",
     noticeText: "NISAR AOI 裁剪任务已创建并进入下载队列。",
   });
+});
+
+test("verifyNisarSubsetTaskEnteredQueue rejects stale cached queued row when fresh overview refresh fails", async () => {
+  const staleQueuedTask: ApplicationTask = {
+    task_id: "nisar-subset-1",
+    batch_id: "nisar-batch-1",
+    revision: 1,
+    category: "scene_download",
+    name: "NISAR",
+    provider: "ASF",
+    dataset: "NISAR",
+    status: "queued",
+    done_bytes: 0,
+    total_bytes: 2048,
+    output_dir: "E:\\downloads\\nisar",
+    items_count: 2,
+  };
+  let shouldFail = false;
+  const overviewSource = createTaskOverviewSource({
+    fetchTasks: async () => {
+      if (shouldFail) {
+        throw new Error("backend overview unavailable");
+      }
+      return [staleQueuedTask];
+    },
+  });
+  await overviewSource.refreshNow();
+  assert.equal(overviewSource.getLatest()?.[0]?.status, "queued");
+
+  shouldFail = true;
+  const corruptedSnapshot = buildSnapshot([
+    {
+      ...nisarTaskPayload({ task_id: "unrelated-corrupt-task" }),
+      operation: { kind: "unknown_future_kind", label: "bad", subtitle: null },
+    },
+    nisarTaskPayload(),
+  ]);
+  const outcome = await verifyNisarSubsetTaskEnteredQueue({
+    snapshot: corruptedSnapshot,
+    taskId: "nisar-subset-1",
+    expectedOutputRoot: "E:\\downloads\\nisar",
+    minSelectedCount: 1,
+    maxSelectedCount: 2,
+    readFreshOverviewTasks: () => overviewSource.refreshFresh(),
+  });
+
+  assert.deepEqual(outcome, { ready: false });
+  assert.equal(overviewSource.getLatest()?.[0]?.status, "queued");
+  assert.ok(overviewSource.getLastError() instanceof Error);
+});
+
+function confirmedSubmission(taskId = "nisar-subset-paused-1"): UnstartedNisarSubmission {
+  return {
+    sessionKey: "k1",
+    taskId,
+    createdAt: "2026-09-05T00:00:00Z",
+    confirmedRequest: {
+      source_batch_id: "batch-1",
+      expected_workbench_revision: 1,
+      items: [],
+      task_id: taskId,
+      output_root: "/data/nisar",
+      layout: "direct",
+      concurrency: 1,
+      created_at: "2026-09-05T00:00:00Z",
+    },
+  };
+}
+
+test("abandonUnstartedNisarSubmission skips unconfirmed submissions and cancels only fresh paused tasks", async () => {
+  let freshCalls = 0;
+  let cancelCalls: Array<{ taskId: string; revision: number }> = [];
+  let refreshCalls = 0;
+
+  const none = await abandonUnstartedNisarSubmission({
+    submission: { ...confirmedSubmission(), confirmedRequest: null },
+    readFreshOverviewTasks: async () => {
+      freshCalls += 1;
+      return [];
+    },
+    cancelTask: async (taskId, revision) => {
+      cancelCalls.push({ taskId, revision });
+    },
+    refreshOverview: async () => {
+      refreshCalls += 1;
+    },
+  });
+  assert.deepEqual(none, { outcome: "none" });
+  assert.equal(freshCalls, 0);
+  assert.equal(cancelCalls.length, 0);
+
+  const cancelled = await abandonUnstartedNisarSubmission({
+    submission: confirmedSubmission("task-paused"),
+    readFreshOverviewTasks: async () => [
+      {
+        task_id: "task-paused",
+        revision: 3,
+        category: "scene_download",
+        name: "NISAR",
+        provider: "ASF",
+        dataset: "NISAR",
+        status: "paused",
+        done_bytes: 0,
+        total_bytes: 100,
+      },
+    ],
+    cancelTask: async (taskId, revision) => {
+      cancelCalls.push({ taskId, revision });
+    },
+    refreshOverview: async () => {
+      refreshCalls += 1;
+    },
+  });
+  assert.equal(cancelled.outcome, "cancelled");
+  assert.deepEqual(cancelCalls, [{ taskId: "task-paused", revision: 3 }]);
+  assert.equal(refreshCalls, 1);
+
+  cancelCalls = [];
+  const active = await abandonUnstartedNisarSubmission({
+    submission: confirmedSubmission("task-running"),
+    readFreshOverviewTasks: async () => [
+      {
+        task_id: "task-running",
+        revision: 4,
+        category: "scene_download",
+        name: "NISAR",
+        provider: "ASF",
+        dataset: "NISAR",
+        status: "running",
+        done_bytes: 10,
+        total_bytes: 100,
+      },
+    ],
+    cancelTask: async (taskId, revision) => {
+      cancelCalls.push({ taskId, revision });
+    },
+    refreshOverview: async () => {},
+  });
+  assert.equal(active.outcome, "already_active");
+  assert.equal(cancelCalls.length, 0);
+
+  const lookupFailed = await abandonUnstartedNisarSubmission({
+    submission: confirmedSubmission("task-unknown"),
+    readFreshOverviewTasks: async () => {
+      throw new Error("overview down");
+    },
+    cancelTask: async () => {
+      throw new Error("must not be called");
+    },
+    refreshOverview: async () => {},
+    onError: (err) => (err instanceof Error ? err.message : String(err)),
+  });
+  assert.equal(lookupFailed.outcome, "cancel_failed");
+  assert.ok(lookupFailed.outcome === "cancel_failed" && lookupFailed.errorText.includes("overview down"));
+
+  const cancelFailed = await abandonUnstartedNisarSubmission({
+    submission: confirmedSubmission("task-stuck"),
+    readFreshOverviewTasks: async () => [
+      {
+        task_id: "task-stuck",
+        revision: 2,
+        category: "scene_download",
+        name: "NISAR",
+        provider: "ASF",
+        dataset: "NISAR",
+        status: "paused",
+        done_bytes: 0,
+        total_bytes: 100,
+      },
+    ],
+    cancelTask: async () => {
+      throw new Error("revision locked");
+    },
+    refreshOverview: async () => {},
+    onError: (err) => (err instanceof Error ? err.message : String(err)),
+  });
+  assert.equal(cancelFailed.outcome, "cancel_failed");
+  assert.ok(cancelFailed.outcome === "cancel_failed" && cancelFailed.errorText.includes("revision locked"));
 });

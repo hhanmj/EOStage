@@ -559,7 +559,11 @@ import {
 } from "@/lib/nisarSubsetWorkspace";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { nisarSubsetSceneSourceFromScene } from "@/lib/nisarSubsetScenes";
-import { verifyNisarSubsetTaskEnteredQueue } from "@/lib/nisarSubsetSubmission";
+import {
+  abandonUnstartedNisarSubmission,
+  verifyNisarSubsetTaskEnteredQueue,
+  type UnstartedNisarSubmission,
+} from "@/lib/nisarSubsetSubmission";
 import type {
   DesktopEffectiveCapabilityStatus,
   DesktopJsonObject,
@@ -2346,12 +2350,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     rslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
     commonRslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
   } | null>(null);
-  const nisarMultiLevelSubmittedTaskRef = useRef<{
-    sessionKey: string;
-    taskId: string;
-    createdAt: string;
-    confirmedRequest: DesktopNisarConfirmSubsetBatchTaskV2Request | null;
-  } | null>(null);
+  const nisarMultiLevelSubmittedTaskRef = useRef<UnstartedNisarSubmission | null>(null);
 
   useEffect(() => {
     if (!isTauriDesktopHost()) return;
@@ -8419,6 +8418,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [nisarSubsetWorkspaceSession, nisarSubsetPrepareBusy, sarDownloadPolicy, storageRootPath]);
 
+  const abandonPendingNisarMultiLevelSubmission = useCallback(
+    async (pending: UnstartedNisarSubmission | null) =>
+      abandonUnstartedNisarSubmission({
+        submission: pending,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+        cancelTask: (taskId, revision) => taskAction(taskId, revision, "cancel"),
+        refreshOverview: () => taskOverviewSource.refreshNow(),
+        onError: formatBridgeError,
+      }),
+    [taskOverviewSource],
+  );
+
+  const handleCloseNisarMultiLevelModal = useCallback(() => {
+    const pending = nisarMultiLevelSubmittedTaskRef.current;
+    nisarMultiLevelSubmittedTaskRef.current = null;
+    setNisarMultiLevelModalSession(null);
+    if (pending?.confirmedRequest) {
+      void abandonPendingNisarMultiLevelSubmission(pending).then((result) => {
+        if (result.outcome === "cancelled" || result.outcome === "already_active") {
+          setTaskOutcomeNotice({ tone: "neutral", text: result.noticeText });
+        } else if (result.outcome === "cancel_failed") {
+          setTaskOutcomeNotice({ tone: "danger", text: result.errorText });
+        }
+      });
+    }
+  }, [abandonPendingNisarMultiLevelSubmission]);
+
   const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
     const alreadyConfirmed =
       nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
@@ -8437,8 +8463,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       expectedOutputRoot: request.output_root,
       minSelectedCount: request.items.length,
       maxSelectedCount: request.items.length,
-      refreshOverview: () => taskOverviewSource.refreshNow(),
-      getLatestOverviewTasks: () => taskOverviewSource.getLatest(),
+      readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
     });
     if (!outcome.ready) {
       throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
@@ -14634,6 +14659,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             });
             let submission = nisarMultiLevelSubmittedTaskRef.current;
             if (!submission || submission.sessionKey !== submitKey) {
+              if (submission?.confirmedRequest) {
+                const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
+                if (abandoned.outcome === "cancel_failed") {
+                  setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
+                  throw new Error(abandoned.errorText);
+                }
+                if (abandoned.outcome === "already_active") {
+                  nisarMultiLevelSubmittedTaskRef.current = null;
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                  throw new Error(abandoned.noticeText);
+                }
+                if (abandoned.outcome === "cancelled") {
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                }
+              }
               submission = {
                 sessionKey: submitKey,
                 taskId: `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
@@ -14706,8 +14746,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 expectedOutputRoot: cleanOut,
                 minSelectedCount: 1,
                 maxSelectedCount: targetSceneIds.length,
-                refreshOverview: () => taskOverviewSource.refreshNow(),
-                getLatestOverviewTasks: () => taskOverviewSource.getLatest(),
+                readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
               });
               if (!outcome.ready) {
                 throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
@@ -14747,10 +14786,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             return { ok: true, queued: true };
           }}
-          onClose={() => {
-            nisarMultiLevelSubmittedTaskRef.current = null;
-            setNisarMultiLevelModalSession(null);
-          }}
+          onClose={handleCloseNisarMultiLevelModal}
           onSubmitted={async () => {
             setDownloadDrawerOpen(true);
             await taskOverviewSource.refreshNow();
