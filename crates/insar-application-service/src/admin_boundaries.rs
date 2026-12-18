@@ -464,11 +464,7 @@ impl ApplicationService {
             }
         };
         self.boundary_service.use_network_settings(
-            crate::network_routes::policy_for_settings(
-                crate::network_routes::ServiceRoute::Ordinary,
-                &settings,
-            )
-            .route(),
+            crate::network_routes::global_policy_for_settings(&settings).route(),
             &settings.tianditu_token,
         );
     }

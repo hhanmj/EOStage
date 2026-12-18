@@ -418,6 +418,8 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
             cache_limit_mb: fresh.cache_limit_mb,
             tianditu_token: nextToken,
             asf_ssl_verify: fresh.asf_ssl_verify,
+            ...(fresh.global_mode ? { global_mode: fresh.global_mode } : {}),
+            ...(fresh.source_overrides ? { source_overrides: fresh.source_overrides } : {}),
           };
           const saved = await saveNetworkSettings(payload);
           if (!saved.ok) {

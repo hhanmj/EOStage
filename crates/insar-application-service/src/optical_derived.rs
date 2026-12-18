@@ -120,27 +120,49 @@ pub struct OpticalDerivedTaskCreatedResult {
     pub snapshot: CoreServiceSnapshot,
 }
 
+pub fn provider_network_policy_for_channel_from_settings(
+    settings: &ApplicationNetworkSettings,
+    channel: insar_core::NetworkSourceChannel,
+) -> ProviderNetworkPolicy {
+    network_routes::policy_for_channel(channel, settings)
+}
+
 pub fn provider_network_policy_from_settings(
     settings: &ApplicationNetworkSettings,
 ) -> ProviderNetworkPolicy {
-    network_routes::policy_for_settings(network_routes::ServiceRoute::Ordinary, settings)
+    provider_network_policy_for_channel_from_settings(
+        settings,
+        insar_core::NetworkSourceChannel::Mpc,
+    )
 }
 
-pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkPolicy {
+pub fn read_channel_proxy_policy_for_store_path(
+    store_path: &Path,
+    channel: insar_core::NetworkSourceChannel,
+) -> ProviderNetworkPolicy {
     let settings_path = store_path.with_file_name("network-settings.json");
     let bytes = match std::fs::read(&settings_path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+            return provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            );
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings read failed; using default policy");
-            return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+            return provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            );
         }
     };
     if bytes.len() > 64 * 1024 {
         eprintln!("[optical_derived] network settings exceeded size limit; using default policy");
-        return provider_network_policy_from_settings(&ApplicationNetworkSettings::default());
+        return provider_network_policy_for_channel_from_settings(
+            &ApplicationNetworkSettings::default(),
+            channel,
+        );
     }
     match serde_json::from_slice::<ApplicationNetworkSettings>(&bytes) {
         Ok(settings) => {
@@ -149,17 +171,25 @@ pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkP
                     "[optical_derived] network settings validation failed; using default policy: code={}",
                     err.code()
                 );
-                return provider_network_policy_from_settings(
+                return provider_network_policy_for_channel_from_settings(
                     &ApplicationNetworkSettings::default(),
+                    channel,
                 );
             }
-            provider_network_policy_from_settings(&settings)
+            provider_network_policy_for_channel_from_settings(&settings, channel)
         }
         Err(_) => {
             eprintln!("[optical_derived] network settings JSON invalid; using default policy");
-            provider_network_policy_from_settings(&ApplicationNetworkSettings::default())
+            provider_network_policy_for_channel_from_settings(
+                &ApplicationNetworkSettings::default(),
+                channel,
+            )
         }
     }
+}
+
+pub fn read_network_policy_for_store_path(store_path: &Path) -> ProviderNetworkPolicy {
+    read_channel_proxy_policy_for_store_path(store_path, insar_core::NetworkSourceChannel::Mpc)
 }
 
 pub fn sign_mpc_optical_request_in_memory(
@@ -417,7 +447,7 @@ impl ApplicationService {
                 invalid_request("OPTICAL_DERIVED_REQUEST_DUPLICATE: duplicate request_id")
             })?;
 
-        let network_policy = self.network_policy(network_routes::ServiceRoute::Ordinary);
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let result = (|| {
             let mut scenes = Vec::with_capacity(selected_items.len());
             for item in &selected_items {

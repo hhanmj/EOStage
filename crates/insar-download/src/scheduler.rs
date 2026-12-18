@@ -1438,6 +1438,11 @@ pub trait DownloadWorker: Send + Sync + 'static {
     /// Apply a changed effective route to clients shared with running workers.
     fn set_network_policy(&self, _policy: insar_core::ProxyPolicy) {}
 
+    /// Apply per-channel proxy policies to clients shared with running workers.
+    fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        self.set_network_policy(policies.fallback.route());
+    }
+
     /// Execute with access to the Scheduler-owned NISAR V2 plan-freeze handshake.
     /// Existing workers remain unchanged until they explicitly enter V2 planning.
     fn execute_with_authority(
@@ -1829,6 +1834,7 @@ fn transfer_checkpoint_retry_delay(retry_count: u32) -> Duration {
 #[derive(Clone, Copy)]
 struct LiveNetworkPolicy {
     policy: insar_core::ProxyPolicy,
+    policies: Option<insar_core::ChannelProxyPolicies>,
     fingerprint: insar_provider::network_proxy::ProxyFingerprint,
     generation: u64,
 }
@@ -2078,10 +2084,14 @@ impl DownloadScheduler {
             .unwrap_or_else(|e| e.into_inner());
         let previous = slot.as_ref().copied();
         let generation = slot.map_or(1, |current| current.generation.saturating_add(1));
-        let changed = previous
-            .is_some_and(|current| current.policy != policy || current.fingerprint != fingerprint);
+        let changed = previous.is_some_and(|current| {
+            current.policy != policy
+                || current.policies.is_some()
+                || current.fingerprint != fingerprint
+        });
         *slot = Some(LiveNetworkPolicy {
             policy,
+            policies: None,
             fingerprint,
             generation,
         });
@@ -2091,6 +2101,31 @@ impl DownloadScheduler {
         // registries installed by embedders and loopback acceptance tests.
         if changed {
             self.worker.set_network_policy(policy);
+        }
+        let _ = self.sender.send(Message::NetworkPolicyChanged);
+    }
+
+    pub fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        let fingerprint =
+            insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(policies);
+        let mut slot = self
+            .network_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = slot.as_ref().copied();
+        let generation = slot.map_or(1, |current| current.generation.saturating_add(1));
+        let changed = previous.is_some_and(|current| {
+            current.policies != Some(policies) || current.fingerprint != fingerprint
+        });
+        *slot = Some(LiveNetworkPolicy {
+            policy: policies.fallback.route(),
+            policies: Some(policies),
+            fingerprint,
+            generation,
+        });
+        drop(slot);
+        if changed {
+            self.worker.set_channel_proxy_policies(policies);
         }
         let _ = self.sender.send(Message::NetworkPolicyChanged);
     }
@@ -2640,7 +2675,10 @@ fn coordinate(
                                             .as_ref()
                                             .map_or_else(
                                                 || insar_provider::network_proxy::ProxyFingerprint::for_policy(insar_core::ProxyPolicy::System).token(),
-                                                |current| insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy).token(),
+                                                |current| match current.policies {
+                                                    Some(policies) => insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(policies).token(),
+                                                    None => insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy).token(),
+                                                },
                                             );
                                             if store
                                                 .pause_task_for_network(
@@ -2763,8 +2801,16 @@ fn coordinate(
                     .as_ref()
                     .copied();
                 if let Some(current) = current {
-                    let fingerprint =
-                        insar_provider::network_proxy::ProxyFingerprint::for_policy(current.policy);
+                    let fingerprint = match current.policies {
+                        Some(policies) => {
+                            insar_provider::network_proxy::ProxyFingerprint::for_channel_policies(
+                                policies,
+                            )
+                        }
+                        None => insar_provider::network_proxy::ProxyFingerprint::for_policy(
+                            current.policy,
+                        ),
+                    };
                     let route_changed = fingerprint != current.fingerprint
                         || current.generation != observed_network_generation;
                     let mut eligible_pauses = HashMap::new();
@@ -2782,7 +2828,10 @@ fn coordinate(
                     }
                     let paused_route_changed = !eligible_pauses.is_empty();
                     if route_changed {
-                        worker.set_network_policy(current.policy);
+                        match current.policies {
+                            Some(policies) => worker.set_channel_proxy_policies(policies),
+                            None => worker.set_network_policy(current.policy),
+                        }
                         if let Some(slot) = control
                             .network_policy
                             .write()

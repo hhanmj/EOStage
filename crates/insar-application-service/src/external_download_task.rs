@@ -626,6 +626,32 @@ impl ApplicationService {
         })
     }
 
+    pub fn finalize_pending_external_download_batch_item(
+        &self,
+        dataset: &str,
+        task_id: &str,
+        result: &insar_core::DownloadItemResult,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.startup()?;
+        let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
+        let mut normalized_result = result.clone();
+        normalized_result.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store.finalize_external_download_item_atomic(
+                task_id,
+                &normalized_result,
+                &now_sec,
+            )?)
+        })
+    }
+
     pub fn finalize_pending_external_download_batch(
         &self,
         task_id: &str,
@@ -641,8 +667,28 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let clean_dataset = store
+                .load_task_record(task_id)
+                .ok()
+                .flatten()
+                .and_then(|record| {
+                    record
+                        .snapshot
+                        .provider_id
+                        .strip_prefix("open_geodata.")
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "open_geodata".to_owned());
+            let normalized_results: Vec<insar_core::DownloadItemResult> = results
+                .iter()
+                .map(|result| {
+                    let mut item = result.clone();
+                    item.item_id = canonical_external_item_id(&result.item_id, &clean_dataset);
+                    item
+                })
+                .collect();
             Ok(store
-                .finalize_external_download_batch_atomic(task_id, results, &now_sec)?
+                .finalize_external_download_batch_atomic(task_id, &normalized_results, &now_sec)?
                 .is_some())
         })
     }
@@ -739,6 +785,40 @@ impl ApplicationService {
                 .mark_external_download_task_failed(task_id, item_id, code, reason_zh, &now_sec)?;
             Ok(())
         })
+    }
+
+    /// Persist live active byte/speed progress onto an active pending external
+    /// download task row so Download Center renders live speed during transfer
+    /// and resets immediately to `0 B/s` when a stream stalls.
+    pub fn report_pending_external_download_progress(
+        &self,
+        dataset: &str,
+        task_id: &str,
+        item_id: &str,
+        bytes_completed: u64,
+        total_bytes: Option<u64>,
+        bytes_per_second: f64,
+    ) {
+        let clean_dataset = sanitize_scalar(dataset, "open_geodata", 48);
+        let canonical_item = canonical_external_item_id(item_id, &clean_dataset);
+        let now_sec = Utc::now()
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
+            .replace("+00:00", "Z");
+        let _ = self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            store.update_external_download_progress_atomic(
+                task_id,
+                &canonical_item,
+                bytes_completed,
+                total_bytes,
+                bytes_per_second,
+                &now_sec,
+            )?;
+            Ok(())
+        });
     }
 
     /// True when the visible background task row was cancelled/stopped by the
@@ -1360,6 +1440,78 @@ mod tests {
             .expect("record long id_b");
         assert!(!r_b.already_recorded);
         assert_ne!(r_a.task_id, r_b.task_id);
+
+        let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_external_download_progress_drops_displayed_speed_to_zero_on_stall() {
+        let dir = std::env::temp_dir().join(format!(
+            "test_ext_progress_stall_{}_{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let store_path = dir.join("store.sqlite3");
+        let output_root = dir.join("out");
+        std::fs::create_dir_all(&output_root).unwrap();
+        let service =
+            ApplicationService::new(ApplicationServiceConfig::business_store(&store_path));
+        let recorded = service
+            .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: "NISAR_L2_GCOV_001".to_owned(),
+                display_name: "NISAR_L2_GCOV_001".to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([117.1, 31.7, 117.4, 32.0]),
+                output_root,
+                estimated_bytes: 1_000_000,
+                frequencies: vec!["A".to_owned()],
+                datasets: vec!["HHHH".to_owned()],
+                band: Some("S".to_owned()),
+                product_level: Some("GCOV".to_owned()),
+                cache_key: None,
+            })
+            .expect("record pending subset task");
+
+        // 1. Active stream emits non-zero speed -> Download Center task overview shows active speed > 0.
+        service.report_pending_external_download_progress(
+            "nisar_hdf5_subset",
+            &recorded.task_id,
+            "NISAR_L2_GCOV_001",
+            250_000,
+            Some(1_000_000),
+            2_400_000.0,
+        );
+        let active_overview = service.task_overview().unwrap();
+        let active_row = active_overview
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .expect("task visible in overview");
+        assert_eq!(active_row.status, TaskLifecycleStatus::Running);
+        assert_eq!(active_row.active_bytes, 250_000);
+        assert_eq!(active_row.bytes_per_second, 2_400_000.0);
+
+        // 2. Half-open stall emits bytes_per_second = 0.0 -> displayed speed drops to 0.0 B/s.
+        service.report_pending_external_download_progress(
+            "nisar_hdf5_subset",
+            &recorded.task_id,
+            "NISAR_L2_GCOV_001",
+            250_000,
+            Some(1_000_000),
+            0.0,
+        );
+        let stalled_overview = service.task_overview().unwrap();
+        let stalled_row = stalled_overview
+            .queue
+            .iter()
+            .find(|t| t.task_id == recorded.task_id)
+            .expect("stalled task visible in overview");
+        assert_eq!(stalled_row.status, TaskLifecycleStatus::Running);
+        assert_eq!(stalled_row.active_bytes, 250_000);
+        assert_eq!(stalled_row.bytes_per_second, 0.0);
 
         let _ = service.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

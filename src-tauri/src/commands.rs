@@ -2003,6 +2003,12 @@ pub async fn credential_update_field(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+pub(crate) fn earthdata_auth_proxy_policy(
+    state: &ApplicationServiceState,
+) -> insar_core::ProxyPolicy {
+    state.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata)
+}
+
 #[tauri::command]
 pub async fn credential_earthdata_auth(
     window: tauri::WebviewWindow,
@@ -2010,9 +2016,7 @@ pub async fn credential_earthdata_auth(
 ) -> Result<DesktopEarthdataAuth, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
-    let proxy_policy = app
-        .state::<ApplicationServiceState>()
-        .ordinary_proxy_policy();
+    let proxy_policy = earthdata_auth_proxy_policy(&app.state::<ApplicationServiceState>());
     tauri::async_runtime::spawn_blocking(move || {
         credential_earthdata_auth_blocking(proxy_policy, force)
     })

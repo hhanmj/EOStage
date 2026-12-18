@@ -1869,23 +1869,34 @@ impl Dispatcher {
         planetary_computer: Arc<dyn LiveCatalogSearch>,
         bhoonidhi_catalogue: Arc<dyn LiveCatalogSearch>,
     ) -> ProviderResult<Self> {
+        Self::try_new_for_application_with_channel_policies(
+            insar_core::ChannelProxyPolicies::uniform(network_policy),
+            planetary_computer,
+            bhoonidhi_catalogue,
+        )
+    }
+
+    pub fn try_new_for_application_with_channel_policies(
+        policies: insar_core::ChannelProxyPolicies,
+        planetary_computer: Arc<dyn LiveCatalogSearch>,
+        bhoonidhi_catalogue: Arc<dyn LiveCatalogSearch>,
+    ) -> ProviderResult<Self> {
         let cdse = Arc::new(CdseODataCatalogClient::with_network_policy(
             std::time::Duration::from_secs(45),
-            network_policy,
+            policies.cdse,
         )?);
         let asf = Arc::new(AsfCatalogClient::production_with_network_policy(
-            network_policy,
+            policies.earthdata,
         )?);
         let earth_search: Arc<dyn LiveCatalogSearch> =
-            Arc::new(EarthSearchLandsatCatalogClient::new(network_policy)?);
+            Arc::new(EarthSearchLandsatCatalogClient::new(policies.mpc)?);
         let mpc_sentinel2: Arc<dyn LiveCatalogSearch> =
-            Arc::new(MpcSentinel2CatalogClient::new(network_policy)?);
+            Arc::new(MpcSentinel2CatalogClient::new(policies.mpc)?);
         let earth_search_sentinel2: Arc<dyn LiveCatalogSearch> =
-            Arc::new(EarthSearchSentinel2CatalogClient::new(network_policy)?);
+            Arc::new(EarthSearchSentinel2CatalogClient::new(policies.mpc)?);
         let mpc_reviewed: Arc<dyn LiveCatalogSearch> =
-            Arc::new(MpcReviewedCatalogClient::new(network_policy)?);
-        let mpc_hls: Arc<dyn LiveCatalogSearch> =
-            Arc::new(MpcHlsCatalogClient::new(network_policy)?);
+            Arc::new(MpcReviewedCatalogClient::new(policies.mpc)?);
+        let mpc_hls: Arc<dyn LiveCatalogSearch> = Arc::new(MpcHlsCatalogClient::new(policies.mpc)?);
         let catalogue = Arc::new(
             ProductionCatalogRouter::without_landsat(cdse, asf)
                 .with_planetary_computer(planetary_computer)
@@ -1897,7 +1908,7 @@ impl Dispatcher {
                 .with_bhoonidhi(bhoonidhi_catalogue),
         );
         let mut dispatcher = Self::with_production_catalogue_for_application(
-            Arc::new(Self::production_asf_provider(network_policy)?),
+            Arc::new(Self::production_asf_provider(policies.earthdata)?),
             catalogue,
         );
         dispatcher.bhoonidhi_catalogue_enabled = true;

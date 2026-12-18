@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
 /// Selects whether a provider HTTP client inherits the operating-system proxy
 /// configuration, deliberately bypasses it, or uses one user-configured HTTP
 /// proxy. This is runtime-only policy and is not part of persisted task or
@@ -14,6 +18,529 @@ pub enum ProxyPolicy {
     Direct,
     /// Send every request through one credential-free HTTP proxy.
     Manual(ManualProxy),
+}
+
+/// Global outbound routing mode persisted in user network settings.
+/// Default is `Direct` so domestic/high-throughput providers connect directly
+/// while only explicit proxy-required exceptions (`gee`, `bhoonidhi`) use proxy.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GlobalProxyMode {
+    #[default]
+    Direct,
+    #[serde(alias = "auto")]
+    System,
+    Manual,
+}
+
+/// Per-channel override mode persisted under `source_overrides`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceProxyOverride {
+    #[default]
+    FollowGlobal,
+    Direct,
+    #[serde(alias = "auto")]
+    System,
+    Manual,
+}
+
+/// Canonical outbound remote-sensing network channels.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkSourceChannel {
+    Gee,
+    Bhoonidhi,
+    Earthdata,
+    Cdse,
+    UsgsM2m,
+    Dem,
+    Gacos,
+    Mpc,
+    CometLicsar,
+}
+
+impl NetworkSourceChannel {
+    pub const ALL: [Self; 9] = [
+        Self::Gee,
+        Self::Bhoonidhi,
+        Self::Earthdata,
+        Self::Cdse,
+        Self::UsgsM2m,
+        Self::Dem,
+        Self::Gacos,
+        Self::Mpc,
+        Self::CometLicsar,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gee => "gee",
+            Self::Bhoonidhi => "bhoonidhi",
+            Self::Earthdata => "earthdata",
+            Self::Cdse => "cdse",
+            Self::UsgsM2m => "usgs_m2m",
+            Self::Dem => "dem",
+            Self::Gacos => "gacos",
+            Self::Mpc => "mpc",
+            Self::CometLicsar => "comet_licsar",
+        }
+    }
+
+    pub const fn default_override(self) -> SourceProxyOverride {
+        match self {
+            Self::Gee | Self::Bhoonidhi => SourceProxyOverride::System,
+            Self::Earthdata
+            | Self::Cdse
+            | Self::UsgsM2m
+            | Self::Dem
+            | Self::Gacos
+            | Self::Mpc
+            | Self::CometLicsar => SourceProxyOverride::FollowGlobal,
+        }
+    }
+
+    pub const fn default_fallback_policy(self) -> ProviderNetworkPolicy {
+        match self {
+            Self::Gee | Self::Bhoonidhi => ProviderNetworkPolicy::system(),
+            Self::Earthdata
+            | Self::Cdse
+            | Self::UsgsM2m
+            | Self::Dem
+            | Self::Gacos
+            | Self::Mpc
+            | Self::CometLicsar => ProviderNetworkPolicy::direct(),
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gee" | "google_earth_engine" | "earthengine" => Some(Self::Gee),
+            "bhoonidhi" | "isro" | "isro_bhoonidhi" | "nisar_s" => Some(Self::Bhoonidhi),
+            "earthdata" | "asf" | "asf_sentinel1" | "asf_nisar" | "lpdaac" | "nisar_dem_asf"
+            | "orbit" => Some(Self::Earthdata),
+            "cdse" | "copernicus" => Some(Self::Cdse),
+            "usgs" | "usgs_m2m" | "earthexplorer" => Some(Self::UsgsM2m),
+            "dem" | "opentopography" | "cop30" | "cop90" | "nasadem" | "aw3d30" | "gem15" => {
+                Some(Self::Dem)
+            }
+            "gacos" => Some(Self::Gacos),
+            "mpc" | "planetary_computer" | "earth_search" => Some(Self::Mpc),
+            "comet_licsar"
+            | "licsar"
+            | "comet.licsar.portal"
+            | "sar.comet.licsar.interferogram.v1"
+            | "science.comet.licsar.v1"
+            | "open_geodata.comet_licsar" => Some(Self::CometLicsar),
+            _ => None,
+        }
+    }
+
+    pub fn from_url(url: &url::Url) -> Option<Self> {
+        let host = url.host_str()?.trim().to_ascii_lowercase();
+        if dns_name_matches(&host, "earthengine.googleapis.com")
+            || dns_name_matches(&host, "earthengine.google.com")
+        {
+            Some(Self::Gee)
+        } else if dns_name_matches(&host, "bhoonidhi.nrsc.gov.in")
+            || dns_name_matches(&host, "bhoonidhi-api.nrsc.gov.in")
+            || host.contains("bhoonidhi")
+        {
+            Some(Self::Bhoonidhi)
+        } else if dns_name_matches(&host, "earthdata.nasa.gov")
+            || dns_name_matches(&host, "asf.alaska.edu")
+            || dns_name_matches(&host, "lpdaac.usgs.gov")
+            || dns_name_matches(&host, "cmr.earthdata.nasa.gov")
+        {
+            Some(Self::Earthdata)
+        } else if dns_name_matches(&host, "dataspace.copernicus.eu") {
+            Some(Self::Cdse)
+        } else if dns_name_matches(&host, "m2m.cr.usgs.gov")
+            || dns_name_matches(&host, "earthexplorer.usgs.gov")
+            || dns_name_matches(&host, "usgs.gov")
+        {
+            Some(Self::UsgsM2m)
+        } else if dns_name_matches(&host, "opentopography.org")
+            || host.starts_with("copernicus-dem-")
+            || dns_name_matches(&host, "opentopo.sdsc.edu")
+        {
+            Some(Self::Dem)
+        } else if dns_name_matches(&host, "gacos.net") {
+            Some(Self::Gacos)
+        } else if dns_name_matches(&host, "planetarycomputer.microsoft.com")
+            || dns_name_matches(&host, "earth-search.aws.element84.com")
+            || dns_name_matches(&host, "blob.core.windows.net")
+        {
+            Some(Self::Mpc)
+        } else if dns_name_matches(&host, "jasmin.ac.uk")
+            || dns_name_matches(&host, "comet.nerc.ac.uk")
+        {
+            Some(Self::CometLicsar)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn default_source_overrides() -> BTreeMap<NetworkSourceChannel, SourceProxyOverride> {
+    let mut map = BTreeMap::new();
+    for channel in NetworkSourceChannel::ALL {
+        map.insert(channel, channel.default_override());
+    }
+    map
+}
+
+pub fn all_follow_global_source_overrides() -> BTreeMap<NetworkSourceChannel, SourceProxyOverride> {
+    let mut map = BTreeMap::new();
+    for channel in NetworkSourceChannel::ALL {
+        map.insert(channel, SourceProxyOverride::FollowGlobal);
+    }
+    map
+}
+
+/// Resolves `(global_mode, source_overrides)` for fresh/v2 configs and legacy
+/// two-field (`proxy_enabled`, `proxy_url`) configs without forcing legacy
+/// explicit `direct` or explicit `manual` users onto `system` overrides.
+pub fn resolve_legacy_or_v2_network_mode_and_overrides(
+    explicit_global_mode: Option<GlobalProxyMode>,
+    has_explicit_overrides: bool,
+    proxy_enabled: Option<bool>,
+    proxy_url: &str,
+) -> (
+    GlobalProxyMode,
+    BTreeMap<NetworkSourceChannel, SourceProxyOverride>,
+) {
+    let has_manual_url = !proxy_url.trim().is_empty();
+    if let Some(mode) = explicit_global_mode {
+        return (mode, default_source_overrides());
+    }
+    if has_explicit_overrides {
+        let mode = match (proxy_enabled, has_manual_url) {
+            (Some(true), true) | (None, true) => GlobalProxyMode::Manual,
+            (Some(true), false) => GlobalProxyMode::System,
+            _ => GlobalProxyMode::Direct,
+        };
+        return (mode, default_source_overrides());
+    }
+    match (proxy_enabled, has_manual_url) {
+        // Legacy explicit manual proxy -> keep all channels (including GEE/Bhoonidhi)
+        // following the configured manual proxy.
+        (Some(true), true) | (None, true) => (
+            GlobalProxyMode::Manual,
+            all_follow_global_source_overrides(),
+        ),
+        // Legacy explicit direct setting -> keep all channels following Direct
+        // (do not flip GEE/Bhoonidhi to System).
+        (Some(false), _) => (
+            GlobalProxyMode::Direct,
+            all_follow_global_source_overrides(),
+        ),
+        // Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`)
+        // and fresh installs -> smart per-channel defaults.
+        (Some(true) | None, false) => (GlobalProxyMode::Direct, default_source_overrides()),
+    }
+}
+
+/// Resolved effective proxy policy for one channel or request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedProxyPolicy {
+    Direct,
+    System,
+    Manual(String),
+}
+
+impl ResolvedProxyPolicy {
+    pub fn to_proxy_policy(&self) -> ProxyPolicy {
+        match self {
+            Self::Direct => ProxyPolicy::Direct,
+            Self::System => ProxyPolicy::System,
+            Self::Manual(url) => ManualProxy::from_url(url)
+                .map(ProxyPolicy::Manual)
+                .unwrap_or(ProxyPolicy::System),
+        }
+    }
+
+    pub fn to_provider_policy(&self) -> ProviderNetworkPolicy {
+        ProviderNetworkPolicy::from(self.to_proxy_policy())
+    }
+}
+
+/// Read-only view over persisted network proxy settings so the core resolver
+/// works uniformly across `ApplicationNetworkSettings` and raw settings files.
+pub trait NetworkProxySettingsView {
+    fn global_proxy_mode(&self) -> GlobalProxyMode;
+    fn manual_proxy_url(&self) -> &str;
+    fn channel_override(&self, channel: NetworkSourceChannel) -> SourceProxyOverride;
+}
+
+/// Resolves the outbound proxy policy for `channel` from `settings`.
+pub fn resolve_channel_proxy<S: NetworkProxySettingsView + ?Sized>(
+    settings: &S,
+    channel: NetworkSourceChannel,
+) -> ResolvedProxyPolicy {
+    let global_mode = settings.global_proxy_mode();
+    let effective_mode = match settings.channel_override(channel) {
+        SourceProxyOverride::FollowGlobal => global_mode,
+        SourceProxyOverride::Direct => GlobalProxyMode::Direct,
+        SourceProxyOverride::System => GlobalProxyMode::System,
+        SourceProxyOverride::Manual => GlobalProxyMode::Manual,
+    };
+    resolve_mode_policy(
+        effective_mode,
+        settings.manual_proxy_url(),
+        channel.default_fallback_policy().route(),
+    )
+}
+
+/// Resolves the global default outbound proxy policy from `settings`.
+pub fn resolve_global_proxy<S: NetworkProxySettingsView + ?Sized>(
+    settings: &S,
+) -> ResolvedProxyPolicy {
+    resolve_mode_policy(
+        settings.global_proxy_mode(),
+        settings.manual_proxy_url(),
+        ProxyPolicy::Direct,
+    )
+}
+
+fn resolve_mode_policy(
+    mode: GlobalProxyMode,
+    proxy_url: &str,
+    fallback: ProxyPolicy,
+) -> ResolvedProxyPolicy {
+    match mode {
+        GlobalProxyMode::Direct => ResolvedProxyPolicy::Direct,
+        GlobalProxyMode::System => ResolvedProxyPolicy::System,
+        GlobalProxyMode::Manual => match ManualProxy::from_url(proxy_url) {
+            Ok(manual) => ResolvedProxyPolicy::Manual(manual.url()),
+            Err(_) => match fallback {
+                ProxyPolicy::Direct => ResolvedProxyPolicy::Direct,
+                ProxyPolicy::System => ResolvedProxyPolicy::System,
+                ProxyPolicy::Manual(manual) => ResolvedProxyPolicy::Manual(manual.url()),
+            },
+        },
+    }
+}
+
+/// Resolved proxy policies for all 8 canonical remote-sensing channels plus a
+/// fallback global policy, kept `Copy` for provider/worker construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelProxyPolicies {
+    pub gee: ProviderNetworkPolicy,
+    pub bhoonidhi: ProviderNetworkPolicy,
+    pub earthdata: ProviderNetworkPolicy,
+    pub cdse: ProviderNetworkPolicy,
+    pub usgs_m2m: ProviderNetworkPolicy,
+    pub dem: ProviderNetworkPolicy,
+    pub gacos: ProviderNetworkPolicy,
+    pub mpc: ProviderNetworkPolicy,
+    pub comet_licsar: ProviderNetworkPolicy,
+    pub fallback: ProviderNetworkPolicy,
+}
+
+impl Default for ChannelProxyPolicies {
+    fn default() -> Self {
+        Self {
+            gee: ProviderNetworkPolicy::system(),
+            bhoonidhi: ProviderNetworkPolicy::system(),
+            earthdata: ProviderNetworkPolicy::direct(),
+            cdse: ProviderNetworkPolicy::direct(),
+            usgs_m2m: ProviderNetworkPolicy::direct(),
+            dem: ProviderNetworkPolicy::direct(),
+            gacos: ProviderNetworkPolicy::direct(),
+            mpc: ProviderNetworkPolicy::direct(),
+            comet_licsar: ProviderNetworkPolicy::direct(),
+            fallback: ProviderNetworkPolicy::direct(),
+        }
+    }
+}
+
+impl ChannelProxyPolicies {
+    pub const fn uniform(policy: ProviderNetworkPolicy) -> Self {
+        Self {
+            gee: policy,
+            bhoonidhi: policy,
+            earthdata: policy,
+            cdse: policy,
+            usgs_m2m: policy,
+            dem: policy,
+            gacos: policy,
+            mpc: policy,
+            comet_licsar: policy,
+            fallback: policy,
+        }
+    }
+
+    pub fn from_settings<S: NetworkProxySettingsView + ?Sized>(settings: &S) -> Self {
+        Self {
+            gee: resolve_channel_proxy(settings, NetworkSourceChannel::Gee).to_provider_policy(),
+            bhoonidhi: resolve_channel_proxy(settings, NetworkSourceChannel::Bhoonidhi)
+                .to_provider_policy(),
+            earthdata: resolve_channel_proxy(settings, NetworkSourceChannel::Earthdata)
+                .to_provider_policy(),
+            cdse: resolve_channel_proxy(settings, NetworkSourceChannel::Cdse).to_provider_policy(),
+            usgs_m2m: resolve_channel_proxy(settings, NetworkSourceChannel::UsgsM2m)
+                .to_provider_policy(),
+            dem: resolve_channel_proxy(settings, NetworkSourceChannel::Dem).to_provider_policy(),
+            gacos: resolve_channel_proxy(settings, NetworkSourceChannel::Gacos)
+                .to_provider_policy(),
+            mpc: resolve_channel_proxy(settings, NetworkSourceChannel::Mpc).to_provider_policy(),
+            comet_licsar: resolve_channel_proxy(settings, NetworkSourceChannel::CometLicsar)
+                .to_provider_policy(),
+            fallback: resolve_global_proxy(settings).to_provider_policy(),
+        }
+    }
+
+    pub const fn for_channel(self, channel: NetworkSourceChannel) -> ProviderNetworkPolicy {
+        match channel {
+            NetworkSourceChannel::Gee => self.gee,
+            NetworkSourceChannel::Bhoonidhi => self.bhoonidhi,
+            NetworkSourceChannel::Earthdata => self.earthdata,
+            NetworkSourceChannel::Cdse => self.cdse,
+            NetworkSourceChannel::UsgsM2m => self.usgs_m2m,
+            NetworkSourceChannel::Dem => self.dem,
+            NetworkSourceChannel::Gacos => self.gacos,
+            NetworkSourceChannel::Mpc => self.mpc,
+            NetworkSourceChannel::CometLicsar => self.comet_licsar,
+        }
+    }
+
+    pub fn for_provider_id(self, provider_id: &str) -> ProviderNetworkPolicy {
+        NetworkSourceChannel::from_id(provider_id)
+            .map(|channel| self.for_channel(channel))
+            .unwrap_or(self.fallback)
+    }
+}
+
+/// Lightweight parser for `network-settings.json` used by standalone desktop
+/// tools (`geodata_tools`, `gee_cloud_suite`, `nisar_multilevel_subset`) that
+/// read the settings file directly without `ApplicationService`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedNetworkProxyFile {
+    pub global_mode: GlobalProxyMode,
+    pub proxy_url: String,
+    pub source_overrides: BTreeMap<NetworkSourceChannel, SourceProxyOverride>,
+    pub test_loopback: bool,
+}
+
+impl Default for ParsedNetworkProxyFile {
+    fn default() -> Self {
+        Self {
+            global_mode: GlobalProxyMode::Direct,
+            proxy_url: String::new(),
+            source_overrides: default_source_overrides(),
+            test_loopback: false,
+        }
+    }
+}
+
+impl NetworkProxySettingsView for ParsedNetworkProxyFile {
+    fn global_proxy_mode(&self) -> GlobalProxyMode {
+        self.global_mode
+    }
+
+    fn manual_proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+
+    fn channel_override(&self, channel: NetworkSourceChannel) -> SourceProxyOverride {
+        self.source_overrides
+            .get(&channel)
+            .copied()
+            .unwrap_or_else(|| channel.default_override())
+    }
+}
+
+impl ParsedNetworkProxyFile {
+    pub fn from_json_value(doc: &serde_json::Value) -> Self {
+        let test_loopback = cfg!(debug_assertions)
+            && doc.get("test_loopback").and_then(|v| v.as_bool()) == Some(true);
+        let raw_proxy_url = doc
+            .get("proxy_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| doc.get("https_proxy").and_then(|v| v.as_str()))
+            .or_else(|| doc.get("http_proxy").and_then(|v| v.as_str()))
+            .or_else(|| doc.get("all_proxy").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        let proxy_url = if !raw_proxy_url.is_empty() && !raw_proxy_url.contains("://") {
+            format!("http://{raw_proxy_url}")
+        } else {
+            raw_proxy_url.to_owned()
+        };
+
+        let explicit_mode = doc
+            .get("global_mode")
+            .or_else(|| doc.get("mode"))
+            .or_else(|| doc.get("proxy_mode"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .and_then(|raw| {
+                if raw.eq_ignore_ascii_case("direct") || raw.eq_ignore_ascii_case("none") {
+                    Some(GlobalProxyMode::Direct)
+                } else if raw.eq_ignore_ascii_case("system") || raw.eq_ignore_ascii_case("auto") {
+                    Some(GlobalProxyMode::System)
+                } else if raw.eq_ignore_ascii_case("manual") || raw.eq_ignore_ascii_case("custom") {
+                    Some(GlobalProxyMode::Manual)
+                } else {
+                    None
+                }
+            });
+
+        let proxy_enabled = doc.get("proxy_enabled").and_then(|v| v.as_bool());
+        let raw_overrides = doc.get("source_overrides").and_then(|v| v.as_object());
+        let (global_mode, mut source_overrides) = resolve_legacy_or_v2_network_mode_and_overrides(
+            explicit_mode,
+            raw_overrides.is_some(),
+            proxy_enabled,
+            &proxy_url,
+        );
+        if let Some(map) = raw_overrides {
+            for (k, v) in map {
+                if let (Some(ch), Some(ov_str)) = (NetworkSourceChannel::from_id(k), v.as_str()) {
+                    let ov = match ov_str.trim().to_ascii_lowercase().as_str() {
+                        "follow_global" => Some(SourceProxyOverride::FollowGlobal),
+                        "direct" | "none" => Some(SourceProxyOverride::Direct),
+                        "system" | "auto" => Some(SourceProxyOverride::System),
+                        "manual" | "custom" => Some(SourceProxyOverride::Manual),
+                        _ => None,
+                    };
+                    if let Some(ov) = ov {
+                        source_overrides.insert(ch, ov);
+                    }
+                }
+            }
+        }
+
+        Self {
+            global_mode,
+            proxy_url,
+            source_overrides,
+            test_loopback,
+        }
+    }
+
+    pub fn load_from_app_data_dir(app_data_dir: &std::path::Path) -> Self {
+        let path = app_data_dir.join("network-settings.json");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        Self::from_json_value(&doc)
+    }
+
+    pub fn load_from_store_path(store_path: &std::path::Path) -> Self {
+        let path = store_path.with_file_name("network-settings.json");
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        Self::from_json_value(&doc)
+    }
 }
 
 const MAX_PROXY_HOST_BYTES: usize = 253;
@@ -68,6 +595,28 @@ impl ManualProxy {
         })
     }
 
+    /// Parses a credential-free `http://host:port` or `https://host:port` proxy URL.
+    /// Accepts explicit default ports such as `:443` on `https://` and `:80` on `http://`
+    /// while still rejecting missing ports and port `0`.
+    pub fn from_url(raw: &str) -> Result<Self, &'static str> {
+        let trimmed = raw.trim();
+        let parsed = url::Url::parse(trimmed).map_err(|_| "invalid_proxy_url")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("unsupported_proxy_scheme");
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("invalid_proxy_url");
+        }
+        let host = parsed.host_str().ok_or("invalid_proxy_host")?;
+        let port = extract_explicit_proxy_port(trimmed, &parsed)?;
+        Self::new_with_scheme(parsed.scheme(), host, port)
+    }
+
     pub fn host(&self) -> &str {
         std::str::from_utf8(&self.host[..usize::from(self.host_len)])
             .expect("manual proxy host is validated ASCII")
@@ -86,6 +635,37 @@ impl ManualProxy {
             format!("{scheme}://{}:{}", self.host(), self.port)
         }
     }
+}
+
+fn extract_explicit_proxy_port(raw: &str, parsed: &url::Url) -> Result<u16, &'static str> {
+    match parsed.port() {
+        Some(0) => return Err("invalid_proxy_port"),
+        Some(port) => return Ok(port),
+        None => {}
+    }
+    let after_scheme = raw
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .ok_or("invalid_proxy_url")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let port_suffix = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once("]:")
+            .map(|(_, port)| port)
+            .ok_or("invalid_proxy_port")?
+    } else {
+        authority
+            .split_once(':')
+            .map(|(_, port)| port)
+            .ok_or("invalid_proxy_port")?
+    };
+    let explicit_port = port_suffix
+        .parse::<u16>()
+        .map_err(|_| "invalid_proxy_port")?;
+    if explicit_port == 0 {
+        return Err("invalid_proxy_port");
+    }
+    Ok(explicit_port)
 }
 
 impl std::fmt::Debug for ManualProxy {
@@ -179,7 +759,7 @@ pub fn dns_name_matches(host: &str, allowed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ManualProxy;
+    use super::*;
 
     #[test]
     fn manual_proxy_preserves_http_and_https_schemes() {
@@ -189,6 +769,189 @@ mod tests {
         assert_eq!(https.url(), "https://proxy.example:8443");
         let v6 = ManualProxy::new_with_scheme("HTTPS", "[::1]", 8443).unwrap();
         assert_eq!(v6.url(), "https://[::1]:8443");
+        // Explicit default ports (443 on https://, 80 on http://) and single optional trailing root `/`
+        // must pass validation and normalize cleanly without trailing slash.
+        let https_default = ManualProxy::from_url("https://proxy.example:443").unwrap();
+        assert_eq!(https_default.url(), "https://proxy.example:443");
+        let http_default = ManualProxy::from_url("http://proxy.example:80").unwrap();
+        assert_eq!(http_default.url(), "http://proxy.example:80");
+        let http_trailing_slash = ManualProxy::from_url("http://proxy.example:80/").unwrap();
+        assert_eq!(http_trailing_slash.url(), "http://proxy.example:80");
+        let v6_default = ManualProxy::from_url("https://[::1]:443/").unwrap();
+        assert_eq!(v6_default.url(), "https://[::1]:443");
+        assert_eq!(
+            ManualProxy::from_url("http://my_proxy:7890").unwrap_err(),
+            "invalid_proxy_host"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://proxy.example:80/foo").unwrap_err(),
+            "invalid_proxy_url"
+        );
+        assert_eq!(
+            ManualProxy::from_url("https://proxy.example").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://proxy.example").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("http://127.0.0.1:0").unwrap_err(),
+            "invalid_proxy_port"
+        );
+        assert_eq!(
+            ManualProxy::from_url("socks5://127.0.0.1:1080").unwrap_err(),
+            "unsupported_proxy_scheme"
+        );
         assert!(ManualProxy::new_with_scheme("ftp", "proxy.example", 21).is_err());
+    }
+
+    #[test]
+    fn default_per_channel_routing_is_direct_except_gee_and_bhoonidhi() {
+        let settings = ParsedNetworkProxyFile::default();
+        assert_eq!(settings.global_proxy_mode(), GlobalProxyMode::Direct);
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::System
+        );
+        for ch in [
+            NetworkSourceChannel::Earthdata,
+            NetworkSourceChannel::Cdse,
+            NetworkSourceChannel::UsgsM2m,
+            NetworkSourceChannel::Dem,
+            NetworkSourceChannel::Gacos,
+            NetworkSourceChannel::Mpc,
+            NetworkSourceChannel::CometLicsar,
+        ] {
+            assert_eq!(
+                resolve_channel_proxy(&settings, ch),
+                ResolvedProxyPolicy::Direct,
+                "channel {ch:?} must default to direct"
+            );
+        }
+        assert_eq!(
+            NetworkSourceChannel::from_url(
+                &url::Url::parse(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/"
+                )
+                .unwrap()
+            ),
+            Some(NetworkSourceChannel::CometLicsar)
+        );
+        assert_eq!(
+            NetworkSourceChannel::from_url(
+                &url::Url::parse("https://comet.nerc.ac.uk/COMET-LiCS-portal/").unwrap()
+            ),
+            Some(NetworkSourceChannel::CometLicsar)
+        );
+    }
+
+    #[test]
+    fn manual_proxy_url_can_route_specific_channels_while_global_stays_direct() {
+        let doc = serde_json::json!({
+            "global_mode": "direct",
+            "proxy_url": "http://127.0.0.1:7897",
+            "source_overrides": {
+                "gee": "manual",
+                "bhoonidhi": "manual",
+                "earthdata": "follow_global",
+                "cdse": "system"
+            }
+        });
+        let settings = ParsedNetworkProxyFile::from_json_value(&doc);
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::Manual("http://127.0.0.1:7897".to_owned())
+        );
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::Manual("http://127.0.0.1:7897".to_owned())
+        );
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Earthdata),
+            ResolvedProxyPolicy::Direct
+        );
+        assert_eq!(
+            resolve_channel_proxy(&settings, NetworkSourceChannel::Cdse),
+            ResolvedProxyPolicy::System
+        );
+    }
+
+    #[test]
+    fn legacy_two_field_json_preserves_backward_compatibility() {
+        // 1. Fresh install (empty JSON) -> smart default (Direct global, System GEE/Bhoonidhi)
+        let fresh = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({}));
+        assert_eq!(fresh.global_proxy_mode(), GlobalProxyMode::Direct);
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&fresh, NetworkSourceChannel::Earthdata),
+            ResolvedProxyPolicy::Direct
+        );
+
+        // 2. Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`) -> smart default
+        let legacy_system = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
+            "proxy_enabled": true,
+            "proxy_url": ""
+        }));
+        assert_eq!(legacy_system.global_proxy_mode(), GlobalProxyMode::Direct);
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Gee),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Bhoonidhi),
+            ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_channel_proxy(&legacy_system, NetworkSourceChannel::Cdse),
+            ResolvedProxyPolicy::Direct
+        );
+
+        // 3. Legacy explicit manual proxy -> ALL channels keep using configured manual proxy
+        let legacy_manual = serde_json::json!({
+            "proxy_enabled": true,
+            "proxy_url": "http://127.0.0.1:7890"
+        });
+        let parsed = ParsedNetworkProxyFile::from_json_value(&legacy_manual);
+        assert_eq!(parsed.global_proxy_mode(), GlobalProxyMode::Manual);
+        for ch in NetworkSourceChannel::ALL {
+            assert_eq!(
+                resolve_channel_proxy(&parsed, ch),
+                ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned()),
+                "legacy explicit manual must keep {ch:?} on manual proxy"
+            );
+        }
+
+        // 4. Legacy explicit direct -> ALL channels stay Direct (do not flip GEE/Bhoonidhi)
+        let legacy_direct = serde_json::json!({
+            "proxy_enabled": false,
+            "proxy_url": ""
+        });
+        let parsed_direct = ParsedNetworkProxyFile::from_json_value(&legacy_direct);
+        assert_eq!(parsed_direct.global_proxy_mode(), GlobalProxyMode::Direct);
+        for ch in NetworkSourceChannel::ALL {
+            assert_eq!(
+                resolve_channel_proxy(&parsed_direct, ch),
+                ResolvedProxyPolicy::Direct,
+                "legacy explicit direct must keep {ch:?} direct"
+            );
+        }
+
+        // 5. Port 0 is rejected by ManualProxy::from_url
+        assert_eq!(
+            ManualProxy::from_url("http://127.0.0.1:0").unwrap_err(),
+            "invalid_proxy_port"
+        );
     }
 }

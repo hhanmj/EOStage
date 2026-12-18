@@ -48,9 +48,10 @@ pub use experiment_projects::{
     ExperimentProjectExportResult, ExperimentProjectItemView, ExperimentProjectSnapshot,
 };
 pub use optical_derived::{
-    provider_network_policy_from_settings, read_network_policy_for_store_path,
-    sign_mpc_optical_request_in_memory, OpticalDerivedCreateTaskRequest,
-    OpticalDerivedPrecheckBatchRequest, OpticalDerivedTaskCreatedResult,
+    provider_network_policy_from_settings, read_channel_proxy_policy_for_store_path,
+    read_network_policy_for_store_path, sign_mpc_optical_request_in_memory,
+    OpticalDerivedCreateTaskRequest, OpticalDerivedPrecheckBatchRequest,
+    OpticalDerivedTaskCreatedResult,
 };
 mod retry_fallback;
 mod sentinel2_band_delivery;
@@ -1161,18 +1162,109 @@ pub struct GacosResultImportRequest {
     pub output_dir: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+fn default_cache_enabled() -> bool {
+    true
+}
+
+fn default_cache_limit_mb() -> u64 {
+    2_048
+}
+
+fn default_asf_ssl_verify() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ApplicationNetworkSettings {
+    #[serde(default)]
     pub proxy_enabled: bool,
+    #[serde(default)]
     pub proxy_url: String,
+    #[serde(default)]
+    pub global_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default = "insar_core::default_source_overrides")]
+    pub source_overrides: std::collections::BTreeMap<
+        insar_core::NetworkSourceChannel,
+        insar_core::SourceProxyOverride,
+    >,
+    #[serde(default = "default_cache_enabled")]
     pub cache_enabled: bool,
+    #[serde(default)]
     pub cache_dir: String,
+    #[serde(default = "default_cache_limit_mb")]
     pub cache_limit_mb: u64,
     /// User-configured Tianditu token used by admitted map/annotation providers.
     /// This stays in the product-owned settings sidecar and never enters Store.
+    #[serde(default)]
     pub tianditu_token: String,
+    #[serde(default = "default_asf_ssl_verify")]
     pub asf_ssl_verify: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApplicationNetworkSettingsWire {
+    #[serde(default)]
+    proxy_enabled: Option<bool>,
+    #[serde(default)]
+    proxy_url: String,
+    #[serde(default)]
+    global_mode: Option<insar_core::GlobalProxyMode>,
+    #[serde(default)]
+    source_overrides: Option<std::collections::BTreeMap<String, serde_json::Value>>,
+    #[serde(default = "default_cache_enabled")]
+    cache_enabled: bool,
+    #[serde(default)]
+    cache_dir: String,
+    #[serde(default = "default_cache_limit_mb")]
+    cache_limit_mb: u64,
+    #[serde(default)]
+    tianditu_token: String,
+    #[serde(default = "default_asf_ssl_verify")]
+    asf_ssl_verify: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for ApplicationNetworkSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ApplicationNetworkSettingsWire::deserialize(deserializer)?;
+        let (resolved_mode, mut source_overrides) =
+            insar_core::resolve_legacy_or_v2_network_mode_and_overrides(
+                wire.global_mode,
+                wire.source_overrides.is_some(),
+                wire.proxy_enabled,
+                &wire.proxy_url,
+            );
+        if let Some(raw_overrides) = wire.source_overrides {
+            for (channel_id, raw_value) in raw_overrides {
+                // Ignore unknown channel keys cleanly for forward compatibility.
+                let Some(channel) = insar_core::NetworkSourceChannel::from_id(&channel_id) else {
+                    continue;
+                };
+                let parsed_override: insar_core::SourceProxyOverride =
+                    serde_json::from_value(raw_value).map_err(|err| {
+                        serde::de::Error::custom(format!(
+                            "invalid source_overrides[{channel_id}]: {err}"
+                        ))
+                    })?;
+                source_overrides.insert(channel, parsed_override);
+            }
+        }
+        Ok(Self {
+            proxy_enabled: resolved_mode != insar_core::GlobalProxyMode::Direct,
+            proxy_url: wire.proxy_url,
+            global_mode: Some(resolved_mode),
+            source_overrides,
+            cache_enabled: wire.cache_enabled,
+            cache_dir: wire.cache_dir,
+            cache_limit_mb: wire.cache_limit_mb,
+            tianditu_token: wire.tianditu_token,
+            asf_ssl_verify: wire.asf_ssl_verify,
+        })
+    }
 }
 
 /// One provider entry endpoint's connectivity probe outcome, serialized to the
@@ -1198,20 +1290,72 @@ pub enum NetworkProxyMode {
 }
 
 impl ApplicationNetworkSettings {
-    pub fn proxy_mode(&self) -> NetworkProxyMode {
-        match (self.proxy_enabled, self.proxy_url.trim().is_empty()) {
-            (false, _) => NetworkProxyMode::Direct,
-            (true, true) => NetworkProxyMode::Auto,
-            (true, false) => NetworkProxyMode::Manual,
+    pub fn effective_global_mode(&self) -> insar_core::GlobalProxyMode {
+        if let Some(mode) = self.global_mode {
+            return mode;
         }
+        match (self.proxy_enabled, self.proxy_url.trim().is_empty()) {
+            (false, _) => insar_core::GlobalProxyMode::Direct,
+            (true, true) => insar_core::GlobalProxyMode::System,
+            (true, false) => insar_core::GlobalProxyMode::Manual,
+        }
+    }
+
+    pub fn proxy_mode(&self) -> NetworkProxyMode {
+        match self.effective_global_mode() {
+            insar_core::GlobalProxyMode::Direct => NetworkProxyMode::Direct,
+            insar_core::GlobalProxyMode::System => NetworkProxyMode::Auto,
+            insar_core::GlobalProxyMode::Manual => NetworkProxyMode::Manual,
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let mode = self.effective_global_mode();
+        let mut out = self.clone();
+        if let Some(canonical) = (!self.proxy_url.trim().is_empty())
+            .then(|| insar_core::ManualProxy::from_url(&self.proxy_url).ok())
+            .flatten()
+        {
+            out.proxy_url = canonical.url();
+        }
+        out.global_mode = Some(mode);
+        out.proxy_enabled = mode != insar_core::GlobalProxyMode::Direct;
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            out.source_overrides
+                .entry(ch)
+                .or_insert_with(|| ch.default_override());
+        }
+        out
+    }
+}
+
+impl insar_core::NetworkProxySettingsView for ApplicationNetworkSettings {
+    fn global_proxy_mode(&self) -> insar_core::GlobalProxyMode {
+        self.effective_global_mode()
+    }
+
+    fn manual_proxy_url(&self) -> &str {
+        &self.proxy_url
+    }
+
+    fn channel_override(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::SourceProxyOverride {
+        self.source_overrides
+            .get(&channel)
+            .copied()
+            .unwrap_or_else(|| channel.default_override())
     }
 }
 
 impl Default for ApplicationNetworkSettings {
     fn default() -> Self {
         Self {
-            proxy_enabled: true,
+            proxy_enabled: false,
             proxy_url: String::new(),
+            global_mode: None,
+            source_overrides: insar_core::default_source_overrides(),
             cache_enabled: true,
             cache_dir: String::new(),
             cache_limit_mb: 2_048,
@@ -2991,6 +3135,7 @@ struct ServiceRuntime {
     capability_observations: CapabilityRuntimeObservations,
     /// The production worker's shared Earthdata session, for task admission.
     earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>>,
+    channel_policies: insar_core::ChannelProxyPolicies,
 }
 
 struct NativeDemDownloadWorker {
@@ -5548,7 +5693,7 @@ impl ApplicationService {
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ApplicationNetworkSettings::default())
+                return Ok(ApplicationNetworkSettings::default().normalized())
             }
             Err(_) => return Err(invalid_request("network settings could not be read")),
         };
@@ -5558,20 +5703,26 @@ impl ApplicationService {
         let settings: ApplicationNetworkSettings = serde_json::from_slice(&bytes)
             .map_err(|_| invalid_request("network settings file is invalid"))?;
         validate_network_settings(&settings)?;
-        Ok(settings)
+        Ok(settings.normalized())
     }
 
     pub fn ordinary_proxy_policy(&self) -> insar_core::ProxyPolicy {
-        self.network_policy(network_routes::ServiceRoute::Ordinary)
-            .route()
+        insar_core::resolve_global_proxy(&self.network_settings_or_default()).to_proxy_policy()
+    }
+
+    pub fn channel_proxy_policy(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> insar_core::ProxyPolicy {
+        self.channel_policy(channel).route()
     }
 
     pub fn save_network_settings(
         &self,
         settings: &ApplicationNetworkSettings,
     ) -> Result<ApplicationNetworkSettings, ApplicationServiceError> {
-        let settings = settings.clone();
-        validate_network_settings(&settings)?;
+        validate_network_settings(settings)?;
+        let settings = settings.normalized();
         let io_guard = NETWORK_SETTINGS_IO_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7655,14 +7806,20 @@ impl ApplicationService {
                 let result = (|| {
                     let candidate = resolve_preview_candidate(&product_key, product_class, &assets)
                         .map_err(ApplicationServiceError::Preview)?;
-                    let service = if matches!(product_class, PreviewProductClass::BhoonidhiSsarRslc)
-                    {
-                        network_routes::ServiceRoute::Bhoonidhi
-                    } else {
-                        network_routes::ServiceRoute::Ordinary
+                    let channel = match product_class {
+                        PreviewProductClass::BhoonidhiSsarRslc => {
+                            insar_core::NetworkSourceChannel::Bhoonidhi
+                        }
+                        PreviewProductClass::Sentinel1Grd
+                        | PreviewProductClass::NisarCompleteRslc => {
+                            insar_core::NetworkSourceChannel::Earthdata
+                        }
+                        PreviewProductClass::EarthSearchSentinel2Quicklook => {
+                            insar_core::NetworkSourceChannel::Mpc
+                        }
                     };
                     let client =
-                        PreviewHttpClient::with_route(self.network_policy(service).route())
+                        PreviewHttpClient::with_route(self.channel_policy(channel).route())
                             .map_err(ApplicationServiceError::Preview)?;
                     let image = client
                         .fetch(&candidate, &|| cancelled.load(Ordering::Acquire))
@@ -8142,7 +8299,7 @@ impl ApplicationService {
                 .asset_access
                 .as_ref()
                 .ok_or(ApplicationServiceError::BhoonidhiAssetEvidenceInvalid)?;
-            let network_policy = self.network_policy(network_routes::ServiceRoute::Bhoonidhi);
+            let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Bhoonidhi);
             let runtime = self.bhoonidhi_session_runtime(network_policy)?;
             let token_provider: Arc<dyn BhoonidhiAccessTokenProvider> = runtime.provider.clone();
             let resolver = BhoonidhiAssetResolver::new(
@@ -8562,7 +8719,7 @@ impl ApplicationService {
         request: &ReviewedMpcCreateAssetTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         self.ensure_running()?;
-        let network_policy = self.cdse_session_runtime()?.network_policy;
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let evidence_port = PlanetaryComputerAssetSigner::new(network_policy)
             .map_err(ApplicationServiceError::Provider)?;
         self.create_reviewed_mpc_asset_task_with_port(request, &evidence_port)
@@ -8778,7 +8935,7 @@ impl ApplicationService {
         request: &Sentinel2CreateBandTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         self.ensure_running()?;
-        let network_policy = self.cdse_session_runtime()?.network_policy;
+        let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
         let evidence = Sentinel2BandEvidenceRuntime::new(network_policy)
             .map_err(ApplicationServiceError::Provider)?;
         self.create_sentinel2_band_task_with_port(request, &evidence)
@@ -12925,7 +13082,7 @@ impl ApplicationService {
         if runtime.is_none() {
             *runtime = Some(
                 UsgsM2mSessionRuntime::new(
-                    self.network_policy(network_routes::ServiceRoute::Ordinary),
+                    self.channel_policy(insar_core::NetworkSourceChannel::UsgsM2m),
                 )
                 .map_err(ApplicationServiceError::UsgsM2m)?,
             );
@@ -12940,7 +13097,7 @@ impl ApplicationService {
         match self.business_factory.as_ref() {
             Some(BusinessRuntimeFactory::Production { .. }) => {
                 self.apply_pending_network_policy();
-                let network_policy = self.cdse_session_runtime()?.network_policy;
+                let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
                 let port: Arc<dyn LiveLandsatBrowse> = Arc::new(
                     PlanetaryComputerLandsatClient::new(network_policy)
                         .map_err(ApplicationServiceError::PlanetaryComputer)?,
@@ -12978,7 +13135,7 @@ impl ApplicationService {
         match self.business_factory.as_ref() {
             Some(BusinessRuntimeFactory::Production { .. }) => {
                 self.apply_pending_network_policy();
-                let network_policy = self.cdse_session_runtime()?.network_policy;
+                let network_policy = self.channel_policy(insar_core::NetworkSourceChannel::Mpc);
                 let client = PlanetaryComputerLandsatClient::new(network_policy)
                     .map_err(ApplicationServiceError::PlanetaryComputer)?;
                 Ok(Arc::new(client))
@@ -13006,7 +13163,7 @@ impl ApplicationService {
         if session.is_none() {
             *session = Some(
                 CdseSessionRuntime::new(
-                    self.network_policy(network_routes::ServiceRoute::Ordinary),
+                    self.channel_policy(insar_core::NetworkSourceChannel::Cdse),
                 )
                 .map_err(ApplicationServiceError::Cdse)?,
             );
@@ -13018,7 +13175,7 @@ impl ApplicationService {
 
     pub fn bhoonidhi_authentication_check(&self) -> Result<Value, ApplicationServiceError> {
         self.ensure_running()?;
-        let policy = self.network_policy(network_routes::ServiceRoute::Bhoonidhi);
+        let policy = self.channel_policy(insar_core::NetworkSourceChannel::Bhoonidhi);
         self.bhoonidhi_session_runtime(policy)?
             .provider
             .check_authentication()
@@ -13415,8 +13572,10 @@ impl ApplicationService {
                 scheduler: None,
                 capability_observations: CapabilityRuntimeObservations::default(),
                 earthdata_sessions: None,
+                channel_policies: insar_core::ChannelProxyPolicies::default(),
             });
         };
+        let channel_policies = self.channel_proxy_policies();
         let mut earthdata_sessions: Option<Arc<dyn insar_download::EarthdataSessionOwner>> = None;
         let (dispatcher, worker): (Dispatcher, Arc<dyn DownloadWorker>) = match factory {
             BusinessRuntimeFactory::Production {
@@ -13424,16 +13583,14 @@ impl ApplicationService {
                 worker_override,
             } => {
                 let cdse = self.cdse_session_runtime()?;
-                let bhoonidhi = self.bhoonidhi_session_runtime(
-                    self.network_policy(network_routes::ServiceRoute::Bhoonidhi),
-                )?;
+                let bhoonidhi = self.bhoonidhi_session_runtime(channel_policies.bhoonidhi)?;
                 let usgs = self.usgs_m2m_session_runtime()?;
                 // A route change rebuilds this runtime, so GACOS result fetches
-                // follow the saved ordinary route from here on.
+                // follow the saved GACOS channel route from here on.
                 self.gacos_result_links
-                    .set_network_route(cdse.network_policy.route());
+                    .set_network_route(channel_policies.gacos.route());
                 let landsat_catalogue: Arc<dyn LiveCatalogSearch> = Arc::new(
-                    PlanetaryComputerLandsatClient::new(cdse.network_policy)
+                    PlanetaryComputerLandsatClient::new(channel_policies.mpc)
                         .map_err(ApplicationServiceError::PlanetaryComputer)?,
                 );
                 let bhoonidhi_catalogue: Arc<dyn LiveCatalogSearch> = Arc::new(
@@ -13444,13 +13601,12 @@ impl ApplicationService {
                     )
                     .map_err(|_| ApplicationServiceError::RuntimeInitialization)?,
                 );
-                let dispatcher =
-                    Dispatcher::try_new_for_application_with_planetary_and_bhoonidhi_catalogue(
-                        cdse.network_policy,
-                        landsat_catalogue,
-                        bhoonidhi_catalogue,
-                    )
-                    .map_err(|_| ApplicationServiceError::RuntimeInitialization)?;
+                let dispatcher = Dispatcher::try_new_for_application_with_channel_policies(
+                    channel_policies,
+                    landsat_catalogue,
+                    bhoonidhi_catalogue,
+                )
+                .map_err(|_| ApplicationServiceError::RuntimeInitialization)?;
                 let build_worker = || {
                     ProductionDownloadWorker::new_with_cdse_and_bhoonidhi_provider(
                         TransferOptions::default(),
@@ -13462,6 +13618,7 @@ impl ApplicationService {
                         Arc::clone(&bhoonidhi.admission),
                     )
                     .and_then(|worker| worker.with_usgs_session(Arc::clone(&usgs.session)))
+                    .and_then(|worker| worker.with_channel_proxy_policies(channel_policies))
                     .map_err(|_| ApplicationServiceError::RuntimeInitialization)
                 };
                 let worker: Arc<dyn DownloadWorker> = {
@@ -13550,7 +13707,7 @@ impl ApplicationService {
                 cdse_runtime
                     .as_ref()
                     .map(|rt| rt.network_policy)
-                    .unwrap_or_else(|| self.network_policy(network_routes::ServiceRoute::Ordinary)),
+                    .unwrap_or(channel_policies.cdse),
             ),
             transfer_activity: insar_download::TaskTransferActivityRegistry::default(),
         });
@@ -13583,16 +13740,14 @@ impl ApplicationService {
             )
             .expect("validated persisted DEM settings"),
         );
-        scheduler.set_network_policy(
-            self.network_policy(network_routes::ServiceRoute::Ordinary)
-                .route(),
-        );
+        scheduler.set_channel_proxy_policies(channel_policies);
         Ok(ServiceRuntime {
             store,
             dispatcher: Some(Arc::new(dispatcher)),
             scheduler: Some(scheduler),
             capability_observations,
             earthdata_sessions,
+            channel_policies,
         })
     }
 
@@ -14253,21 +14408,27 @@ pub(crate) fn validate_network_settings(
     // failure rejected every such save, which the settings UI then silently
     // dropped as a generic backend error.
     if !settings.proxy_url.trim().is_empty() {
-        let url = Url::parse(settings.proxy_url.trim())
+        let trimmed = settings.proxy_url.trim();
+        let url = Url::parse(trimmed)
             .map_err(|_| invalid_request("proxy_url must contain an HTTP proxy host and port"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || url.port().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid_request(
-                "proxy_url must contain only an HTTP proxy host and port",
-            ));
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid_request("仅支持 http:// 或 https:// 代理协议"));
         }
+        insar_core::ManualProxy::from_url(trimmed).map_err(|_| {
+            invalid_request("proxy_url must contain only an HTTP proxy host and port")
+        })?;
+    }
+    let manual_url_empty = settings.proxy_url.trim().is_empty();
+    if (settings.global_mode == Some(insar_core::GlobalProxyMode::Manual)
+        || settings
+            .source_overrides
+            .values()
+            .any(|ov| *ov == insar_core::SourceProxyOverride::Manual))
+        && manual_url_empty
+    {
+        return Err(invalid_request(
+            "proxy_url is required when global_mode or a channel override is set to manual",
+        ));
     }
     if settings.cache_limit_mb > 1024 * 1024 {
         return Err(invalid_request("cache_limit_mb exceeds the product limit"));

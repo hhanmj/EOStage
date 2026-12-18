@@ -123,6 +123,16 @@ export interface AccountStatus {
 // 网络与代理配置
 export type GlobalProxyMode = "direct" | "system" | "manual";
 export type SourceProxyOverride = "follow_global" | "system" | "direct" | "manual";
+export type SourceChannelId =
+  | "gee"
+  | "bhoonidhi"
+  | "earthdata"
+  | "cdse"
+  | "usgs_m2m"
+  | "dem"
+  | "gacos"
+  | "mpc"
+  | "comet_licsar";
 
 export interface NetworkProxySettings {
   global_mode: GlobalProxyMode;

@@ -278,10 +278,12 @@ test("NetworkProxySettingsTab removes manual save button, auto-saves sanitized p
   assert.equal(view.queryByTestId("network-tianditu-token-input"), null, "Tianditu token must not be placed under NetworkProxySettingsTab");
   assert.equal(view.queryByTestId("network-tianditu-shared-notice"), null);
 
-  // All 9 endpoints including GEE, GACOS, COMET-LiCSAR are rendered
-  assert.ok(view.getByText("Google Earth Engine (GEE)"));
-  assert.ok(view.getByText("GACOS Generic Atmospheric Correction"));
-  assert.ok(view.getByText("COMET-LiCSAR Interferometry Portal"));
+  // All 9 unified channels (including GEE, GACOS, COMET-LiCSAR) render once with portal links
+  assert.ok(view.getByTestId("network-channel-row-gee"));
+  assert.ok(view.getByTestId("network-channel-row-gacos"));
+  assert.ok(view.getByTestId("network-channel-row-comet_licsar"));
+  assert.ok(view.getByText("COMET-LiCSAR 干涉图门户"));
+  assert.equal(view.queryByTestId("network-probe-row-gee"), null);
 
   // Wait for initial load, then click "自动识别系统代理" -> immediate auto-save + toast
   const systemRadio = await view.findByRole("radio", { name: /自动识别系统代理/ });

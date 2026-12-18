@@ -26,58 +26,59 @@ enum ApplyOutcome {
     Contended,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServiceRoute {
     Ordinary,
     Bhoonidhi,
 }
 
-pub(crate) fn default_policy(service: ServiceRoute) -> ProviderNetworkPolicy {
-    match service {
-        ServiceRoute::Ordinary | ServiceRoute::Bhoonidhi => ProviderNetworkPolicy::system(),
-    }
+pub(crate) fn policy_for_channel(
+    channel: insar_core::NetworkSourceChannel,
+    settings: &crate::ApplicationNetworkSettings,
+) -> ProviderNetworkPolicy {
+    insar_core::resolve_channel_proxy(settings, channel).to_provider_policy()
 }
 
-fn direct_policy(service: ServiceRoute) -> ProviderNetworkPolicy {
+pub(crate) fn global_policy_for_settings(
+    settings: &crate::ApplicationNetworkSettings,
+) -> ProviderNetworkPolicy {
+    insar_core::resolve_global_proxy(settings).to_provider_policy()
+}
+
+pub(crate) fn channel_policies_for_settings(
+    settings: &crate::ApplicationNetworkSettings,
+) -> insar_core::ChannelProxyPolicies {
+    insar_core::ChannelProxyPolicies::from_settings(settings)
+}
+
+#[cfg(test)]
+pub(crate) fn default_policy(service: ServiceRoute) -> ProviderNetworkPolicy {
     match service {
         ServiceRoute::Ordinary => ProviderNetworkPolicy::direct(),
         ServiceRoute::Bhoonidhi => ProviderNetworkPolicy::system(),
     }
 }
 
-/// The route a service uses under the saved network settings. Both ordinary
-/// providers and Bhoonidhi default to automatic system-proxy recognition;
-/// explicit Direct mode switches ordinary providers to direct while keeping
-/// Bhoonidhi on the system route unless a manual proxy is configured.
+/// Compatibility helper mapping legacy two-bucket callers onto channel resolution.
+#[cfg(test)]
 pub(crate) fn policy_for_settings(
     service: ServiceRoute,
     settings: &crate::ApplicationNetworkSettings,
 ) -> ProviderNetworkPolicy {
-    match settings.proxy_mode() {
-        crate::NetworkProxyMode::Manual => manual_policy(&settings.proxy_url)
-            // Saved settings are validated on read and save; an unparsable
-            // authority keeps the service default instead of a guessed route.
-            .unwrap_or_else(|| default_policy(service)),
-        crate::NetworkProxyMode::Auto => ProviderNetworkPolicy::system(),
-        crate::NetworkProxyMode::Direct => direct_policy(service),
+    match service {
+        ServiceRoute::Ordinary => {
+            policy_for_channel(insar_core::NetworkSourceChannel::Cdse, settings)
+        }
+        ServiceRoute::Bhoonidhi => {
+            policy_for_channel(insar_core::NetworkSourceChannel::Bhoonidhi, settings)
+        }
     }
 }
 
-fn manual_policy(proxy_url: &str) -> Option<ProviderNetworkPolicy> {
-    let url = reqwest::Url::parse(proxy_url.trim()).ok()?;
-    let proxy = insar_core::ManualProxy::new_with_scheme(
-        url.scheme(),
-        url.host_str()?,
-        url.port_or_known_default()?,
-    )
-    .ok()?;
-    Some(ProviderNetworkPolicy::manual(proxy))
-}
-
 impl crate::ApplicationService {
-    /// The route for a client constructed now, from the saved settings.
-    pub(crate) fn network_policy(&self, service: ServiceRoute) -> ProviderNetworkPolicy {
-        let settings = match self.get_network_settings() {
+    pub(crate) fn network_settings_or_default(&self) -> crate::ApplicationNetworkSettings {
+        match self.get_network_settings() {
             Ok(settings) => settings,
             Err(crate::ApplicationServiceError::StorePathRequired) => {
                 crate::ApplicationNetworkSettings::default()
@@ -89,20 +90,36 @@ impl crate::ApplicationService {
                 );
                 crate::ApplicationNetworkSettings::default()
             }
-        };
-        policy_for_settings(service, &settings)
+        }
+    }
+
+    pub(crate) fn channel_policy(
+        &self,
+        channel: insar_core::NetworkSourceChannel,
+    ) -> ProviderNetworkPolicy {
+        policy_for_channel(channel, &self.network_settings_or_default())
+    }
+
+    pub(crate) fn channel_proxy_policies(&self) -> insar_core::ChannelProxyPolicies {
+        channel_policies_for_settings(&self.network_settings_or_default())
+    }
+
+    /// The route for a client constructed now, from the saved settings.
+    #[cfg(test)]
+    pub(crate) fn network_policy(&self, service: ServiceRoute) -> ProviderNetworkPolicy {
+        policy_for_settings(service, &self.network_settings_or_default())
     }
 
     /// Update the existing worker's shared clients without tearing down the
     /// runtime or disturbing active connection state until the next request.
     pub(crate) fn apply_live_network_policy(&self) {
-        let policy = self.network_policy(ServiceRoute::Ordinary).route();
+        let policies = self.channel_proxy_policies();
         if let Ok(runtime) = self.runtime.try_lock() {
             if let Some(scheduler) = runtime
                 .as_ref()
                 .and_then(|runtime| runtime.scheduler.as_ref())
             {
-                scheduler.set_network_policy(policy);
+                scheduler.set_channel_proxy_policies(policies);
             }
         }
     }
@@ -165,8 +182,11 @@ impl crate::ApplicationService {
                 return ApplyOutcome::Busy;
             }
         };
-        let ordinary = policy_for_settings(ServiceRoute::Ordinary, &settings);
-        let bhoonidhi = policy_for_settings(ServiceRoute::Bhoonidhi, &settings);
+        let policies = channel_policies_for_settings(&settings);
+        let cdse_policy = policy_for_channel(insar_core::NetworkSourceChannel::Cdse, &settings);
+        let usgs_policy = policy_for_channel(insar_core::NetworkSourceChannel::UsgsM2m, &settings);
+        let bhoonidhi_policy =
+            policy_for_channel(insar_core::NetworkSourceChannel::Bhoonidhi, &settings);
         let Ok(_gate) = self.catalogue_policy_gate.try_lock() else {
             return ApplyOutcome::Contended;
         };
@@ -184,17 +204,20 @@ impl crate::ApplicationService {
         };
         let cdse_stale = cdse
             .as_ref()
-            .is_some_and(|session| session.network_policy != ordinary);
+            .is_some_and(|session| session.network_policy != cdse_policy);
         let usgs_stale = usgs
             .as_ref()
-            .is_some_and(|session| session.session.network_policy() != ordinary);
+            .is_some_and(|session| session.session.network_policy() != usgs_policy);
         let bhoonidhi_stale = bhoonidhi_session
             .as_ref()
-            .is_some_and(|session| session.session.network_policy() != bhoonidhi);
-        // A runtime is built from the CDSE and Bhoonidhi sessions; without them
-        // it was built before any change and still holds the startup route.
-        let runtime_stale =
-            runtime.is_some() && (cdse_stale || usgs_stale || bhoonidhi_stale || cdse.is_none());
+            .is_some_and(|session| session.session.network_policy() != bhoonidhi_policy);
+        let runtime_stale = runtime.as_ref().is_some_and(|existing| {
+            existing.channel_policies != policies
+                || cdse_stale
+                || usgs_stale
+                || bhoonidhi_stale
+                || cdse.is_none()
+        });
         if !(cdse_stale || usgs_stale || bhoonidhi_stale || runtime_stale) {
             return ApplyOutcome::Applied;
         }
@@ -331,24 +354,33 @@ pub(crate) fn probe_providers_for_settings(
     probe_targets_with_settings(&targets, settings)
 }
 
-/// The probe route a provider id uses. It must match the route the provider's
-/// real client uses so the probe reports the connectivity the user actually
-/// gets: Bhoonidhi's client inherits the system proxy even in Direct mode,
-/// while ordinary providers go direct.
-pub(crate) fn probe_route_for(id: &str) -> ServiceRoute {
+/// The canonical network channel a probe provider id maps to, or `None` when
+/// the probe follows the global proxy mode directly.
+pub(crate) fn probe_channel_for(id: &str) -> Option<insar_core::NetworkSourceChannel> {
     match id {
-        "bhoonidhi" => ServiceRoute::Bhoonidhi,
-        _ => ServiceRoute::Ordinary,
+        "cdse" => Some(insar_core::NetworkSourceChannel::Cdse),
+        "earthdata" => Some(insar_core::NetworkSourceChannel::Earthdata),
+        "bhoonidhi" => Some(insar_core::NetworkSourceChannel::Bhoonidhi),
+        "usgs_m2m" => Some(insar_core::NetworkSourceChannel::UsgsM2m),
+        "mpc" => Some(insar_core::NetworkSourceChannel::Mpc),
+        "opentopography" => Some(insar_core::NetworkSourceChannel::Dem),
+        "gee" => Some(insar_core::NetworkSourceChannel::Gee),
+        "gacos" => Some(insar_core::NetworkSourceChannel::Gacos),
+        "comet_licsar" => Some(insar_core::NetworkSourceChannel::CometLicsar),
+        _ => None,
     }
 }
 
 /// The probe proxy policy for a provider id under the saved settings, built by
-/// the same policy function the real clients use.
+/// the exact per-channel policy function the real clients use.
 pub(crate) fn probe_policy_for(
     id: &str,
     settings: &crate::ApplicationNetworkSettings,
 ) -> insar_core::ProxyPolicy {
-    policy_for_settings(probe_route_for(id), settings).route()
+    match probe_channel_for(id) {
+        Some(channel) => policy_for_channel(channel, settings).route(),
+        None => global_policy_for_settings(settings).route(),
+    }
 }
 
 pub(crate) fn probe_targets_with_settings(
@@ -372,12 +404,15 @@ pub(crate) fn probe_targets_with_settings(
             })
             .collect::<Vec<_>>()
     };
-    // A saved manual proxy is validated on save; settings that reach the probe
-    // with an authority reqwest cannot use reject every endpoint up front,
-    // exactly like the single CDSE probe.
-    if settings.proxy_mode() == crate::NetworkProxyMode::Manual
-        && reqwest::Proxy::all(settings.proxy_url.trim()).is_err()
-    {
+    let any_manual_proxy = settings.effective_global_mode() == insar_core::GlobalProxyMode::Manual
+        || targets.iter().any(|target| {
+            matches!(
+                probe_policy_for(target.id, settings),
+                insar_core::ProxyPolicy::Manual(_)
+            )
+        })
+        || (!settings.proxy_url.trim().is_empty() && settings.proxy_enabled);
+    if any_manual_proxy && reqwest::Proxy::all(settings.proxy_url.trim()).is_err() {
         return rejected(targets);
     }
     // One client per provider route policy, so each probe follows exactly the
@@ -581,11 +616,12 @@ pub(crate) fn test_connection_for_settings(
         .referer(false)
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5));
-    let builder = match settings.proxy_mode() {
-        crate::NetworkProxyMode::Direct => builder.no_proxy(),
-        crate::NetworkProxyMode::Auto => builder,
-        crate::NetworkProxyMode::Manual => {
-            let Ok(proxy) = reqwest::Proxy::all(&settings.proxy_url) else {
+    let builder = match policy_for_channel(insar_core::NetworkSourceChannel::Cdse, settings).route()
+    {
+        insar_core::ProxyPolicy::Direct => builder.no_proxy(),
+        insar_core::ProxyPolicy::System => builder,
+        insar_core::ProxyPolicy::Manual(manual) => {
+            let Ok(proxy) = reqwest::Proxy::all(manual.url()) else {
                 return "proxy_configuration_rejected";
             };
             builder.no_proxy().proxy(proxy)
@@ -650,15 +686,25 @@ mod tests {
             proxy_url: "http://127.0.0.1:3128".to_owned(),
             ..ApplicationNetworkSettings::default()
         };
-        let auto = ApplicationNetworkSettings::default();
-        let direct = ApplicationNetworkSettings {
-            proxy_enabled: false,
+        let auto = ApplicationNetworkSettings {
+            global_mode: Some(insar_core::GlobalProxyMode::System),
+            proxy_enabled: true,
             ..ApplicationNetworkSettings::default()
         };
+        let direct = ApplicationNetworkSettings::default();
         let proxy =
             ProviderNetworkPolicy::manual(insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap());
         assert_eq!(policy_for_settings(ServiceRoute::Ordinary, &manual), proxy);
-        assert_eq!(policy_for_settings(ServiceRoute::Bhoonidhi, &manual), proxy);
+        // Under explicit manual global mode without overriding Bhoonidhi away from system default,
+        // Bhoonidhi keeps its explicit `system` override while follow_global channels follow `manual`.
+        assert_eq!(
+            policy_for_settings(ServiceRoute::Bhoonidhi, &manual),
+            ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Earthdata, &manual),
+            proxy
+        );
         assert_eq!(
             policy_for_settings(ServiceRoute::Ordinary, &auto),
             ProviderNetworkPolicy::system()
@@ -669,6 +715,10 @@ mod tests {
         );
         assert_eq!(
             policy_for_settings(ServiceRoute::Bhoonidhi, &direct),
+            ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Gee, &direct),
             ProviderNetworkPolicy::system()
         );
         assert_eq!(
@@ -684,10 +734,10 @@ mod tests {
         let service = crate::ApplicationService::new(
             crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
         );
-        let system = ProviderNetworkPolicy::system();
+        let direct = ProviderNetworkPolicy::direct();
         assert_eq!(
             service.cdse_session_runtime().unwrap().network_policy,
-            system
+            direct
         );
         assert_eq!(
             service
@@ -695,7 +745,7 @@ mod tests {
                 .unwrap()
                 .session
                 .network_policy(),
-            system
+            direct
         );
         service
             .save_network_settings(&ApplicationNetworkSettings {
@@ -718,7 +768,10 @@ mod tests {
                 .network_policy(),
             proxy
         );
-        assert_eq!(service.network_policy(ServiceRoute::Bhoonidhi), proxy);
+        assert_eq!(
+            service.network_policy(ServiceRoute::Bhoonidhi),
+            ProviderNetworkPolicy::system()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -911,19 +964,16 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_services_are_direct_bhoonidhi_inherits_system_route() {
+    fn ordinary_services_are_direct_while_gee_and_bhoonidhi_default_to_system_route() {
         assert_eq!(
             default_policy(ServiceRoute::Ordinary),
-            ProviderNetworkPolicy::system()
+            ProviderNetworkPolicy::direct()
         );
         assert_eq!(
             default_policy(ServiceRoute::Bhoonidhi),
             ProviderNetworkPolicy::system()
         );
-        let direct = ApplicationNetworkSettings {
-            proxy_enabled: false,
-            ..ApplicationNetworkSettings::default()
-        };
+        let direct = ApplicationNetworkSettings::default();
         assert_eq!(
             policy_for_settings(ServiceRoute::Ordinary, &direct),
             ProviderNetworkPolicy::direct()
@@ -931,6 +981,34 @@ mod tests {
         assert_eq!(
             policy_for_settings(ServiceRoute::Bhoonidhi, &direct),
             ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Gee, &direct),
+            ProviderNetworkPolicy::system()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Earthdata, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::UsgsM2m, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Dem, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Gacos, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::Mpc, &direct),
+            ProviderNetworkPolicy::direct()
+        );
+        assert_eq!(
+            policy_for_channel(insar_core::NetworkSourceChannel::CometLicsar, &direct),
+            ProviderNetworkPolicy::direct()
         );
     }
 
@@ -941,18 +1019,14 @@ mod tests {
         let service = crate::ApplicationService::new(
             crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
         );
-        // The automatic system-proxy mode is saved as an enabled proxy with an
-        // empty URL; this save used to be rejected by URL validation.
         let auto = crate::ApplicationNetworkSettings {
             proxy_enabled: true,
             proxy_url: String::new(),
+            global_mode: Some(insar_core::GlobalProxyMode::System),
             ..crate::ApplicationNetworkSettings::default()
         };
         let saved = service.save_network_settings(&auto).unwrap();
         assert_eq!(saved, auto);
-        // A fresh service on the same sidecar stands in for an app restart:
-        // the settings it loads build system-proxy clients, including the
-        // Bhoonidhi route this mode exists for.
         let restarted = crate::ApplicationService::new(
             crate::ApplicationServiceConfig::business_store(dir.join("store.sqlite3")),
         );
@@ -1076,12 +1150,9 @@ mod tests {
 
     #[test]
     fn probe_policy_matches_each_providers_real_client_route() {
-        let direct = ApplicationNetworkSettings {
-            proxy_enabled: false,
-            ..ApplicationNetworkSettings::default()
-        };
-        // Direct mode: ordinary providers go direct, but Bhoonidhi's real
-        // client inherits the system proxy, so its probe must too.
+        let direct = ApplicationNetworkSettings::default();
+        // Default global direct mode: ordinary providers go direct, while GEE and Bhoonidhi
+        // default to system proxy.
         assert_eq!(
             probe_policy_for("cdse", &direct),
             insar_core::ProxyPolicy::Direct
@@ -1090,12 +1161,15 @@ mod tests {
             probe_policy_for("bhoonidhi", &direct),
             insar_core::ProxyPolicy::System
         );
+        assert_eq!(
+            probe_policy_for("gee", &direct),
+            insar_core::ProxyPolicy::System
+        );
         for id in [
             "earthdata",
             "usgs_m2m",
             "mpc",
             "opentopography",
-            "gee",
             "gacos",
             "comet_licsar",
         ] {
@@ -1105,8 +1179,12 @@ mod tests {
                 "{id}"
             );
         }
-        // Every mode keeps the probe on the same route the real client uses.
-        let auto = ApplicationNetworkSettings::default();
+        // Global system mode routes everything through system unless overridden.
+        let auto = ApplicationNetworkSettings {
+            global_mode: Some(insar_core::GlobalProxyMode::System),
+            proxy_enabled: true,
+            ..ApplicationNetworkSettings::default()
+        };
         assert_eq!(auto.proxy_mode(), NetworkProxyMode::Auto);
         assert_eq!(
             probe_policy_for("bhoonidhi", &auto),
@@ -1116,6 +1194,35 @@ mod tests {
             probe_policy_for("cdse", &auto),
             insar_core::ProxyPolicy::System
         );
+        // Preserving manual proxy_url while global_mode=direct lets users pin GEE/Bhoonidhi to manual.
+        let mut split = ApplicationNetworkSettings {
+            proxy_url: "http://127.0.0.1:7897".to_owned(),
+            global_mode: Some(insar_core::GlobalProxyMode::Direct),
+            ..ApplicationNetworkSettings::default()
+        };
+        split.source_overrides.insert(
+            insar_core::NetworkSourceChannel::Gee,
+            insar_core::SourceProxyOverride::Manual,
+        );
+        split.source_overrides.insert(
+            insar_core::NetworkSourceChannel::Bhoonidhi,
+            insar_core::SourceProxyOverride::Manual,
+        );
+        split.source_overrides.insert(
+            insar_core::NetworkSourceChannel::CometLicsar,
+            insar_core::SourceProxyOverride::Manual,
+        );
+        let expected_split = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
+        );
+        assert_eq!(
+            probe_policy_for("cdse", &split),
+            insar_core::ProxyPolicy::Direct
+        );
+        assert_eq!(probe_policy_for("gee", &split), expected_split);
+        assert_eq!(probe_policy_for("bhoonidhi", &split), expected_split);
+        assert_eq!(probe_policy_for("comet_licsar", &split), expected_split);
+
         let manual = ApplicationNetworkSettings {
             proxy_enabled: true,
             proxy_url: "http://127.0.0.1:3128".to_owned(),
@@ -1124,26 +1231,26 @@ mod tests {
         let expected = insar_core::ProxyPolicy::Manual(
             insar_core::ManualProxy::new("127.0.0.1", 3128).unwrap(),
         );
-        assert_eq!(probe_policy_for("bhoonidhi", &manual), expected);
+        assert_eq!(
+            probe_policy_for("bhoonidhi", &manual),
+            insar_core::ProxyPolicy::System
+        );
         assert_eq!(probe_policy_for("cdse", &manual), expected);
     }
 
     #[test]
-    fn direct_mode_probe_builds_bhoonidhi_on_the_system_route_not_no_proxy() {
-        // In Direct mode the Bhoonidhi probe must follow the same system route
-        // its real client uses instead of the no_proxy() bypass the ordinary
-        // providers get. reqwest resolves and caches the concrete system proxy
-        // once per process, so the contract is pinned at the policy seam the
-        // probe's client builder consumes.
-        let direct = ApplicationNetworkSettings {
-            proxy_enabled: false,
-            ..ApplicationNetworkSettings::default()
-        };
+    fn direct_mode_probe_builds_bhoonidhi_and_gee_on_system_route_not_no_proxy() {
+        let direct = ApplicationNetworkSettings::default();
         assert_eq!(direct.proxy_mode(), NetworkProxyMode::Direct);
         assert_eq!(
             probe_policy_for("bhoonidhi", &direct),
             insar_core::ProxyPolicy::System,
             "Direct mode must not bypass the system proxy for Bhoonidhi"
+        );
+        assert_eq!(
+            probe_policy_for("gee", &direct),
+            insar_core::ProxyPolicy::System,
+            "Direct mode must not bypass the system proxy for GEE"
         );
         assert_ne!(
             probe_policy_for("bhoonidhi", &direct),
@@ -1245,5 +1352,177 @@ mod tests {
             "fallback GET must share remaining probe deadline instead of restarting a full 12s timeout (elapsed={elapsed:?})"
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn get_network_settings_migrates_legacy_records_and_ignores_unknown_channel_keys() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-network-migration-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("tasks.sqlite3");
+        let _store = insar_store::TaskStore::open(&store_path).unwrap();
+        let service = crate::ApplicationService::new(
+            crate::ApplicationServiceConfig::business_store(&store_path),
+        );
+        let settings_path = root.join("network-settings.json");
+
+        // 1. Fresh install (no file) -> Direct globally, System for GEE & Bhoonidhi
+        let fresh = service.get_network_settings().unwrap();
+        assert_eq!(
+            fresh.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Bhoonidhi),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 2. Legacy default system proxy (`proxy_enabled: true`, empty `proxy_url`)
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": true, "proxy_url": ""}"#,
+        )
+        .unwrap();
+        let legacy_system = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_system.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::System
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 3. Legacy explicit manual proxy -> ALL channels keep using manual proxy
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": true, "proxy_url": "http://127.0.0.1:7897"}"#,
+        )
+        .unwrap();
+        let legacy_manual = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_manual.effective_global_mode(),
+            insar_core::GlobalProxyMode::Manual
+        );
+        let expected_manual = insar_core::ProxyPolicy::Manual(
+            insar_core::ManualProxy::new("127.0.0.1", 7897).unwrap(),
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                expected_manual,
+                "legacy explicit manual must keep {ch:?} on manual proxy"
+            );
+        }
+
+        // 4. Legacy explicit direct -> ALL channels stay Direct (do not flip GEE/Bhoonidhi)
+        std::fs::write(
+            &settings_path,
+            br#"{"proxy_enabled": false, "proxy_url": ""}"#,
+        )
+        .unwrap();
+        let legacy_direct = service.get_network_settings().unwrap();
+        assert_eq!(
+            legacy_direct.effective_global_mode(),
+            insar_core::GlobalProxyMode::Direct
+        );
+        for ch in insar_core::NetworkSourceChannel::ALL {
+            assert_eq!(
+                service.channel_proxy_policy(ch),
+                insar_core::ProxyPolicy::Direct,
+                "legacy explicit direct must keep {ch:?} Direct"
+            );
+        }
+
+        // 5. Unknown channel keys in source_overrides are ignored gracefully
+        std::fs::write(
+            &settings_path,
+            br#"{
+                "global_mode": "direct",
+                "proxy_url": "https://127.0.0.1:8443",
+                "source_overrides": {
+                    "future_provider_v99": "future_mode",
+                    "gee": "manual",
+                    "cdse": "direct"
+                }
+            }"#,
+        )
+        .unwrap();
+        let forward_compat = service.get_network_settings().unwrap();
+        assert_eq!(forward_compat.proxy_url, "https://127.0.0.1:8443");
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Gee),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::from_url("https://127.0.0.1:8443").unwrap()
+            )
+        );
+        assert_eq!(
+            service.channel_proxy_policy(insar_core::NetworkSourceChannel::Cdse),
+            insar_core::ProxyPolicy::Direct
+        );
+
+        // 6. Port 0, underscores in host, non-root paths, missing ports, and socks5 are rejected
+        for bad_url in [
+            "http://127.0.0.1:0",
+            "http://my_proxy:7890",
+            "http://proxy.example:80/foo",
+            "https://proxy.example",
+            "socks5://127.0.0.1:1080",
+        ] {
+            let err = service
+                .save_network_settings(&crate::ApplicationNetworkSettings {
+                    proxy_enabled: true,
+                    proxy_url: bad_url.to_owned(),
+                    global_mode: Some(insar_core::GlobalProxyMode::Manual),
+                    ..Default::default()
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+        }
+
+        // 7. Save/reload round-trip accepts and normalizes optional trailing root `/`, explicit default ports (:443, :80), and IPv6
+        for (input_url, canonical_url) in [
+            ("https://proxy.example:443", "https://proxy.example:443"),
+            ("http://proxy.example:80/", "http://proxy.example:80"),
+            ("https://[::1]:443/", "https://[::1]:443"),
+            ("http://127.0.0.1:7890", "http://127.0.0.1:7890"),
+        ] {
+            let saved = service
+                .save_network_settings(&crate::ApplicationNetworkSettings {
+                    proxy_enabled: true,
+                    proxy_url: input_url.to_owned(),
+                    global_mode: Some(insar_core::GlobalProxyMode::Manual),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(saved.proxy_url, canonical_url);
+            let reloaded = service.get_network_settings().unwrap();
+            assert_eq!(reloaded.proxy_url, canonical_url);
+            assert_eq!(
+                service.channel_proxy_policy(insar_core::NetworkSourceChannel::Earthdata),
+                insar_core::ProxyPolicy::Manual(
+                    insar_core::ManualProxy::from_url(canonical_url).unwrap()
+                )
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
