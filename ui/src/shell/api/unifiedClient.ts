@@ -103,6 +103,9 @@ function defaultInvoke(): InvokeFn {
         return unified.listSources();
       case "application_source_views":
         return unified.sourceViews();
+      case "application_retire_source_view":
+        if (!unified.retireSourceView) return undefined;
+        return unified.retireSourceView(args?.resourceId as string);
       case "application_search_start":
         return args?.bypassCache
           ? unified.searchStart(args?.request as UnifiedSearchRequest, { bypassCache: true })
@@ -235,6 +238,11 @@ export class UnifiedClient {
     // Route reconciliation must observe its own read snapshot instead of
     // inheriting an older in-flight response that a new search may supersede.
     return options?.fresh ? read() : this.deduplicateInFlight("application_source_views", read);
+  }
+
+  public async retireSourceView(resourceId: string): Promise<void> {
+    if (!resourceId || !resourceId.trim()) return;
+    await this.invoke("application_retire_source_view", { resourceId });
   }
 
   public async searchStart(

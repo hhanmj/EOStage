@@ -735,6 +735,7 @@ test("shouldShowStaleBatchBanner hides stale metadata while searching and for a 
   assert.equal(shouldShowStaleBatchBanner({ ...base, deliveryLoading: true }), false);
   assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: "batch-new" }), false);
   assert.equal(shouldShowStaleBatchBanner({ ...base, displayedBatchId: null }), true);
+  assert.equal(shouldShowStaleBatchBanner({ ...base, nonBatchScenesActive: true }), false);
   assert.equal(shouldShowStaleBatchBanner({ ...base, staleAgeLabel: null }), false);
 });
 

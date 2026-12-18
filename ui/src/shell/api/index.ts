@@ -44,6 +44,8 @@ export const getSourceViews = async (options?: { fresh?: boolean }) =>
   isFixtureBackend() && fixture ? fixture.getSourceViews() : prod.getSourceViews(options);
 export const getSourceView = async (id: string) =>
   isFixtureBackend() && fixture ? fixture.getSourceView(id) : prod.getSourceView(id);
+export const retireSourceView = async (id: string) =>
+  isFixtureBackend() && fixture ? fixture.retireSourceView(id) : prod.retireSourceView(id);
 export const searchStart = async (
   p: UnifiedSearchRequest | SearchStartParams,
   options?: { bypassCache?: boolean },

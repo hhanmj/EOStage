@@ -235,6 +235,7 @@ export interface ManualWorkbenchProps {
   onTriggerSearch: () => void;
   onRefreshSearch?: () => void;
   activeSourceView?: SourceView | null;
+  nonBatchScenesActive?: boolean;
   frozenSearchRequest?: UnifiedSearchRequest | null;
   demSource?: string;
   onDemSourceChange?: (source: string) => void;
@@ -417,6 +418,7 @@ export function ManualWorkbench({
   onTriggerSearch,
   onRefreshSearch,
   activeSourceView,
+  nonBatchScenesActive = false,
   frozenSearchRequest = null,
   demSource,
   onDemSourceChange,
@@ -570,6 +572,7 @@ export function ManualWorkbench({
     sourceViewLoading,
     sourceViewError: Boolean(sourceViewError),
     hasLastErrorWithBatch,
+    nonBatchScenesActive,
     scientificMode,
     activeResourceId,
     activeSourceViewBatchId: activeSourceView?.batch_id,

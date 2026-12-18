@@ -648,6 +648,7 @@ export interface StaleBatchBannerState {
   sourceViewLoading: boolean;
   sourceViewError: boolean;
   hasLastErrorWithBatch: boolean;
+  nonBatchScenesActive?: boolean;
   scientificMode: string;
   activeResourceId: string;
   activeSourceViewBatchId?: string | null;
@@ -664,6 +665,7 @@ export function shouldShowStaleBatchBanner(state: StaleBatchBannerState): boolea
     && !state.sourceViewLoading
     && !state.sourceViewError
     && !state.hasLastErrorWithBatch
+    && !state.nonBatchScenesActive
     && state.scientificMode === "sar"
     && state.activeResourceId !== "atmospheric.gacos.ztd.v1"
     && state.activeResourceId !== "orbit.sentinel-1.poeorb.v1"

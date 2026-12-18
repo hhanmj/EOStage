@@ -2160,6 +2160,7 @@ export type DesktopApplicationBridge = {
 export type DesktopUnifiedBridge = {
   listSources(): Promise<SourceDescriptor[]>;
   sourceViews(): Promise<SourceView[]>;
+  retireSourceView?(resourceId: string): Promise<void>;
   searchStart(request: UnifiedSearchRequest, options?: { bypassCache?: boolean }): Promise<SearchProgress>;
   searchProgress(requestId: string): Promise<SearchProgress | null>;
   searchCancel(requestId: string): Promise<boolean>;

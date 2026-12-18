@@ -4010,6 +4010,13 @@ impl ApplicationServiceState {
         self.service.source_views()
     }
 
+    pub fn retire_source_view(
+        &self,
+        resource_id: &str,
+    ) -> Result<(), insar_application_service::ApplicationServiceError> {
+        self.service.retire_source_view(resource_id)
+    }
+
     pub fn provider_capabilities(
         &self,
     ) -> Result<ProviderCapabilitiesResponse, insar_application_service::ApplicationServiceError>

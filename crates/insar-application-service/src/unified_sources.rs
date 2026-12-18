@@ -255,12 +255,40 @@ fn source_for_header(header: &StoreBatchRouteHeader) -> Option<String> {
     )
 }
 
+fn timestamp_is_newer(
+    candidate_at: &str,
+    candidate_batch: &str,
+    existing_at: &str,
+    existing_batch: &str,
+) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate_at),
+        chrono::DateTime::parse_from_rfc3339(existing_at),
+    ) {
+        (Ok(cand_dt), Ok(exist_dt)) => {
+            (
+                cand_dt.timestamp(),
+                cand_dt.timestamp_subsec_nanos(),
+                candidate_batch,
+            ) > (
+                exist_dt.timestamp(),
+                exist_dt.timestamp_subsec_nanos(),
+                existing_batch,
+            )
+        }
+        _ => (candidate_at, candidate_batch) > (existing_at, existing_batch),
+    }
+}
+
 fn newer(header: &StoreBatchRouteHeader, view: Option<&StoreSourceView>) -> bool {
     match view.and_then(|view| Some((view.searched_at.as_deref()?, view.batch_id.as_deref()?))) {
         None => true,
-        Some((searched_at, batch_id)) => {
-            (header.created_at.as_str(), header.batch_id.as_str()) > (searched_at, batch_id)
-        }
+        Some((searched_at, batch_id)) => timestamp_is_newer(
+            header.created_at.as_str(),
+            header.batch_id.as_str(),
+            searched_at,
+            batch_id,
+        ),
     }
 }
 
@@ -302,9 +330,12 @@ impl ApplicationService {
                 continue;
             };
             let entry = latest.entry(resource_id).or_insert(header);
-            if (header.created_at.as_str(), header.batch_id.as_str())
-                > (entry.created_at.as_str(), entry.batch_id.as_str())
-            {
+            if timestamp_is_newer(
+                header.created_at.as_str(),
+                header.batch_id.as_str(),
+                entry.created_at.as_str(),
+                entry.batch_id.as_str(),
+            ) {
                 *entry = header;
             }
         }
@@ -403,6 +434,41 @@ impl ApplicationService {
                 }
             })
             .collect())
+    }
+
+    /// Retire a stale unified `source_views` pointer (and mark its prior
+    /// `view_eligible` route headers ineligible) when a fresh non-batch search
+    /// supersedes it, so reloads and tab switches never resurrect an old batch.
+    pub fn retire_source_view(&self, resource_id: &str) -> Result<(), ApplicationServiceError> {
+        if resource_id.trim().is_empty()
+            || resource_id.len() > 128
+            || resource_id.chars().any(char::is_control)
+        {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid source view resource ID".to_owned(),
+            });
+        }
+        let store = self.store_handle()?;
+        let now = now_rfc3339();
+        let mut store = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let matching_keys = store
+            .list_view_eligible_route_keys()?
+            .into_iter()
+            .filter(|key| {
+                source_for_route(
+                    &key.provider_id,
+                    key.logical_dataset.as_deref(),
+                    key.native_collection_id.as_deref(),
+                    key.dataset.as_deref(),
+                )
+                .as_deref()
+                    == Some(resource_id)
+            })
+            .collect::<Vec<_>>();
+        store.retire_source_view(resource_id, &matching_keys, &now)?;
+        Ok(())
     }
 
     /// Persist a source-view transition from the search worker. Failure to

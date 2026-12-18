@@ -426,3 +426,66 @@ fn backfill_sqlite_error_rolls_the_migration_back() {
     );
     assert_eq!(user_version(&db.0), 32, "schema-33 migration rolled back");
 }
+
+#[test]
+fn record_source_view_success_handles_millis_vs_seconds_z_and_retire_prevents_resurrection() {
+    let db = Temp::new();
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        // Seed an older 14-day-old batch and a same-second Z batch (where '.' < 'Z' in ASCII).
+        save_with(
+            &mut store,
+            batch("nisar-14d", "2026-12-04T08:00:00Z", "landsat-c2-l2"),
+            true,
+        );
+        save_with(
+            &mut store,
+            batch("nisar-sec", "2026-12-18T08:00:00Z", "landsat-c2-l2"),
+            true,
+        );
+        save_with(
+            &mut store,
+            batch("nisar-ms", "2026-12-18T08:00:00.250Z", "landsat-c2-l2"),
+            true,
+        );
+        store
+            .record_source_view_success(
+                "science.landsat",
+                "nisar-sec",
+                None,
+                "2026-12-18T08:00:00Z",
+            )
+            .unwrap();
+        store
+            .record_source_view_success(
+                "science.landsat",
+                "nisar-ms",
+                None,
+                "2026-12-18T08:00:00.300Z",
+            )
+            .unwrap();
+        let view = store.load_source_views().unwrap().remove(0);
+        assert_eq!(view.batch_id.as_deref(), Some("nisar-ms"));
+        assert_eq!(
+            view.searched_at.as_deref(),
+            Some("2026-12-18T08:00:00.250Z")
+        );
+
+        // Retiring the source view clears the pointer and marks all matching route headers ineligible.
+        let route_keys = store.list_view_eligible_route_keys().unwrap();
+        assert!(!route_keys.is_empty());
+        store
+            .retire_source_view("science.landsat", &route_keys, "2026-12-18T09:00:00Z")
+            .unwrap();
+        let retired = store.load_source_views().unwrap().remove(0);
+        assert_eq!(retired.batch_id, None);
+        assert_eq!(retired.searched_at, None);
+        assert_eq!(retired.item_count, 0);
+        assert!(latest_landsat(&store).is_empty());
+    }
+    let reopened = TaskStore::open(&db.0).unwrap();
+    let view = reopened.load_source_views().unwrap().remove(0);
+    assert_eq!(view.batch_id, None);
+    assert_eq!(view.searched_at, None);
+    assert!(latest_landsat(&reopened).is_empty());
+}

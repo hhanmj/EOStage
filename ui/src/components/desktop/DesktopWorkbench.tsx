@@ -307,6 +307,7 @@ import { asfFullSceneTaskItemFromScene } from "@/lib/asfFullSceneTask";
 import {
   listSources,
   getSourceViews,
+  retireSourceView,
   searchStart,
   getSearchProgress,
   getBatchPage,
@@ -1602,7 +1603,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           nonBatchScenesActiveRef.current &&
           scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"))
         ) {
-          nonBatchScenesActiveRef.current = false;
+          setNonBatchScenesActive(false);
           checkedScenesRef.current.clear();
           setScenes([]);
           setBatchTotalCount(0);
@@ -1617,7 +1618,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             scenesRef.current.length > 0 &&
             !scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"))
           ) {
-            nonBatchScenesActiveRef.current = false;
+            setNonBatchScenesActive(false);
             checkedScenesRef.current.clear();
             setScenes([]);
             setBatchTotalCount(0);
@@ -1791,6 +1792,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const checkedScenesRef = useRef(new Map<string, SceneRow>());
   const displayedBatchRef = useRef<string | null>(null);
   const nonBatchScenesActiveRef = useRef<boolean>(false);
+  const [nonBatchScenesActive, setNonBatchScenesActiveState] = useState<boolean>(false);
+  const setNonBatchScenesActive = useCallback((next: boolean) => {
+    nonBatchScenesActiveRef.current = next;
+    setNonBatchScenesActiveState(next);
+  }, []);
   const checkedScenes = useMemo(() => {
     const current = new Map(scenes.map((scene) => [scene.scene_id, scene]));
     return Array.from(checkedSceneIds, (id) => current.get(id) ?? checkedScenesRef.current.get(id))
@@ -2603,7 +2609,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setDownloadBusy(false);
       setBatchCreating(false);
     }
-    nonBatchScenesActiveRef.current = false;
+    setNonBatchScenesActive(false);
     displayedBatchRef.current = page.batch_id;
     setTaskOutcomeNotice(null);
     setInlineToolResult(null);
@@ -2627,7 +2633,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // Populate scenes produced by direct open-geodata or GEE routes without a backend batch.
   const activateNonBatchSceneList = useCallback((nextScenes: SceneRow[]) => {
     geodataResultVersionRef.current += 1;
-    nonBatchScenesActiveRef.current = true;
+    setNonBatchScenesActive(true);
     displayedBatchRef.current = null;
     checkedScenesRef.current.clear();
     setCheckedSceneIds(new Set());
@@ -2635,7 +2641,38 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setExcludedSceneIds(new Set());
     setScenes(nextScenes);
     setBatchTotalCount(nextScenes.length);
+    setBatchDelivery(null);
+    setPageWaitingAt(null);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    setSourceViewLoading(false);
+    setSourceViewError(null);
     setSelectedSceneId(nextScenes[0]?.scene_id ?? null);
+  }, [setNonBatchScenesActive]);
+
+  const retireStaleSourceViewForResource = useCallback(async (resourceId: string) => {
+    clearedSourceBatchesRef.current.delete(resourceId);
+    const updateViews = (views: SourceView[]): SourceView[] =>
+      views.map((view) =>
+        view.resource_id === resourceId
+          ? {
+              ...view,
+              batch_id: null,
+              item_count: 0,
+              searched_at: null,
+              pending_request_id: null,
+              last_error: null,
+            }
+          : view,
+      );
+    sourceViewsRef.current = updateViews(sourceViewsRef.current);
+    setSourceViews((prev) => updateViews(prev));
+    agentKnownSourceViewsRef.current = updateViews(agentKnownSourceViewsRef.current);
+    try {
+      await retireSourceView(resourceId);
+    } catch {
+      // Best-effort persistence: UI state is already cleared for this fresh search.
+    }
   }, []);
 
   // Drop the old source immediately, before any request for the next source.
@@ -2651,7 +2688,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     rowRefreshGenerationRef.current += 1;
     loadMoreGenerationRef.current += 1;
     loadMoreInFlightRef.current = false;
-    nonBatchScenesActiveRef.current = false;
+    setNonBatchScenesActive(false);
     displayedBatchRef.current = null;
     checkedScenesRef.current.clear();
     setScenes([]);
@@ -3029,7 +3066,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           if (p.terminal) {
             poller.stopSearch();
-            setSearching(false);
             const shownLoading = loadingBatchRef.current;
             const settleShownBatch = async (views: SourceView[]) => {
               sourceViewsRef.current = views;
@@ -3056,7 +3092,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               applyFirstBatchPage(page);
             };
             if (p.stage === "done") {
-              const rawViews = await getSourceViews();
+              const rawViews = await getSourceViews({ fresh: true });
               agentKnownSourceViewsRef.current = rawViews;
               agentKnownSourceViewsInitializedRef.current = true;
               const views = filterVisibleSourceViews(rawViews);
@@ -3066,7 +3102,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               await settleShownBatch(views);
             } else if (p.stage === "cancelled") {
               // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
-              const rawViews = await getSourceViews();
+              const rawViews = await getSourceViews({ fresh: true });
               agentKnownSourceViewsRef.current = rawViews;
               agentKnownSourceViewsInitializedRef.current = true;
               const views = filterVisibleSourceViews(rawViews);
@@ -3098,7 +3134,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   }
                 }
               }
-              const rawViews = await getSourceViews();
+              const rawViews = await getSourceViews({ fresh: true });
               agentKnownSourceViewsRef.current = rawViews;
               agentKnownSourceViewsInitializedRef.current = true;
               const views = filterVisibleSourceViews(rawViews);
@@ -3108,6 +3144,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (p.batch_id) await settleShownBatch(views);
             }
             if (isCurrent()) {
+              setSearching(false);
               activeSearchIdRef.current = null;
               loadingBatchRef.current = null;
               setLoadingBatch(null);
@@ -3284,7 +3321,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setBurstStrategy,
         onBatchPage: (page) => {
           if (typeof page.batch_id === "string" && typeof page.total_count === "number") {
-            nonBatchScenesActiveRef.current = false;
+            setNonBatchScenesActive(false);
             displayedBatchRef.current = page.batch_id;
             setBatchTotalCount(page.total_count);
             setBatchDelivery(deliveryFromPage(page as BatchPageResult));
@@ -3618,6 +3655,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // source. Load that selected source once its batch becomes known.
   useEffect(() => {
     if (sourceSwitchGenerationRef.current === 0 || displayedBatchRef.current !== null
+      || nonBatchScenesActiveRef.current || searchingRef.current || activeSearchIdRef.current
       || sourceViewLoading || sourceViewError) return;
     if (!sourceViews.some((view) => view.resource_id === activeResourceId && view.batch_id)) return;
     void handleSelectSource(activeResourceId).catch(() => {});
@@ -4523,7 +4561,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             activeSearchIdRef.current = null;
             if (resolvedBatchId) {
-              const views = await getSourceViews();
+              const views = await getSourceViews({ fresh: true });
               if (!isCurrentSearch()) {
                 finishSearchBusy();
                 return false;
@@ -5481,6 +5519,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              await retireStaleSourceViewForResource(effectiveResourceId);
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -6104,6 +6143,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              await retireStaleSourceViewForResource(effectiveResourceId);
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -8666,8 +8706,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         };
       });
       const rowMap = new Map(rows.map((r) => [r.scene_id, r]));
-      nonBatchScenesActiveRef.current = true;
+      setNonBatchScenesActive(true);
       displayedBatchRef.current = null;
+      setBatchDelivery(null);
       setScenes(rows);
       setBatchTotalCount(rows.length);
       setSearchError(null);
@@ -13182,6 +13223,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}
+              nonBatchScenesActive={nonBatchScenesActive}
               frozenSearchRequest={activeSourceView?.batch_id ? batchSearchRequests.get(activeSourceView.batch_id) ?? null : null}
               demSource={demSource}
               onDemSourceChange={(nextDem) => {

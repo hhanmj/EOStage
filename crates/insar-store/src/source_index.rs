@@ -94,6 +94,15 @@ CREATE TABLE IF NOT EXISTS task_snapshot_heads (
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StoreBatchRouteKey {
+    pub provider_id: String,
+    pub logical_dataset: Option<String>,
+    pub native_collection_id: Option<String>,
+    pub dataset: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoreBatchRouteHeader {
     pub batch_id: String,
     pub provider_id: String,
@@ -390,6 +399,23 @@ fn valid_view_key(resource_id: &str, request_id: Option<&str>) -> Result<(), Sto
     Ok(())
 }
 
+fn batch_timestamp_is_newer(
+    candidate_at: &str,
+    candidate_batch: &str,
+    existing_at: &str,
+    existing_batch: &str,
+) -> bool {
+    match (
+        crate::history::canonical_archive_timestamp(candidate_at),
+        crate::history::canonical_archive_timestamp(existing_at),
+    ) {
+        (Some((_, cand_ms)), Some((_, exist_ms))) => {
+            (cand_ms, candidate_batch) > (exist_ms, existing_batch)
+        }
+        _ => (candidate_at, candidate_batch) > (existing_at, existing_batch),
+    }
+}
+
 fn ensure_view_row(connection: &Connection, resource_id: &str, at: &str) -> Result<(), StoreError> {
     connection.execute(
         "INSERT OR IGNORE INTO source_views(resource_id, item_count, updated_at) VALUES (?1, 0, ?2)",
@@ -429,6 +455,23 @@ impl TaskStore {
                 native_collection_id: row.get(4)?,
                 dataset: row.get(5)?,
                 item_count: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_view_eligible_route_keys(&self) -> Result<Vec<StoreBatchRouteKey>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT provider_id, logical_dataset, native_collection_id, dataset
+             FROM search_batch_headers
+             WHERE view_eligible = 1",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(StoreBatchRouteKey {
+                provider_id: row.get(0)?,
+                logical_dataset: row.get(1)?,
+                native_collection_id: row.get(2)?,
+                dataset: row.get(3)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -479,7 +522,9 @@ impl TaskStore {
         at: &str,
     ) -> Result<(), StoreError> {
         valid_view_key(resource_id, request_id)?;
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let header: Option<(String, i64, bool)> = transaction
             .query_row(
                 "SELECT created_at, candidate_count, view_eligible
@@ -495,13 +540,27 @@ impl TaskStore {
             ));
         }
         ensure_view_row(&transaction, resource_id, at)?;
-        transaction.execute(
-            "UPDATE source_views
-             SET batch_id = ?2, searched_at = ?3, item_count = ?4, updated_at = ?5
-             WHERE resource_id = ?1
-               AND (batch_id IS NULL OR searched_at < ?3 OR (searched_at = ?3 AND batch_id < ?2))",
-            params![resource_id, batch_id, created_at, count, at],
-        )?;
+        let existing: Option<(Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT batch_id, searched_at FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let should_advance = match existing {
+            Some((Some(ref old_batch), Some(ref old_searched_at))) => {
+                batch_timestamp_is_newer(&created_at, batch_id, old_searched_at, old_batch)
+            }
+            _ => true,
+        };
+        if should_advance {
+            transaction.execute(
+                "UPDATE source_views
+                 SET batch_id = ?2, searched_at = ?3, item_count = ?4, updated_at = ?5
+                 WHERE resource_id = ?1",
+                params![resource_id, batch_id, created_at, count, at],
+            )?;
+        }
         if let Some(request_id) = request_id {
             transaction.execute(
                 "UPDATE source_views
@@ -513,6 +572,70 @@ impl TaskStore {
                 params![resource_id, request_id, at],
             )?;
         }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Retire any stale unified batch pointer for `resource_id` when a fresh
+    /// non-batch live search (such as multi-tier NISAR or open-geodata) supersedes
+    /// it, preventing old `search_batch_headers` from resurfacing on reload.
+    pub fn retire_source_view(
+        &mut self,
+        resource_id: &str,
+        route_keys: &[StoreBatchRouteKey],
+        at: &str,
+    ) -> Result<(), StoreError> {
+        valid_view_key(resource_id, None)?;
+        if at.trim().is_empty() {
+            return Err(StoreError::invalid("invalid source view retire timestamp"));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current_batch_id: Option<String> = transaction
+            .query_row(
+                "SELECT batch_id FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(batch_id) = current_batch_id {
+            transaction.execute(
+                "UPDATE search_batch_headers SET view_eligible = 0 WHERE batch_id = ?1",
+                [batch_id],
+            )?;
+        }
+        if !route_keys.is_empty() {
+            let mut stmt = transaction.prepare(
+                "UPDATE search_batch_headers
+                 SET view_eligible = 0
+                 WHERE view_eligible = 1
+                   AND provider_id = ?1
+                   AND logical_dataset IS ?2
+                   AND native_collection_id IS ?3
+                   AND dataset IS ?4",
+            )?;
+            for key in route_keys {
+                stmt.execute(params![
+                    key.provider_id,
+                    key.logical_dataset,
+                    key.native_collection_id,
+                    key.dataset,
+                ])?;
+            }
+        }
+        transaction.execute(
+            "UPDATE source_views
+             SET batch_id = NULL,
+                 searched_at = NULL,
+                 item_count = 0,
+                 pending_request_id = NULL,
+                 last_error_json = NULL,
+                 updated_at = ?2
+             WHERE resource_id = ?1",
+            params![resource_id, at],
+        )?;
         transaction.commit()?;
         Ok(())
     }

@@ -661,6 +661,7 @@ function parseEarthdataAuth(value: unknown): DesktopEarthdataAuthResult {
 type ApplicationCommand =
   | "application_list_sources"
   | "application_source_views"
+  | "application_retire_source_view"
   | "application_search_start"
   | "application_search_progress"
   | "application_search_cancel"
@@ -4988,6 +4989,8 @@ export function createTauriDesktopShellBridge(
       unified: {
         listSources: () => dependencies.invoke("application_list_sources") as Promise<SourceDescriptor[]>,
         sourceViews: () => dependencies.invoke("application_source_views") as Promise<SourceView[]>,
+        retireSourceView: (resourceId: string) =>
+          dependencies.invoke("application_retire_source_view", { resourceId }) as Promise<void>,
         searchStart: (request: UnifiedSearchRequest, options?: { bypassCache?: boolean }) =>
           dependencies.invoke(
             "application_search_start",

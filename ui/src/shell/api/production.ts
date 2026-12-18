@@ -70,6 +70,13 @@ export async function getSourceView(resourceId: string): Promise<SourceView | un
   return views.find((v) => v.resource_id === resourceId);
 }
 
+export async function retireSourceView(resourceId: string): Promise<void> {
+  if (!isTauriDesktopHost()) {
+    return;
+  }
+  await defaultUnifiedClient.retireSourceView(resourceId);
+}
+
 export async function searchStart(
   request: UnifiedSearchRequest | SearchStartParams,
   options?: { bypassCache?: boolean },
