@@ -5,12 +5,12 @@
 ### 问题修复
 - **下载目标确认弹窗与交互守卫：** 统一确认弹窗重试归属，主任务建单失败时在弹窗内 Fail-Closed 报错并提供重试入口而不提前关闭弹窗或误触发伴随 DEM 下载；新增光学任务草稿竞态守卫、中文/日文输入法组合态 `Enter` 防误触提交，并补充多语言伴随 DEM 同步提示。
 - **下载引擎与恢复可靠性：** 整景 NISAR 下载全面接入 Store 异步队列并支持建单失败卡片重试；修复 100% 落盘卡顿、`RevisionConflict` 状态丢失与流中 TLS 重置未重试问题；实现实时跨页目录预检与结构完整性校验、中性确认界面、实时感知并恢复代理、Range 停滞/塌陷自愈与续传任务 ETA 准确化、隔离瞬时超时收敛为批次末尾一次尾部重试、如实上报网络字节数并保留代理状态；细化 Earthdata 认证失败的本地化诊断文案。
-- **NISAR 在线裁剪坐标校验、IPC 与 exFAT 兼容修复：** 统一 JS/Rust `NisarSubsetGeometryV2` JSON 往返边界中整数经纬度（含 `0`/`-0.0`）的规范浮点归一化、结构等价比较与摘要哈希，消除整数经纬度研究区边界触发 `NISAR_SUBSET_V2_PREPARED_INTENT_INVALID` 的问题；修复非 `RSLC` 多层级产品批量裁剪提交时的 Tauri IPC `{ request }` 请求参数封装；修复在 macOS/Windows exFAT 外置盘上多层级写入触发 40 GB 稀疏零填充膨胀及硬链接不支持（`os error 45`）引发的产物提交失败，改用原子 `create_new` 回退提交。
+- **NISAR 在线裁剪坐标校验、IPC 与 exFAT 兼容修复：** 统一 JS/Rust `NisarSubsetGeometryV2` JSON 往返边界中整数经纬度（含 `0`/`-0.0`）的规范浮点归一化、结构等价比较与摘要哈希，消除整数经纬度研究区边界触发 `NISAR_SUBSET_V2_PREPARED_INTENT_INVALID` 的问题；修复非 `RSLC` 多层级产品批量裁剪提交时的 Tauri IPC `{ request }` 请求参数封装；修复在 macOS/Windows exFAT 外置盘上多层级写入触发 40 GB 稀疏零填充膨胀及硬链接不支持（`os error 45`）引发的产物提交失败——改用紧凑 `blocks.bin` 存储与防覆盖（no-overwrite）落盘回退路径（Windows 使用 `MoveFileExW`，Unix/macOS 先尝试防覆盖硬链接/独占重命名，并在 exFAT 等不支持的文件系统上回退为独占新建目标文件后复制提交）。
 - **平台、工具调用与边界解析修复：** 消除 ASF 250 景静默截断，修复 macOS WKWebView 第一阶段引导页镶嵌图纯黑问题与 3D 地球缩放时方位角自动回北跳变；OpenAI Responses 工具停用 strict 模式，修复提问卡片死锁与只读重复缓存问题；Windows 品牌统一并无缝兼容旧版数据目录与凭据目录命名，盘符光学波段路径按本地文件签名处理；修复 macOS exFAT 外置盘启动引导兼容性，集中化只读旧版运行组件目录兼容逻辑；修复多区域合并布尔运算顺序与实时预览、OSM 标题单行化、本地矢量 AOI 导入与拖拽识别、Shapefile `.prj` 纯 Rust 重投影，以及历史 AOI 持久化、SAR 批次残留状态、启动数据集恢复、DEM 详情提供方与字节展示、数据名称中间截断、底栏换行、GACOS 空批次回退、Sentinel-1/Burst 快捷导入与伴随凭据提示说明。
 
 ### 新功能
 - **NISAR L/S 波段全产品类型在线空间裁剪（16/16 官方产品类型全覆盖）：** 全面支持 L 波段与 S 波段全部 8 类可裁剪科学产品（`RSLC`、`GSLC`、`GCOV`、`GUNW`、`GOFF`、`RIFG`、`RUNW`、`ROFF`，共 16/16 组合）；通过 HTTP Range 远端按需裁剪，针对局部研究区可显著减少相比整景下载的传输体积（具体节省比例取决于研究区范围与产品类型）。
-- **大区域流式输出限额提升与跨次断点续传：** 将 `V2_OUTPUT_LOGICAL_LIMIT_BYTES` 从 `2 GiB` 提升至 `16 GiB`（保持 `32 MiB` 波段/`64 MiB` 分块流式内存上限与 `64 MiB` 磁盘余量准入检查，实测支持 4.6+ GiB 双极化大区域裁剪任务）；为全部非 `RSLC` 多层级 NISAR 产品新增持久化紧凑型 `blocks.bin` 跨次断点续传缓存，支持暂停与失败重试续传而不重复拉取已完成块。
+- **大区域流式输出限额提升与跨次断点续传：** 将 `V2_OUTPUT_LOGICAL_LIMIT_BYTES` 从 `2 GiB` 提升至 `16 GiB`，以 64 位偏移与尺寸计量保持 `32 MiB` 波段/`64 MiB` 分块流式内存上限与 `64 MiB` 磁盘余量准入检查，以支持大型地震与双极化大区域裁剪任务；为全部非 `RSLC` 多层级 NISAR 产品新增持久化紧凑型 `blocks.bin` 跨次断点续传缓存，支持暂停与失败重试续传而不重复拉取已完成块。
 - **规范化科学输出与下游工具链兼容：** 保留 `<granule_stem>_SUBSET.h5` 规范文件命名与标准 HDF5/元数据布局，完善 `GUNW` 分极化格网、`GOFF` 三级 `pixelOffsets`、`RIFG`/`RUNW`/`ROFF` 斜距条带坐标轴、原生 `isce3` RSLC 兼容性、L/S 波段元数据约束校验、`uint16` 掩膜保留与变长选择列表同步；在各下游工具自身支持的 NISAR 产品与波段边界内，已面向 `isce3`、`GMTSAR`、`GDAL`、`MintPy`（L 波段 `GUNW`）与 `GAMMA` 完成兼容验证。
 - **ISRO Bhoonidhi 传输与限流重试优化：** 新增 Bhoonidhi 元数据 Range 合并请求与有界限流等待退避控制，并在 `planning_revalidation` 阶段支持 HTTP 429 `Retry-After` 退避重试与任务取消响应。
 - **多源新数据渠道：** 接入 Bhoonidhi、OPERA RTC-S1、MPC S1 RTC 精正射影像与 GEM 活动断层参考层等新数据源，扩展无账号与科研数据渠道。
