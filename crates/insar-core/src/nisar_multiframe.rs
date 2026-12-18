@@ -432,6 +432,86 @@ fn push_group_if_multi(
     });
 }
 
+/// Candidate frame metrics used to select the primary mosaic anchor deterministically.
+///
+/// Strict total ordering:
+/// `(aoi_overlap_area_desc, valid_pixel_count_desc, frame_number_asc, granule_id_asc)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NisarFrameAnchorMetrics {
+    pub frame_index: usize,
+    pub frame_number: u32,
+    pub granule_id: String,
+    pub aoi_overlap_area: f64,
+    pub valid_pixel_count: usize,
+}
+
+/// Result of deterministic primary anchor selection across candidate frames.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NisarAnchorOrdering {
+    /// Original `frame_index` values ordered from primary anchor (index 0) to secondary frames.
+    pub ordered_indices: Vec<usize>,
+    /// Short deterministic tie-break reason explaining why index 0 was selected.
+    pub selection_reason: String,
+}
+
+/// Orders mosaic candidate frames by the owner-mandated total order:
+/// 1. Largest AOI overlap area (`desc`, treating relative differences `<= 1e-12` as equal)
+/// 2. Largest valid pixel count (`desc`)
+/// 3. Lowest frame number (`asc`)
+/// 4. Lexicographically smallest granule ID (`asc`)
+pub fn order_nisar_mosaic_anchors(candidates: &[NisarFrameAnchorMetrics]) -> NisarAnchorOrdering {
+    if candidates.len() <= 1 {
+        return NisarAnchorOrdering {
+            ordered_indices: candidates.iter().map(|c| c.frame_index).collect(),
+            selection_reason: "single_frame".to_owned(),
+        };
+    }
+
+    let sanitize_area = |v: f64| -> f64 {
+        if v.is_finite() && v > 0.0 {
+            v
+        } else {
+            0.0
+        }
+    };
+
+    let mut ranked: Vec<&NisarFrameAnchorMetrics> = candidates.iter().collect();
+    ranked.sort_by(|a, b| {
+        let area_a = sanitize_area(a.aoi_overlap_area);
+        let area_b = sanitize_area(b.aoi_overlap_area);
+        let scale = area_a.max(area_b).max(1.0);
+        if (area_b - area_a).abs() > 1e-12 * scale {
+            return area_b.total_cmp(&area_a);
+        }
+        b.valid_pixel_count
+            .cmp(&a.valid_pixel_count)
+            .then_with(|| a.frame_number.cmp(&b.frame_number))
+            .then_with(|| a.granule_id.cmp(&b.granule_id))
+            .then_with(|| a.frame_index.cmp(&b.frame_index))
+    });
+
+    let first = ranked[0];
+    let second = ranked[1];
+    let a0 = sanitize_area(first.aoi_overlap_area);
+    let a1 = sanitize_area(second.aoi_overlap_area);
+    let scale = a0.max(a1).max(1.0);
+    let selection_reason = if (a0 - a1).abs() > 1e-12 * scale {
+        "largest_aoi_overlap"
+    } else if first.valid_pixel_count != second.valid_pixel_count {
+        "tie_valid_pixel_count"
+    } else if first.frame_number != second.frame_number {
+        "tie_frame_number"
+    } else {
+        "tie_granule_id"
+    }
+    .to_owned();
+
+    NisarAnchorOrdering {
+        ordered_indices: ranked.into_iter().map(|c| c.frame_index).collect(),
+        selection_reason,
+    }
+}
+
 /// Manifest written to the output directory (`multiframe_manifest.json`) linking
 /// same-pass adjacent frames for L1 pass-grouped crops or L2 mosaics/fallbacks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -604,5 +684,88 @@ mod tests {
             diff_band.to_owned(),
         ]);
         assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn anchor_ordering_prefers_largest_aoi_overlap_then_deterministic_tie_break() {
+        // Asymmetric overlap: Frame 74 covers 70% vs Frame 73 covers 30% -> Frame 74 wins.
+        let asym = order_nisar_mosaic_anchors(&[
+            NisarFrameAnchorMetrics {
+                frame_index: 0,
+                frame_number: 73,
+                granule_id: "G73".to_owned(),
+                aoi_overlap_area: 0.30,
+                valid_pixel_count: 500,
+            },
+            NisarFrameAnchorMetrics {
+                frame_index: 1,
+                frame_number: 74,
+                granule_id: "G74".to_owned(),
+                aoi_overlap_area: 0.70,
+                valid_pixel_count: 100,
+            },
+        ]);
+        assert_eq!(asym.ordered_indices, vec![1, 0]);
+        assert_eq!(asym.selection_reason, "largest_aoi_overlap");
+
+        // Exact 50/50 tie -> valid_pixel_count_desc wins.
+        let tie_pixels = order_nisar_mosaic_anchors(&[
+            NisarFrameAnchorMetrics {
+                frame_index: 0,
+                frame_number: 73,
+                granule_id: "G73".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 120,
+            },
+            NisarFrameAnchorMetrics {
+                frame_index: 1,
+                frame_number: 74,
+                granule_id: "G74".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 240,
+            },
+        ]);
+        assert_eq!(tie_pixels.ordered_indices, vec![1, 0]);
+        assert_eq!(tie_pixels.selection_reason, "tie_valid_pixel_count");
+
+        // Exact 50/50 tie and equal valid pixels -> frame_number_asc wins regardless of input order.
+        let tie_frame_fwd = order_nisar_mosaic_anchors(&[
+            NisarFrameAnchorMetrics {
+                frame_index: 0,
+                frame_number: 74,
+                granule_id: "G74".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 100,
+            },
+            NisarFrameAnchorMetrics {
+                frame_index: 1,
+                frame_number: 73,
+                granule_id: "G73".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 100,
+            },
+        ]);
+        assert_eq!(tie_frame_fwd.ordered_indices, vec![1, 0]);
+        assert_eq!(tie_frame_fwd.selection_reason, "tie_frame_number");
+
+        // Exact tie down to granule_id -> granule_id_asc breaks tie deterministically.
+        let tie_id = order_nisar_mosaic_anchors(&[
+            NisarFrameAnchorMetrics {
+                frame_index: 0,
+                frame_number: 73,
+                granule_id: "G73_B".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 100,
+            },
+            NisarFrameAnchorMetrics {
+                frame_index: 1,
+                frame_number: 73,
+                granule_id: "G73_A".to_owned(),
+                aoi_overlap_area: 0.50,
+                valid_pixel_count: 100,
+            },
+        ]);
+        assert_eq!(tie_id.ordered_indices, vec![1, 0]);
+        assert_eq!(tie_id.selection_reason, "tie_granule_id");
     }
 }
