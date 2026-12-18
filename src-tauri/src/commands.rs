@@ -5440,14 +5440,15 @@ pub async fn shell_download_and_apply_app_update(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
 
     if result.should_exit {
-        // Delay exit briefly so the Tauri IPC reply flushes cleanly to the frontend
-        // before closing the running app for the Windows NSIS installer handoff.
-        let _ = std::thread::Builder::new()
-            .name("app-update-exit".to_owned())
-            .spawn(move || {
+        // Delay exit briefly on Tauri's managed async runtime so the IPC reply
+        // flushes cleanly before closing the app for the Windows NSIS handoff.
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                exit_app.exit(0);
-            });
+            })
+            .await;
+            exit_app.exit(0);
+        });
     }
 
     Ok(result)

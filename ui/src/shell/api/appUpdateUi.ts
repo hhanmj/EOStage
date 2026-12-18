@@ -64,6 +64,9 @@ export const UPDATE_LAST_AUTO_TRIGGERED_VERSION_STORAGE_KEY =
 export const UPDATE_SEEN_NOTIFICATION_VERSION_STORAGE_KEY =
   "eostage.update.seenNotificationVersion.v1";
 export const UPDATE_CHECK_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const UPDATE_CHECK_STARTUP_DELAY_MS = 2500;
+export const UPDATE_CHECK_ERROR_BACKOFF_BASE_MS = 5 * 60 * 1000;
+export const UPDATE_CHECK_ERROR_BACKOFF_MAX_MS = 60 * 60 * 1000;
 export const AUTO_UPDATE_PREF_EVENT = "eostage:auto-update-pref-changed";
 
 function getDefaultStorage(): SimpleStorage | null {
@@ -195,6 +198,27 @@ export function shouldRunPeriodicUpdateCheck(
   cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS
 ): boolean {
   return lastCheckAtMs <= 0 || nowMs - lastCheckAtMs >= cooldownMs;
+}
+
+export function computeNextUpdateCheckDelayMs(
+  nowMs: number,
+  lastSuccessfulCheckAtMs: number,
+  consecutiveFailures: number = 0,
+  minDelayMs: number = UPDATE_CHECK_STARTUP_DELAY_MS,
+  cooldownMs: number = UPDATE_CHECK_COOLDOWN_MS
+): number {
+  if (lastSuccessfulCheckAtMs > 0 && nowMs - lastSuccessfulCheckAtMs < cooldownMs) {
+    return Math.max(minDelayMs, lastSuccessfulCheckAtMs + cooldownMs - nowMs);
+  }
+  if (consecutiveFailures > 0) {
+    const exponent = Math.min(consecutiveFailures - 1, 6);
+    const backoff = Math.min(
+      UPDATE_CHECK_ERROR_BACKOFF_MAX_MS,
+      UPDATE_CHECK_ERROR_BACKOFF_BASE_MS * 2 ** exponent
+    );
+    return Math.max(minDelayMs, backoff);
+  }
+  return minDelayMs;
 }
 
 export function notifyAutoUpdatePreferenceChanged(): void {

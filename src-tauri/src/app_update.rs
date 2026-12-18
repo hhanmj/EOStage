@@ -22,7 +22,7 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -38,11 +38,46 @@ const DIRECT_METADATA_FALLBACK_CAP: Duration = Duration::from_secs(4);
 const DIRECT_DOWNLOAD_FALLBACK_CAP: Duration = Duration::from_secs(10);
 const VERIFIED_RELEASE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
-static VERIFIED_RELEASE_CACHE: OnceLock<Mutex<Option<VerifiedReleaseRecord>>> = OnceLock::new();
+#[derive(Default)]
+struct VerifiedReleaseCacheState {
+    latest_seq: u64,
+    record: Option<VerifiedReleaseRecord>,
+}
+
+static VERIFIED_RELEASE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
+static VERIFIED_RELEASE_CACHE: OnceLock<Mutex<VerifiedReleaseCacheState>> = OnceLock::new();
 static UPDATE_INSTALL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-fn verified_release_cache() -> &'static Mutex<Option<VerifiedReleaseRecord>> {
-    VERIFIED_RELEASE_CACHE.get_or_init(|| Mutex::new(None))
+fn verified_release_cache() -> &'static Mutex<VerifiedReleaseCacheState> {
+    VERIFIED_RELEASE_CACHE.get_or_init(|| Mutex::new(VerifiedReleaseCacheState::default()))
+}
+
+fn next_verified_release_cache_seq() -> u64 {
+    VERIFIED_RELEASE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn update_verified_release_cache(
+    seq: u64,
+    status: &str,
+    has_update: bool,
+    verified: Option<VerifiedReleaseRecord>,
+) {
+    // Transient offline/timeout failures must never clear or overwrite a previously verified release.
+    if status == "offline_error" {
+        return;
+    }
+    if let Ok(mut guard) = verified_release_cache().lock() {
+        if seq < guard.latest_seq {
+            return;
+        }
+        if !has_update {
+            guard.latest_seq = seq;
+            guard.record = None;
+        } else if let Some(record) = verified {
+            guard.latest_seq = seq;
+            guard.record = Some(record);
+        }
+    }
 }
 
 struct InstallFlightGuard<'a>(&'a AtomicBool);
@@ -874,7 +909,9 @@ where
                 if allow_unresolved_for_proxy {
                     return Ok(None);
                 }
-                return Err(format!("DNS 解析返回空地址 ({lookup_host})"));
+                return Err(format!(
+                    "UPDATE_DIRECT_DNS_EMPTY: DNS 解析返回空地址 ({lookup_host})"
+                ));
             }
             for addr in &addrs {
                 if is_forbidden_ip(addr.ip()) && !is_tun_fake_ip(addr.ip()) {
@@ -891,7 +928,9 @@ where
                 let _ = remaining_budget(deadline, timeout_code)?;
                 Ok(None)
             } else {
-                Err(format!("DNS 解析失败 ({lookup_host}): {e}"))
+                Err(format!(
+                    "UPDATE_DIRECT_DNS_FAILED: DNS 解析失败 ({lookup_host}): {e}"
+                ))
             }
         }
         Err(_) => {
@@ -913,7 +952,7 @@ fn resolve_host_with_deadline(
     resolve_host_with_deadline_using(lookup_host, port, deadline, timeout_code, false, |h, p| {
         (h.as_str(), p).to_socket_addrs().map(|it| it.collect())
     })?
-    .ok_or_else(|| format!("DNS 解析返回空地址 ({lookup_host})"))
+    .ok_or_else(|| format!("UPDATE_DIRECT_DNS_EMPTY: DNS 解析返回空地址 ({lookup_host})"))
 }
 
 fn screen_proxy_target_ips_with_resolver<F>(
@@ -963,21 +1002,20 @@ enum HopRouteMode {
     ForceSystemProxy,
 }
 
-fn is_eligible_for_system_proxy_fallback(err: &str) -> bool {
-    !err.contains("SSRF_")
-        && !err.contains("UPDATE_URL_")
-        && !err.contains("TOO_MANY_REDIRECTS")
-        && !err.contains("REDIRECT_MISSING_LOCATION")
-        && !err.contains("UPDATE_INVALID_")
-        && !err.contains("UPDATE_METADATA_")
-        && !err.contains("UPDATE_SHA256_")
-        && !err.contains("INSTALLER_INVALID_")
-        && !err.contains("UPDATE_UNEXPECTED_")
-        && !err.contains("UPDATE_SIZE_")
-        && !err.contains("UPDATE_STREAM_QUOTA_")
-        && !err.contains("UPDATE_EMPTY_PAYLOAD")
-        && !err.contains("UPDATE_TRUNCATED_DOWNLOAD")
-        && !err.contains("UPDATE_DOWNLOAD_HTTP_ERROR")
+fn is_retryable_direct_transport_error(err: &str) -> bool {
+    // Allowlist strictly genuine direct DNS/connect/TLS/stream transport & timeout errors.
+    // Never retry SSRF/allowlist rejections, malformed redirects, HTTP 4xx/5xx, SHA-256 errors, or local disk I/O errors.
+    const RETRYABLE_PREFIXES: &[&str] = &[
+        "UPDATE_DIRECT_DNS_EMPTY:",
+        "UPDATE_DIRECT_DNS_FAILED:",
+        "UPDATE_TRANSPORT_ERROR:",
+        "UPDATE_TRANSPORT_READ_ERROR:",
+        "UPDATE_CHECK_TIMEOUT:",
+        "UPDATE_DOWNLOAD_TIMEOUT:",
+    ];
+    RETRYABLE_PREFIXES
+        .iter()
+        .any(|prefix| err.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -1132,7 +1170,7 @@ fn send_validated_hop_with_resolver(
         if e.is_timeout() || Instant::now() >= attempt_deadline {
             format!("{timeout_code}: 更新网络请求超时")
         } else {
-            format!("网络请求失败: {e}")
+            format!("UPDATE_TRANSPORT_ERROR: 网络请求失败: {e}")
         }
     })?;
     let _ = remaining_budget(attempt_deadline, timeout_code)?;
@@ -1152,6 +1190,7 @@ fn fetch_with_validated_redirects_with_resolver(
     initial_force_system_proxy: bool,
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
+    proxy_fallback_attempted: Option<&AtomicBool>,
 ) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), String> {
     let initial_parsed =
         validate_url_against_allowlist(initial_url, initial_kind, allow_test_loopback)?;
@@ -1177,6 +1216,7 @@ fn fetch_with_validated_redirects_with_resolver(
         }
 
         let can_fallback_this_hop = !use_system_proxy
+            && !proxy_fallback_attempted.is_some_and(|flag| flag.load(Ordering::Acquire))
             && proxy_mode == NetworkProxyMode::Direct
             && (!validated.is_loopback || allow_loopback_proxy_in_test);
         let fallback_proxy = if can_fallback_this_hop {
@@ -1220,10 +1260,13 @@ fn fetch_with_validated_redirects_with_resolver(
             Err(err)
                 if can_fallback_this_hop
                     && fallback_proxy.is_some()
-                    && is_eligible_for_system_proxy_fallback(&err)
+                    && is_retryable_direct_transport_error(&err)
                     && Instant::now() < deadline =>
             {
                 use_system_proxy = true;
+                if let Some(flag) = proxy_fallback_attempted {
+                    flag.store(true, Ordering::Release);
+                }
                 send_validated_hop_with_resolver(
                     application,
                     &validated,
@@ -1312,7 +1355,7 @@ fn read_limited_bytes(
             if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
                 "UPDATE_CHECK_TIMEOUT: 读取更新响应超时".to_owned()
             } else {
-                format!("读取更新响应失败: {e}")
+                format!("UPDATE_TRANSPORT_READ_ERROR: 读取更新响应失败: {e}")
             }
         })?;
         remaining_budget(deadline, "UPDATE_CHECK_TIMEOUT")?;
@@ -1530,6 +1573,7 @@ pub fn check_latest_release(
     current_version: &str,
 ) -> AppUpdateCheckResult {
     let deadline = Instant::now() + METADATA_CHECK_TIMEOUT;
+    let seq = next_verified_release_cache_seq();
     let (result, verified) = check_latest_release_from_url_inner(
         application,
         current_version,
@@ -1539,15 +1583,7 @@ pub fn check_latest_release(
         false,
         &SystemProxyLookup::OsAndEnv,
     );
-    if !result.has_update {
-        if let Ok(mut guard) = verified_release_cache().lock() {
-            *guard = None;
-        }
-    } else if let Some(record) = verified {
-        if let Ok(mut guard) = verified_release_cache().lock() {
-            *guard = Some(record);
-        }
-    }
+    update_verified_release_cache(seq, &result.status, result.has_update, verified);
     result
 }
 
@@ -1612,11 +1648,13 @@ fn check_latest_release_from_url_inner(
         .map(|s| s.proxy_mode())
         .unwrap_or(NetworkProxyMode::Auto);
 
+    let proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
     let run_metadata_fetch =
         |force_system_proxy: bool| -> Result<(MetadataFetchResult, bool), String> {
             let app_clone = AgentApplication(Arc::clone(&application.0));
             let url_owned = check_url.to_owned();
             let lookup_clone = system_proxy_lookup.clone();
+            let proxy_attempted_clone = Arc::clone(&proxy_fallback_attempted);
             let cancel_flag = Arc::new(AtomicBool::new(false));
             run_with_hard_deadline(
                 deadline,
@@ -1635,6 +1673,7 @@ fn check_latest_release_from_url_inner(
                         force_system_proxy,
                         allow_loopback_proxy_in_test,
                         &lookup_clone,
+                        Some(proxy_attempted_clone.as_ref()),
                     )?;
                     if cancelled.load(Ordering::Acquire) {
                         return Err("UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned());
@@ -1673,8 +1712,9 @@ fn check_latest_release_from_url_inner(
         Ok(outcome) => outcome,
         Err(err)
             if proxy_mode == NetworkProxyMode::Direct
-                && is_eligible_for_system_proxy_fallback(&err)
+                && is_retryable_direct_transport_error(&err)
                 && Instant::now() < deadline
+                && !proxy_fallback_attempted.swap(true, Ordering::AcqRel)
                 && validate_url_against_allowlist(
                     check_url,
                     UrlAllowlistKind::ReleaseCheck,
@@ -3403,28 +3443,32 @@ fn spawn_os_installer(
     {
         use std::os::windows::process::CommandExt;
         use std::process::Stdio;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         if lower.ends_with(".msi") {
-            std::process::Command::new("msiexec.exe")
-                .arg("/i")
-                .arg(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .spawn()
-                .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
+            spawn_windows_detached_with(|flags| {
+                std::process::Command::new("msiexec.exe")
+                    .arg("/i")
+                    .arg(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags)
+                    .spawn()
+                    .map(|_| ())
+            })
+            .map_err(|e| format!("启动 MSI 安装程序失败: {e}"))?;
             return Ok(true);
         }
         if lower.ends_with(".exe") {
-            std::process::Command::new(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .spawn()
-                .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
+            spawn_windows_detached_with(|flags| {
+                std::process::Command::new(path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(flags)
+                    .spawn()
+                    .map(|_| ())
+            })
+            .map_err(|e| format!("启动 Windows 安装程序失败: {e}"))?;
             return Ok(true);
         }
     }
@@ -3432,6 +3476,34 @@ fn spawn_os_installer(
     let _ = (stage_dir_fd, expected_stage_dev_ino);
     let _ = (path, lower);
     Ok(false)
+}
+
+#[cfg(any(windows, test))]
+const WIN_DETACHED_PROCESS: u32 = 0x0000_0008;
+#[cfg(any(windows, test))]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(any(windows, test))]
+const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+#[cfg(any(windows, test))]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+
+#[cfg(any(windows, test))]
+fn spawn_windows_detached_with<F>(mut spawn_with_flags: F) -> Result<(), std::io::Error>
+where
+    F: FnMut(u32) -> Result<(), std::io::Error>,
+{
+    let primary_flags =
+        WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_BREAKAWAY_FROM_JOB;
+    match spawn_with_flags(primary_flags) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED) =>
+        {
+            spawn_with_flags(WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(unix)]
@@ -3694,7 +3766,7 @@ fn download_and_apply_app_update_inner_with_resolver(
         verified_release_cache()
             .lock()
             .ok()
-            .and_then(|guard| guard.clone())
+            .and_then(|guard| guard.record.clone())
             .filter(|rec| {
                 rec.fetched_at.elapsed() <= VERIFIED_RELEASE_CACHE_TTL
                     && rec.normalized_version == requested_version
@@ -3707,6 +3779,7 @@ fn download_and_apply_app_update_inner_with_resolver(
     let verified_record = match cached {
         Some(rec) => rec,
         None => {
+            let seq = next_verified_release_cache_seq();
             let (check_res, maybe_rec) = check_latest_release_from_url_inner(
                 application,
                 current_version,
@@ -3716,19 +3789,21 @@ fn download_and_apply_app_update_inner_with_resolver(
                 allow_loopback_proxy_in_test,
                 system_proxy_lookup,
             );
-            let rec = maybe_rec.ok_or_else(|| {
+            if !allow_test_loopback {
+                update_verified_release_cache(
+                    seq,
+                    &check_res.status,
+                    check_res.has_update,
+                    maybe_rec.clone(),
+                );
+            }
+            maybe_rec.ok_or_else(|| {
                 if !check_res.has_update {
                     "UPDATE_NO_NEWER_RELEASE: 服务端未确认存在可安装的新版本".to_owned()
                 } else {
                     "UPDATE_MISSING_SHA256: 官方发布未提供已签名 SHA-256 校验摘要，请前往发布页手动下载".to_owned()
                 }
-            })?;
-            if !allow_test_loopback {
-                if let Ok(mut guard) = verified_release_cache().lock() {
-                    *guard = Some(rec.clone());
-                }
-            }
-            rec
+            })?
         }
     };
 
@@ -3787,6 +3862,7 @@ fn download_and_apply_app_update_inner_with_resolver(
         .map(|s| s.proxy_mode())
         .unwrap_or(NetworkProxyMode::Auto);
 
+    let download_proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
     let run_download_stage = |force_system_proxy: bool| -> Result<StagedDownload, String> {
         let dl_cancel = Arc::new(AtomicBool::new(false));
         let app_clone = AgentApplication(Arc::clone(&application.0));
@@ -3796,6 +3872,7 @@ fn download_and_apply_app_update_inner_with_resolver(
         let asset_name_w = asset_name.clone();
         let expected_sha_w = expected_sha256.clone();
         let lookup_clone = system_proxy_lookup.clone();
+        let proxy_attempted_clone = Arc::clone(&download_proxy_fallback_attempted);
 
         run_with_hard_deadline(
             deadline,
@@ -3815,6 +3892,7 @@ fn download_and_apply_app_update_inner_with_resolver(
                     force_system_proxy,
                     allow_loopback_proxy_in_test,
                     &lookup_clone,
+                    Some(proxy_attempted_clone.as_ref()),
                 )?;
                 if cancelled.load(Ordering::Acquire) {
                     return Err("UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned());
@@ -3928,7 +4006,7 @@ fn download_and_apply_app_update_inner_with_resolver(
                         if e.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
                             "UPDATE_DOWNLOAD_TIMEOUT: 下载安装包超时".to_owned()
                         } else {
-                            format!("读取安装包流失败: {e}")
+                            format!("UPDATE_TRANSPORT_READ_ERROR: 读取安装包流失败: {e}")
                         }
                     })?;
                     if cancelled.load(Ordering::Acquire) {
@@ -4017,8 +4095,9 @@ fn download_and_apply_app_update_inner_with_resolver(
         Ok(staged) => staged,
         Err(err)
             if proxy_mode == NetworkProxyMode::Direct
-                && is_eligible_for_system_proxy_fallback(&err)
+                && is_retryable_direct_transport_error(&err)
                 && Instant::now() < deadline
+                && !download_proxy_fallback_attempted.swap(true, Ordering::AcqRel)
                 && (!initial_url.is_loopback || allow_loopback_proxy_in_test)
                 && system_proxy_lookup
                     .resolve(&initial_url.scheme, &initial_url.host, initial_url.port)
@@ -6323,5 +6402,260 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         )
         .expect("deserialize AppUpdateInstallResult");
         assert!(!parsed.should_exit);
+    }
+
+    fn spawn_counting_proxy_server(
+        max_accepts: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind counting proxy");
+        let addr = listener.local_addr().expect("proxy addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            for _ in 0..max_accepts {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), hits)
+    }
+
+    #[test]
+    fn non_transport_errors_do_not_trigger_system_proxy_fallback() {
+        assert!(!is_retryable_direct_transport_error(
+            "解析重定向地址失败: invalid IPv6 address"
+        ));
+        assert!(!is_retryable_direct_transport_error(
+            "创建更新目录失败: Permission denied"
+        ));
+        assert!(!is_retryable_direct_transport_error(
+            "SSRF_FORBIDDEN_RESOLVED_IP: 127.0.0.1"
+        ));
+        assert!(!is_retryable_direct_transport_error(
+            "UPDATE_DOWNLOAD_HTTP_ERROR: HTTP 500"
+        ));
+        assert!(!is_retryable_direct_transport_error(
+            "UPDATE_SHA256_MISMATCH: mismatch"
+        ));
+        assert!(is_retryable_direct_transport_error(
+            "UPDATE_TRANSPORT_ERROR: connection refused"
+        ));
+        assert!(is_retryable_direct_transport_error(
+            "UPDATE_DIRECT_DNS_FAILED: nxdomain"
+        ));
+        assert!(is_retryable_direct_transport_error(
+            "UPDATE_CHECK_TIMEOUT: 更新网络请求超时"
+        ));
+
+        let tmp = TestTempDir::new("upd-no-proxy-non-transport");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        // 1. Malformed redirect Location on direct metadata check must NOT fall back to system proxy
+        let bad_redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redir server");
+        let bad_redir_port = bad_redir_listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = bad_redir_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://[::1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(2);
+        let redir_url =
+            format!("http://127.0.0.1:{bad_redir_port}/repos/hhanmj/EOStage/releases/latest");
+        let redir_res = check_latest_release_from_url_inner(
+            &app,
+            "0.1.1",
+            &redir_url,
+            Instant::now() + Duration::from_secs(3),
+            true,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
+        )
+        .0;
+        assert_eq!(redir_res.status, "offline_error");
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "malformed redirect must not retry via system proxy"
+        );
+
+        // 2. Local disk I/O error during installer staging must NOT fall back to system proxy
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+        let asset_listener = TcpListener::bind("127.0.0.1:0").expect("bind asset server");
+        let asset_port = asset_listener.local_addr().unwrap().port();
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let asset_url = format!("http://127.0.0.1:{asset_port}/{asset_name}");
+        let meta_url = format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest");
+        let meta_body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": asset_url,
+                "digest": format!("sha256:{expected_sha}"),
+                "size": payload_bytes.len()
+            }]
+        }))
+        .unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    meta_body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&meta_body);
+            }
+        });
+        let payload_clone = payload_bytes.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = asset_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_clone.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&payload_clone);
+            }
+        });
+
+        // Point app_data_dir at a regular file so creating the updates directory fails with a disk I/O error.
+        let blocking_file = tmp.path().join("not-a-directory");
+        fs::write(&blocking_file, b"blocked").expect("create blocking file");
+        let flag = AtomicBool::new(false);
+        let disk_err = download_and_apply_app_update_inner_with_resolver(
+            &app,
+            &blocking_file,
+            "0.1.1",
+            &AppUpdateInstallRequest {
+                version: "v0.2.0".to_owned(),
+                asset_name: None,
+                expected_sha256: None,
+                launch_after_download: Some(false),
+            },
+            &meta_url,
+            &flag,
+            true,
+            true,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(Some(proxy_url)),
+        )
+        .unwrap_err();
+        assert!(
+            disk_err.contains("读取路径属性失败")
+                || disk_err.contains("创建更新目录失败")
+                || disk_err.contains("暂存目录")
+                || disk_err.contains("Not a directory"),
+            "unexpected disk err: {disk_err}"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "local disk error must not retry via system proxy"
+        );
+    }
+
+    #[test]
+    fn verified_release_cache_ignores_out_of_order_and_offline_updates() {
+        let older_seq = next_verified_release_cache_seq();
+        let newer_seq = next_verified_release_cache_seq();
+        let newer_record = VerifiedReleaseRecord {
+            tag_name: "v9.9.9".to_owned(),
+            normalized_version: "9.9.9".to_owned(),
+            asset: SelectedInstallerAsset {
+                asset_name: "EOStage_9.9.9_x64-setup.exe".to_owned(),
+                download_url: "https://github.com/hhanmj/EOStage/releases/download/v9.9.9/EOStage_9.9.9_x64-setup.exe".to_owned(),
+                sha256: Some("a".repeat(64)),
+                size_bytes: Some(1024),
+                install_strategy: "windows_installer".to_owned(),
+            },
+            fetched_at: Instant::now(),
+        };
+        update_verified_release_cache(
+            newer_seq,
+            "update_available",
+            true,
+            Some(newer_record.clone()),
+        );
+        // Out-of-order older completion reporting up_to_date must not clear newer record
+        update_verified_release_cache(older_seq, "up_to_date", false, None);
+        {
+            let guard = verified_release_cache().lock().unwrap();
+            assert_eq!(
+                guard.record.as_ref().map(|r| r.tag_name.as_str()),
+                Some("v9.9.9")
+            );
+        }
+        // Transient offline_error even with higher sequence must not clear verified record
+        let offline_seq = next_verified_release_cache_seq();
+        update_verified_release_cache(offline_seq, "offline_error", false, None);
+        {
+            let guard = verified_release_cache().lock().unwrap();
+            assert_eq!(
+                guard.record.as_ref().map(|r| r.tag_name.as_str()),
+                Some("v9.9.9")
+            );
+        }
+        // Definitive newer up_to_date cleans cache back up so other tests remain isolated
+        let clear_seq = next_verified_release_cache_seq();
+        update_verified_release_cache(clear_seq, "up_to_date", false, None);
+        {
+            let guard = verified_release_cache().lock().unwrap();
+            assert!(guard.record.is_none());
+        }
+    }
+
+    #[test]
+    fn windows_detached_spawn_falls_back_when_breakaway_is_denied() {
+        let mut seen_flags = Vec::new();
+        spawn_windows_detached_with(|flags| {
+            seen_flags.push(flags);
+            if flags & WIN_CREATE_BREAKAWAY_FROM_JOB != 0 {
+                Err(std::io::Error::from_raw_os_error(WIN_ERROR_ACCESS_DENIED))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("fallback spawn without breakaway succeeds");
+        assert_eq!(
+            seen_flags,
+            vec![
+                WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP | WIN_CREATE_BREAKAWAY_FROM_JOB,
+                WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP,
+            ]
+        );
+
+        let mut err_flags = Vec::new();
+        let fatal = spawn_windows_detached_with(|flags| {
+            err_flags.push(flags);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing installer",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(fatal.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(err_flags.len(), 1);
     }
 }

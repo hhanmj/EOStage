@@ -257,8 +257,9 @@ import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/li
 import {
   type AppUpdateCheckResultView,
   type CoordinatedUpdateCheckOutcome,
-  UPDATE_CHECK_COOLDOWN_MS,
+  UPDATE_CHECK_STARTUP_DELAY_MS,
   canInstallInApp,
+  computeNextUpdateCheckDelayMs,
   isVersionSkipped,
   normalizeVersionTag,
   readAutoCheckEnabled,
@@ -1084,17 +1085,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [autoCheckEnabled, setAutoCheckEnabled] = useState<boolean>(() =>
     readAutoCheckEnabled()
   );
-  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() =>
-    readAutoUpdateEnabled()
-  );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
   const [updateExitingForInstall, setUpdateExitingForInstall] = useState(false);
   const [updateInstallStatuses, setUpdateInstallStatuses] = useState<
     Record<string, AppUpdateDialogStatusMessage>
   >({});
-  const updateCheckGenRef = useRef(0);
-  const updateCheckInFlightRef = useRef(false);
+  const inFlightUpdateCheckPromiseRef =
+    useRef<Promise<CoordinatedUpdateCheckOutcome> | null>(null);
+  const consecutiveUpdateFailuresRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1115,15 +1114,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     updateSectionMountedRef.current = true;
     return () => {
       updateSectionMountedRef.current = false;
-      updateCheckGenRef.current += 1;
-      updateCheckInFlightRef.current = false;
+      inFlightUpdateCheckPromiseRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     return subscribeAutoUpdatePreferenceChanged(() => {
       setAutoCheckEnabled(readAutoCheckEnabled());
-      setAutoUpdateEnabled(readAutoUpdateEnabled());
     });
   }, []);
 
@@ -1243,54 +1240,66 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const runCoordinatedUpdateCheck =
-    useCallback(async (): Promise<CoordinatedUpdateCheckOutcome> => {
-      const gen = ++updateCheckGenRef.current;
-      updateCheckInFlightRef.current = true;
-      try {
-        const res = await checkAppUpdate();
-        if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen) {
-          return { stale: true };
-        }
-        if (!res) {
-          return { stale: false, result: null };
-        }
-        // Only record the 6-hour cooldown after a definitive release status; never silence checks after offline/transient errors.
-        if (shouldRecordUpdateCheckCooldown(res.status)) {
-          writeLastUpdateCheckAt(Date.now());
-          latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
-          setLatestUpdateResult(res);
-        }
-        const normVersion = normalizeVersionTag(res.latest_version);
-        if (!updateDialogOpenRef.current) {
-          setUpdateInstallStatuses((prev) => {
-            if (!res.has_update || !normVersion) {
-              return Object.keys(prev).length === 0 ? prev : {};
-            }
-            const kept = prev[normVersion];
-            return kept ? { [normVersion]: kept } : {};
-          });
-        }
-        if (
-          res.has_update &&
-          res.latest_version &&
-          normVersion &&
-          !updateInstallInFlightRef.current &&
-          !updateDialogOpenRef.current &&
-          readAutoUpdateEnabled() &&
-          !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
-          canInstallInApp(res) &&
-          readLastAutoTriggeredVersion() !== normVersion &&
-          autoTriggeredInFlightVersionRef.current !== normVersion
-        ) {
-          autoTriggeredInFlightVersionRef.current = normVersion;
-          void startAppUpdateInstall(res, { isAuto: true });
-        }
-        return { stale: false, result: res };
-      } finally {
-        if (updateCheckGenRef.current === gen) {
-          updateCheckInFlightRef.current = false;
-        }
+    useCallback((): Promise<CoordinatedUpdateCheckOutcome> => {
+      if (inFlightUpdateCheckPromiseRef.current) {
+        return inFlightUpdateCheckPromiseRef.current;
       }
+      let pending: Promise<CoordinatedUpdateCheckOutcome> | null = null;
+      pending = (async (): Promise<CoordinatedUpdateCheckOutcome> => {
+        try {
+          const res = await checkAppUpdate();
+          if (!updateSectionMountedRef.current) {
+            return { stale: true };
+          }
+          if (!res) {
+            return { stale: false, result: null };
+          }
+          // Only record the 6-hour cooldown after a definitive release status; never silence checks after offline/transient errors.
+          if (shouldRecordUpdateCheckCooldown(res.status)) {
+            consecutiveUpdateFailuresRef.current = 0;
+            writeLastUpdateCheckAt(Date.now());
+            latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
+            setLatestUpdateResult(res);
+          } else {
+            consecutiveUpdateFailuresRef.current += 1;
+          }
+          const normVersion = normalizeVersionTag(res.latest_version);
+          if (!updateDialogOpenRef.current) {
+            setUpdateInstallStatuses((prev) => {
+              if (!res.has_update || !normVersion) {
+                return Object.keys(prev).length === 0 ? prev : {};
+              }
+              const kept = prev[normVersion];
+              return kept ? { [normVersion]: kept } : {};
+            });
+          }
+          if (
+            res.has_update &&
+            res.latest_version &&
+            normVersion &&
+            !updateInstallInFlightRef.current &&
+            !updateDialogOpenRef.current &&
+            readAutoUpdateEnabled() &&
+            !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
+            canInstallInApp(res) &&
+            readLastAutoTriggeredVersion() !== normVersion &&
+            autoTriggeredInFlightVersionRef.current !== normVersion
+          ) {
+            autoTriggeredInFlightVersionRef.current = normVersion;
+            void startAppUpdateInstall(res, { isAuto: true });
+          }
+          return { stale: false, result: res };
+        } catch (err) {
+          consecutiveUpdateFailuresRef.current += 1;
+          throw err;
+        } finally {
+          if (inFlightUpdateCheckPromiseRef.current === pending) {
+            inFlightUpdateCheckPromiseRef.current = null;
+          }
+        }
+      })();
+      inFlightUpdateCheckPromiseRef.current = pending;
+      return pending;
     }, [startAppUpdateInstall]);
 
   const availableTitlebarUpdate = useMemo(() => {
@@ -1330,25 +1339,72 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     let cancelled = false;
+    let nextTimer: number | null = null;
+
+    const clearScheduledTimer = () => {
+      if (nextTimer !== null) {
+        window.clearTimeout(nextTimer);
+        nextTimer = null;
+      }
+    };
+
+    const scheduleNextTimer = (minDelayMs: number) => {
+      if (cancelled) return;
+      clearScheduledTimer();
+      const delayMs = computeNextUpdateCheckDelayMs(
+        Date.now(),
+        readLastUpdateCheckAt(),
+        consecutiveUpdateFailuresRef.current,
+        minDelayMs
+      );
+      nextTimer = window.setTimeout(() => {
+        nextTimer = null;
+        void runBackgroundCheck();
+      }, delayMs);
+    };
+
+    const runBackgroundCheck = async () => {
+      if (cancelled) return;
+      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+        scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+        return;
+      }
+      try {
+        await runCoordinatedUpdateCheck();
+      } catch {
+        // Error counter already incremented in runCoordinatedUpdateCheck
+      } finally {
+        if (!cancelled) {
+          scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+        }
+      }
+    };
+
     const triggerIfDue = () => {
-      if (cancelled || updateCheckInFlightRef.current) return;
+      if (cancelled || inFlightUpdateCheckPromiseRef.current) return;
       if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
         return;
       }
-      void runCoordinatedUpdateCheck().catch(() => {});
+      clearScheduledTimer();
+      void runBackgroundCheck();
     };
-    const startupTimer = window.setTimeout(triggerIfDue, 2500);
-    const periodicTimer = window.setInterval(triggerIfDue, UPDATE_CHECK_COOLDOWN_MS);
+
+    const onOnline = () => {
+      consecutiveUpdateFailuresRef.current = 0;
+      triggerIfDue();
+    };
+
+    // Dynamically schedule next check from `lastCheckAt + 6h - now` instead of a blind 6h interval.
+    scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
     window.addEventListener("focus", triggerIfDue);
-    window.addEventListener("online", triggerIfDue);
+    window.addEventListener("online", onOnline);
     return () => {
       cancelled = true;
-      window.clearTimeout(startupTimer);
-      window.clearInterval(periodicTimer);
+      clearScheduledTimer();
       window.removeEventListener("focus", triggerIfDue);
-      window.removeEventListener("online", triggerIfDue);
+      window.removeEventListener("online", onOnline);
     };
-  }, [autoCheckEnabled, autoUpdateEnabled, runCoordinatedUpdateCheck]);
+  }, [autoCheckEnabled, runCoordinatedUpdateCheck]);
 
   const { sync: syncOfficialModels, reset: resetOfficialModelSync } = useOfficialCatalogAutoSync();
   const refreshingAccountRef = useRef(false);

@@ -20,7 +20,11 @@ import {
   UPDATE_AUTO_CHECK_STORAGE_KEY,
   UPDATE_AUTO_INSTALL_STORAGE_KEY,
   UPDATE_CHECK_COOLDOWN_MS,
+  UPDATE_CHECK_ERROR_BACKOFF_BASE_MS,
+  UPDATE_CHECK_ERROR_BACKOFF_MAX_MS,
+  UPDATE_CHECK_STARTUP_DELAY_MS,
   UPDATE_LAST_CHECK_AT_STORAGE_KEY,
+  computeNextUpdateCheckDelayMs,
   readAutoCheckEnabled,
   readAutoUpdateEnabled,
   readLastUpdateCheckAt,
@@ -109,6 +113,34 @@ test("AppUpdateUi preference defaults and cooldown helpers enforce notify-only d
   assert.equal(
     shouldRunPeriodicUpdateCheck(now, now - UPDATE_CHECK_COOLDOWN_MS - 1),
     true,
+  );
+
+  // Dynamic timer scheduling honors remaining cooldown from lastSuccessfulCheckAt
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, 0, 0),
+    UPDATE_CHECK_STARTUP_DELAY_MS,
+  );
+  const fiveHoursMs = 5 * 60 * 60 * 1000;
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, now - fiveHoursMs, 0),
+    UPDATE_CHECK_COOLDOWN_MS - fiveHoursMs,
+  );
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, now - UPDATE_CHECK_COOLDOWN_MS - 500, 0),
+    UPDATE_CHECK_STARTUP_DELAY_MS,
+  );
+  // Errors back off exponentially starting at 5m capped at 60m without locking out 6h
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, 0, 1),
+    UPDATE_CHECK_ERROR_BACKOFF_BASE_MS,
+  );
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, 0, 2),
+    UPDATE_CHECK_ERROR_BACKOFF_BASE_MS * 2,
+  );
+  assert.equal(
+    computeNextUpdateCheckDelayMs(now, 0, 10),
+    UPDATE_CHECK_ERROR_BACKOFF_MAX_MS,
   );
 });
 
@@ -244,4 +276,93 @@ test("DesktopWorkbench auto-checks by default (notify only), skips cooldown on o
     window.dispatchEvent(new Event("focus"));
   });
   await waitFor(() => assert.equal(checkCalls, 3));
+  cleanup();
+  clearTestDesktopShellBridge();
+});
+
+test("DesktopWorkbench coalesces concurrent background and manual About update checks without dropping results", async () => {
+  cleanup();
+  clearTestDesktopShellBridge();
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  window.localStorage.clear();
+  let checkCalls = 0;
+  let resolveCheck: ((value: AppUpdateCheckResultView) => void) | null = null;
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      checkAppUpdate: () => {
+        checkCalls += 1;
+        return new Promise<AppUpdateCheckResultView>((resolve) => {
+          resolveCheck = resolve;
+        });
+      },
+    },
+  });
+
+  render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>,
+  );
+
+  try {
+    // 1. Wait for startup background update check to enter in-flight state
+    await waitFor(() => assert.equal(checkCalls, 1), { timeout: 5000 });
+    assert.ok(resolveCheck, "background update check should be in flight");
+
+    // 2. While background check is still pending, user opens About EOStage and clicks Check for Updates
+    const aboutBtn = await waitFor(() => {
+      const btn = document.querySelector('[data-testid="rail-open-about-btn"]');
+      assert.ok(btn);
+      return btn as HTMLElement;
+    });
+    fireEvent.click(aboutBtn);
+
+    const manualCheckBtn = await waitFor(() => {
+      const btn = document.querySelector('[data-testid="about-check-update-btn"]');
+      assert.ok(btn);
+      return btn as HTMLElement;
+    });
+    fireEvent.click(manualCheckBtn);
+
+    // Must share the in-flight check instead of launching a second checkAppUpdate() call
+    assert.equal(checkCalls, 1);
+
+    // 3. Resolve the shared promise once and confirm BOTH titlebar pill and About modal receive v0.2.0
+    await act(async () => {
+      resolveCheck?.(sampleUpdate());
+    });
+
+    await waitFor(() => {
+      const pill = document.querySelector('[data-testid="titlebar-update-pill"]');
+      assert.ok(pill);
+    });
+    await waitFor(() => {
+      const modalStatus = document.querySelector('[data-testid="about-update-status"]');
+      assert.ok(modalStatus?.textContent?.includes("v0.2.0"));
+    });
+    assert.equal(checkCalls, 1);
+  } finally {
+    cleanup();
+    clearTestDesktopShellBridge();
+  }
 });
