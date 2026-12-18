@@ -37,6 +37,7 @@ import {
   Shapes,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   SquareTerminal,
   Wrench,
   type LucideIcon,
@@ -307,6 +308,11 @@ const EXACT_TOOL_MAP: Record<string, RawToolEntry> = {
     category: "system",
     icon: Layers,
     defaultBriefZh: "按需解锁专域扩展工具集（GEE / NISAR / 本地 GIS / MCP）",
+  },
+  delegate_expert: {
+    category: "system",
+    icon: Sparkles,
+    defaultBriefZh: "把自包含子任务委派给专家并取回汇报",
   },
   propose_plan: {
     category: "system",

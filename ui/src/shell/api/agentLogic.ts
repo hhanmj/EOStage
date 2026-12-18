@@ -311,6 +311,8 @@ export function resolveAgentToolDisplayName(toolId: string): string {
       return t("agent.tools.webFetch");
     case "propose_plan":
       return t("agent.tools.proposePlan");
+    case "delegate_expert":
+      return t("agent.tools.delegateExpert");
     case "resolve_aoi":
       return t("agent.tools.workingAoiSet");
     case "global_disaster_search":

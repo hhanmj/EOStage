@@ -78,6 +78,14 @@ import type {
   AgentModelSelection,
 } from "../../lib/generated/v3-contracts";
 
+const COMPOSER_MENTION_EXPERTS = [
+  { name: "地理数据采集专家", descKey: "agent.composer.expertDescCollector" },
+  { name: "地理数据处理专家", descKey: "agent.composer.expertDescProcessor" },
+  { name: "遥感与云计算专家", descKey: "agent.composer.expertDescRemoteSensing" },
+  { name: "WebGIS 开发专家", descKey: "agent.composer.expertDescWebgis" },
+  { name: "地图制图专家", descKey: "agent.composer.expertDescCartographer" },
+] as const;
+
 const COMPOSER_MENTION_DATASETS = [
   { id: "Sentinel-1", descKey: "agent.composer.mentionDescSentinel1" },
   { id: "Sentinel-2", descKey: "agent.composer.mentionDescSentinel2" },
@@ -313,11 +321,19 @@ export function AgentComposer({
 
   const filteredMentions = useMemo(() => {
     const q = mentionFilter.trim().toLowerCase();
-    if (!q) return COMPOSER_MENTION_DATASETS;
-    return COMPOSER_MENTION_DATASETS.filter(
+    const datasets = COMPOSER_MENTION_DATASETS.filter(
       (d) =>
-        d.id.toLowerCase().includes(q) || t(d.descKey).toLowerCase().includes(q)
-    );
+        !q ||
+        d.id.toLowerCase().includes(q) ||
+        t(d.descKey).toLowerCase().includes(q)
+    ).map((d) => ({ key: `dataset-${d.id}`, token: d.id, descKey: d.descKey, isExpert: false }));
+    const experts = COMPOSER_MENTION_EXPERTS.filter(
+      (e) =>
+        !q ||
+        e.name.toLowerCase().includes(q) ||
+        t(e.descKey).toLowerCase().includes(q)
+    ).map((e) => ({ key: `expert-${e.name}`, token: e.name, descKey: e.descKey, isExpert: true }));
+    return [...experts, ...datasets];
   }, [mentionFilter, t]);
 
   const handleSelectDatasetMention = (datasetId: string) => {
@@ -974,6 +990,7 @@ export function AgentComposer({
                     "sp-chat-token-chip",
                     tok.kind === "skill" && "sp-chat-token-chip--skill",
                     tok.kind === "dataset" && "sp-chat-token-chip--dataset",
+                    tok.kind === "expert" && "sp-chat-token-chip--expert",
                     tok.kind === "aoi" && "sp-chat-token-chip--aoi"
                   )}
                 >
@@ -1033,14 +1050,23 @@ export function AgentComposer({
                 <div className="max-h-[212px] overflow-y-auto p-1.5 flex flex-col gap-0.5">
                   {filteredMentions.map((item) => (
                     <button
-                      key={item.id}
+                      key={item.key}
                       type="button"
-                      data-testid={`mention-dataset-${item.id}`}
-                      onClick={() => handleSelectDatasetMention(item.id)}
+                      data-testid={
+                        item.isExpert
+                          ? `mention-expert-${item.token}`
+                          : `mention-dataset-${item.token}`
+                      }
+                      onClick={() => handleSelectDatasetMention(item.token)}
                       className="shrink-0 flex flex-col gap-0.5 rounded-[7px] px-2 py-1.5 text-left hover:bg-sp-hover cursor-pointer transition-colors"
                     >
-                      <span className="font-mono text-xs font-medium text-sp-text">
-                        @{item.id}
+                      <span
+                        className={cn(
+                          "text-xs font-medium text-sp-text",
+                          item.isExpert ? "font-sans" : "font-mono"
+                        )}
+                      >
+                        @{item.token}
                       </span>
                       <span className="truncate text-xs text-sp-text-muted">
                         {t(item.descKey)}
