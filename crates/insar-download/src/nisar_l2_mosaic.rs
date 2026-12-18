@@ -673,6 +673,20 @@ fn read_dataset_raw_bytes(ds: &hdf5::Dataset) -> Result<(Vec<usize>, Vec<u8>, Sc
     Ok((shape, buf, kind))
 }
 
+fn narrow_f64_fill_to_f32(val: f64) -> Option<f32> {
+    if val.is_finite() && val.abs() > f64::from(f32::MAX) {
+        return None;
+    }
+    let narrowed = val as f32;
+    if val.is_finite() && !narrowed.is_finite() {
+        return None;
+    }
+    if val != 0.0 && narrowed == 0.0 {
+        return None;
+    }
+    Some(narrowed)
+}
+
 fn encode_integer_fill_checked(value: i128, kind: ScalarKind) -> Option<Vec<u8>> {
     match kind {
         ScalarKind::U8 => u8::try_from(value).ok().map(|v| v.to_ne_bytes().to_vec()),
@@ -763,14 +777,8 @@ fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<
                             if rc >= 0 {
                                 match kind {
                                     ScalarKind::F64 => Some(val.to_ne_bytes().to_vec()),
-                                    ScalarKind::F32 => {
-                                        let f = val as f32;
-                                        if val.is_finite() && !f.is_finite() {
-                                            None
-                                        } else {
-                                            Some(f.to_ne_bytes().to_vec())
-                                        }
-                                    }
+                                    ScalarKind::F32 => narrow_f64_fill_to_f32(val)
+                                        .map(|f| f.to_ne_bytes().to_vec()),
                                     _ => None,
                                 }
                             } else {
@@ -5293,6 +5301,106 @@ mod tests {
             unw_out[3]
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f32_rejects_f64_fill_value_underflow_and_overflow_without_dropping_valid_pixels() {
+        let _guard = lock_hdf5_test();
+        assert_eq!(narrow_f64_fill_to_f32(1e-50_f64), None);
+        assert_eq!(narrow_f64_fill_to_f32(-1e-50_f64), None);
+        assert_eq!(
+            narrow_f64_fill_to_f32(f64::from(f32::MAX) * (1.0 + 1e-9)),
+            None
+        );
+        assert_eq!(
+            narrow_f64_fill_to_f32(-f64::from(f32::MAX) * (1.0 + 1e-9)),
+            None
+        );
+        assert_eq!(narrow_f64_fill_to_f32(0.0_f64), Some(0.0_f32));
+        assert_eq!(narrow_f64_fill_to_f32(f64::from(f32::MAX)), Some(f32::MAX));
+        assert!(narrow_f64_fill_to_f32(f64::NAN).unwrap().is_nan());
+
+        let dir = temp_dir("f64_to_f32_fill_bounds");
+        let p73 = dir.join("NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743.h5");
+        let p74 = dir.join("NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818.h5");
+        let out_dir = dir.join("out");
+        let x = [600000.0, 600010.0, 600020.0, 600030.0];
+        let y = [3300000.0, 3299990.0, 3299980.0, 3299970.0];
+
+        let write_gcov = |path: &Path, granule: &str, frame: u32, hhhh: &[f32], fill_f64: f64| {
+            let f = H5File::create(path).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                granule,
+                frame,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:18"),
+            );
+            write_axes(&grp, &x, &y);
+            let ds = grp
+                .new_dataset::<f32>()
+                .shape([4, 4])
+                .create("HHHH")
+                .unwrap();
+            ds.write_raw(hhhh).unwrap();
+            ds.new_attr::<f64>()
+                .create("_FillValue")
+                .unwrap()
+                .write_scalar(&fill_f64)
+                .unwrap();
+        };
+
+        // Frame 73 carries valid 0.0 with underflowing 1e-50_f64 _FillValue (index 1 NaN).
+        let mut h73 = vec![1.0f32; 16];
+        h73[0] = 0.0;
+        h73[1] = f32::NAN;
+        // Frame 74 carries valid f32::MAX with overflowing f64 _FillValue slightly above f32::MAX (index 0 NaN).
+        let mut h74 = vec![2.0f32; 16];
+        h74[0] = f32::NAN;
+        h74[1] = f32::MAX;
+
+        write_gcov(
+            &p73,
+            "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743",
+            73,
+            &h73,
+            1e-50_f64,
+        );
+        write_gcov(
+            &p74,
+            "NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818",
+            74,
+            &h74,
+            f64::from(f32::MAX) * (1.0 + 1e-9),
+        );
+
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .unwrap();
+
+        let out_f = H5File::open(&res.output_path).unwrap();
+        let out = out_f
+            .dataset("science/LSAR/GCOV/grids/frequencyA/HHHH")
+            .unwrap()
+            .read_raw::<f32>()
+            .unwrap();
+        assert_eq!(out[0], 0.0, "1e-50_f64 _FillValue must not erase valid 0.0");
+        assert_eq!(
+            out[1],
+            f32::MAX,
+            "overflowing f64 _FillValue must not erase valid f32::MAX"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
