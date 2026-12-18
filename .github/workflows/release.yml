@@ -1,13 +1,70 @@
-name: Release Check
+name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      create_draft_release:
+        description: "Create or update a draft GitHub Release (never publishes automatically)"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional release tag (e.g. v0.1.2). Uses ref name when dispatched on a v* tag."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
   verify-release-readiness:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate release tag inputs
+        env:
+          INPUT_CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
+              version = json.load(fh)["version"].strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Invalid tauri.conf.json version: {version!r}")
+
+          expected_tag = f"v{version}"
+          create_draft = os.environ.get("INPUT_CREATE_DRAFT_RELEASE", "").strip().lower() == "true"
+          explicit_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "").strip()
+          ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+          ref_tag = ref_name if (ref_type == "tag" and ref_name.startswith("v")) else ""
+
+          if explicit_tag and ref_tag and explicit_tag != ref_tag:
+              sys.exit(f"release_tag ({explicit_tag}) does not match checked-out tag ({ref_tag})")
+
+          target_tag = explicit_tag or ref_tag
+          if create_draft:
+              if not target_tag:
+                  sys.exit("create_draft_release=true requires release_tag or dispatching on a v* tag ref")
+              if target_tag != expected_tag:
+                  sys.exit(f"Target tag {target_tag!r} does not match tauri.conf.json version {expected_tag!r}")
+          elif explicit_tag and explicit_tag != expected_tag:
+              sys.exit(f"Explicit release_tag {explicit_tag!r} does not match tauri.conf.json version {expected_tag!r}")
+
+          print(f"Release readiness check: version={version}, create_draft={create_draft}, target_tag={target_tag or '<none>'}")
+          PY
+
+      - name: Check executable scripts for curly quotes
+        run: python3 scripts/check_ascii_quotes.py
 
       - name: Run public repository hygiene gate
         run: python3 scripts/check_public_hygiene.py
@@ -22,6 +79,9 @@ jobs:
       - name: Verify frontend build
         working-directory: ui
         run: npm ci && npm run check && npm run build:tauri
+
+      - name: Verify single-host frontend build graph isolation
+        run: node scripts/check_tauri_single_host_bundle.mjs
 
   build-windows-installer:
     runs-on: windows-latest
@@ -117,3 +177,419 @@ jobs:
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
+
+  build-macos-installer:
+    runs-on: macos-14
+    env:
+      CARGO_INCREMENTAL: "0"
+      HDF5_PLUGIN_PRELOAD: "::"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-arm64-rust-release"
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain*') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST HDF5_PLUGIN_PRELOAD"
+          cache-on-failure: true
+          cache-workspace-crates: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.14.1"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build macOS app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Prepare HDF5 and CMake process environment before Tauri invokes cargo.
+          . ./scripts/initialize_macos_native_build.sh
+          # Invoke Tauri CLI from repository root so src-tauri/tauri.conf.json resolves
+          # cleanly and beforeBuildCommand builds the frontend exactly once.
+          ./ui/node_modules/.bin/tauri build --bundles app -- --locked
+
+      - name: Sign, package, and verify macOS DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
+              version = json.load(fh)["version"].strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Invalid tauri.conf.json version: {version!r}")
+          print(version)
+          PY
+          )"
+
+          BUNDLE_DIR="target/release/bundle/macos"
+          APP_PATH="${BUNDLE_DIR}/EOStage.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Expected macOS app bundle not found at $APP_PATH" >&2
+            ls -la "$BUNDLE_DIR" >&2 || true
+            exit 1
+          fi
+
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_PATH}/Contents/Info.plist")"
+          EXEC_PATH="${APP_PATH}/Contents/MacOS/${EXEC_NAME}"
+          if [ ! -x "$EXEC_PATH" ]; then
+            echo "Expected app executable not found or not executable: $EXEC_PATH" >&2
+            exit 1
+          fi
+          ARCHS="$(lipo -archs "$EXEC_PATH")"
+          echo "Built macOS executable architectures: $ARCHS"
+          if [[ " $ARCHS " != *" arm64 "* ]]; then
+            echo "Expected arm64 binary inside EOStage.app, got: $ARCHS" >&2
+            exit 1
+          fi
+
+          # Strip Finder/quarantine detritus, ad-hoc sign, and verify bundle integrity.
+          xattr -cr "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          WORK_DIR="$(mktemp -d)"
+          STAGE_DIR="${WORK_DIR}/stage"
+          MOUNT_DIR="${WORK_DIR}/mnt"
+          mkdir -p "$STAGE_DIR" "$MOUNT_DIR" "dist-macos"
+
+          cleanup() {
+            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+            rm -rf "$WORK_DIR"
+          }
+          trap cleanup EXIT
+
+          ditto "$APP_PATH" "${STAGE_DIR}/EOStage.app"
+          ln -s /Applications "${STAGE_DIR}/Applications"
+
+          DMG_NAME="EOStage_${VERSION}_aarch64.dmg"
+          DMG_PATH="dist-macos/${DMG_NAME}"
+          hdiutil create -volname "EOStage" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH"
+
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          MOUNTED_APP="${MOUNT_DIR}/EOStage.app"
+          if [ ! -d "$MOUNTED_APP" ]; then
+            echo "Mounted DMG is missing EOStage.app at $MOUNTED_APP" >&2
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+          MOUNTED_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${MOUNTED_APP}/Contents/Info.plist")"
+          if [ "$MOUNTED_VERSION" != "$VERSION" ]; then
+            echo "Mounted CFBundleShortVersionString ($MOUNTED_VERSION) != expected ($VERSION)" >&2
+            exit 1
+          fi
+          hdiutil detach "$MOUNT_DIR" || {
+            sleep 2
+            hdiutil detach "$MOUNT_DIR" -force
+          }
+
+          (
+            cd dist-macos
+            shasum -a 256 "$DMG_NAME" > SHA256SUMS-macos.txt
+            shasum -a 256 -c SHA256SUMS-macos.txt
+          )
+
+          {
+            echo "EOSTAGE_MACOS_DMG=${DMG_PATH}"
+            echo "EOSTAGE_MACOS_SHA256=dist-macos/SHA256SUMS-macos.txt"
+          } >> "$GITHUB_ENV"
+
+          echo "Installer: $DMG_PATH"
+          cat dist-macos/SHA256SUMS-macos.txt
+
+      - name: Upload macOS installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-macos-installer
+          path: |
+            ${{ env.EOSTAGE_MACOS_DMG }}
+            ${{ env.EOSTAGE_MACOS_SHA256 }}
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-and-draft-release:
+    runs-on: ubuntu-latest
+    needs: [verify-release-readiness, build-windows-installer, build-macos-installer]
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: eostage-windows-installer
+          path: raw-artifacts/windows
+
+      - name: Download macOS installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: eostage-macos-installer
+          path: raw-artifacts/macos
+
+      - name: Flatten, verify, and combine checksums
+        env:
+          INPUT_CREATE_DRAFT_RELEASE: ${{ inputs.create_draft_release }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          with open("src-tauri/tauri.conf.json", encoding="utf-8") as fh:
+              version = json.load(fh)["version"].strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?", version):
+              sys.exit(f"Invalid tauri.conf.json version: {version!r}")
+
+          expected_tag = f"v{version}"
+          create_draft = os.environ.get("INPUT_CREATE_DRAFT_RELEASE", "").strip().lower() == "true"
+          explicit_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "").strip()
+          ref_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+          ref_tag = ref_name if (ref_type == "tag" and ref_name.startswith("v")) else ""
+
+          if explicit_tag and ref_tag and explicit_tag != ref_tag:
+              sys.exit(f"release_tag ({explicit_tag}) does not match checked-out tag ({ref_tag})")
+
+          target_tag = explicit_tag or ref_tag
+          if create_draft:
+              if not target_tag:
+                  sys.exit("create_draft_release=true requires release_tag or running on a v* tag ref")
+              if target_tag != expected_tag:
+                  sys.exit(f"Target tag {target_tag!r} does not match tauri.conf.json version {expected_tag!r}")
+
+          def find_single(root: Path, filename: str) -> Path:
+              matches = sorted(p for p in root.rglob(filename) if p.is_file())
+              if len(matches) != 1:
+                  found = [str(p) for p in root.rglob("*") if p.is_file()]
+                  sys.exit(f"Expected exactly 1 {filename} under {root}, found {len(matches)}: {found}")
+              return matches[0]
+
+          win_name = f"EOStage_{version}_x64-setup.exe"
+          mac_name = f"EOStage_{version}_aarch64.dmg"
+
+          win_src = find_single(Path("raw-artifacts/windows"), win_name)
+          win_sum_src = find_single(Path("raw-artifacts/windows"), "SHA256SUMS.txt")
+          mac_src = find_single(Path("raw-artifacts/macos"), mac_name)
+          mac_sum_src = find_single(Path("raw-artifacts/macos"), "SHA256SUMS-macos.txt")
+
+          bundle_dir = Path("release-bundle")
+          bundle_dir.mkdir(parents=True, exist_ok=True)
+          win_dst = bundle_dir / win_name
+          mac_dst = bundle_dir / mac_name
+          shutil.copy2(win_src, win_dst)
+          shutil.copy2(mac_src, mac_dst)
+
+          def verify_single_checksum_file(src_path: Path, expected_file: str, tmp_name: str) -> None:
+              raw = src_path.read_bytes()
+              if raw.startswith(b"\xef\xbb\xbf"):
+                  sys.exit(f"{src_path} must not contain UTF-8 BOM")
+              if b"\r" in raw:
+                  sys.exit(f"{src_path} must use LF line endings only")
+              text = raw.decode("utf-8")
+              pattern = rf"^[0-9a-f]{{64}}  {re.escape(expected_file)}\n$"
+              if not re.fullmatch(pattern, text):
+                  sys.exit(f"Unexpected checksum format in {src_path}: {text!r}")
+              tmp_path = bundle_dir / tmp_name
+              tmp_path.write_bytes(raw)
+              try:
+                  subprocess.run(
+                      ["sha256sum", "-c", "--strict", tmp_name],
+                      cwd=bundle_dir,
+                      check=True,
+                  )
+              finally:
+                  tmp_path.unlink(missing_ok=True)
+
+          verify_single_checksum_file(win_sum_src, win_name, "SHA256SUMS-windows.txt")
+          verify_single_checksum_file(mac_sum_src, mac_name, "SHA256SUMS-macos.txt")
+
+          proc = subprocess.run(
+              ["sha256sum", mac_name, win_name],
+              cwd=bundle_dir,
+              check=True,
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+          )
+          lines = sorted(line for line in proc.stdout.splitlines() if line.strip())
+          if len(lines) != 2:
+              sys.exit(f"Expected 2 combined checksum lines, got {len(lines)}")
+          expected_names = sorted([mac_name, win_name])
+          for line, expected_name in zip(lines, expected_names):
+              if not re.fullmatch(rf"[0-9a-f]{{64}}  {re.escape(expected_name)}", line):
+                  sys.exit(f"Unexpected combined checksum line {line!r} for {expected_name!r}")
+          combined_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+          combined_path = bundle_dir / "SHA256SUMS.txt"
+          combined_path.write_bytes(combined_bytes)
+
+          subprocess.run(
+              ["sha256sum", "-c", "--strict", "SHA256SUMS.txt"],
+              cwd=bundle_dir,
+              check=True,
+          )
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_fh:
+              env_fh.write(f"EOSTAGE_VERSION={version}\n")
+              env_fh.write(f"EOSTAGE_TARGET_TAG={target_tag}\n")
+              env_fh.write(f"EOSTAGE_WIN_EXE={win_dst.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_MAC_DMG={mac_dst.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_COMBINED_SHA256={combined_path.as_posix()}\n")
+
+          print("Combined SHA256SUMS.txt:")
+          print(combined_bytes.decode("utf-8"), end="")
+          PY
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-release-bundle
+          path: |
+            ${{ env.EOSTAGE_WIN_EXE }}
+            ${{ env.EOSTAGE_MAC_DMG }}
+            ${{ env.EOSTAGE_COMBINED_SHA256 }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create or update draft GitHub Release
+        if: ${{ inputs.create_draft_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          TARGET_TAG: ${{ env.EOSTAGE_TARGET_TAG }}
+          EXPECTED_VERSION: ${{ env.EOSTAGE_VERSION }}
+          WIN_EXE: ${{ env.EOSTAGE_WIN_EXE }}
+          MAC_DMG: ${{ env.EOSTAGE_MAC_DMG }}
+          COMBINED_SHA256: ${{ env.EOSTAGE_COMBINED_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET_TAG" ] || [ "$TARGET_TAG" != "v${EXPECTED_VERSION}" ]; then
+            echo "Invalid TARGET_TAG ($TARGET_TAG) for version ($EXPECTED_VERSION)" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          version = os.environ["EXPECTED_VERSION"]
+          sha = os.environ["GITHUB_SHA"]
+          sums_text = Path(os.environ["COMBINED_SHA256"]).read_text(encoding="utf-8").strip()
+          changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
+          has_entry = bool(re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}\s*$", changelog_text, re.MULTILINE))
+
+          notes_path = Path("release-notes.md")
+          if has_entry:
+              subprocess.run(
+                  [
+                      "python3",
+                      "scripts/extract_changelog_for_release.py",
+                      "--version",
+                      version,
+                      "--output",
+                      str(notes_path),
+                  ],
+                  check=True,
+              )
+              base_notes = notes_path.read_text(encoding="utf-8").rstrip()
+          else:
+              base_notes = (
+                  f"# EOStage {version}\n\n"
+                  f"> Draft release built from commit `{sha}`. Update release notes before publishing."
+              )
+
+          win_name = Path(os.environ["WIN_EXE"]).name
+          mac_name = Path(os.environ["MAC_DMG"]).name
+          notes_path.write_text(
+              f"{base_notes}\n\n"
+              "## Checksums (SHA-256)\n\n"
+              f"- Windows (x64): `{win_name}`\n"
+              f"- macOS (Apple Silicon): `{mac_name}`\n\n"
+              "```text\n"
+              f"{sums_text}\n"
+              "```\n",
+              encoding="utf-8",
+          )
+          PY
+
+          VIEW_ERR_FILE="$(mktemp)"
+          trap 'rm -f "$VIEW_ERR_FILE"' EXIT
+          if IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft' 2>"$VIEW_ERR_FILE")"; then
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Refusing to modify existing published (non-draft) release: $TARGET_TAG" >&2
+              exit 1
+            fi
+            echo "Updating existing draft release: $TARGET_TAG"
+            gh release upload "$TARGET_TAG" --clobber \
+              "$WIN_EXE" \
+              "$MAC_DMG" \
+              "$COMBINED_SHA256"
+            gh release edit "$TARGET_TAG" \
+              --draft \
+              --title "EOStage ${EXPECTED_VERSION}" \
+              --notes-file release-notes.md
+          else
+            VIEW_ERR="$(cat "$VIEW_ERR_FILE")"
+            if ! grep -qi "release not found" <<<"$VIEW_ERR"; then
+              echo "Failed to inspect existing release $TARGET_TAG: $VIEW_ERR" >&2
+              exit 1
+            fi
+            CREATE_ARGS=(
+              "$TARGET_TAG"
+              --draft
+              --title "EOStage ${EXPECTED_VERSION}"
+              --notes-file release-notes.md
+            )
+            if [[ "$EXPECTED_VERSION" == *-* ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            TAG_ERR_FILE="$(mktemp)"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TARGET_TAG}" >/dev/null 2>"$TAG_ERR_FILE"; then
+              TAG_ERR="$(cat "$TAG_ERR_FILE")"
+              rm -f "$TAG_ERR_FILE"
+              if grep -q "404" <<<"$TAG_ERR" || grep -qi "Not Found" <<<"$TAG_ERR"; then
+                CREATE_ARGS+=(--target "$GITHUB_SHA")
+              else
+                echo "Failed to inspect git tag ${TARGET_TAG}: $TAG_ERR" >&2
+                exit 1
+              fi
+            else
+              rm -f "$TAG_ERR_FILE"
+            fi
+            echo "Creating new draft release: $TARGET_TAG"
+            gh release create "${CREATE_ARGS[@]}" \
+              "$WIN_EXE" \
+              "$MAC_DMG" \
+              "$COMBINED_SHA256"
+          fi
+
+          FINAL_IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft')"
+          if [ "$FINAL_IS_DRAFT" != "true" ]; then
+            echo "Safety check failed: release $TARGET_TAG is not a draft!" >&2
+            exit 1
+          fi
+          echo "Draft release ready: $TARGET_TAG (draft=true)"
