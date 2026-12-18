@@ -6308,13 +6308,15 @@ mod local_qualification {
     }
 }
 
-/// Issue #8 slice 6: the writer streams every window, so the former 384 MiB
-/// whole-window working set no longer bounds the AOI; the shared 2 GiB output
-/// bound does, checked before any bulk read with the same stable code.
+/// Issue #8 slice 6 (updated for 16 GiB V2 cap): the writer streams every
+/// window, so the former 384 MiB whole-window working set no longer bounds the
+/// AOI; the shared 16 GiB output bound does, checked before any bulk read with
+/// the same stable code.
 #[test]
-fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_code() {
+fn v2_writer_output_bound_admits_june29_and_above_two_gib_and_rejects_above_sixteen_gib() {
     use crate::nisar_subset_stream_v2::{
         v2_check_output_bytes, v2_derived_output_logical_bytes_of, V2DerivedWindowExtent,
+        V2_OUTPUT_LOGICAL_LIMIT_BYTES,
     };
     let window = |rows: u64, cols: u64| V2DerivedWindowExtent {
         component_id: 0,
@@ -6330,6 +6332,14 @@ fn v2_writer_output_bound_admits_june29_and_rejects_huge_windows_with_stable_cod
     let june29 = v2_derived_output_logical_bytes_of([window(14_848, 8_192)]).unwrap();
     assert_eq!(june29, 14_848 * 8_192 * 9 + (14_848 + 8_192) * 8);
     assert_eq!(v2_check_output_bytes(Some(june29)), Ok(june29));
+    // A > 4 GiB single-polarization window (~5.27 GiB) is admitted under 16 GiB.
+    let over_four_gib = v2_derived_output_logical_bytes_of([window(30_720, 20_480)]).unwrap();
+    assert!(over_four_gib > 4 * 1024 * 1024 * 1024);
+    assert!(over_four_gib < V2_OUTPUT_LOGICAL_LIMIT_BYTES);
+    assert_eq!(
+        v2_check_output_bytes(Some(over_four_gib)),
+        Ok(over_four_gib)
+    );
     let refusal = v2_check_output_bytes(v2_derived_output_logical_bytes_of([window(
         100_000, 100_000,
     )]))
