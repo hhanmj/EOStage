@@ -5156,10 +5156,10 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     }
     assert!(catalogue.entered.load(Ordering::Acquire));
 
-    // Ordinary routes default to System since Wave 8; request Direct so the
-    // switch is not a no-op and the busy gate is exercised.
+    // Ordinary routes default to Direct; request System so the switch is not a
+    // no-op and the busy gate is exercised.
     let error = service
-        .set_cdse_network_policy(CdseNetworkMode::Direct)
+        .set_cdse_network_policy(CdseNetworkMode::System)
         .expect_err("network policy must not replace a dispatcher with a live catalogue lease");
     assert_eq!(error.code(), "CDSE_NETWORK_POLICY_BUSY");
     assert!(service.cancel_request("network-policy-catalogue").unwrap());
@@ -5170,9 +5170,9 @@ fn cdse_network_policy_keeps_the_live_catalogue_dispatcher_cancellable() {
     assert_eq!(error.code(), "CATALOGUE_REQUEST_CANCELLED");
 
     let status = service
-        .set_cdse_network_policy(CdseNetworkMode::Direct)
+        .set_cdse_network_policy(CdseNetworkMode::System)
         .expect("policy may change after the catalogue lease ends");
-    assert_eq!(status.network_mode, CdseNetworkMode::Direct);
+    assert_eq!(status.network_mode, CdseNetworkMode::System);
     service.shutdown().unwrap();
 }
 
