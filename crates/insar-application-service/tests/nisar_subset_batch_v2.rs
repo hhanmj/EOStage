@@ -3150,3 +3150,304 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
     service.shutdown().unwrap();
     let _ = fs::remove_dir_all(&output_root);
 }
+
+#[test]
+fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_closed_otherwise() {
+    let database = TempStore::new("start-idempotent-and-fail-closed");
+    freeze_source(&database.0);
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-nisar-start-idempotent-{}",
+        std::process::id()
+    ));
+
+    // Case 1: task already moved to Queued before start_newly_confirmed_task runs.
+    let service = fixture_service(&database.0);
+    let prepared_queued = service
+        .prepare_nisar_subset_batch_v2(&prepare_request(
+            vec![ITEM_1.to_owned(), ITEM_2.to_owned()],
+            rectangle(-1.0, -1.0, 25.0, 25.0),
+        ))
+        .unwrap();
+    let queued_task_id = "nisar-v2-already-queued".to_owned();
+    let queued_req = NisarConfirmSubsetBatchTaskV2Request {
+        source_batch_id: BATCH_ID.to_owned(),
+        expected_workbench_revision: prepared_queued.workbench_revision,
+        items: prepared_queued
+            .intents
+            .into_iter()
+            .map(|value| NisarConfirmSubsetBatchItemV2 {
+                source_item_id: value.source_item_id,
+                prepared_intent: value.intent,
+            })
+            .collect(),
+        task_id: queued_task_id.clone(),
+        output_root: output_root.clone(),
+        layout: DownloadLayout::Direct,
+        concurrency: 2,
+        created_at: "2026-09-05T00:00:00Z".to_owned(),
+    };
+    service
+        .confirm_nisar_subset_batch_task_v2(&queued_req)
+        .unwrap();
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        let stored = store.load_task_record(&queued_task_id).unwrap().unwrap();
+        let resumed = store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: queued_task_id.clone(),
+                expected_revision: stored.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ResumeTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "pre-queue-task".to_owned(),
+                occurred_at: "2026-09-05T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: queued_task_id.clone(),
+                expected_revision: resumed.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::ResumeItems,
+                    item_ids: resumed.runtime.paused_item_ids.clone(),
+                },
+                event_id: "pre-queue-items".to_owned(),
+                occurred_at: "2026-09-05T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+    }
+    let queued_snapshot = service
+        .start_newly_confirmed_task(&queued_task_id)
+        .expect("start_newly_confirmed_task must succeed idempotently when already Queued");
+    let queued_summary = queued_snapshot
+        .core
+        .tasks
+        .iter()
+        .find(|task| task.task_id == queued_task_id)
+        .unwrap();
+    assert!(matches!(
+        queued_summary.status,
+        TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running | TaskLifecycleStatus::Completed
+    ));
+    assert_eq!(queued_summary.selected_count, 2);
+
+    // Negative cases: missing task, cancelled task, deleted/tombstoned task, and conflict replay.
+    let missing_err = service
+        .start_newly_confirmed_task("missing-nisar-task")
+        .unwrap_err();
+    assert_eq!(missing_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    let prepared_cancel = service
+        .prepare_nisar_subset_batch_v2(&prepare_request(
+            vec![ITEM_1.to_owned()],
+            rectangle(-1.0, -1.0, 12.0, 12.0),
+        ))
+        .unwrap();
+    let cancelled_task_id = "nisar-v2-cancelled".to_owned();
+    let cancel_req = NisarConfirmSubsetBatchTaskV2Request {
+        source_batch_id: BATCH_ID.to_owned(),
+        expected_workbench_revision: prepared_cancel.workbench_revision,
+        items: prepared_cancel
+            .intents
+            .into_iter()
+            .map(|value| NisarConfirmSubsetBatchItemV2 {
+                source_item_id: value.source_item_id,
+                prepared_intent: value.intent,
+            })
+            .collect(),
+        task_id: cancelled_task_id.clone(),
+        output_root: output_root.clone(),
+        layout: DownloadLayout::Direct,
+        concurrency: 1,
+        created_at: "2026-09-05T00:00:30Z".to_owned(),
+    };
+    service
+        .confirm_nisar_subset_batch_task_v2(&cancel_req)
+        .unwrap();
+    service
+        .update_download_task(&StoreUpdateTaskRequest {
+            task_id: cancelled_task_id.clone(),
+            expected_revision: 0,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelTask,
+                item_ids: Vec::new(),
+            },
+            event_id: "cancel-before-start".to_owned(),
+            occurred_at: "2026-09-05T00:00:31Z".to_owned(),
+        })
+        .unwrap();
+    let cancelled_err = service
+        .start_newly_confirmed_task(&cancelled_task_id)
+        .unwrap_err();
+    assert_eq!(cancelled_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    let conflict_cancelled_replay = service
+        .confirm_nisar_subset_batch_task_v2(&cancel_req)
+        .unwrap_err();
+    assert_eq!(
+        conflict_cancelled_replay.code(),
+        "NISAR_SUBSET_V2_TASK_CONFLICT"
+    );
+
+    service
+        .task_delete_history(cancelled_task_id.clone())
+        .unwrap();
+    let deleted_err = service
+        .start_newly_confirmed_task(&cancelled_task_id)
+        .unwrap_err();
+    assert_eq!(deleted_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    // Non-NISAR-subset paused task must fail closed.
+    let non_subset_record = service
+        .record_pending_external_download_task(&PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: "NON_V2_SUBSET_TASK".to_owned(),
+            display_name: "Non V2 Subset Task".to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([117.0, 31.0, 117.5, 31.5]),
+            output_root: output_root.clone(),
+            estimated_bytes: 1000,
+            frequencies: vec!["A".to_owned()],
+            datasets: vec!["HH".to_owned()],
+            band: Some("L".to_owned()),
+            product_level: Some("GSLC".to_owned()),
+            cache_key: None,
+        })
+        .unwrap();
+    service
+        .task_action(
+            non_subset_record.task_id.clone(),
+            non_subset_record.revision,
+            insar_application_service::UnifiedTaskAction::Pause,
+        )
+        .unwrap();
+    let non_subset_err = service
+        .start_newly_confirmed_task(&non_subset_record.task_id)
+        .unwrap_err();
+    assert_eq!(non_subset_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    service.shutdown().unwrap();
+
+    // Case 2: active ClaimingWorker has already transitioned the task to Running.
+    struct WorkerReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for WorkerReleaseGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut released) = lock.lock() {
+                *released = true;
+                cvar.notify_all();
+            }
+        }
+    }
+    let running_db = TempStore::new("start-idempotent-running");
+    freeze_source(&running_db.0);
+    let (tx, rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let _release_guard = WorkerReleaseGuard(Arc::clone(&release));
+    let worker = Arc::new(ClaimingWorker {
+        claims: tx,
+        release: Arc::clone(&release),
+    });
+    let running_service = fixture_service_with_worker(&running_db.0, worker);
+    let prepared_running = running_service
+        .prepare_nisar_subset_batch_v2(&prepare_request(
+            vec![ITEM_1.to_owned()],
+            rectangle(-1.0, -1.0, 12.0, 12.0),
+        ))
+        .unwrap();
+    let running_task_id = "nisar-v2-already-running".to_owned();
+    let running_req = NisarConfirmSubsetBatchTaskV2Request {
+        source_batch_id: BATCH_ID.to_owned(),
+        expected_workbench_revision: prepared_running.workbench_revision,
+        items: prepared_running
+            .intents
+            .into_iter()
+            .map(|value| NisarConfirmSubsetBatchItemV2 {
+                source_item_id: value.source_item_id,
+                prepared_intent: value.intent,
+            })
+            .collect(),
+        task_id: running_task_id.clone(),
+        output_root: output_root.clone(),
+        layout: DownloadLayout::Direct,
+        concurrency: 1,
+        created_at: "2026-09-05T00:01:00Z".to_owned(),
+    };
+    running_service
+        .confirm_nisar_subset_batch_task_v2(&running_req)
+        .unwrap();
+    running_service
+        .start_newly_confirmed_task(&running_task_id)
+        .unwrap();
+    let claimed_item = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(claimed_item, ITEM_1);
+
+    // Both confirm replay and start replay must succeed idempotently while Running.
+    let replayed_confirm = running_service
+        .confirm_nisar_subset_batch_task_v2(&running_req)
+        .expect("identical confirm replay while Running must succeed");
+    assert_eq!(
+        replayed_confirm
+            .core
+            .tasks
+            .iter()
+            .find(|task| task.task_id == running_task_id)
+            .unwrap()
+            .status,
+        TaskLifecycleStatus::Running
+    );
+    let replayed_start = running_service
+        .start_newly_confirmed_task(&running_task_id)
+        .expect("start_newly_confirmed_task while Running must succeed idempotently");
+    let running_tasks_count = replayed_start
+        .core
+        .tasks
+        .iter()
+        .filter(|task| task.task_id == running_task_id)
+        .count();
+    assert_eq!(running_tasks_count, 1);
+
+    // Differing replay with the same task_id must still fail closed with CONFLICT.
+    let mut conflicting_req = running_req.clone();
+    conflicting_req.created_at = "2026-09-05T00:02:00Z".to_owned();
+    let conflict_err = running_service
+        .confirm_nisar_subset_batch_task_v2(&conflicting_req)
+        .unwrap_err();
+    assert_eq!(conflict_err.code(), "NISAR_SUBSET_V2_TASK_CONFLICT");
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = running_service
+            .core_restore(true)
+            .unwrap()
+            .core
+            .tasks
+            .into_iter()
+            .find(|task| task.task_id == running_task_id)
+            .unwrap()
+            .status;
+        if status == TaskLifecycleStatus::Completed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for ClaimingWorker completion"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let completed_err = running_service
+        .start_newly_confirmed_task(&running_task_id)
+        .unwrap_err();
+    assert_eq!(completed_err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    running_service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
+}

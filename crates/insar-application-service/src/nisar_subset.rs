@@ -13,8 +13,8 @@ use insar_core::{
     NisarSubsetQualityStatusV2, NisarSubsetSourceAssetIdentityV2, NisarSubsetSourceCapabilityV2,
     NisarSubsetSourceDependencyGraphV2, NisarSubsetSourceProductIdentityV2, ProviderProduct,
     SearchWorkbenchState, SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest,
-    StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
-    NISAR_SUBSET_IMPLEMENTATION_SCOPE, NISAR_SUBSET_OUTPUT_AUTHORITY,
+    StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus, TaskRuntimeSnapshot,
+    TaskStateCommandKind, NISAR_SUBSET_IMPLEMENTATION_SCOPE, NISAR_SUBSET_OUTPUT_AUTHORITY,
 };
 use insar_download::NisarSsarRslcValidationContext;
 use insar_provider::asf::nisar_subset::{
@@ -1875,21 +1875,48 @@ impl ApplicationService {
                 .store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let stored = store
-                .create_paused_task_with_explicit_items(
-                    &task_request,
-                    request.expected_workbench_revision,
-                    &source_item_ids,
-                    &task_items,
-                )
-                .map_err(map_v2_store_error)?;
-            if stored.snapshot.candidates.len() != task_items.len()
-                || stored.runtime.status != TaskLifecycleStatus::Paused
-                || !stored.runtime.task_paused
-                || !stored.runtime.queued_item_ids.is_empty()
-                || stored.runtime.paused_item_ids.len() != task_items.len()
-            {
+            let stored = match store.create_paused_task_with_explicit_items(
+                &task_request,
+                request.expected_workbench_revision,
+                &source_item_ids,
+                &task_items,
+            ) {
+                Ok(stored) => stored,
+                Err(StoreError::AlreadyExists) => {
+                    let existing = store
+                        .load_task_record(&request.task_id)
+                        .map_err(map_v2_store_error)?
+                        .ok_or(ApplicationServiceError::NisarSubsetV2TaskConflict)?;
+                    let matches_replay = existing.snapshot.task_id == task_request.task_id
+                        && existing.snapshot.batch_id == task_request.batch_id
+                        && existing.snapshot.output_root == task_request.output_root
+                        && existing.snapshot.layout == task_request.layout
+                        && existing.runtime.concurrency == task_request.concurrency
+                        && existing.snapshot.created_at == task_request.created_at
+                        && existing.snapshot.candidates == task_items;
+                    if !matches_replay {
+                        return Err(ApplicationServiceError::NisarSubsetV2TaskConflict);
+                    }
+                    existing
+                }
+                Err(error) => return Err(map_v2_store_error(error)),
+            };
+            let non_paused_item_count = nisar_subset_non_paused_item_count(&stored.runtime);
+            let valid_paused = stored.runtime.status == TaskLifecycleStatus::Paused
+                && stored.runtime.task_paused
+                && stored.runtime.queued_item_ids.is_empty()
+                && stored.runtime.paused_item_ids.len() == task_items.len();
+            let valid_started_replay = matches!(
+                stored.runtime.status,
+                TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+            ) && !stored.runtime.task_paused
+                && stored.runtime.paused_item_ids.is_empty()
+                && non_paused_item_count == task_items.len();
+            if stored.snapshot.candidates.len() != task_items.len() {
                 return Err(ApplicationServiceError::NisarSubsetV2StorePersistenceFailed);
+            }
+            if !valid_paused && !valid_started_replay {
+                return Err(ApplicationServiceError::NisarSubsetV2TaskConflict);
             }
             drop(store);
             Self::snapshot_from_runtime(runtime)
@@ -2150,25 +2177,16 @@ impl ApplicationService {
                         reason: "newly confirmed task does not exist".to_owned(),
                     }
                 })?;
-                let exact_subset_identity = stored.snapshot.task_id == task_id
-                    && stored.runtime.task_id == task_id
-                    && stored.runtime.status == TaskLifecycleStatus::Paused
-                    && stored.runtime.task_paused
-                    && stored.runtime.queued_item_ids.is_empty()
-                    && stored.runtime.active_item_ids.is_empty()
-                    && !stored.snapshot.candidates.is_empty()
-                    && stored.runtime.paused_item_ids.len() == stored.snapshot.candidates.len()
-                    && stored.snapshot.candidates.iter().all(|item| {
-                        item.metadata.get("delivery_kind").and_then(Value::as_str)
-                            == Some("remote_derived_subset_v2")
-                            && item
-                                .metadata
-                                .get("source_item_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|source_item_id| source_item_id == item.item_id)
-                            && stored.runtime.paused_item_ids.contains(&item.item_id)
-                    });
-                if !exact_subset_identity {
+                if is_already_started_nisar_v2_subset_task(&stored, task_id) {
+                    drop(store);
+                    runtime
+                        .scheduler
+                        .as_ref()
+                        .ok_or(ApplicationServiceError::BusinessRuntimeUnavailable)?
+                        .wake();
+                    return Self::snapshot_from_runtime(runtime);
+                }
+                if !is_newly_confirmed_paused_nisar_v2_subset_task(&stored, task_id) {
                     return Err(ApplicationServiceError::InvalidRequest {
                         reason: "task is not the exact newly confirmed NISAR subset task"
                             .to_owned(),
@@ -2203,22 +2221,7 @@ impl ApplicationService {
                     ),
                     occurred_at,
                 })?;
-                let non_paused_item_count = started.runtime.queued_item_ids.len()
-                    + started.runtime.active_item_ids.len()
-                    + started.runtime.completed_item_ids.len()
-                    + started.runtime.failed_item_ids.len()
-                    + started.runtime.skipped_item_ids.len()
-                    + started.runtime.cancelled_item_ids.len();
-                if started.snapshot.task_id != task_id
-                    || started.runtime.task_id != task_id
-                    || started.runtime.task_paused
-                    || !started.runtime.paused_item_ids.is_empty()
-                    || non_paused_item_count != started.snapshot.candidates.len()
-                    || !matches!(
-                        started.runtime.status,
-                        TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
-                    )
-                {
+                if !is_already_started_nisar_v2_subset_task(&started, task_id) {
                     return Err(ApplicationServiceError::NisarSubsetV2StorePersistenceFailed);
                 }
             }
@@ -3127,6 +3130,55 @@ fn validate_source_projection(
         return Err(ApplicationServiceError::NisarSubsetSourceInvalid);
     }
     Ok(())
+}
+
+fn nisar_subset_non_paused_item_count(runtime: &TaskRuntimeSnapshot) -> usize {
+    runtime.queued_item_ids.len()
+        + runtime.active_item_ids.len()
+        + runtime.completed_item_ids.len()
+        + runtime.failed_item_ids.len()
+        + runtime.skipped_item_ids.len()
+        + runtime.cancelled_item_ids.len()
+}
+
+fn is_exact_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    stored.snapshot.task_id == task_id
+        && stored.runtime.task_id == task_id
+        && !stored.snapshot.candidates.is_empty()
+        && stored.snapshot.candidates.iter().all(|item| {
+            item.metadata.get("delivery_kind").and_then(Value::as_str)
+                == Some("remote_derived_subset_v2")
+                && item
+                    .metadata
+                    .get("source_item_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|source_item_id| source_item_id == item.item_id)
+        })
+}
+
+fn is_newly_confirmed_paused_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    is_exact_nisar_v2_subset_task(stored, task_id)
+        && stored.runtime.status == TaskLifecycleStatus::Paused
+        && stored.runtime.task_paused
+        && stored.runtime.queued_item_ids.is_empty()
+        && stored.runtime.active_item_ids.is_empty()
+        && stored.runtime.paused_item_ids.len() == stored.snapshot.candidates.len()
+        && stored
+            .snapshot
+            .candidates
+            .iter()
+            .all(|item| stored.runtime.paused_item_ids.contains(&item.item_id))
+}
+
+fn is_already_started_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {
+    is_exact_nisar_v2_subset_task(stored, task_id)
+        && matches!(
+            stored.runtime.status,
+            TaskLifecycleStatus::Queued | TaskLifecycleStatus::Running
+        )
+        && !stored.runtime.task_paused
+        && stored.runtime.paused_item_ids.is_empty()
+        && nisar_subset_non_paused_item_count(&stored.runtime) == stored.snapshot.candidates.len()
 }
 
 #[cfg(test)]

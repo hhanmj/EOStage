@@ -429,6 +429,7 @@ export function NisarMultiLevelSubsetModal({
     commonFrequencies: string[];
     commonPolarizations: string[];
   } | null>(null);
+  const submitInFlightRef = useRef(false);
   const [submitBusy, setSubmitBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [resultNote, setResultNote] = useState<string | null>(null);
@@ -697,6 +698,9 @@ export function NisarMultiLevelSubsetModal({
   };
 
   const handleSubmitSubset = async () => {
+    if (submitInFlightRef.current || submitBusy) {
+      return;
+    }
     if (scenes.length === 0) {
       setErrorMsg("请先在结果列表中勾选至少 1 景 NISAR 产品。");
       return;
@@ -715,6 +719,7 @@ export function NisarMultiLevelSubsetModal({
       return;
     }
 
+    submitInFlightRef.current = true;
     setSubmitBusy(true);
     setErrorMsg(null);
     setResultNote(null);
@@ -734,6 +739,7 @@ export function NisarMultiLevelSubsetModal({
         setErrorMsg(
           "当前批次缺少可用的 V2 裁剪任务通道（批次或版本缺失），请重新检索 NISAR RSLC 后再试。",
         );
+        submitInFlightRef.current = false;
         setSubmitBusy(false);
         return;
       }
@@ -756,6 +762,7 @@ export function NisarMultiLevelSubsetModal({
         onClose();
       } catch (err) {
         setErrorMsg(formatBridgeErrorValue(err));
+        submitInFlightRef.current = false;
         setSubmitBusy(false);
       }
       return;
@@ -836,6 +843,7 @@ export function NisarMultiLevelSubsetModal({
     if (failures.length > 0) {
       setErrorMsg(failures.slice(0, 2).join("；"));
     }
+    submitInFlightRef.current = false;
     setSubmitBusy(false);
   };
 

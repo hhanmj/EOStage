@@ -917,3 +917,65 @@ test("Pending RSLC preflight discards late summary when AOI changes mid-flight",
     }
   }
 });
+
+test("Rapid double-click on RSLC submit button dispatches only once while in flight, then allows retry after an error", async () => {
+  let resolveAttempt: (() => void) | null = null;
+  let rejectAttempt: ((err: Error) => void) | null = null;
+  let calls = 0;
+  let closed = 0;
+  let submitted = 0;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[
+        makeNisarScene(1, { frequency_a_polarization: "HH+HV", provider_id: "asf.nasa.earthdata" }),
+        makeNisarScene(2, { frequency_a_polarization: "HH+HV", provider_id: "asf.nasa.earthdata" }),
+      ]}
+      aoiBbox={{ west: 117.1, south: 31.7, east: 117.3, north: 31.9, crs: "EPSG:4326" }}
+      aoiLabel="研究区"
+      initialOutputRoot="E:\\浏览器下载"
+      rslcSelections={[{ frequency: "A", polarizations: ["HH"] }]}
+      onSubmitRslcBatch={async () => {
+        calls += 1;
+        return new Promise<void>((resolve, reject) => {
+          resolveAttempt = resolve;
+          rejectAttempt = reject;
+        });
+      }}
+      onClose={() => {
+        closed += 1;
+      }}
+      onSubmitted={() => {
+        submitted += 1;
+      }}
+    />,
+  );
+
+  const submitBtn = view.getByTestId("nisar-multilevel-submit-btn") as HTMLButtonElement;
+  assert.equal(submitBtn.disabled, false);
+
+  fireEvent.click(submitBtn);
+  fireEvent.click(submitBtn);
+  assert.equal(calls, 1, "rapid double click before re-render must not dispatch a second submit");
+
+  assert.ok(rejectAttempt);
+  rejectAttempt(new Error("网络暂不可用，请重试"));
+  await waitFor(() => {
+    assert.ok(view.container.textContent?.includes("网络暂不可用，请重试"));
+    assert.equal(submitBtn.disabled, false);
+  });
+  assert.equal(closed, 0);
+  assert.equal(submitted, 0);
+
+  fireEvent.click(submitBtn);
+  assert.equal(calls, 2);
+  assert.ok(resolveAttempt);
+  resolveAttempt();
+  await waitFor(() => {
+    assert.equal(closed, 1);
+    assert.equal(submitted, 1);
+  });
+  assert.doesNotMatch(view.container.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
+  cleanup();
+});

@@ -526,3 +526,306 @@ test("two direct Validated NISAR RSLC scenes create one Store-backed V2 AOI subs
     window.location.hash = "";
   }
 });
+
+test("NISAR RSLC Windows subset submit closes cleanly when CoreRestore includes operation.bbox and reuses task_id on retry", async () => {
+  cleanup();
+  setCurrentLocale("zh-CN");
+  const scopedSource = (url: string): string =>
+    `import.meta.env ??= { DEV: true };\n${fs.readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopWorkbench.tsx") || url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  const { DesktopWorkbench } = await import("./DesktopWorkbench");
+  hooks.deregister();
+
+  const resourceId = "science.nisar.l.rslc.provisional.v1";
+  const source: SourceDescriptor = {
+    resource_id: resourceId,
+    group_id: "nisar",
+    display_name_zh: "NISAR L-Band Validated",
+    family: "sar",
+    search_mode: "sar",
+    filter_schema_id: null,
+    filter_schema_revision: null,
+    result_cap: 50,
+    accounts: [],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+
+  const subsetRequests: Array<Record<string, unknown>> = [];
+  let failOnce = true;
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn" as const,
+        geometry: {
+          type: "Polygon" as const,
+          coordinates: [[[117.0, 31.5], [117.5, 31.5], [117.5, 32.0], [117.0, 32.0], [117.0, 31.5]]],
+        },
+        bbox: { west: 117.0, south: 31.5, east: 117.5, north: 32.0 },
+        crs: "EPSG:4326",
+        display_name: "安徽测试区",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "default",
+        default_output_root: "E:\\浏览器下载",
+        max_concurrent_items: 2,
+        include_orbit_by_default: false,
+        include_dem_by_default: false,
+        include_gacos_by_default: false,
+      }) as never,
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [source],
+        sourceViews: async () => [],
+      },
+      createNisarSubsetTaskFromScenesV2: async (request: Record<string, unknown>) => {
+        subsetRequests.push(request);
+        if (failOnce) {
+          failOnce = false;
+          return {
+            ok: false,
+            error: "临时调度抖动，请重试",
+            code: "V3_APPLICATION_TRANSIENT",
+          };
+        }
+        const taskId = String(request.task_id);
+        const createdAt = String(request.created_at);
+        return {
+          ok: true,
+          readiness: { contract: "application.v1", status: "ready", store_schema_version: 11 },
+          core: {
+            readiness: { schema_version: 11, ready: true },
+            workspace_context: null,
+            region_aoi: null,
+            region_aois: [],
+            dem_source_identity: null,
+            legacy_task_warnings: [],
+            workbench: null,
+            tasks: [
+              {
+                task_id: "prior-dem-task-with-bbox",
+                batch_id: "dem-batch-prior",
+                provider_id: "copernicus.dem",
+                created_at: "2026-12-06T00:00:00Z",
+                status: "completed",
+                revision: 2,
+                updated_at: "2026-12-06T00:01:00Z",
+                selected_count: 1,
+                delivery_requested_count: 1,
+                delivery_rejected_count: 0,
+                checked_count: 0,
+                active_count: 0,
+                paused_count: 0,
+                queued_count: 0,
+                completed_count: 1,
+                failed_count: 0,
+                skipped_count: 0,
+                cancelled_count: 0,
+                terminal_bytes: 1024,
+                active_bytes: 0,
+                other_bytes: 0,
+                transferred_bytes: 1024,
+                total_bytes: 1024,
+                bytes_per_second: 0,
+                transfer_active_millis: 100,
+                network_bytes_received: 1024,
+                source_total_bytes: 1024,
+                reusable_verified_bytes: 0,
+                reused_verified_bytes: 0,
+                active_item: null,
+                output_root: "E:\\浏览器下载",
+                layout: "direct",
+                operation: {
+                  operation_id: "op-dem-prior",
+                  kind: "dem_prepare",
+                  phase: "complete",
+                  region_id: "region-win",
+                  approved_worker_operation: "copernicus_dem",
+                  source_provider: "copernicus.dem",
+                  input_path: null,
+                  source_vertical_datum: null,
+                  convert: null,
+                  bbox: [117.0, 31.5, 117.5, 32.0],
+                },
+                actionable: true,
+              },
+              {
+                task_id: taskId,
+                batch_id: `nisar-direct-subset-${taskId}`,
+                provider_id: "asf.nasa.earthdata",
+                created_at: createdAt,
+                status: "running",
+                revision: 2,
+                updated_at: "2026-12-06T00:02:01Z",
+                selected_count: 2,
+                delivery_requested_count: 2,
+                delivery_rejected_count: 0,
+                checked_count: 0,
+                active_count: 1,
+                paused_count: 0,
+                queued_count: 1,
+                completed_count: 0,
+                failed_count: 0,
+                skipped_count: 0,
+                cancelled_count: 0,
+                terminal_bytes: 0,
+                active_bytes: 128,
+                other_bytes: 0,
+                transferred_bytes: 128,
+                total_bytes: 2048,
+                bytes_per_second: 128,
+                transfer_active_millis: 100,
+                network_bytes_received: 128,
+                source_total_bytes: 2048,
+                reusable_verified_bytes: 0,
+                reused_verified_bytes: 0,
+                active_item: { item_id: "scene-1", bytes_completed: 128, total_bytes: 1024 },
+                output_root: String(request.output_root),
+                layout: "direct",
+                operation: null,
+                actionable: true,
+              },
+            ],
+          },
+        };
+      },
+      openGeodataQuery: async () => ({
+        ok: true,
+        dataset: "nisar_products",
+        count: 2,
+        items: [
+          {
+            id: "NISAR_L1_PR_RSLC_WIN_01",
+            title: "NISAR_L1_PR_RSLC_WIN_01",
+            datetime: "2026-12-06T22:57:42Z",
+            product_level: "RSLC",
+            product_type: "NISAR_RSLC",
+            release_tier: "validated",
+            short_name: "NISAR_L1_RSLC_V1",
+            collection_concept_id: "C3622236985-ASF",
+            crid: "P05036",
+            product_specification_version: "1.5.0",
+            frequency_a_polarization: "VV+VH",
+            frequency_b_polarization: "HH",
+            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_WIN_01.h5",
+            size_bytes: 14_000_000_000,
+            bbox: [117.0, 31.5, 117.5, 32.0],
+          },
+          {
+            id: "NISAR_L1_PR_RSLC_WIN_02",
+            title: "NISAR_L1_PR_RSLC_WIN_02",
+            datetime: "2026-12-06T22:57:43Z",
+            product_level: "RSLC",
+            product_type: "NISAR_RSLC",
+            release_tier: "validated",
+            short_name: "NISAR_L1_RSLC_V1",
+            collection_concept_id: "C3622236985-ASF",
+            crid: "P05036",
+            product_specification_version: "1.5.0",
+            frequency_a_polarization: "VV+VH",
+            frequency_b_polarization: "HH",
+            href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/NISAR_L1_PR_RSLC_WIN_02.h5",
+            size_bytes: 14_000_000_000,
+            bbox: [117.0, 31.5, 117.5, 32.0],
+          },
+        ],
+      }),
+    } as unknown as typeof base.application,
+  });
+
+  const elementProto = window.Element?.prototype;
+  const originalScrollIntoView = elementProto?.scrollIntoView;
+  if (elementProto) {
+    elementProto.scrollIntoView = () => {};
+  }
+  let view: ReturnType<typeof render> | null = null;
+  try {
+    updateWorkbenchToolOptions({
+      openGeodataOutputDir: "E:\\浏览器下载",
+      nisarProductLevel: "RSLC",
+      nisarReleaseTiers: ["validated"],
+    });
+    window.location.hash = "#/workbench";
+    view = render(
+      <I18nProvider>
+        <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+      </I18nProvider>,
+    );
+    const sourceSelect = await waitFor(() => {
+      const select = view!.getByTestId("manual-workbench").querySelector(
+        `select:has(option[value="${resourceId}"])`,
+      ) as HTMLSelectElement | null;
+      assert.ok(select);
+      return select;
+    });
+    await act(async () => fireEvent.change(sourceSelect, { target: { value: resourceId } }));
+    await waitFor(() => assert.ok(view!.container.textContent?.includes("安徽测试区")));
+    const searchButton = await waitFor(() => {
+      const btn = view!.getByTestId("btn-start-search") as HTMLButtonElement;
+      assert.equal(btn.disabled, false);
+      return btn;
+    });
+    await act(async () => fireEvent.click(searchButton));
+    await waitFor(() => {
+      const rows = [
+        view!.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_WIN_01"]'),
+        view!.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_WIN_02"]'),
+      ];
+      assert.ok(rows[0] && rows[1]);
+      for (const row of rows) {
+        fireEvent.click(row!.querySelector('button[aria-label="勾选"]')!);
+      }
+    });
+    const subsetButton = await waitFor(() => {
+      const btn = Array.from(view!.container.querySelectorAll("button")).find((candidate) =>
+        candidate.textContent?.includes("AOI 裁剪下载"),
+      );
+      assert.ok(btn);
+      return btn;
+    });
+    await act(async () => fireEvent.click(subsetButton));
+    const modal = await waitFor(() => view!.getByTestId("nisar-multilevel-subset-modal"));
+    const submitBtn = view.getByTestId("nisar-multilevel-submit-btn");
+
+    // First attempt triggers transient failure cleanly; modal stays open without false not-schedulable message.
+    await act(async () => fireEvent.click(submitBtn));
+    await waitFor(() => {
+      assert.ok(modal.textContent?.includes("临时调度抖动，请重试"));
+    });
+    assert.doesNotMatch(modal.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
+
+    // Retry must reuse the exact same task_id and created_at, handle DEM operation.bbox + Windows path + running state, and close modal cleanly.
+    await act(async () => fireEvent.click(submitBtn));
+    await waitFor(() => {
+      assert.equal(view!.queryByTestId("nisar-multilevel-subset-modal"), null);
+    });
+    assert.equal(subsetRequests.length, 2);
+    assert.equal(subsetRequests[0]!.task_id, subsetRequests[1]!.task_id);
+    assert.equal(subsetRequests[0]!.created_at, subsetRequests[1]!.created_at);
+    assert.equal(subsetRequests[1]!.output_root, "E:\\浏览器下载");
+    assert.doesNotMatch(view.container.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
+  } finally {
+    view?.unmount();
+    cleanup();
+    clearTestDesktopShellBridge();
+    window.location.hash = "";
+    if (elementProto) {
+      elementProto.scrollIntoView = originalScrollIntoView;
+    }
+  }
+});
