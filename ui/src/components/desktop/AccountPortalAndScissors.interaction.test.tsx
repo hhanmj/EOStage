@@ -124,7 +124,7 @@ test("AccountsSettingsTab unifies registration/token/key portal arrows as semant
   });
 });
 
-test("SubsetCornerBadge and DownloadTaskRow subset scissors badge use minimalist transparent background without blue fill", () => {
+test("SubsetCornerBadge and DownloadTaskRow subset scissors indicator use icon-only transparent styling without bordered pill or internal domain badge", () => {
   const subsetTask: ApplicationTask = {
     task_id: "task-nisar-subset-1",
     revision: 1,
@@ -150,8 +150,18 @@ test("SubsetCornerBadge and DownloadTaskRow subset scissors badge use minimalist
   assert.ok(!catalogBadge.className.includes("bg-sp-accent"));
   assert.ok(!catalogBadge.className.includes("text-white"));
 
+  assert.equal(view.queryByTestId("task-domain-badge"), null);
+  assert.equal(view.container.textContent?.includes("雷达影像"), false);
+
   const taskBadge = view.getByTestId("subset-scissors-badge");
   assert.ok(taskBadge.className.includes("bg-transparent"));
+  assert.ok(taskBadge.className.includes("border-0"));
+  assert.ok(taskBadge.className.includes("p-0"));
+  assert.ok(!taskBadge.className.includes("border-sp-line"));
   assert.ok(!taskBadge.className.includes("bg-sp-accent"));
   assert.ok(!taskBadge.className.includes("text-white"));
+  assert.equal(taskBadge.textContent, "");
+  assert.equal(taskBadge.getAttribute("aria-label"), "字节区间裁剪");
+  assert.equal(taskBadge.getAttribute("title"), "字节区间裁剪");
+  assert.ok(taskBadge.querySelector("svg") !== null);
 });

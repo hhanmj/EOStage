@@ -122,6 +122,7 @@ import { orbitItemAction } from "@/shell/api/orbitItemAction";
 import type { OrbitRowAction } from "@/shell/api/orbitChildRows";
 import { DownloadFilterBar, taskDataTypeKey } from "./DownloadFilterBar.tsx";
 import {
+  nisarSubsetPlanSummary,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
@@ -2261,6 +2262,14 @@ export function TaskDetailView({
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
+  const firstPageMetadata = pageItems[0]?.item.metadata ?? null;
+  const detailSubsetPlanSummary = nisarSubsetPlanSummary(task, {
+    envelope:
+      firstPageMetadata && typeof firstPageMetadata === "object"
+        ? (firstPageMetadata as Record<string, unknown>).nisar_subset_prepared_intent_v2_envelope
+        : null,
+    metadata: firstPageMetadata,
+  });
   const resolvedProviderLabel = resolveTaskDetailProviderLabel(
     task,
     detailKind,
@@ -2540,6 +2549,14 @@ export function TaskDetailView({
               </span>
             )}
           </div>
+          {detailSubsetPlanSummary && (
+            <div
+              data-testid="detail-nisar-subset-summary"
+              className="text-xs text-sp-text-muted mt-1"
+            >
+              {detailSubsetPlanSummary}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-sp-divider">

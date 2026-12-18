@@ -89,7 +89,6 @@ import {
   taskProductBadgeMeta,
   type NisarHierarchyItemInput,
 } from "./downloadFilterLogic.ts";
-import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
@@ -576,8 +575,6 @@ export function DownloadTaskRow({
   const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
   const showDataChannel =
     typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
-  const domainEntry = classifyTaskDomain(task);
-  const domainLabel = t(domainEntry.labelKey);
   const isDem = task.category === "dem_convert";
   const currentNisarState =
     nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
@@ -631,7 +628,6 @@ export function DownloadTaskRow({
     dataType &&
       dataType !== "—" &&
       dataType !== displayTitle &&
-      dataType !== domainLabel &&
       !hasDuplicateOrbitTitle,
   );
   const cachedSingleSceneId =
@@ -917,12 +913,6 @@ export function DownloadTaskRow({
               >
                 {displayTitle}
               </span>
-              <span
-                data-testid="task-domain-badge"
-                className="inline-flex items-center shrink-0 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 py-1 text-xs font-medium text-sp-text-secondary leading-tight"
-              >
-                {domainLabel}
-              </span>
               {nisarMeta ? (
                 <>
                   {nisarMeta.attributeLabel && (
@@ -937,30 +927,30 @@ export function DownloadTaskRow({
                   {nisarMeta.isSubset && (
                     <span
                       data-testid="subset-scissors-badge"
-                      className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-transparent px-2 py-1 text-xs text-sp-text-secondary leading-tight"
-                      title={t("downloads.row.subsetAoiShort")}
+                      role="img"
+                      aria-label={t("downloads.row.rangeSubsetBadge")}
+                      title={t("downloads.row.rangeSubsetBadge")}
+                      className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
                     >
-                      <Scissors className="-rotate-45 h-3 w-3 shrink-0" />
-                      <span>{t("downloads.row.rangeSubsetBadge")}</span>
+                      <Scissors aria-hidden="true" className="-rotate-45 h-3.5 w-3.5 shrink-0" />
                     </span>
                   )}
                 </>
               ) : showProductBadge ? (
                 <span
-                  className={cn(
-                    "inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight",
-                    badgeMeta.isSubset && "border border-sp-line text-sp-text-secondary"
-                  )}
+                  className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm bg-sp-surface-muted px-2 py-1 text-xs text-sp-text-muted leading-tight"
                   title={badgeMeta.isSubset ? t("downloads.row.subsetAoiDelivery", { label: dataType }) : dataType}
                 >
                   <span>{dataType}</span>
                   {badgeMeta.isSubset && (
                     <span
                       data-testid="subset-scissors-badge"
-                      className="inline-flex h-3.5 w-3.5 items-center justify-center bg-transparent text-sp-text-secondary"
-                      title={t("downloads.row.subsetAoiShort")}
+                      role="img"
+                      aria-label={t("downloads.row.rangeSubsetBadge")}
+                      title={t("downloads.row.rangeSubsetBadge")}
+                      className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
                     >
-                      <Scissors className="-rotate-45 h-3 w-3" />
+                      <Scissors aria-hidden="true" className="-rotate-45 h-3.5 w-3.5 shrink-0" />
                     </span>
                   )}
                 </span>

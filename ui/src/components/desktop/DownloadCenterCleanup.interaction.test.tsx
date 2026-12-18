@@ -784,7 +784,7 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
     "builtin:dem_convert",
   );
 
-  // 4. Empty data_channel does not render 未知渠道 badge
+  // 4. Empty data_channel does not render 未知渠道 badge, and internal domain badge is absent on card face (shown only inside "i" detail view)
   const gacos = makeGacosTask({ data_channel: "" });
   const rowView = render(
     <I18nProvider>
@@ -792,7 +792,12 @@ test("Task taxonomy, naming, and empty-channel suppression eliminate SAR-on-DEM,
     </I18nProvider>,
   );
   assert.ok(rowView.queryByText("未知渠道") === null);
-  assert.ok(rowView.getByText("大气校正数据"));
+  assert.equal(rowView.queryByTestId("task-domain-badge"), null);
+  assert.equal(rowView.queryByText("大气校正数据"), null);
+  fireEvent.click(rowView.getByRole("button", { name: /详情|Details/i }));
+  await waitFor(() => {
+    assert.ok(rowView.getByText("大气校正数据"));
+  });
 
   // 5. Delivered imagery list metadata badges and practical search/copy/export controls
   assert.deepEqual(
@@ -865,16 +870,20 @@ test("Bug 2 regression: ASF full-scene NISAR task renders NISAR title & badge, w
     </I18nProvider>,
   );
 
-  const cardHeaders = Array.from(
-    view.container.querySelectorAll('[data-testid="task-domain-badge"]'),
-  ).map((badge) => badge.parentElement?.textContent || "");
-  assert.equal(cardHeaders.length, 2);
-  const nisarCardText = cardHeaders[0];
+  assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+
+  const nisarRow = view.container.querySelector('[data-task-id="nisar-full-2"]') as HTMLElement;
+  assert.ok(nisarRow);
+  const nisarCardText = nisarRow.textContent || "";
   assert.ok(nisarCardText.includes("NISAR"), nisarCardText);
   assert.ok(!nisarCardText.includes("Sentinel-1"), nisarCardText);
+  assert.equal(nisarCardText.includes("雷达影像"), false, nisarCardText);
 
-  const sentinelCardText = cardHeaders[1];
+  const sentinelRow = view.container.querySelector('[data-task-id="s1-full-2"]') as HTMLElement;
+  assert.ok(sentinelRow);
+  const sentinelCardText = sentinelRow.textContent || "";
   assert.ok(sentinelCardText.includes("Sentinel-1"), sentinelCardText);
+  assert.equal(sentinelCardText.includes("雷达影像"), false, sentinelCardText);
 });
 
 test("Bug 3 regression: active/running NISAR subset task exposes clickable i detail button and displays freq/pol summary without dead detail copy", async () => {
@@ -1324,28 +1333,45 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
       assert.ok(gslcRow?.textContent?.includes("L-Band · GSLC"));
     });
 
-    // Check L-Band GSLC card hierarchy
+    assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+
+    // Check L-Band GSLC card hierarchy: icon-only scissors without visible text or bordered pill, and zero internal category badge
     const gslcRow = view.container.querySelector('[data-task-id="nisar-l-gslc-multi"]') as HTMLElement;
     const gslcTitleEl = gslcRow.querySelector("span.text-sm.font-semibold");
     assert.equal(gslcTitleEl?.textContent, "NISAR");
     assert.equal(gslcRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GSLC");
-    assert.equal(gslcRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const gslcScissors = gslcRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(gslcScissors !== null);
+    assert.equal(gslcScissors.textContent, "");
+    assert.equal(gslcScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(gslcScissors.getAttribute("title"), "字节区间裁剪");
+    assert.ok(gslcScissors.className.includes("border-0") && gslcScissors.className.includes("bg-transparent"));
+    assert.ok(gslcScissors.querySelector("svg") !== null);
+    assert.equal(gslcRow.textContent?.includes("字节区间裁剪"), false);
+    assert.equal(gslcRow.textContent?.includes("雷达影像"), false);
     assert.equal(gslcRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
 
-    // Check legacy S-Band RSLC card hierarchy: normalized title "NISAR", S-Band · RSLC badge, concise scissor badge without "NISAR S ·", and no repeated "字节区间裁剪 (HTTP Range Subset)" line
+    // Check legacy S-Band RSLC card hierarchy: normalized title "NISAR", S-Band · RSLC badge, icon-only scissor indicator without "NISAR S ·", and no repeated "字节区间裁剪 (HTTP Range Subset)" line
     const sbandRow = view.container.querySelector('[data-task-id="nisar-s-rslc-legacy"]') as HTMLElement;
     const sbandTitleEl = sbandRow.querySelector("span.text-sm.font-semibold");
     assert.equal(sbandTitleEl?.textContent, "NISAR");
     assert.equal(sbandRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
-    assert.equal(sbandRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const sbandScissors = sbandRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(sbandScissors !== null);
+    assert.equal(sbandScissors.textContent, "");
+    assert.equal(sbandScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.ok(sbandScissors.className.includes("border-0") && sbandScissors.className.includes("bg-transparent"));
     assert.equal(sbandRow.querySelector('[data-testid="nisar-subset-plan-summary"]')?.textContent, "频段 A · 极化 HH");
+    assert.equal(sbandRow.textContent?.includes("字节区间裁剪"), false);
     assert.equal(sbandRow.textContent?.includes("字节区间裁剪 (HTTP Range Subset)"), false);
     assert.equal(sbandRow.textContent?.includes("NISAR S ·"), false);
+    assert.equal(sbandRow.textContent?.includes("雷达影像"), false);
 
     // Check L-Band GUNW subset without explicit envelope params omits line 2 cleanly
     const gunwRow = view.container.querySelector('[data-task-id="nisar-l-gunw-multi"]') as HTMLElement;
     assert.equal(gunwRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · GUNW");
-    assert.equal(gunwRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const gunwScissors = gunwRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(gunwScissors !== null && gunwScissors.textContent === "");
     assert.equal(gunwRow.querySelector('[data-testid="nisar-subset-plan-summary"]'), null);
 
     // Check full-scene NISAR card has NO scissor badge and keeps clean L-Band · RSLC badge
@@ -1354,6 +1380,16 @@ test("Download Center unifies L/S/full/subset/legacy NISAR tasks into one filter
     assert.equal(fullTitleEl?.textContent, "NISAR");
     assert.equal(fullRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band · RSLC");
     assert.equal(fullRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
+    assert.equal(fullRow.textContent?.includes("雷达影像"), false);
+
+    // Opening "i" detail view for S-Band RSLC subset MUST preserve internal category ("雷达影像"), full subset badge ("字节区间裁剪"), and parameters
+    fireEvent.click(within(sbandRow).getByRole("button", { name: /详情|Details/i }));
+    await waitFor(() => {
+      assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "S-Band · RSLC");
+      assert.equal(view.getByTestId("detail-subset-scissors-badge").textContent, "字节区间裁剪");
+      assert.equal(view.getByTestId("detail-nisar-subset-summary").textContent, "频段 A · 极化 HH");
+      assert.ok(view.getByText("雷达影像"));
+    });
   } finally {
     clearTestDesktopShellBridge();
   }
@@ -1493,7 +1529,11 @@ test("Mixed-level NISAR tasks show combined levels across row and detail view, l
     const legacyRow = view.container.querySelector('[data-task-id="nisar-sband-title-only-legacy"]') as HTMLElement;
     assert.equal(legacyRow.querySelector("span.text-sm.font-semibold")?.textContent, "NISAR");
     assert.equal(legacyRow.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
-    assert.equal(legacyRow.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const legacyScissors = legacyRow.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(legacyScissors !== null);
+    assert.equal(legacyScissors.textContent, "");
+    assert.equal(legacyScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(legacyRow.textContent?.includes("字节区间裁剪"), false);
 
     const s1Row = view.container.querySelector('[data-task-id="s1a-control"]') as HTMLElement;
     assert.equal(s1Row.querySelector('[data-testid="nisar-attribute-badge"]'), null);
@@ -1584,12 +1624,17 @@ test("Partial-page (>100 scenes) NISAR task never guesses single product level f
       assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "L-Band");
     });
     const row = view.container.querySelector('[data-task-id="nisar-large-120"]') as HTMLElement;
-    assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+    const largeScissors = row.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+    assert.ok(largeScissors !== null);
+    assert.equal(largeScissors.textContent, "");
+    assert.equal(largeScissors.getAttribute("aria-label"), "字节区间裁剪");
+    assert.equal(row.textContent?.includes("字节区间裁剪"), false);
 
     const detailBtn = within(row).getByRole("button", { name: /详情|Details/i });
     fireEvent.click(detailBtn);
     await waitFor(() => {
       assert.equal(view.getByTestId("detail-nisar-attribute-badge").textContent, "L-Band");
+      assert.equal(view.getByTestId("detail-subset-scissors-badge").textContent, "字节区间裁剪");
     });
   } finally {
     clearTestDesktopShellBridge();
@@ -1676,11 +1721,15 @@ test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor b
 
     await waitFor(() => {
       const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
-      assert.equal(row.querySelector('[data-testid="subset-scissors-badge"]')?.textContent, "字节区间裁剪");
+      const singleScissors = row.querySelector('[data-testid="subset-scissors-badge"]') as HTMLElement;
+      assert.ok(singleScissors !== null);
+      assert.equal(singleScissors.textContent, "");
+      assert.equal(singleScissors.getAttribute("aria-label"), "字节区间裁剪");
     });
 
     const row = view.container.querySelector('[data-task-id="nisar-sqlite-single-subset"]') as HTMLElement;
     assert.equal(row.querySelector('[data-testid="nisar-attribute-badge"]')?.textContent, "S-Band · RSLC");
+    assert.equal(row.textContent?.includes("字节区间裁剪"), false);
     assert.ok(
       row.textContent?.includes("频段 A · 极化 HH"),
       `Expected line-2 subset parameters in row text: ${row.textContent}`,
@@ -1688,4 +1737,74 @@ test("Single-scene SQLite-hydrated NISAR task preserves item.metadata (scissor b
   } finally {
     clearTestDesktopShellBridge();
   }
+});
+
+test("Card faces across Optical, DEM, GACOS, and Sentinel-1 omit internal category badges while the i detail panel preserves them", async () => {
+  const s1SlcTask = makeParentSarTask({
+    task_id: "card-s1-slc",
+    name: "Sentinel-1 SLC",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SAR.SENTINEL-1.SLC",
+    task_type: "sentinel1_slc",
+    status: "completed",
+    items_count: 1,
+    completed_items_count: 1,
+  });
+  const opticalTask = makeParentSarTask({
+    task_id: "card-optical-s2",
+    name: "Sentinel-2 L2A",
+    provider: "Microsoft Planetary Computer",
+    source_provider_id: "optical.sentinel-2.l2a",
+    dataset: "optical.sentinel-2.l2a",
+    task_type: "sentinel2_band_subset",
+    status: "completed",
+    items_count: 1,
+    completed_items_count: 1,
+  });
+  const demTask: ApplicationTask = {
+    task_id: "card-dem-cop30",
+    revision: 1,
+    category: "dem_convert",
+    task_type: "dem_convert",
+    name: "Copernicus DEM 30m (GLO-30)",
+    provider: "Copernicus AWS",
+    source_provider_id: "dem.cop30.v1",
+    dataset: "COP30",
+    status: "completed",
+    done_bytes: 1024,
+    total_bytes: 1024,
+    items_count: 1,
+    completed_items_count: 1,
+  };
+  const gacosTask = makeGacosTask({ task_id: "card-gacos-1" });
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[s1SlcTask, opticalTask, demTask, gacosTask]}
+      />
+    </I18nProvider>,
+  );
+
+  assert.equal(view.container.querySelectorAll('[data-testid="task-domain-badge"]').length, 0);
+  for (const forbidden of ["雷达影像", "光学影像", "辅助数据", "大气校正数据"]) {
+    assert.equal(
+      view.container.textContent?.includes(forbidden),
+      false,
+      `Card face must not render internal category label '${forbidden}'`,
+    );
+  }
+  const s1Row = view.container.querySelector('[data-task-id="card-s1-slc"]') as HTMLElement;
+  assert.ok(s1Row.textContent?.includes("Sentinel-1 SLC"));
+  assert.equal(s1Row.querySelector('[data-testid="subset-scissors-badge"]'), null);
+
+  // Opening "i" on Optical task displays "光学影像"
+  const opticalRow = view.container.querySelector('[data-task-id="card-optical-s2"]') as HTMLElement;
+  fireEvent.click(within(opticalRow).getByRole("button", { name: /详情|Details/i }));
+  await waitFor(() => {
+    assert.ok(view.getByText("光学影像"));
+  });
 });
