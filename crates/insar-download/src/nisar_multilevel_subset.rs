@@ -75,7 +75,9 @@ const MAX_COALESCE_SPAN_BYTES: u64 = 24 * 1024 * 1024;
 const MIN_BHOONIDHI_PACE: Duration = Duration::from_millis(2300);
 
 const PERSISTENT_CACHE_DIR_NAME: &str = ".eostage-nisar-cache";
-const PERSISTENT_CACHE_SCHEMA_VERSION: u32 = 1;
+const PERSISTENT_CACHE_SCHEMA_VERSION: u32 = 2;
+const PERSISTENT_CACHE_BLOCKS_FILE: &str = "blocks.bin";
+const PERSISTENT_CACHE_PROMOTE_LOCK: &str = ".eostage-nisar-promote.lock";
 const PERSISTENT_CACHE_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const PERSISTENT_CACHE_CHECKPOINT_RANGES: usize = 8;
 const PERSISTENT_CACHE_STALE_SECS: u64 = 7 * 24 * 3600;
@@ -421,6 +423,13 @@ enum CacheDisposition {
     Preserve,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct CachedSegment {
+    remote_start: u64,
+    remote_end: u64,
+    local_offset: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct PersistentSparseCacheMeta {
     schema_version: u32,
@@ -428,7 +437,7 @@ struct PersistentSparseCacheMeta {
     total_size: u64,
     etag: Option<String>,
     last_modified: Option<String>,
-    cached_ranges: Vec<[u64; 2]>,
+    segments: Vec<CachedSegment>,
     updated_at_unix_secs: u64,
 }
 
@@ -452,7 +461,8 @@ struct PersistentCacheBacking {
 
 struct SparseCacheState {
     file: Option<File>,
-    intervals: Vec<(u64, u64)>,
+    segments: Vec<CachedSegment>,
+    blocks_len: u64,
     ephemeral_path: Option<PathBuf>,
     persistent: Option<PersistentCacheBacking>,
     disposition: CacheDisposition,
@@ -493,7 +503,7 @@ impl SparseCacheState {
             total_size: self.total_size,
             etag: self.etag.clone(),
             last_modified: self.last_modified.clone(),
-            cached_ranges: self.intervals.iter().map(|&(s, e)| [s, e]).collect(),
+            segments: self.segments.clone(),
             updated_at_unix_secs: unix_now_secs(),
         };
         write_meta_json_atomic(&backing.cache_dir, &mut backing.meta_seq, &meta)?;
@@ -503,7 +513,8 @@ impl SparseCacheState {
     }
 
     fn reset_persistent_cache_contents(&mut self) -> Result<(), String> {
-        self.intervals.clear();
+        self.segments.clear();
+        self.blocks_len = 0;
         self.total_size = 0;
         self.etag = None;
         self.last_modified = None;
@@ -846,33 +857,54 @@ fn write_meta_json_atomic(
 fn validate_loaded_meta(
     meta: &PersistentSparseCacheMeta,
     expected_granule_id: &str,
-    sparse_len: u64,
-) -> Option<Vec<(u64, u64)>> {
+    blocks_len: u64,
+) -> Option<(Vec<CachedSegment>, u64)> {
     if meta.schema_version != PERSISTENT_CACHE_SCHEMA_VERSION
         || meta.granule_id != expected_granule_id
         || meta.total_size == 0
-        || sparse_len > meta.total_size
+        || blocks_len > meta.total_size
         || (meta.etag.is_none() && meta.last_modified.is_none())
+        || meta.segments.is_empty()
     {
         return None;
     }
-    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(meta.cached_ranges.len());
-    for &[s, e] in &meta.cached_ranges {
-        if s >= e || e > meta.total_size || e > sparse_len {
+    let mut segments: Vec<CachedSegment> = Vec::with_capacity(meta.segments.len());
+    let mut local_extents: Vec<(u64, u64)> = Vec::with_capacity(meta.segments.len());
+    let mut used_blocks_end = 0u64;
+    for seg in &meta.segments {
+        if seg.remote_start >= seg.remote_end || seg.remote_end > meta.total_size {
             return None;
         }
-        if let Some((_, prev_e)) = intervals.last_mut() {
-            if s < *prev_e {
+        let seg_len = seg.remote_end - seg.remote_start;
+        let local_end = seg.local_offset.checked_add(seg_len)?;
+        if local_end > blocks_len {
+            return None;
+        }
+        if let Some(prev) = segments.last_mut() {
+            if seg.remote_start < prev.remote_end {
                 return None;
             }
-            if s == *prev_e {
-                *prev_e = e;
+            let prev_len = prev.remote_end - prev.remote_start;
+            if seg.remote_start == prev.remote_end
+                && prev.local_offset.checked_add(prev_len) == Some(seg.local_offset)
+            {
+                prev.remote_end = seg.remote_end;
+                local_extents.last_mut()?.1 = local_end;
+                used_blocks_end = used_blocks_end.max(local_end);
                 continue;
             }
         }
-        intervals.push((s, e));
+        segments.push(*seg);
+        local_extents.push((seg.local_offset, local_end));
+        used_blocks_end = used_blocks_end.max(local_end);
     }
-    Some(intervals)
+    local_extents.sort_by_key(|(s, _)| *s);
+    for pair in local_extents.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return None;
+        }
+    }
+    Some((segments, used_blocks_end))
 }
 
 fn read_persistent_meta_bounded(meta_path: &Path) -> Option<PersistentSparseCacheMeta> {
@@ -892,23 +924,10 @@ fn verify_real_directory(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn remove_verified_cache_dir_under_lock(
-    cache_dir: &Path,
+fn cleanup_verified_sibling_lock_file(
     #[cfg_attr(not(unix), allow(unused_variables))] lock_path: &Path,
     lock_file: File,
 ) -> Result<(), String> {
-    match fs::symlink_metadata(cache_dir) {
-        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {
-            // Because `lock_file` is on the sibling `<cache_root>/<key>.lock`
-            // outside `cache_dir`, holding the exclusive OS lock across the
-            // entire `remove_dir_all` works conflict-free on both Unix and Windows.
-            fs::remove_dir_all(cache_dir)
-                .map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
-        }
-        Ok(_) => return Err("NISAR_CACHE_DIR_INVALID".to_owned()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -949,6 +968,26 @@ fn remove_verified_cache_dir_under_lock(
         drop(lock_file);
         Ok(())
     }
+}
+
+fn remove_verified_cache_dir_under_lock(
+    cache_dir: &Path,
+    lock_path: &Path,
+    lock_file: File,
+) -> Result<(), String> {
+    match fs::symlink_metadata(cache_dir) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {
+            // Because `lock_file` is on the sibling `<cache_root>/<key>.lock`
+            // outside `cache_dir`, holding the exclusive OS lock across the
+            // entire `remove_dir_all` works conflict-free on both Unix and Windows.
+            fs::remove_dir_all(cache_dir)
+                .map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        }
+        Ok(_) => return Err("NISAR_CACHE_DIR_INVALID".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+    }
+    cleanup_verified_sibling_lock_file(lock_path, lock_file)
 }
 
 /// Remove a single scene's persistent cache directory if present and not locked.
@@ -1057,7 +1096,8 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
             continue;
         }
         let meta_path = path.join("meta.json");
-        let sparse_path = path.join("ranges.sparse");
+        let blocks_path = path.join(PERSISTENT_CACHE_BLOCKS_FILE);
+        let legacy_sparse_path = path.join("ranges.sparse");
         let legacy_lock_path = path.join("cache.lock");
         let stale = match read_persistent_meta_bounded(&meta_path) {
             Some(meta) if meta.schema_version == PERSISTENT_CACHE_SCHEMA_VERSION => {
@@ -1067,18 +1107,24 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
                 // Never delete empty or unrecognized subdirectories; require at
                 // least one recognized regular non-symlink EOStage cache file.
                 let recognized = is_regular_non_symlink_file(&meta_path)
-                    || is_regular_non_symlink_file(&sparse_path)
+                    || is_regular_non_symlink_file(&blocks_path)
+                    || is_regular_non_symlink_file(&legacy_sparse_path)
                     || is_regular_non_symlink_file(&legacy_lock_path);
                 if !recognized {
                     continue;
                 }
                 let dir_age = entry_mtime_age_secs(&path).unwrap_or(0);
-                let min_artifact_age = [&meta_path, &sparse_path, &legacy_lock_path]
-                    .into_iter()
-                    .filter(|p| is_regular_non_symlink_file(p))
-                    .filter_map(|p| entry_mtime_age_secs(p))
-                    .min()
-                    .unwrap_or(dir_age);
+                let min_artifact_age = [
+                    &meta_path,
+                    &blocks_path,
+                    &legacy_sparse_path,
+                    &legacy_lock_path,
+                ]
+                .into_iter()
+                .filter(|p| is_regular_non_symlink_file(p))
+                .filter_map(|p| entry_mtime_age_secs(p))
+                .min()
+                .unwrap_or(dir_age);
                 dir_age.min(min_artifact_age) > PERSISTENT_CACHE_CORRUPT_STALE_SECS
             }
         };
@@ -1212,6 +1258,61 @@ fn try_promote_no_clobber_once(
 }
 
 #[cfg(unix)]
+fn should_fallback_from_no_replace_errno(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    )
+}
+
+#[cfg(unix)]
+fn acquire_promote_lock_with_retry(lock_path: &Path) -> Result<File, String> {
+    for attempt in 0..40 {
+        match acquire_sibling_cache_lock_verified(lock_path, true) {
+            Ok(file) => return Ok(file),
+            Err(err) if err == "NISAR_CACHE_BUSY" && attempt + 1 < 40 => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err("NISAR_CACHE_BUSY".to_owned())
+}
+
+#[cfg(unix)]
+fn try_promote_no_clobber_locked_fallback(
+    part_path: &Path,
+    target_path: &Path,
+) -> Result<NoClobberPromoteOutcome, String> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| "HDF5_SUBSET_RENAME_FAILED: missing target parent directory".to_owned())?;
+    if !matches!(verify_real_directory(parent), Ok(true)) {
+        return Err("HDF5_SUBSET_RENAME_FAILED: unsafe target directory".to_owned());
+    }
+    let lock_path = parent.join(PERSISTENT_CACHE_PROMOTE_LOCK);
+    let lock_file = acquire_promote_lock_with_retry(&lock_path)
+        .map_err(|err| format!("HDF5_SUBSET_RENAME_FAILED: {err}"))?;
+    let outcome = match fs::symlink_metadata(target_path) {
+        Ok(_) => Ok(NoClobberPromoteOutcome::TargetExists),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::rename(part_path, target_path)
+                .map(|()| NoClobberPromoteOutcome::Promoted)
+                .map_err(|rename_err| format!("HDF5_SUBSET_RENAME_FAILED: {rename_err}"))
+        }
+        Err(err) => Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
+    };
+    let _ = cleanup_verified_sibling_lock_file(&lock_path, lock_file);
+    outcome
+}
+
+#[cfg(unix)]
 fn try_promote_no_clobber_once(
     part_path: &Path,
     target_path: &Path,
@@ -1248,6 +1349,9 @@ fn try_promote_no_clobber_once(
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
+        if should_fallback_from_no_replace_errno(&err) {
+            return try_promote_no_clobber_locked_fallback(part_path, target_path);
+        }
         Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
 
@@ -1277,6 +1381,9 @@ fn try_promote_no_clobber_once(
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
+        if should_fallback_from_no_replace_errno(&err) {
+            return try_promote_no_clobber_locked_fallback(part_path, target_path);
+        }
         Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"))
     }
 
@@ -1287,10 +1394,7 @@ fn try_promote_no_clobber_once(
         not(target_os = "android")
     ))]
     {
-        Err(
-            "HDF5_SUBSET_RENAME_FAILED: atomic no-clobber promotion unsupported on this platform"
-                .to_owned(),
-        )
+        try_promote_no_clobber_locked_fallback(part_path, target_path)
     }
 }
 
@@ -1705,7 +1809,8 @@ impl HttpRangeSession {
         Ok((
             SparseCacheState {
                 file: Some(file),
-                intervals: Vec::new(),
+                segments: Vec::new(),
+                blocks_len: 0,
                 ephemeral_path: Some(cache_path),
                 persistent: None,
                 disposition: CacheDisposition::Remove,
@@ -1732,19 +1837,17 @@ impl HttpRangeSession {
         let cache_dir = cache_root.join(&spec.cache_key);
         ensure_real_directory(&cache_dir)?;
 
-        let sparse_path = cache_dir.join("ranges.sparse");
+        let blocks_path = cache_dir.join(PERSISTENT_CACHE_BLOCKS_FILE);
         let meta_path = cache_dir.join("meta.json");
-        let mut valid_resume: Option<(PersistentSparseCacheMeta, Vec<(u64, u64)>)> = None;
+        let mut valid_resume: Option<(PersistentSparseCacheMeta, Vec<CachedSegment>, u64)> = None;
 
-        if let Ok(sparse_md) = fs::symlink_metadata(&sparse_path) {
-            if !sparse_md.file_type().is_symlink() && sparse_md.is_file() {
+        if let Ok(blocks_md) = fs::symlink_metadata(&blocks_path) {
+            if !blocks_md.file_type().is_symlink() && blocks_md.is_file() {
                 if let Some(meta) = read_persistent_meta_bounded(&meta_path) {
-                    if let Some(intervals) =
-                        validate_loaded_meta(&meta, &spec.granule_id, sparse_md.len())
+                    if let Some((segments, used_blocks_end)) =
+                        validate_loaded_meta(&meta, &spec.granule_id, blocks_md.len())
                     {
-                        if !intervals.is_empty() {
-                            valid_resume = Some((meta, intervals));
-                        }
+                        valid_resume = Some((meta, segments, used_blocks_end));
                     }
                 }
             } else {
@@ -1757,26 +1860,36 @@ impl HttpRangeSession {
             .read(true)
             .write(true)
             .truncate(valid_resume.is_none())
-            .open(&sparse_path)
+            .open(&blocks_path)
             .map_err(|err| format!("VFD_CACHE_CREATE_FAILED: {err}"))?;
         if valid_resume.is_none() {
             let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_file(cache_dir.join("ranges.sparse"));
         }
 
-        let (meta_opt, intervals, total_size, etag, last_modified) = match valid_resume {
-            Some((meta, intervals)) => {
+        let (meta_opt, segments, blocks_len, total_size, etag, last_modified) = match valid_resume {
+            Some((meta, segments, used_blocks_end)) => {
+                let current_len = file
+                    .metadata()
+                    .map_err(|err| format!("VFD_CACHE_STAT_FAILED: {err}"))?
+                    .len();
+                if current_len > used_blocks_end {
+                    file.set_len(used_blocks_end)
+                        .map_err(|err| format!("VFD_CACHE_TRUNCATE_FAILED: {err}"))?;
+                }
                 let total = meta.total_size;
                 let etag = meta.etag.clone();
                 let lm = meta.last_modified.clone();
-                (Some(meta), intervals, total, etag, lm)
+                (Some(meta), segments, used_blocks_end, total, etag, lm)
             }
-            None => (None, Vec::new(), 0, None, None),
+            None => (None, Vec::new(), 0, 0, None, None),
         };
 
         Ok((
             SparseCacheState {
                 file: Some(file),
-                intervals,
+                segments,
+                blocks_len,
                 ephemeral_path: None,
                 persistent: Some(PersistentCacheBacking {
                     cache_root,
@@ -1801,18 +1914,19 @@ impl HttpRangeSession {
         let Ok(mut guard) = self.cache.lock() else {
             return false;
         };
-        let has_zero = guard
-            .intervals
+        let Some(local_offset) = guard
+            .segments
             .first()
-            .is_some_and(|&(s, e)| s == 0 && e >= 1);
-        if !has_zero {
+            .filter(|seg| seg.remote_start == 0 && seg.remote_end >= 1)
+            .map(|seg| seg.local_offset)
+        else {
             return true;
-        }
+        };
         let Some(file) = guard.file.as_mut() else {
             return false;
         };
         let mut buf = [0u8; 1];
-        if file.seek(SeekFrom::Start(0)).is_err() || file.read_exact(&mut buf).is_err() {
+        if file.seek(SeekFrom::Start(local_offset)).is_err() || file.read_exact(&mut buf).is_err() {
             return false;
         }
         buf[0] == expected
@@ -1879,31 +1993,78 @@ impl HttpRangeSession {
             .cache
             .lock()
             .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
+
+        // Store only missing sub-spans packed sequentially in blocks.bin so
+        // non-sparse filesystems (e.g. exFAT) never zero-fill multi-GB holes.
+        let mut pending: Vec<(u64, u64)> = Vec::new();
+        let mut cursor = offset;
+        for seg in &guard.segments {
+            if seg.remote_end <= cursor {
+                continue;
+            }
+            if seg.remote_start > cursor {
+                pending.push((cursor, seg.remote_start.min(end)));
+            }
+            cursor = seg.remote_end.min(end);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            pending.push((cursor, end));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let orig_blocks_len = guard.blocks_len;
+        let mut next_local = orig_blocks_len;
+        let mut appended: Vec<CachedSegment> = Vec::with_capacity(pending.len());
         {
             let file = guard
                 .file
                 .as_mut()
                 .ok_or_else(|| "VFD_CACHE_CLOSED".to_owned())?;
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
-            file.write_all(data)
-                .map_err(|err| format!("VFD_CACHE_WRITE_FAILED: {err}"))?;
+            if let Err(err) = file.seek(SeekFrom::Start(orig_blocks_len)) {
+                return Err(format!("VFD_CACHE_SEEK_FAILED: {err}"));
+            }
+            for (ms, me) in pending {
+                let start_idx = (ms - offset) as usize;
+                let end_idx = (me - offset) as usize;
+                let slice = &data[start_idx..end_idx];
+                if let Err(err) = file.write_all(slice) {
+                    let _ = file.set_len(orig_blocks_len);
+                    return Err(format!("VFD_CACHE_WRITE_FAILED: {err}"));
+                }
+                appended.push(CachedSegment {
+                    remote_start: ms,
+                    remote_end: me,
+                    local_offset: next_local,
+                });
+                next_local = next_local.saturating_add(slice.len() as u64);
+            }
         }
-        guard.intervals.push((offset, end));
-        guard.intervals.sort_by_key(|(s, _)| *s);
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(guard.intervals.len());
-        for (s, e) in guard.intervals.drain(..) {
-            if let Some((_, last_e)) = merged.last_mut() {
-                if s <= *last_e {
-                    *last_e = (*last_e).max(e);
+
+        guard.blocks_len = next_local;
+        guard.segments.extend(appended);
+        guard.segments.sort_by_key(|seg| seg.remote_start);
+        let mut coalesced: Vec<CachedSegment> = Vec::with_capacity(guard.segments.len());
+        for seg in guard.segments.drain(..) {
+            if let Some(prev) = coalesced.last_mut() {
+                let prev_len = prev.remote_end - prev.remote_start;
+                if prev.remote_end == seg.remote_start
+                    && prev.local_offset.checked_add(prev_len) == Some(seg.local_offset)
+                {
+                    prev.remote_end = seg.remote_end;
                     continue;
                 }
             }
-            merged.push((s, e));
+            coalesced.push(seg);
         }
-        guard.intervals = merged;
+        guard.segments = coalesced;
+        let bytes_added = next_local.saturating_sub(orig_blocks_len);
         if let Some(backing) = guard.persistent.as_mut() {
-            backing.unflushed_bytes = backing.unflushed_bytes.saturating_add(data.len() as u64);
+            backing.unflushed_bytes = backing.unflushed_bytes.saturating_add(bytes_added);
             backing.unflushed_ranges = backing.unflushed_ranges.saturating_add(1);
         }
         guard.flush_and_checkpoint_if_needed(false)?;
@@ -1912,9 +2073,9 @@ impl HttpRangeSession {
 
     fn next_cached_start_after(&self, offset: u64) -> Option<u64> {
         let guard = self.cache.lock().ok()?;
-        for &(cs, _ce) in &guard.intervals {
-            if cs > offset {
-                return Some(cs);
+        for seg in &guard.segments {
+            if seg.remote_start > offset {
+                return Some(seg.remote_start);
             }
         }
         None
@@ -1923,14 +2084,14 @@ impl HttpRangeSession {
     fn first_missing_subrange(&self, start: u64, end: u64) -> Option<(u64, u64)> {
         let guard = self.cache.lock().ok()?;
         let mut cursor = start;
-        for &(cs, ce) in &guard.intervals {
-            if ce <= cursor {
+        for seg in &guard.segments {
+            if seg.remote_end <= cursor {
                 continue;
             }
-            if cs > cursor {
-                return Some((cursor, cs.min(end)));
+            if seg.remote_start > cursor {
+                return Some((cursor, seg.remote_start.min(end)));
             }
-            cursor = ce.min(end);
+            cursor = seg.remote_end.min(end);
             if cursor >= end {
                 return None;
             }
@@ -1943,18 +2104,50 @@ impl HttpRangeSession {
     }
 
     fn read_cached_slice(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        if out.is_empty() {
+            return Ok(());
+        }
         let mut guard = self
             .cache
             .lock()
             .map_err(|_| "VFD_CACHE_LOCK_POISONED".to_owned())?;
+        let want_end = offset
+            .checked_add(out.len() as u64)
+            .ok_or_else(|| "VFD_CACHE_OFFSET_OVERFLOW".to_owned())?;
+        let segments = guard.segments.clone();
         let file = guard
             .file
             .as_mut()
             .ok_or_else(|| "VFD_CACHE_CLOSED".to_owned())?;
-        file.seek(SeekFrom::Start(offset))
-            .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
-        file.read_exact(out)
-            .map_err(|err| format!("VFD_CACHE_READ_FAILED: {err}"))
+        let mut cursor = offset;
+        let mut out_off = 0usize;
+        for seg in &segments {
+            if seg.remote_end <= cursor {
+                continue;
+            }
+            if seg.remote_start > cursor {
+                return Err("VFD_CACHE_HOLE".to_owned());
+            }
+            let copy_end = want_end.min(seg.remote_end);
+            let copy_len = (copy_end - cursor) as usize;
+            let local_pos = seg
+                .local_offset
+                .checked_add(cursor - seg.remote_start)
+                .ok_or_else(|| "VFD_CACHE_OFFSET_OVERFLOW".to_owned())?;
+            file.seek(SeekFrom::Start(local_pos))
+                .map_err(|err| format!("VFD_CACHE_SEEK_FAILED: {err}"))?;
+            file.read_exact(&mut out[out_off..out_off + copy_len])
+                .map_err(|err| format!("VFD_CACHE_READ_FAILED: {err}"))?;
+            cursor = copy_end;
+            out_off += copy_len;
+            if cursor >= want_end {
+                break;
+            }
+        }
+        if cursor < want_end {
+            return Err("VFD_CACHE_HOLE".to_owned());
+        }
+        Ok(())
     }
 
     fn prefetch_range(&self, start: u64, end_exclusive: u64) -> Result<(), String> {
@@ -5095,7 +5288,7 @@ fn run_subset_internal(
                 Err("NISAR_SUBSET_CANCELLED".to_owned())
             } else {
                 // Keep CacheDisposition::Preserve on non-cancel errors so Drop
-                // flushes ranges.sparse and atomically saves meta.json for resume.
+                // flushes blocks.bin and atomically saves meta.json for resume.
                 drop(guard);
                 Err(err)
             }
@@ -6891,7 +7084,8 @@ mod tests {
             last_request_at: Mutex::new(None),
             cache: Mutex::new(SparseCacheState {
                 file: Some(edl_cache_file),
-                intervals: Vec::new(),
+                segments: Vec::new(),
+                blocks_len: 0,
                 ephemeral_path: Some(edl_cache_path),
                 persistent: None,
                 disposition: CacheDisposition::Remove,
@@ -13110,7 +13304,7 @@ mod tests {
         );
         let cache_key = compute_nisar_multilevel_cache_key(&req_1).unwrap();
         let cache_dir = out_dir.join(PERSISTENT_CACHE_DIR_NAME).join(&cache_key);
-        assert!(cache_dir.join("ranges.sparse").is_file());
+        assert!(cache_dir.join(PERSISTENT_CACHE_BLOCKS_FILE).is_file());
         assert!(cache_dir.join("meta.json").is_file());
         let saved_meta =
             read_persistent_meta_bounded(&cache_dir.join("meta.json")).expect("valid meta.json");
@@ -13118,7 +13312,18 @@ mod tests {
         assert_eq!(saved_meta.granule_id, "NISAR_RESUME_GSLC_001");
         assert_eq!(saved_meta.total_size, bytes.len() as u64);
         assert_eq!(saved_meta.etag.as_deref(), Some("\"nisar-v1\""));
-        assert!(!saved_meta.cached_ranges.is_empty());
+        assert!(!saved_meta.segments.is_empty());
+        let packed_sum: u64 = saved_meta
+            .segments
+            .iter()
+            .map(|seg| seg.remote_end - seg.remote_start)
+            .sum();
+        assert_eq!(
+            fs::metadata(cache_dir.join(PERSISTENT_CACHE_BLOCKS_FILE))
+                .unwrap()
+                .len(),
+            packed_sum
+        );
         let attempt1_served = served_1.load(Ordering::Relaxed);
         assert!(attempt1_served >= INITIAL_PREFIX_BYTES);
         let attempt1_ranges = ranges_1.lock().unwrap().clone();
@@ -13241,7 +13446,7 @@ mod tests {
         );
         assert!(!out_etag.join(PERSISTENT_CACHE_DIR_NAME).exists());
 
-        // Case B: Corrupted / truncated ranges.sparse fails closed into a fresh fetch.
+        // Case B: Corrupted / truncated blocks.bin fails closed into a fresh fetch.
         let out_corrupt = root.join("out_corrupt");
         let (url_3, _, _, srv_3) = spawn_configurable_range_server(ConfigurableRangeServerOpts {
             bytes: Arc::clone(&bytes_v2),
@@ -13260,14 +13465,14 @@ mod tests {
         let _ = srv_3.join();
 
         let corrupt_key = compute_nisar_multilevel_cache_key(&req_3).unwrap();
-        let sparse_path = out_corrupt
+        let blocks_path = out_corrupt
             .join(PERSISTENT_CACHE_DIR_NAME)
             .join(&corrupt_key)
-            .join("ranges.sparse");
-        // Truncate ranges.sparse well below cached_ranges bounds.
+            .join(PERSISTENT_CACHE_BLOCKS_FILE);
+        // Truncate blocks.bin well below segments bounds.
         OpenOptions::new()
             .write(true)
-            .open(&sparse_path)
+            .open(&blocks_path)
             .unwrap()
             .set_len(16)
             .unwrap();
@@ -13284,7 +13489,7 @@ mod tests {
             url: url_4,
             ..req_3
         })
-        .expect("truncated ranges.sparse must fail closed into clean fresh fetch");
+        .expect("truncated blocks.bin must fail closed into clean fresh fetch");
         let _ = srv_4.join();
         assert!(served_4.load(Ordering::Relaxed) >= INITIAL_PREFIX_BYTES);
         let out_h5_4 = H5File::open(&res_4.output_path).unwrap();
@@ -13433,7 +13638,7 @@ mod tests {
         // 1. Expired (> 7 days old) valid meta.json -> MUST be removed.
         let stale_dir = cache_root.join("00000000000000000000000000000001");
         fs::create_dir_all(&stale_dir).unwrap();
-        fs::write(stale_dir.join("ranges.sparse"), b"stale").unwrap();
+        fs::write(stale_dir.join(PERSISTENT_CACHE_BLOCKS_FILE), b"stale").unwrap();
         let mut stale_seq = 0;
         write_meta_json_atomic(
             &stale_dir,
@@ -13444,7 +13649,11 @@ mod tests {
                 total_size: 1024,
                 etag: Some("\"stale-etag\"".to_owned()),
                 last_modified: None,
-                cached_ranges: vec![[0, 5]],
+                segments: vec![CachedSegment {
+                    remote_start: 0,
+                    remote_end: 5,
+                    local_offset: 0,
+                }],
                 updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
             },
         )
@@ -13473,7 +13682,11 @@ mod tests {
                 total_size: 1024,
                 etag: Some("\"fresh-etag\"".to_owned()),
                 last_modified: None,
-                cached_ranges: vec![[0, 5]],
+                segments: vec![CachedSegment {
+                    remote_start: 0,
+                    remote_end: 5,
+                    local_offset: 0,
+                }],
                 updated_at_unix_secs: now.saturating_sub(60),
             },
         )
@@ -13493,7 +13706,11 @@ mod tests {
                 total_size: 1024,
                 etag: Some("\"locked-etag\"".to_owned()),
                 last_modified: None,
-                cached_ranges: vec![[0, 5]],
+                segments: vec![CachedSegment {
+                    remote_start: 0,
+                    remote_end: 5,
+                    local_offset: 0,
+                }],
                 updated_at_unix_secs: now.saturating_sub(PERSISTENT_CACHE_STALE_SECS + 3600),
             },
         )
@@ -13697,7 +13914,11 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let cache_dir = cache_root.join(key);
         fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(cache_dir.join("ranges.sparse"), b"partial-bytes").unwrap();
+        fs::write(
+            cache_dir.join(PERSISTENT_CACHE_BLOCKS_FILE),
+            b"partial-bytes",
+        )
+        .unwrap();
         let sibling_lock = sibling_cache_lock_path(&cache_root, key);
         assert!(!sibling_lock.exists());
 
@@ -13705,7 +13926,7 @@ mod tests {
         let active_lock = open_cache_lock_file(&sibling_lock, true).unwrap();
         active_lock.try_lock().unwrap();
         assert!(!cleanup_nisar_multilevel_cache_if_unlocked(&root, key).unwrap());
-        assert!(cache_dir.join("ranges.sparse").is_file());
+        assert!(cache_dir.join(PERSISTENT_CACHE_BLOCKS_FILE).is_file());
         let _ = active_lock.unlock();
         drop(active_lock);
 
@@ -13717,6 +13938,149 @@ mod tests {
         assert!(!sibling_lock.exists());
         assert!(!cache_root.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locked_promotion_fallback_promotes_and_refuses_clobber_without_leaving_lockfile() {
+        let root = test_temp_root("locked_promote_fallback");
+        fs::create_dir_all(&root).unwrap();
+        let lock_path = root.join(PERSISTENT_CACHE_PROMOTE_LOCK);
+
+        let part_1 = root.join(".first.part");
+        let target_1 = root.join("first_SUBSET.h5");
+        fs::write(&part_1, b"PROMOTED_VIA_LOCKED_FALLBACK").unwrap();
+        assert!(matches!(
+            try_promote_no_clobber_locked_fallback(&part_1, &target_1).unwrap(),
+            NoClobberPromoteOutcome::Promoted
+        ));
+        assert_eq!(
+            fs::read(&target_1).unwrap(),
+            b"PROMOTED_VIA_LOCKED_FALLBACK"
+        );
+        assert!(!part_1.exists());
+        assert!(!lock_path.exists());
+
+        // When target already exists, locked fallback must return TargetExists
+        // and leave existing bytes untouched.
+        let part_2 = root.join(".second.part");
+        fs::write(&part_2, b"DO_NOT_CLOBBER").unwrap();
+        assert!(matches!(
+            try_promote_no_clobber_locked_fallback(&part_2, &target_1).unwrap(),
+            NoClobberPromoteOutcome::TargetExists
+        ));
+        assert_eq!(
+            fs::read(&target_1).unwrap(),
+            b"PROMOTED_VIA_LOCKED_FALLBACK"
+        );
+        assert_eq!(fs::read(&part_2).unwrap(), b"DO_NOT_CLOBBER");
+        assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packed_cache_reads_across_out_of_order_segments_and_avoids_sparse_expansion() {
+        let root = test_temp_root("packed_blocks_segments");
+        let spec = PersistentCacheSpec {
+            output_dir: root.clone(),
+            cache_key: "abcdef0123456789abcdef0123456789".to_owned(),
+            granule_id: "NISAR_PACKED_SEGMENTS".to_owned(),
+        };
+        let total_size = 64 * 1024 * 1024;
+        let (state, initial_meta) = HttpRangeSession::open_cache_state(Some(spec.clone())).unwrap();
+        assert!(initial_meta.is_none());
+
+        let session = HttpRangeSession {
+            url: "https://example.org/sample.h5".to_owned(),
+            total_size,
+            etag: Some("\"packed-v2\"".to_owned()),
+            last_modified: None,
+            client: Client::builder().no_proxy().build().unwrap(),
+            auth: RangeAuthMode::None,
+            is_bhoonidhi: false,
+            last_request_at: Mutex::new(None),
+            cache: Mutex::new(state),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel: None,
+        };
+        session
+            .set_cache_remote_identity(total_size, Some("\"packed-v2\"".to_owned()), None)
+            .unwrap();
+
+        // Write high-offset segment (50 MiB) first, then adjacent segments out of order.
+        let tail_offset = 50 * 1024 * 1024;
+        session
+            .insert_cached_bytes(tail_offset, b"TAIL_BLOCK")
+            .unwrap();
+        session.insert_cached_bytes(10, b"PART_B").unwrap();
+        session.insert_cached_bytes(0, b"PART_A____").unwrap();
+        // Overlapping insert must store only missing bytes without duplicating data.
+        session.insert_cached_bytes(8, b"__PART_B!").unwrap();
+        session.checkpoint_cache(true).unwrap();
+
+        let blocks_path = root
+            .join(PERSISTENT_CACHE_DIR_NAME)
+            .join(&spec.cache_key)
+            .join(PERSISTENT_CACHE_BLOCKS_FILE);
+        let blocks_len = fs::metadata(&blocks_path).unwrap().len();
+        assert_eq!(
+            blocks_len, 27,
+            "blocks.bin must stay strictly packed (no 50 MiB zero-fill)"
+        );
+
+        let mut stitched = vec![0u8; 17];
+        session.read_cached_slice(0, &mut stitched).unwrap();
+        assert_eq!(&stitched, b"PART_A____PART_B!");
+
+        let mut tail_out = vec![0u8; 10];
+        session
+            .read_cached_slice(tail_offset, &mut tail_out)
+            .unwrap();
+        assert_eq!(&tail_out, b"TAIL_BLOCK");
+
+        // Drop and reopen cleanly from persisted blocks.bin + meta.json.
+        drop(session);
+        let (reopened_state, reopened_meta) =
+            HttpRangeSession::open_cache_state(Some(spec)).unwrap();
+        let reopened_meta = reopened_meta.expect("persisted packed meta.json must reload");
+        assert_eq!(
+            reopened_meta.schema_version,
+            PERSISTENT_CACHE_SCHEMA_VERSION
+        );
+        assert_eq!(reopened_state.blocks_len, 27);
+
+        let reopened_session = HttpRangeSession {
+            url: "https://example.org/sample.h5".to_owned(),
+            total_size,
+            etag: Some("\"packed-v2\"".to_owned()),
+            last_modified: None,
+            client: Client::builder().no_proxy().build().unwrap(),
+            auth: RangeAuthMode::None,
+            is_bhoonidhi: false,
+            last_request_at: Mutex::new(None),
+            cache: Mutex::new(reopened_state),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel: None,
+        };
+        let mut reloaded_stitched = vec![0u8; 17];
+        reopened_session
+            .read_cached_slice(0, &mut reloaded_stitched)
+            .unwrap();
+        assert_eq!(&reloaded_stitched, b"PART_A____PART_B!");
+        let mut hole_probe = [0u8; 4];
+        assert!(reopened_session
+            .read_cached_slice(100, &mut hole_probe)
+            .is_err());
+
+        drop(reopened_session);
         let _ = fs::remove_dir_all(&root);
     }
 }
