@@ -690,6 +690,10 @@ impl TaskStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         crate::gacos_submission::ensure_no_active_gacos_submission(&transaction, &request.task_id)?;
+        crate::repository::nisar_archived_recovery::ensure_no_active_nisar_archived_recovery_dependent(
+            &transaction,
+            &request.task_id,
+        )?;
         let existing_tombstone = transaction
             .query_row(
                 "SELECT deleted_at FROM task_tombstones WHERE task_id = ?1",

@@ -12729,17 +12729,14 @@ impl ApplicationService {
         &self,
         request: &StoreDeleteHistoryRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let mut cleanup_target: Option<(insar_store::StoredTask, bool)> = None;
+        let mut record_to_clean: Option<insar_store::StoredTask> = None;
         let snapshot = self.mutate_business_store(|store| {
             let record = store.load_task_record(&request.task_id)?;
-            let has_active_recovery_dep = store
-                .has_active_nisar_archived_recovery_dependent(&request.task_id)
-                .unwrap_or(true);
             store.delete_history(request)?;
-            cleanup_target = record.map(|rec| (rec, has_active_recovery_dep));
+            record_to_clean = record;
             Ok(())
         })?;
-        if let Some((record, false)) = cleanup_target {
+        if let Some(record) = record_to_clean {
             cleanup_deleted_task_temporary_workspaces(&record);
         }
         Ok(snapshot)

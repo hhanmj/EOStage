@@ -442,6 +442,7 @@ struct PersistentCacheSpec {
 struct PersistentCacheBacking {
     cache_root: PathBuf,
     cache_dir: PathBuf,
+    lock_path: PathBuf,
     granule_id: String,
     lock_file: Option<File>,
     meta_seq: u64,
@@ -526,8 +527,13 @@ impl SparseCacheState {
     fn cleanup_backing(&mut self) {
         self.file.take();
         if let Some(mut backing) = self.persistent.take() {
-            let lock_file = backing.lock_file.take();
-            let _ = remove_verified_cache_dir_under_lock(&backing.cache_dir, lock_file);
+            if let Some(lock_file) = backing.lock_file.take() {
+                let _ = remove_verified_cache_dir_under_lock(
+                    &backing.cache_dir,
+                    &backing.lock_path,
+                    lock_file,
+                );
+            }
             remove_dir_if_empty(&backing.cache_root);
         }
         if let Some(path) = self.ephemeral_path.take() {
@@ -661,15 +667,24 @@ pub fn compute_nisar_multilevel_cache_key(
     Ok(hex[..32].to_owned())
 }
 
+fn sibling_cache_lock_path(cache_root: &Path, cache_key: &str) -> PathBuf {
+    cache_root.join(format!("{cache_key}.lock"))
+}
+
 fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err("NISAR_CACHE_LOCK_UNSAFE".to_owned());
+        }
+    }
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
     if create {
         opts.create(true);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        opts.read(true).write(true);
         #[cfg(target_os = "macos")]
         const O_NOFOLLOW_CACHE: i32 = 0x0000_0100;
         #[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
@@ -683,8 +698,30 @@ fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
         const O_NOFOLLOW_CACHE: i32 = 0;
         opts.custom_flags(O_NOFOLLOW_CACHE);
     }
-    opts.open(path)
-        .map_err(|err| format!("NISAR_CACHE_LOCK_OPEN_FAILED: {err}"))
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Request GENERIC_READ | GENERIC_WRITE | DELETE so the owner holding the
+        // lock can mark the sibling lockfile FileDispositionInfo before close,
+        // while denying external delete/rename sharing.
+        opts.access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000)
+            .share_mode(0x0000_0001 | 0x0000_0002)
+            .custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path).map_err(|err| {
+        if err.raw_os_error() == Some(32) {
+            "NISAR_CACHE_BUSY".to_owned()
+        } else {
+            format!("NISAR_CACHE_LOCK_OPEN_FAILED: {err}")
+        }
+    })?;
+    let md = file
+        .metadata()
+        .map_err(|err| format!("NISAR_CACHE_LOCK_STAT_FAILED: {err}"))?;
+    if !md.is_file() {
+        return Err("NISAR_CACHE_LOCK_UNSAFE".to_owned());
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]
@@ -811,17 +848,35 @@ fn verify_real_directory(path: &Path) -> Result<bool, String> {
 
 fn remove_verified_cache_dir_under_lock(
     cache_dir: &Path,
-    lock_file: Option<File>,
+    lock_path: &Path,
+    lock_file: File,
 ) -> Result<(), String> {
     match fs::symlink_metadata(cache_dir) {
-        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {}
+        Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {
+            // Because `lock_file` is on the sibling `<cache_root>/<key>.lock`
+            // outside `cache_dir`, holding the exclusive OS lock across the
+            // entire `remove_dir_all` works conflict-free on both Unix and Windows.
+            fs::remove_dir_all(cache_dir)
+                .map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        }
         Ok(_) => return Err("NISAR_CACHE_DIR_INVALID".to_owned()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        fs::remove_dir_all(cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(path_md), Ok(handle_md)) =
+            (fs::symlink_metadata(lock_path), lock_file.metadata())
+        {
+            if !path_md.file_type().is_symlink()
+                && path_md.is_file()
+                && path_md.dev() == handle_md.dev()
+                && path_md.ino() == handle_md.ino()
+            {
+                let _ = fs::remove_file(lock_path);
+            }
+        }
         drop(lock_file);
         Ok(())
     }
@@ -832,44 +887,21 @@ fn remove_verified_cache_dir_under_lock(
             FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
         };
 
-        let entries =
-            fs::read_dir(cache_dir).map_err(|err| format!("NISAR_CACHE_REMOVE_FAILED: {err}"))?;
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy() == "cache.lock" {
-                continue;
-            }
-            let entry_path = entry.path();
-            if let Ok(md) = fs::symlink_metadata(&entry_path) {
-                if md.is_dir() && !md.file_type().is_symlink() {
-                    let _ = fs::remove_dir_all(&entry_path);
-                } else {
-                    let _ = fs::remove_file(&entry_path);
-                }
-            }
-        }
-        let mut disposition_marked = false;
-        if let Some(ref file) = lock_file {
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-            disposition_marked = unsafe {
-                SetFileInformationByHandle(
-                    file.as_raw_handle() as _,
-                    FileDispositionInfo,
-                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                    u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
-                )
-            } != 0;
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let marked = unsafe {
+            SetFileInformationByHandle(
+                lock_file.as_raw_handle() as _,
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+            )
+        } != 0;
+        if !marked {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("NISAR_CACHE_LOCK_REMOVE_FAILED: {err}"));
         }
         drop(lock_file);
-        if !disposition_marked {
-            let _ = fs::remove_file(cache_dir.join("cache.lock"));
-        }
-        match fs::remove_dir(cache_dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => {
-                fs::remove_dir_all(cache_dir).map_err(|e| format!("NISAR_CACHE_REMOVE_FAILED: {e}"))
-            }
-        }
+        Ok(())
     }
 }
 
@@ -898,25 +930,22 @@ pub fn cleanup_nisar_multilevel_cache_if_unlocked(
         }
         Err(err) => return Err(err),
     }
-    let lock_path = cache_dir.join("cache.lock");
-    let held_lock = match fs::symlink_metadata(&lock_path) {
-        Ok(lock_md) => {
-            if lock_md.file_type().is_symlink() || !lock_md.is_file() {
-                return Ok(false);
-            }
-            let lock_file = open_cache_lock_file(&lock_path, false)?;
-            match lock_file.try_lock() {
-                Ok(()) => Some(lock_file),
-                Err(TryLockError::WouldBlock) => return Ok(false),
-                Err(TryLockError::Error(err)) => {
-                    return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
-                }
-            }
+    let lock_path = sibling_cache_lock_path(&cache_root, cache_key);
+    let lock_file = match open_cache_lock_file(&lock_path, true) {
+        Ok(file) => file,
+        Err(err) if err == "NISAR_CACHE_BUSY" || err == "NISAR_CACHE_LOCK_UNSAFE" => {
+            return Ok(false);
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(format!("NISAR_CACHE_STAT_FAILED: {err}")),
+        Err(err) => return Err(err),
     };
-    remove_verified_cache_dir_under_lock(&cache_dir, held_lock)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(err)) => {
+            return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
+        }
+    }
+    remove_verified_cache_dir_under_lock(&cache_dir, &lock_path, lock_file)?;
     remove_dir_if_empty(&cache_root);
     Ok(true)
 }
@@ -947,6 +976,36 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
+        if let Some(lock_key) = name_str.strip_suffix(".lock") {
+            if !is_valid_cache_key(lock_key) || skip_cache_key.is_some_and(|skip| skip == lock_key)
+            {
+                continue;
+            }
+            let orphan_dir = cache_root.join(lock_key);
+            if matches!(
+                fs::symlink_metadata(&orphan_dir),
+                Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                let lock_path = entry.path();
+                if !is_regular_non_symlink_file(&lock_path) {
+                    continue;
+                }
+                if entry_mtime_age_secs(&lock_path).unwrap_or(0)
+                    > PERSISTENT_CACHE_CORRUPT_STALE_SECS
+                {
+                    if let Ok(lock_file) = open_cache_lock_file(&lock_path, false) {
+                        if lock_file.try_lock().is_ok() {
+                            let _ = remove_verified_cache_dir_under_lock(
+                                &orphan_dir,
+                                &lock_path,
+                                lock_file,
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if !is_valid_cache_key(name_str.as_ref()) {
             continue;
         }
@@ -962,7 +1021,7 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
         }
         let meta_path = path.join("meta.json");
         let sparse_path = path.join("ranges.sparse");
-        let lock_path = path.join("cache.lock");
+        let legacy_lock_path = path.join("cache.lock");
         let stale = match read_persistent_meta_bounded(&meta_path) {
             Some(meta) if meta.schema_version == PERSISTENT_CACHE_SCHEMA_VERSION => {
                 now_secs.saturating_sub(meta.updated_at_unix_secs) > PERSISTENT_CACHE_STALE_SECS
@@ -972,12 +1031,12 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
                 // least one recognized regular non-symlink EOStage cache file.
                 let recognized = is_regular_non_symlink_file(&meta_path)
                     || is_regular_non_symlink_file(&sparse_path)
-                    || is_regular_non_symlink_file(&lock_path);
+                    || is_regular_non_symlink_file(&legacy_lock_path);
                 if !recognized {
                     continue;
                 }
                 let dir_age = entry_mtime_age_secs(&path).unwrap_or(0);
-                let min_artifact_age = [&meta_path, &sparse_path, &lock_path]
+                let min_artifact_age = [&meta_path, &sparse_path, &legacy_lock_path]
                     .into_iter()
                     .filter(|p| is_regular_non_symlink_file(p))
                     .filter_map(|p| entry_mtime_age_secs(p))
@@ -989,18 +1048,14 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
         if !stale {
             continue;
         }
-        if let Ok(lock_md) = fs::symlink_metadata(&lock_path) {
-            if lock_md.file_type().is_symlink() || !lock_md.is_file() {
-                continue;
-            }
-        }
-        let Ok(lock_file) = open_cache_lock_file(&lock_path, true) else {
+        let sibling_lock = sibling_cache_lock_path(&cache_root, name_str.as_ref());
+        let Ok(lock_file) = open_cache_lock_file(&sibling_lock, true) else {
             continue;
         };
         if lock_file.try_lock().is_err() {
             continue;
         }
-        let _ = remove_verified_cache_dir_under_lock(&path, Some(lock_file));
+        let _ = remove_verified_cache_dir_under_lock(&path, &sibling_lock, lock_file);
     }
     remove_dir_if_empty(&cache_root);
 }
@@ -1162,17 +1217,46 @@ fn try_promote_no_clobber_once(
         return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        match fs::symlink_metadata(target_path) {
-            Ok(_) => Ok(NoClobberPromoteOutcome::TargetExists),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::rename(part_path, target_path)
-                    .map_err(|e| format!("HDF5_SUBSET_RENAME_FAILED: {e}"))?;
-                Ok(NoClobberPromoteOutcome::Promoted)
-            }
-            Err(err) => Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const RENAME_NOREPLACE_FLAG: libc::c_uint = 1;
+        let src_c = CString::new(part_path.as_os_str().as_bytes())
+            .map_err(|_| "HDF5_SUBSET_RENAME_FAILED: interior NUL in part path".to_owned())?;
+        let dst_c = CString::new(target_path.as_os_str().as_bytes())
+            .map_err(|_| "HDF5_SUBSET_RENAME_FAILED: interior NUL in target path".to_owned())?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src_c.as_ptr(),
+                libc::AT_FDCWD,
+                dst_c.as_ptr(),
+                RENAME_NOREPLACE_FLAG,
+            )
+        };
+        if rc == 0 {
+            return Ok(NoClobberPromoteOutcome::Promoted);
         }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            return Ok(NoClobberPromoteOutcome::TargetExists);
+        }
+        return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}"));
+    }
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "linux"),
+        not(target_os = "android")
+    ))]
+    {
+        Err(
+            "HDF5_SUBSET_RENAME_FAILED: atomic no-clobber promotion unsupported on this platform"
+                .to_owned(),
+        )
     }
 }
 
@@ -1609,9 +1693,7 @@ impl HttpRangeSession {
             .map_err(|err| format!("NISAR_CACHE_DIR_CREATE_FAILED: {err}"))?;
         let cache_root = spec.output_dir.join(PERSISTENT_CACHE_DIR_NAME);
         ensure_real_directory(&cache_root)?;
-        let cache_dir = cache_root.join(&spec.cache_key);
-        ensure_real_directory(&cache_dir)?;
-        let lock_path = cache_dir.join("cache.lock");
+        let lock_path = sibling_cache_lock_path(&cache_root, &spec.cache_key);
         let lock_file = open_cache_lock_file(&lock_path, true)?;
         match lock_file.try_lock() {
             Ok(()) => {}
@@ -1622,6 +1704,8 @@ impl HttpRangeSession {
                 return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
             }
         }
+        let cache_dir = cache_root.join(&spec.cache_key);
+        ensure_real_directory(&cache_dir)?;
 
         let sparse_path = cache_dir.join("ranges.sparse");
         let meta_path = cache_dir.join("meta.json");
@@ -1672,6 +1756,7 @@ impl HttpRangeSession {
                 persistent: Some(PersistentCacheBacking {
                     cache_root,
                     cache_dir,
+                    lock_path,
                     granule_id: spec.granule_id.clone(),
                     lock_file: Some(lock_file),
                     meta_seq: 0,
@@ -13368,7 +13453,8 @@ mod tests {
         .unwrap();
 
         // 4. Stale (> 7 days old) BUT actively locked -> MUST be skipped.
-        let locked_dir = cache_root.join("00000000000000000000000000000004");
+        let locked_key = "00000000000000000000000000000004";
+        let locked_dir = cache_root.join(locked_key);
         fs::create_dir_all(&locked_dir).unwrap();
         let mut locked_seq = 0;
         write_meta_json_atomic(
@@ -13385,7 +13471,8 @@ mod tests {
             },
         )
         .unwrap();
-        let lock_handle = open_cache_lock_file(&locked_dir.join("cache.lock"), true).unwrap();
+        let sibling_lock = sibling_cache_lock_path(&cache_root, locked_key);
+        let lock_handle = open_cache_lock_file(&sibling_lock, true).unwrap();
         lock_handle.try_lock().unwrap();
 
         // 5. Foreign / non-cache-key directory older than 2 hours -> MUST be preserved.
@@ -13572,6 +13659,36 @@ mod tests {
         assert_eq!(fs::read(&promoted).unwrap(), b"OUR_COMPLETED_HDF5_BYTES");
         assert_eq!(fs::read(&unowned_part).unwrap(), b"OTHER_RUN_ACTIVE_PART");
         assert!(!our_part.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_acquires_sibling_lock_even_when_lockfile_absent_and_respects_active_lock() {
+        let root = test_temp_root("sibling_lock_cleanup");
+        let cache_root = root.join(PERSISTENT_CACHE_DIR_NAME);
+        let key = "0123456789abcdef0123456789abcdef";
+        let cache_dir = cache_root.join(key);
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(cache_dir.join("ranges.sparse"), b"partial-bytes").unwrap();
+        let sibling_lock = sibling_cache_lock_path(&cache_root, key);
+        assert!(!sibling_lock.exists());
+
+        // While an active handle holds the sibling lock, cleanup must return Ok(false).
+        let active_lock = open_cache_lock_file(&sibling_lock, true).unwrap();
+        active_lock.try_lock().unwrap();
+        assert!(!cleanup_nisar_multilevel_cache_if_unlocked(&root, key).unwrap());
+        assert!(cache_dir.join("ranges.sparse").is_file());
+        let _ = active_lock.unlock();
+        drop(active_lock);
+
+        // Once unlocked (even if no lockfile existed initially), cleanup removes
+        // both cache_dir, sibling lockfile, and empty cache_root.
+        let _ = fs::remove_file(&sibling_lock);
+        assert!(cleanup_nisar_multilevel_cache_if_unlocked(&root, key).unwrap());
+        assert!(!cache_dir.exists());
+        assert!(!sibling_lock.exists());
+        assert!(!cache_root.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

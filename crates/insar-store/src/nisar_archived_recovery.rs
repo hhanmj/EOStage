@@ -429,27 +429,44 @@ impl TaskStore {
         &self,
         source_task_id: &str,
     ) -> Result<bool, StoreError> {
-        let has_table: bool = self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'nisar_archived_recovery_v2')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_table {
-            return Ok(false);
-        }
-        self.connection
-            .query_row(
-                "SELECT EXISTS(
-                    SELECT 1
-                    FROM nisar_archived_recovery_v2 r
-                    JOIN task_runtime tr ON tr.task_id = r.task_id
-                    WHERE r.source_task_id = ?1
-                      AND NOT EXISTS (SELECT 1 FROM task_tombstones t WHERE t.task_id = r.task_id)
-                      AND tr.status IN ('queued', 'running', 'paused')
-                )",
-                [source_task_id],
-                |row| row.get(0),
-            )
-            .map_err(StoreError::from)
+        has_active_nisar_archived_recovery_dependent_connection(&self.connection, source_task_id)
     }
+}
+
+fn has_active_nisar_archived_recovery_dependent_connection(
+    connection: &Connection,
+    source_task_id: &str,
+) -> Result<bool, StoreError> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'nisar_archived_recovery_v2')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(false);
+    }
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM nisar_archived_recovery_v2 r
+                JOIN task_runtime tr ON tr.task_id = r.task_id
+                WHERE r.source_task_id = ?1
+                  AND NOT EXISTS (SELECT 1 FROM task_tombstones t WHERE t.task_id = r.task_id)
+                  AND tr.status IN ('queued', 'running', 'paused')
+            )",
+            [source_task_id],
+            |row| row.get(0),
+        )
+        .map_err(StoreError::from)
+}
+
+pub(crate) fn ensure_no_active_nisar_archived_recovery_dependent(
+    connection: &Connection,
+    source_task_id: &str,
+) -> Result<(), StoreError> {
+    if has_active_nisar_archived_recovery_dependent_connection(connection, source_task_id)? {
+        return Err(StoreError::NisarArchivedRecoveryDependentActive);
+    }
+    Ok(())
 }

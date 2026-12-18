@@ -3603,7 +3603,7 @@ impl Hdf5RangeWorkspaceV1 {
             return Err(Hdf5RangeTransferError::WorkspaceInvalid);
         }
         let workspace = Self::open_existing(workspace_root.to_path_buf())?;
-        let lock = workspace.acquire_lock()?;
+        let lock = workspace.acquire_lock_for_cleanup()?;
         #[cfg(not(windows))]
         {
             // Keep `lock` live across `cleanup_after_success` so the exclusive
@@ -3622,29 +3622,37 @@ impl Hdf5RangeWorkspaceV1 {
             let verified_dir = workspace.root.path().to_path_buf();
             let entries = fs::read_dir(&verified_dir)
                 .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
                 if entry.file_name().to_string_lossy() == "range-workspace-v1.lock" {
                     continue;
                 }
                 let entry_path = entry.path();
-                if let Ok(md) = fs::symlink_metadata(&entry_path) {
-                    if md.is_dir() && !md.file_type().is_symlink() {
-                        let _ = fs::remove_dir_all(&entry_path);
-                    } else {
-                        let _ = fs::remove_file(&entry_path);
-                    }
+                let md = fs::symlink_metadata(&entry_path)
+                    .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    fs::remove_dir_all(&entry_path)
+                        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                } else {
+                    fs::remove_file(&entry_path)
+                        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
                 }
             }
-            if let Some(ref file) = lock.file {
-                let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-                let _ = unsafe {
-                    SetFileInformationByHandle(
-                        file.as_raw_handle() as _,
-                        FileDispositionInfo,
-                        (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                        u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
-                    )
-                };
+            let file = lock
+                .file
+                .as_ref()
+                .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let marked = unsafe {
+                SetFileInformationByHandle(
+                    file.as_raw_handle() as _,
+                    FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                    u32::try_from(std::mem::size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
+                )
+            } != 0;
+            if !marked {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
             }
             drop(lock);
             workspace.cleanup_after_success()?;
@@ -4092,6 +4100,13 @@ impl Hdf5RangeWorkspaceV1 {
         acquire_hdf5_workspace_lock(&self.lock_path())
     }
 
+    fn acquire_lock_for_cleanup(&self) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
+        self.root
+            .verify()
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        acquire_hdf5_workspace_lock_with_mode(&self.lock_path(), true)
+    }
+
     fn bind_plan(&self, plan: &Hdf5RangePlanV1) -> Result<(), Hdf5RangeTransferError> {
         self.root
             .verify()
@@ -4400,7 +4415,14 @@ impl Hdf5RangeWorkspaceV1 {
 pub(crate) fn acquire_hdf5_workspace_lock(
     path: &Path,
 ) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
-    let mut file = open_workspace_lock(path)?;
+    acquire_hdf5_workspace_lock_with_mode(path, false)
+}
+
+fn acquire_hdf5_workspace_lock_with_mode(
+    path: &Path,
+    for_cleanup: bool,
+) -> Result<Hdf5WorkspaceLockV1, Hdf5RangeTransferError> {
+    let mut file = open_workspace_lock_with_mode(path, for_cleanup)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -4507,21 +4529,50 @@ struct PartFileIdentityCheckpointV1 {
 
 #[cfg(windows)]
 fn open_workspace_lock(path: &Path) -> Result<File, Hdf5RangeTransferError> {
+    open_workspace_lock_with_mode(path, false)
+}
+
+#[cfg(windows)]
+fn open_workspace_lock_with_mode(
+    path: &Path,
+    for_cleanup: bool,
+) -> Result<File, Hdf5RangeTransferError> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        // Permit peers to open the stable lock inode and observe the OS lock,
-        // but deny delete/rename sharing while any owner is active.
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false);
+    if for_cleanup {
+        // Request GENERIC_READ | GENERIC_WRITE | DELETE so cleanup can apply
+        // FileDispositionInfo atomically on its held handle; if another active
+        // worker already holds the handle without FILE_SHARE_DELETE, Windows
+        // returns ERROR_SHARING_VIOLATION (32) which we fail closed as WorkspaceBusy.
+        opts.access_mode(0x8000_0000 | 0x4000_0000 | 0x0001_0000);
+    } else {
+        opts.read(true).write(true);
+    }
+    // Permit peers to open the stable lock inode and observe the OS lock,
+    // but deny delete/rename sharing while any owner is active.
+    let file = opts
         .share_mode(0x0000_0001 | 0x0000_0002)
         .custom_flags(0x0020_0000)
         .open(path)
-        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        .map_err(|err| {
+            if err.raw_os_error() == Some(32) {
+                Hdf5RangeTransferError::WorkspaceBusy
+            } else {
+                Hdf5RangeTransferError::WorkspaceInvalid
+            }
+        })?;
     part_file_identity(&file)?;
     Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_workspace_lock_with_mode(
+    path: &Path,
+    _for_cleanup: bool,
+) -> Result<File, Hdf5RangeTransferError> {
+    open_workspace_lock(path)
 }
 
 // O_NOFOLLOW is an OS ABI constant and differs on Linux-family ARM targets.

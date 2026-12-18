@@ -94,6 +94,8 @@ pub enum StoreError {
     NisarSubsetExecutionAnchorLineageConflict,
     #[error("归档 NISAR 裁剪任务不满足已验证断点继承条件")]
     NisarArchivedRecoverySourceIneligible,
+    #[error("归档 NISAR 裁剪任务仍有进行中的恢复后继任务，请等待其完成或删除后再移除")]
+    NisarArchivedRecoveryDependentActive,
     #[error("NISAR 预算升级凭据版本 {found} 不受当前程序支持")]
     NisarBudgetUpgradeProofVersionUnsupported { found: u64 },
     #[error("该任务的数据源或类型不支持重检兜底")]
@@ -170,6 +172,9 @@ impl StoreError {
             }
             Self::NisarArchivedRecoverySourceIneligible => {
                 "NISAR_ARCHIVED_RECOVERY_SOURCE_INELIGIBLE"
+            }
+            Self::NisarArchivedRecoveryDependentActive => {
+                "NISAR_ARCHIVED_RECOVERY_DEPENDENT_ACTIVE"
             }
             Self::NisarBudgetUpgradeProofVersionUnsupported { .. } => {
                 "V3_STORE_NISAR_BUDGET_UPGRADE_PROOF_VERSION_UNSUPPORTED"
