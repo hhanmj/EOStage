@@ -952,6 +952,7 @@ struct TransferEngineRuntimeConfig {
     stall_reconnect_override: Option<bool>,
     stall_min_bps: u64,
     stall_window: Duration,
+    no_byte_stall_timeout: Duration,
     max_stall_reconnects: u32,
     ssd_staging_override: Option<SsdStagingOverride>,
     slow_target_override: Option<bool>,
@@ -974,6 +975,7 @@ impl Default for TransferEngineRuntimeConfig {
             stall_reconnect_override: None,
             stall_min_bps: DEFAULT_STALL_MIN_BPS,
             stall_window: DEFAULT_STALL_WINDOW,
+            no_byte_stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
             max_stall_reconnects: DEFAULT_MAX_STALL_RECONNECTS,
             ssd_staging_override: None,
             slow_target_override: None,
@@ -1635,6 +1637,12 @@ impl HttpTransfer {
         self.engine_config.stall_min_bps = min_bps.max(1);
         self.engine_config.stall_window = window.max(Duration::from_millis(25));
         self.engine_config.max_stall_reconnects = max_reconnects;
+        self
+    }
+
+    /// Configures the zero-byte stream stall timeout (used in tests for fast half-open TCP stall detection).
+    pub fn with_no_byte_stall_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.engine_config.no_byte_stall_timeout = timeout.max(Duration::from_millis(25));
         self
     }
 
@@ -4181,7 +4189,7 @@ impl HttpTransfer {
     #[allow(clippy::too_many_arguments)]
     fn verify_stream_overlap(
         &self,
-        reader: &mut WatchdogStreamReader,
+        reader: &mut crate::stream_health::WatchdogStreamReader,
         expected_overlap: &[u8],
         response_status: StatusCode,
         resume_from: u64,
@@ -4250,7 +4258,7 @@ impl HttpTransfer {
                         return Err(AttemptError::stalled(resume_from));
                     }
                 }
-                Err(ref err) if watchdog.enabled && is_io_timeout(err) => {
+                Err(ref err) if watchdog.enabled && crate::stream_health::is_io_timeout(err) => {
                     limiter.refund(grant);
                     if watchdog.is_stalled(
                         Instant::now(),
@@ -4447,12 +4455,13 @@ impl HttpTransfer {
             self.effective_stall_enabled(),
             self.engine_config.stall_min_bps,
             self.engine_config.stall_window,
+            self.engine_config.no_byte_stall_timeout,
         );
-        let mut reader = WatchdogStreamReader::new(
+        let mut reader = crate::stream_health::WatchdogStreamReader::new(
             response,
             watchdog.enabled,
             buffer.len(),
-            self.engine_config.stall_window,
+            watchdog.poll_window(),
         );
         progress(TransferUpdate::BodyStarted {
             attempt,
@@ -4622,11 +4631,15 @@ impl HttpTransfer {
                             limiter.refund(grant.saturating_sub(n));
                             n
                         }
-                        Err(ref err) if watchdog.enabled && is_io_timeout(err) => {
+                        Err(ref err)
+                            if watchdog.enabled && crate::stream_health::is_io_timeout(err) =>
+                        {
                             let idle_elapsed = read_started.elapsed();
                             collapse_elapsed = collapse_elapsed.saturating_add(idle_elapsed);
                             idle_report_elapsed = idle_report_elapsed.saturating_add(idle_elapsed);
-                            if idle_report_elapsed >= Duration::from_secs(2) {
+                            if idle_report_elapsed
+                                >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                            {
                                 progress(TransferUpdate::ThroughputStalled {
                                     attempt,
                                     bytes_completed: written,
@@ -4648,6 +4661,10 @@ impl HttpTransfer {
                                 Instant::now(),
                                 limiter.effective_stall_min_bps(self.engine_config.stall_min_bps),
                             ) {
+                                progress(TransferUpdate::ThroughputStalled {
+                                    attempt,
+                                    bytes_completed: written,
+                                });
                                 writer.flush().map_err(AttemptError::file_io)?;
                                 writer
                                     .get_ref()
@@ -5613,15 +5630,29 @@ impl HttpTransfer {
 
             let mut last_reported = initial_bytes_completed;
             let mut last_reported_stalls: u64 = 0;
+            let mut last_progress_at = Instant::now();
+            let mut last_idle_report_at = Instant::now();
             while done_workers.load(Ordering::Acquire) < worker_count {
                 let current = total_completed.load(Ordering::Relaxed);
                 if current > last_reported {
                     last_reported = current;
+                    last_progress_at = Instant::now();
+                    last_idle_report_at = last_progress_at;
                     progress(TransferUpdate::Progress(TransferProgress {
                         bytes_completed: current,
                         total_bytes: Some(total_length),
                         attempt,
                     }));
+                } else if last_progress_at.elapsed()
+                    >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                    && last_idle_report_at.elapsed()
+                        >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                {
+                    progress(TransferUpdate::ThroughputStalled {
+                        attempt,
+                        bytes_completed: current,
+                    });
+                    last_idle_report_at = Instant::now();
                 }
                 let stalls = segment_stall_reconnects.load(Ordering::Relaxed);
                 while last_reported_stalls < stalls {
@@ -6112,12 +6143,13 @@ impl HttpTransfer {
                     self.effective_stall_enabled(),
                     self.engine_config.stall_min_bps,
                     self.engine_config.stall_window,
+                    self.engine_config.no_byte_stall_timeout,
                 );
-                let mut reader = WatchdogStreamReader::new(
+                let mut reader = crate::stream_health::WatchdogStreamReader::new(
                     response,
                     watchdog.enabled,
                     buf.len(),
-                    self.engine_config.stall_window,
+                    watchdog.poll_window(),
                 );
                 let is_direct_reader = reader.is_direct();
                 let mut stream_guard = Some(limiter.begin_stream());
@@ -6245,7 +6277,9 @@ impl HttpTransfer {
                             limiter.refund(grant.saturating_sub(n));
                             n
                         }
-                        Err(ref err) if watchdog.enabled && is_io_timeout(err) => {
+                        Err(ref err)
+                            if watchdog.enabled && crate::stream_health::is_io_timeout(err) =>
+                        {
                             let idle_elapsed = read_started.elapsed();
                             collapse_elapsed = collapse_elapsed.saturating_add(idle_elapsed);
                             limiter.refund(grant);
@@ -6475,149 +6509,47 @@ enum SegmentedWorkerOutcome {
     AuthRejected(Box<Response>),
 }
 
-enum WatchdogStreamReader {
-    Direct(Response),
-    Channel {
-        rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-        pending: Vec<u8>,
-        pending_offset: usize,
-        poll_interval: Duration,
-    },
-}
-
-impl WatchdogStreamReader {
-    fn new(response: Response, watchdog_enabled: bool, buf_cap: usize, window: Duration) -> Self {
-        if !watchdog_enabled {
-            return Self::Direct(response);
-        }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
-        let read_cap = buf_cap.clamp(4 * 1024, 1024 * 1024);
-        thread::spawn(move || {
-            let mut resp = response;
-            let mut local = vec![0_u8; read_cap];
-            loop {
-                match resp.read(&mut local) {
-                    Ok(0) => {
-                        let _ = tx.send(Ok(Vec::new()));
-                        break;
-                    }
-                    Ok(n) => {
-                        if tx.send(Ok(local[..n].to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = tx.send(Err(err));
-                        break;
-                    }
-                }
-            }
-        });
-        let poll_interval =
-            (window / 3).clamp(Duration::from_millis(15), Duration::from_millis(250));
-        Self::Channel {
-            rx,
-            pending: Vec::new(),
-            pending_offset: 0,
-            poll_interval,
-        }
-    }
-
-    fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_))
-    }
-}
-
-impl Read for WatchdogStreamReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Direct(resp) => resp.read(out),
-            Self::Channel {
-                rx,
-                pending,
-                pending_offset,
-                poll_interval,
-            } => {
-                if *pending_offset < pending.len() {
-                    let avail = &pending[*pending_offset..];
-                    let take = avail.len().min(out.len());
-                    out[..take].copy_from_slice(&avail[..take]);
-                    *pending_offset += take;
-                    if *pending_offset >= pending.len() {
-                        pending.clear();
-                        *pending_offset = 0;
-                    }
-                    return Ok(take);
-                }
-                match rx.recv_timeout(*poll_interval) {
-                    Ok(Ok(chunk)) => {
-                        if chunk.is_empty() {
-                            return Ok(0);
-                        }
-                        let take = chunk.len().min(out.len());
-                        out[..take].copy_from_slice(&chunk[..take]);
-                        if take < chunk.len() {
-                            *pending = chunk;
-                            *pending_offset = take;
-                        }
-                        Ok(take)
-                    }
-                    Ok(Err(err)) => Err(err),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "watchdog poll interval elapsed",
-                    )),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(0),
-                }
-            }
-        }
-    }
-}
-
-fn is_io_timeout(err: &std::io::Error) -> bool {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    ) {
-        return true;
-    }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = err
-        .get_ref()
-        .map(|inner| inner as &(dyn std::error::Error + 'static));
-    while let Some(inner) = source {
-        if let Some(req_err) = inner.downcast_ref::<reqwest::Error>() {
-            if req_err.is_timeout() {
-                return true;
-            }
-        }
-        source = inner.source();
-    }
-    false
-}
-
 struct StallWatchdog {
     enabled: bool,
     window: Duration,
     started_at: Instant,
     samples: VecDeque<(Instant, u64)>,
     window_bytes: u64,
+    no_byte: crate::stream_health::NoByteStallWatchdog,
 }
 
 impl StallWatchdog {
-    fn new(enabled: bool, _min_bps: u64, window: Duration) -> Self {
+    fn new(enabled: bool, _min_bps: u64, window: Duration, no_byte_timeout: Duration) -> Self {
         Self {
             enabled,
             window,
             started_at: Instant::now(),
             samples: VecDeque::new(),
             window_bytes: 0,
+            no_byte: crate::stream_health::NoByteStallWatchdog::new(enabled, no_byte_timeout),
         }
     }
 
+    fn poll_window(&self) -> Duration {
+        if self.no_byte.is_enabled() {
+            self.window
+                .min(self.no_byte_timeout())
+                .max(Duration::from_millis(25))
+        } else {
+            self.window
+        }
+    }
+
+    fn no_byte_timeout(&self) -> Duration {
+        self.no_byte.timeout()
+    }
+
     fn reset(&mut self) {
-        self.started_at = Instant::now();
+        let now = Instant::now();
+        self.started_at = now;
         self.samples.clear();
         self.window_bytes = 0;
+        self.no_byte.reset(now);
     }
 
     fn extend_for_pacing(&mut self, elapsed: Duration) {
@@ -6629,6 +6561,7 @@ impl StallWatchdog {
         for (ts, _) in &mut self.samples {
             *ts = ts.checked_add(elapsed).unwrap_or(now).min(now);
         }
+        self.no_byte.extend_for_pacing(elapsed);
     }
 
     fn prune(&mut self, now: Instant) {
@@ -6646,6 +6579,7 @@ impl StallWatchdog {
     }
 
     fn record(&mut self, bytes: u64, now: Instant) {
+        self.no_byte.record_bytes(bytes as usize, now);
         if bytes == 0 {
             return;
         }
@@ -6664,6 +6598,9 @@ impl StallWatchdog {
     fn is_stalled(&mut self, now: Instant, effective_min_bps: u64) -> bool {
         if !self.enabled {
             return false;
+        }
+        if self.no_byte.is_stalled(now) {
+            return true;
         }
         self.prune(now);
         if now.saturating_duration_since(self.started_at) < self.window {
@@ -7323,7 +7260,9 @@ impl AttemptError {
         Self {
             failure: DownloadFailure {
                 code: "DL005".to_string(),
-                reason_zh: "下载连接低速停滞，正在从断点重连。".to_string(),
+                reason_zh:
+                    "下载连接低速或无响应停滞，正在从断点重连。 transport_cause=stream_stalled"
+                        .to_string(),
                 retryable: true,
             },
             retryable: true,
@@ -7349,11 +7288,11 @@ impl AttemptError {
     fn stall_exhausted(stall_reconnects: u32, zero_progress_stalls: u32) -> Self {
         let reason_zh = if zero_progress_stalls > 2 {
             format!(
-                "下载速率持续停滞且连续 {zero_progress_stalls} 次重连无数据进展，已保留断点，请检查网络或代理设置后重试。 network_cause=timeout [source=network]"
+                "下载速率持续停滞且连续 {zero_progress_stalls} 次重连无数据进展，已保留断点，请检查网络或代理设置后重试。 network_cause=timeout transport_cause=stream_stalled [source=network]"
             )
         } else {
             format!(
-                "下载连接多次低速停滞（已重连 {stall_reconnects} 次），已保留断点，请检查网络稳定性后重试。 network_cause=timeout [source=network]"
+                "下载连接多次停滞无响应（已重连 {stall_reconnects} 次），已保留断点，请检查网络或代理稳定性后重试。 network_cause=timeout transport_cause=stream_stalled [source=network]"
             )
         };
         Self::from_parts(
@@ -10897,6 +10836,103 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn no_byte_stall_watchdog_aborts_half_open_stream_and_resumes_part_to_completion() {
+        use super::{ResolvedTransferSession, TransferUpdate};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Attempt 1: send headers + 4 bytes of 16-byte payload, then stall silently without closing.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nETag: \"halfopen\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nAAAA",
+                );
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(600));
+            }
+            // Attempt 2: serve resumed suffix starting from Range bytes=4-.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.to_ascii_lowercase().contains("range: bytes=4-") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-15/16\r\nContent-Length: 12\r\nETag: \"halfopen\"\r\nConnection: close\r\n\r\nBBBBCCCCDDDD",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nETag: \"halfopen\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\nAAAABBBBCCCCDDDD",
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("http-no-byte-stall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("payload.bin");
+
+        let transfer = HttpTransfer::new_without_system_proxy(TransferOptions {
+            max_attempts: 3,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(5),
+            ..TransferOptions::default()
+        })
+        .unwrap()
+        .with_stall_watchdog(true, 1, Duration::from_secs(30), 2)
+        .with_no_byte_stall_timeout_for_test(Duration::from_millis(120));
+
+        let asset = ResolvedAsset::new(&format!("http://{addr}/payload.bin"), ResolvedMethod::Get)
+            .unwrap()
+            .with_expected_size(Some(16))
+            .with_host_policy(ResolvedHostPolicy::LoopbackFixture);
+        let req = TransferRequest::new(
+            "task",
+            "item",
+            &format!("http://{addr}/payload.bin"),
+            dest.clone(),
+            Some(16),
+        )
+        .unwrap();
+
+        let updates = Mutex::new(Vec::<TransferUpdate>::new());
+        let cancel = AtomicBool::new(false);
+        let mut session = ResolvedTransferSession::new(3).unwrap();
+        let res = transfer.download_resolved(
+            &req,
+            &asset,
+            AuthRefreshPolicyId::PublicAnonymousHttpsV1,
+            &mut session,
+            &|| cancel.load(Ordering::Relaxed),
+            &|| false,
+            &mut |u| {
+                updates.lock().unwrap().push(u);
+            },
+        );
+        let finished = match res {
+            ResolvedTransferResult::Finished(f) => f,
+            other => panic!("unexpected result: {other:?}"),
+        };
+        assert_eq!(finished.outcome, DownloadOutcome::Completed);
+        assert_eq!(fs::read(&dest).unwrap(), b"AAAABBBBCCCCDDDD");
+        assert!(
+            updates
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| matches!(u, TransferUpdate::ThroughputStalled { .. })),
+            "stall watchdog must emit ThroughputStalled update before reconnecting"
+        );
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

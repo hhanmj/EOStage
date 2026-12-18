@@ -436,6 +436,9 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(delta) => {
                 self.observe(delta)
             }
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled => {
+                self.publish_with(Some(0.0));
+            }
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::TransferComplete => {
                 self.mark_transfer_complete()
             }
@@ -579,7 +582,7 @@ pub struct ProductionDownloadWorker {
     burst_session_ready: Mutex<bool>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
     resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
-    pending_resolver_policy: Mutex<Option<ProviderNetworkPolicy>>,
+    pending_resolver_policies: Mutex<Option<insar_core::ChannelProxyPolicies>>,
     zero_speed_bodies: Mutex<std::collections::HashSet<(String, String, u32)>>,
     transfer_backends: TransferBackendSelector,
     admission: Arc<TransferAdmissionController>,
@@ -811,7 +814,7 @@ impl ProductionDownloadWorker {
             burst_session_ready: Mutex::new(false),
             shadow: None,
             resolver_runtime: std::sync::RwLock::new(resolver_runtime),
-            pending_resolver_policy: Mutex::new(None),
+            pending_resolver_policies: Mutex::new(None),
             zero_speed_bodies: Mutex::new(std::collections::HashSet::new()),
             transfer_backends: TransferBackendSelector::native(native_backend),
             admission: TransferAdmissionController::compatibility(),
@@ -844,6 +847,37 @@ impl ProductionDownloadWorker {
             #[cfg(feature = "nisar-subset-live-acceptance")]
             nisar_subset_v2_body_interruption_hook: None,
         })
+    }
+
+    /// Configure per-channel outbound proxy policies across all provider clients
+    /// and transfers owned by this worker.
+    pub fn with_channel_proxy_policies(
+        self,
+        policies: insar_core::ChannelProxyPolicies,
+    ) -> Result<Self, ProductionWorkerError> {
+        self.transfer.set_proxy_policy(policies.earthdata.route());
+        self.mpc_transfer.set_proxy_policy(policies.mpc.route());
+        if let Some(transfer) = self.cdse_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.cdse.route());
+        }
+        if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.bhoonidhi.route());
+        }
+        if let Some(transfer) = self.usgs_transfer.as_ref() {
+            transfer.set_proxy_policy(policies.usgs_m2m.route());
+        }
+        *self.asf.write().unwrap_or_else(|e| e.into_inner()) =
+            AsfHttpClient::production_with_network_policy(policies.earthdata)
+                .map_err(|_| ProductionWorkerError::AsfClient)?;
+        *self.orbit.write().unwrap_or_else(|e| e.into_inner()) =
+            OrbitHttpClient::production_with_network_policy(policies.earthdata)
+                .map_err(|_| ProductionWorkerError::OrbitClient)?;
+        let _ = self
+            .resolver_runtime
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .refresh_channel_proxy_policies(policies);
+        Ok(self)
     }
 
     /// Ordinary ASF/Orbit control requests and ASF/Orbit/MPC file transfer all
@@ -898,16 +932,16 @@ impl ProductionDownloadWorker {
 
     fn apply_pending_resolver_policy(&self) {
         let mut pending = self
-            .pending_resolver_policy
+            .pending_resolver_policies
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(policy) = pending.take() else {
+        let Some(policies) = pending.take() else {
             return;
         };
         if let Ok(mut runtime) = self.resolver_runtime.try_write() {
-            let _ = runtime.refresh_network_policy(policy);
+            let _ = runtime.refresh_channel_proxy_policies(policies);
         } else {
-            *pending = Some(policy);
+            *pending = Some(policies);
         }
     }
 
@@ -2002,39 +2036,43 @@ impl EarthdataSessionOwner for ProductionDownloadWorker {
 
 impl DownloadWorker for ProductionDownloadWorker {
     fn set_network_policy(&self, policy: insar_core::ProxyPolicy) {
-        self.transfer.set_proxy_policy(policy);
-        self.mpc_transfer.set_proxy_policy(policy);
+        let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
+        let bhoonidhi_policy = if policy == insar_core::ProxyPolicy::Direct {
+            insar_core::ProviderNetworkPolicy::system()
+        } else {
+            network_policy
+        };
+        let mut policies = insar_core::ChannelProxyPolicies::uniform(network_policy);
+        policies.bhoonidhi = bhoonidhi_policy;
+        self.set_channel_proxy_policies(policies);
+    }
+
+    fn set_channel_proxy_policies(&self, policies: insar_core::ChannelProxyPolicies) {
+        self.transfer.set_proxy_policy(policies.earthdata.route());
+        self.mpc_transfer.set_proxy_policy(policies.mpc.route());
         if let Some(transfer) = self.cdse_transfer.as_ref() {
-            transfer.set_proxy_policy(policy);
+            transfer.set_proxy_policy(policies.cdse.route());
         }
         if let Some(transfer) = self.usgs_transfer.as_ref() {
-            transfer.set_proxy_policy(policy);
+            transfer.set_proxy_policy(policies.usgs_m2m.route());
         }
-        // Preserve the existing Bhoonidhi contract: Direct mode keeps its
-        // system route, while Manual/Auto follow the effective ordinary route.
-        let bhoonidhi_policy = if policy == insar_core::ProxyPolicy::Direct {
-            insar_core::ProxyPolicy::System
-        } else {
-            policy
-        };
         if let Some(transfer) = self.bhoonidhi_transfer.as_ref() {
-            transfer.set_proxy_policy(bhoonidhi_policy);
+            transfer.set_proxy_policy(policies.bhoonidhi.route());
         }
-        let network_policy = insar_core::ProviderNetworkPolicy::from(policy);
         let mut pending = self
-            .pending_resolver_policy
+            .pending_resolver_policies
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(mut runtime) = self.resolver_runtime.try_write() {
             let _ = pending.take();
-            let _ = runtime.refresh_network_policy(network_policy);
+            let _ = runtime.refresh_channel_proxy_policies(policies);
         } else {
-            *pending = Some(network_policy);
+            *pending = Some(policies);
         }
-        if let Ok(client) = AsfHttpClient::production_with_network_policy(network_policy) {
+        if let Ok(client) = AsfHttpClient::production_with_network_policy(policies.earthdata) {
             *self.asf.write().unwrap_or_else(|e| e.into_inner()) = client;
         }
-        if let Ok(client) = OrbitHttpClient::production_with_network_policy(network_policy) {
+        if let Ok(client) = OrbitHttpClient::production_with_network_policy(policies.earthdata) {
             *self.orbit.write().unwrap_or_else(|e| e.into_inner()) = client;
         }
     }
@@ -5572,6 +5610,8 @@ fn nisar_v2_science_execution_failure(
         == Some(crate::http_transfer::ExactRangeTransportCause::TlsCertificate.as_str())
     {
         crate::http_transfer::TLS_CERTIFICATE_FAILURE_ZH.to_owned()
+    } else if diagnostic.transport_cause == Some("stream_stalled") {
+        "下载数据流长时间无响应（连接停滞），已保留断点".to_owned()
     } else if diagnostic.transport_cause.is_some() {
         "连接失败或超时".to_owned()
     } else if error == ScienceError::ScienceTransferIncomplete {

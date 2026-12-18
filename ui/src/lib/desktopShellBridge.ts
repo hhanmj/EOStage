@@ -668,6 +668,8 @@ export type DesktopGacosSubmissionResult =
 export type DesktopNetworkSettings = {
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;

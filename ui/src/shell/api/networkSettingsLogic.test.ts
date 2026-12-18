@@ -1,13 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DEFAULT_GLOBAL_PROXY_MODE,
+  KNOWN_NETWORK_SOURCES,
+  getDefaultNetworkProxySettings,
+  normalizeSourceOverrides,
+  resolveEffectiveChannelMode,
   projectProxyMode,
   proxyFieldsForMode,
   PROBE_ERROR_REASONS,
   TEST_ENDPOINTS,
 } from "./networkSettingsLogic.ts";
 
-test("proxy mode projection round-trips the persisted two-field state", () => {
+test("proxy mode projection round-trips both global_mode and legacy two-field state", () => {
+  assert.equal(DEFAULT_GLOBAL_PROXY_MODE, "direct");
+  assert.equal(
+    projectProxyMode({ proxy_enabled: false, proxy_url: "http://127.0.0.1:7897", global_mode: "direct" }),
+    "direct",
+  );
+  assert.equal(
+    projectProxyMode({ proxy_enabled: true, proxy_url: "http://127.0.0.1:7897", global_mode: "system" }),
+    "system",
+  );
+  assert.equal(
+    projectProxyMode({ proxy_enabled: true, proxy_url: "http://127.0.0.1:7897", global_mode: "manual" }),
+    "manual",
+  );
   // direct: disabled proxy
   assert.equal(
     projectProxyMode({ proxy_enabled: false, proxy_url: "" }),
@@ -48,7 +66,6 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
     proxyFieldsForMode("manual", { host: "127.0.0.1", port: "7890" }),
     { proxy_enabled: true, proxy_url: "http://127.0.0.1:7890" },
   );
-  // A save -> load round trip through the projection keeps the same mode.
   for (const mode of ["direct", "system", "manual"] as const) {
     const fields = proxyFieldsForMode(mode, {
       host: "127.0.0.1",
@@ -56,6 +73,32 @@ test("saving the system mode persists an enabled proxy with an empty url", () =>
     });
     assert.equal(projectProxyMode(fields), mode);
   }
+});
+
+test("per-channel defaults route only GEE and Bhoonidhi through proxy while all others stay direct", () => {
+  assert.deepEqual(
+    KNOWN_NETWORK_SOURCES.map((s) => s.id),
+    ["gee", "bhoonidhi", "earthdata", "cdse", "usgs_m2m", "dem", "gacos", "mpc"],
+  );
+  const defaults = getDefaultNetworkProxySettings();
+  assert.equal(defaults.global_mode, "direct");
+  for (const src of KNOWN_NETWORK_SOURCES) {
+    const eff = resolveEffectiveChannelMode(
+      defaults.global_mode,
+      defaults.source_overrides[src.id]!,
+    );
+    if (src.id === "gee" || src.id === "bhoonidhi") {
+      assert.equal(eff, "system");
+    } else {
+      assert.equal(eff, "direct");
+    }
+  }
+  const normalized = normalizeSourceOverrides({ gee: "manual", unknown_key: "manual" } as Record<string, string>);
+  assert.equal(normalized.gee, "manual");
+  assert.equal(normalized.bhoonidhi, "system");
+  assert.equal(normalized.earthdata, "follow_global");
+  assert.equal(resolveEffectiveChannelMode("direct", normalized.gee), "manual");
+  assert.equal(resolveEffectiveChannelMode("direct", normalized.earthdata), "direct");
 });
 
 test("probe endpoint list covers every provider with valid site links", () => {

@@ -762,7 +762,7 @@ fn science_transfer_v2_reports_transfer_complete_before_the_final_verification()
         .iter()
         .map(|event| match event {
             Progress::Bytes(bytes) => *bytes,
-            Progress::TransferComplete => 0,
+            Progress::Stalled | Progress::TransferComplete => 0,
         })
         .sum();
     let total: u64 = case.ranges.iter().map(|range| range.len().unwrap()).sum();
@@ -1673,4 +1673,98 @@ fn coalesced_science_cluster_aborts_on_validator_mismatch_without_falling_throug
     let cp = case.checkpoint();
     assert_eq!(counter(&cp, "failed_science_request_count"), 1);
     assert_eq!(counter(&cp, "issued_science_request_count"), 1);
+}
+
+#[test]
+fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let case = retry_case("stall-watchdog");
+    let range0_ok = case.ok(0);
+    let rest_ok = case.ok_from(1);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let range0_partial = {
+        let mut p = range0_ok.clone();
+        let split = p.len().saturating_sub(32);
+        p.truncate(split.max(1));
+        p
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let done_srv = Arc::clone(&done);
+    let server = std::thread::spawn(move || {
+        let mut idx = 0usize;
+        let mut stalled_once = false;
+        while !done_srv.load(Ordering::SeqCst) {
+            listener.set_nonblocking(true).ok();
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).ok();
+                    let mut req = [0_u8; 2048];
+                    let _ = stream.read(&mut req);
+                    if !stalled_once {
+                        stalled_once = true;
+                        let _ = stream.write_all(&range0_partial);
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(600));
+                    } else if idx == 0 {
+                        let _ = stream.write_all(&range0_ok);
+                        let _ = stream.flush();
+                        idx += 1;
+                    } else if let Some(resp) = rest_ok.get(idx - 1) {
+                        let _ = stream.write_all(resp);
+                        let _ = stream.flush();
+                        idx += 1;
+                    }
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}/science/nisar.h5");
+    let asset = science_asset(
+        &server_url,
+        case.physical(),
+        Some(&case.physical().source_validator().value),
+        None,
+        None,
+    );
+    let authority = StaticScienceAuthorityFixture {
+        plan: case.physical().clone(),
+        statistics: case.completed.bootstrap_statistics().clone(),
+        workspace: case.bootstrap.science_workspace_v2(),
+        remote_source: NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+            asset.effective_url(),
+            &case.work,
+            &case.completed,
+            case.physical(),
+        )
+        .unwrap(),
+        anchor: &case.anchor,
+    };
+    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+        .unwrap()
+        .with_no_byte_stall_timeout_for_test(Duration::from_millis(100))
+        .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let started = std::time::Instant::now();
+    executor
+        .execute(
+            &case.work,
+            &case.completed,
+            &authority,
+            &WorkerControl::default(),
+        )
+        .expect("stalled science range must abort quickly and succeed on retry");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "science stall watchdog must trip in ~100ms rather than waiting for full TCP/HTTP timeout"
+    );
+    done.store(true, Ordering::SeqCst);
+    let _ = server.join();
 }

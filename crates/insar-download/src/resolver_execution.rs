@@ -236,6 +236,7 @@ pub struct ResolverExecutionRuntime {
     credential_provider: Arc<dyn CredentialProvider>,
     clock: Arc<dyn Clock>,
     network_policy: ProviderNetworkPolicy,
+    channel_policies: Option<insar_core::ChannelProxyPolicies>,
     cdse_session: Option<Arc<CdseOAuthSession>>,
     usgs_session: Option<Arc<UsgsM2mSession>>,
     usgs_login_loader: Option<Arc<dyn UsgsDesktopLoginLoader>>,
@@ -335,8 +336,26 @@ impl ResolverExecutionRuntime {
         &mut self,
         policy: ProviderNetworkPolicy,
     ) -> Result<(), ResolveError> {
+        let bhoonidhi_policy = if policy.route() == insar_core::ProxyPolicy::Direct {
+            insar_core::ProviderNetworkPolicy::system()
+        } else {
+            policy
+        };
+        let mut policies = insar_core::ChannelProxyPolicies::uniform(policy);
+        policies.bhoonidhi = bhoonidhi_policy;
+        self.refresh_channel_proxy_policies(policies)?;
+        self.channel_policies = None;
+        Ok(())
+    }
+
+    /// Rebuild provider clients using per-channel resolved proxy policies.
+    pub fn refresh_channel_proxy_policies(
+        &mut self,
+        policies: insar_core::ChannelProxyPolicies,
+    ) -> Result<(), ResolveError> {
         if !self.preserve_custom_registry {
-            let mut registry = AssetResolverRegistry::with_standard_resolvers_for_network(policy)?;
+            let mut registry =
+                AssetResolverRegistry::with_standard_resolvers_for_channels(policies)?;
             if let Some(session) = self.usgs_session.as_ref() {
                 registry.register(Arc::new(LandsatM2mAssetResolver::legacy(Arc::clone(
                     session,
@@ -355,21 +374,17 @@ impl ResolverExecutionRuntime {
             self.resolver_registry = registry;
         }
         if let Some(session) = self.cdse_session.as_ref() {
-            let _ = session.refresh_network_policy(policy);
+            let _ = session.refresh_network_policy(policies.cdse);
         }
         if let Some(session) = self.usgs_session.as_ref() {
-            let _ = session.refresh_network_policy(policy);
+            let _ = session.refresh_network_policy(policies.usgs_m2m);
         }
-        let bhoonidhi_policy = if policy.route() == insar_core::ProxyPolicy::Direct {
-            insar_core::ProviderNetworkPolicy::system()
-        } else {
-            policy
-        };
         if let Some(session) = self.bhoonidhi_session.as_ref() {
-            let _ = session.refresh_network_policy(bhoonidhi_policy);
-            self.bhoonidhi_network_policy = Some(bhoonidhi_policy);
+            let _ = session.refresh_network_policy(policies.bhoonidhi);
+            self.bhoonidhi_network_policy = Some(policies.bhoonidhi);
         }
-        self.network_policy = policy;
+        self.network_policy = policies.cdse;
+        self.channel_policies = Some(policies);
         Ok(())
     }
 
@@ -684,6 +699,7 @@ impl ResolverExecutionRuntime {
             credential_provider,
             clock,
             network_policy,
+            channel_policies: None,
             cdse_session,
             usgs_session,
             usgs_login_loader: None,
@@ -711,6 +727,7 @@ impl ResolverExecutionRuntime {
             credential_provider,
             clock,
             network_policy: ProviderNetworkPolicy::system(),
+            channel_policies: None,
             cdse_session: None,
             usgs_session: None,
             usgs_login_loader: None,
@@ -743,6 +760,30 @@ impl ResolverExecutionRuntime {
     #[doc(hidden)]
     pub const fn bhoonidhi_network_policy(&self) -> Option<ProviderNetworkPolicy> {
         self.bhoonidhi_network_policy
+    }
+
+    pub fn proxy_policy_for_auth(
+        &self,
+        auth: crate::AuthRefreshPolicyId,
+    ) -> insar_core::ProxyPolicy {
+        if let Some(policies) = self.channel_policies {
+            return match auth {
+                crate::AuthRefreshPolicyId::EarthdataStandardV1
+                | crate::AuthRefreshPolicyId::EarthdataBurstSessionV1 => policies.earthdata.route(),
+                crate::AuthRefreshPolicyId::CdseOAuthBearerV1 => policies.cdse.route(),
+                crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1 => policies.bhoonidhi.route(),
+                crate::AuthRefreshPolicyId::UsgsM2mSignedUrlV1 => policies.usgs_m2m.route(),
+                crate::AuthRefreshPolicyId::PlanetaryComputerSasV1
+                | crate::AuthRefreshPolicyId::PublicAnonymousHttpsV1 => policies.mpc.route(),
+            };
+        }
+        if auth == crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1 {
+            self.bhoonidhi_network_policy
+                .unwrap_or(self.network_policy)
+                .route()
+        } else {
+            self.network_policy.route()
+        }
     }
 
     #[doc(hidden)]
@@ -1049,17 +1090,7 @@ impl ResolverExecutionRuntime {
             cancelled,
             self.clock.as_ref(),
         )
-        .with_proxy_policy(
-            if eligible.policy.auth_refresh_policy_id
-                == crate::AuthRefreshPolicyId::BhoonidhiOAuthBearerV1
-            {
-                self.bhoonidhi_network_policy
-                    .unwrap_or(self.network_policy)
-                    .route()
-            } else {
-                self.network_policy.route()
-            },
-        );
+        .with_proxy_policy(self.proxy_policy_for_auth(eligible.policy.auth_refresh_policy_id));
         self.resolver_registry
             .resolve_frozen(&eligible.frozen_access, &context)
             .map_err(|error| {

@@ -5783,39 +5783,9 @@ impl ChannelKeyTransfer for DesktopKeys {
 fn proxy_policy_from_network_settings(
     settings: &insar_application_service::ApplicationNetworkSettings,
 ) -> insar_core::ProxyPolicy {
-    use insar_application_service::NetworkProxyMode;
-    match settings.proxy_mode() {
-        NetworkProxyMode::Direct => insar_core::ProxyPolicy::Direct,
-        NetworkProxyMode::Auto => insar_core::ProxyPolicy::System,
-        NetworkProxyMode::Manual => {
-            let raw = settings.proxy_url.trim();
-            if let Ok(url) = reqwest::Url::parse(raw) {
-                if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
-                    if let Ok(manual) =
-                        insar_core::ManualProxy::new_with_scheme(url.scheme(), host, port)
-                    {
-                        return insar_core::ProxyPolicy::Manual(manual);
-                    }
-                }
-            }
-            let (scheme, authority) = if let Some(rest) = raw.strip_prefix("https://") {
-                ("https", rest.split('/').next().unwrap_or(""))
-            } else if let Some(rest) = raw.strip_prefix("http://") {
-                ("http", rest.split('/').next().unwrap_or(""))
-            } else {
-                ("http", raw.split('/').next().unwrap_or(""))
-            };
-            if let Some((host, port_str)) = authority.rsplit_once(':') {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    if let Ok(manual) = insar_core::ManualProxy::new_with_scheme(scheme, host, port)
-                    {
-                        return insar_core::ProxyPolicy::Manual(manual);
-                    }
-                }
-            }
-            insar_core::ProxyPolicy::System
-        }
-    }
+    insar_core::resolve_global_proxy(settings)
+        .to_provider_policy()
+        .route()
 }
 
 /// The default channel (or, without one, the first with a saved key) drives

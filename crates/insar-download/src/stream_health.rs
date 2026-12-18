@@ -2,7 +2,198 @@
 //! Throughput is measured over cumulative multi-second network-read windows so
 //! buffered syscalls cannot manufacture a huge baseline.
 
+use std::io::Read;
 use std::time::{Duration, Instant};
+
+pub(crate) const DEFAULT_NO_BYTE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Tracks sustained 0-byte stalls on an active HTTP response body stream so a
+/// half-open TCP socket (for example when a proxy or TUN drops mid-stream)
+/// fails fast into checkpointed reconnect instead of hanging silently.
+#[derive(Debug)]
+pub(crate) struct NoByteStallWatchdog {
+    enabled: bool,
+    timeout: Duration,
+    last_byte_at: Instant,
+}
+
+impl NoByteStallWatchdog {
+    pub(crate) fn new(enabled: bool, timeout: Duration) -> Self {
+        Self::new_at(enabled, timeout, Instant::now())
+    }
+
+    pub(crate) fn new_at(enabled: bool, timeout: Duration, now: Instant) -> Self {
+        Self {
+            enabled: enabled && !timeout.is_zero(),
+            timeout,
+            last_byte_at: now,
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub(crate) fn reset(&mut self, now: Instant) {
+        self.last_byte_at = now;
+    }
+
+    pub(crate) fn extend_for_pacing(&mut self, elapsed: Duration) {
+        if !self.enabled || elapsed.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        self.last_byte_at = self
+            .last_byte_at
+            .checked_add(elapsed)
+            .unwrap_or(now)
+            .min(now);
+    }
+
+    pub(crate) fn record_bytes(&mut self, bytes: usize, now: Instant) {
+        if bytes > 0 {
+            self.last_byte_at = now;
+        }
+    }
+
+    pub(crate) fn is_stalled(&self, now: Instant) -> bool {
+        self.enabled && now.saturating_duration_since(self.last_byte_at) >= self.timeout
+    }
+}
+
+pub(crate) fn is_io_timeout(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = err
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(inner) = source {
+        if let Some(req_err) = inner.downcast_ref::<reqwest::Error>() {
+            if req_err.is_timeout() {
+                return true;
+            }
+        }
+        source = inner.source();
+    }
+    false
+}
+
+/// Non-blocking-poll wrapper around a blocking `reqwest::blocking::Response`
+/// body reader. Decouples slow or hung socket reads from consumer loops so stall
+/// timeouts and cancellations trigger within a bounded interval even on a
+/// half-open TCP socket.
+pub(crate) enum WatchdogStreamReader {
+    Direct(reqwest::blocking::Response),
+    Channel {
+        rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        pending: Vec<u8>,
+        pending_offset: usize,
+        poll_interval: Duration,
+    },
+}
+
+impl WatchdogStreamReader {
+    pub(crate) fn new(
+        response: reqwest::blocking::Response,
+        watchdog_enabled: bool,
+        buf_cap: usize,
+        window: Duration,
+    ) -> Self {
+        if !watchdog_enabled {
+            return Self::Direct(response);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+        let read_cap = buf_cap.clamp(4 * 1024, 1024 * 1024);
+        std::thread::spawn(move || {
+            let mut resp = response;
+            let mut local = vec![0_u8; read_cap];
+            loop {
+                match resp.read(&mut local) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        break;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(local[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+        let poll_interval =
+            (window / 3).clamp(Duration::from_millis(15), Duration::from_millis(250));
+        Self::Channel {
+            rx,
+            pending: Vec::new(),
+            pending_offset: 0,
+            poll_interval,
+        }
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct(_))
+    }
+}
+
+impl Read for WatchdogStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Direct(resp) => resp.read(out),
+            Self::Channel {
+                rx,
+                pending,
+                pending_offset,
+                poll_interval,
+            } => {
+                if *pending_offset < pending.len() {
+                    let avail = &pending[*pending_offset..];
+                    let take = avail.len().min(out.len());
+                    out[..take].copy_from_slice(&avail[..take]);
+                    *pending_offset += take;
+                    if *pending_offset >= pending.len() {
+                        pending.clear();
+                        *pending_offset = 0;
+                    }
+                    return Ok(take);
+                }
+                match rx.recv_timeout(*poll_interval) {
+                    Ok(Ok(chunk)) => {
+                        if chunk.is_empty() {
+                            return Ok(0);
+                        }
+                        let take = chunk.len().min(out.len());
+                        out[..take].copy_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            *pending = chunk;
+                            *pending_offset = take;
+                        }
+                        Ok(take)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "watchdog poll interval elapsed",
+                    )),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SpeedCollapseConfig {
@@ -214,5 +405,18 @@ mod tests {
             assert!(!watchdog.observe(0, Duration::from_millis(160), 4096, now));
             now += Duration::from_millis(160);
         }
+    }
+
+    #[test]
+    fn no_byte_stall_watchdog_triggers_on_zero_byte_timeout_and_resets_on_progress() {
+        let start = Instant::now();
+        let mut wd = NoByteStallWatchdog::new_at(true, Duration::from_secs(25), start);
+        assert!(!wd.is_stalled(start + Duration::from_secs(24)));
+        assert!(wd.is_stalled(start + Duration::from_secs(25)));
+        wd.record_bytes(0, start + Duration::from_secs(26));
+        assert!(wd.is_stalled(start + Duration::from_secs(26)));
+        wd.record_bytes(1, start + Duration::from_secs(26));
+        assert!(!wd.is_stalled(start + Duration::from_secs(40)));
+        assert!(wd.is_stalled(start + Duration::from_secs(51)));
     }
 }

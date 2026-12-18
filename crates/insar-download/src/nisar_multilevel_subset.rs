@@ -58,6 +58,20 @@ use crate::nisar_subset_writer::{format_nisar_utc_nanos, parse_utc_rfc3339_nanos
 use crate::SystemClock;
 
 const VFD_CLASS_VERSION_2: c_uint = 0x01;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NisarMultilevelRuntimeOptions {
+    pub proxy_policy: Option<insar_core::ProxyPolicy>,
+    pub stall_timeout: Option<Duration>,
+}
+
+fn provider_policy_from_route(route: insar_core::ProxyPolicy) -> ProviderNetworkPolicy {
+    match route {
+        insar_core::ProxyPolicy::System => ProviderNetworkPolicy::system(),
+        insar_core::ProxyPolicy::Direct => ProviderNetworkPolicy::direct(),
+        insar_core::ProxyPolicy::Manual(manual) => ProviderNetworkPolicy::manual(manual),
+    }
+}
 const VFD_CUSTOM_VALUE: c_int = 513;
 const H5_VFD_CLOSE_WEAK: c_int = 1;
 const H5_ADDR_UNDEF: haddr_t = u64::MAX;
@@ -176,13 +190,16 @@ pub struct BhoonidhiSessionGuard {
 
 impl BhoonidhiSessionGuard {
     pub fn authenticate() -> Result<Self, String> {
+        Self::authenticate_with_policy(ProviderNetworkPolicy::system())
+    }
+
+    pub fn authenticate_with_policy(network_policy: ProviderNetworkPolicy) -> Result<Self, String> {
         let material = resolve_desktop_bhoonidhi_credential().map_err(|err| {
             format!(
                 "BHOONIDHI_CREDENTIALS_REQUIRED: 请先在「设置 -> 数据服务账号」配置 ISRO Bhoonidhi 账号与密码 ({})",
                 err.code()
             )
         })?;
-        let network_policy = ProviderNetworkPolicy::default();
         let endpoint = ReqwestBhoonidhiTokenEndpoint::new(network_policy)
             .map_err(|err| format!("BHOONIDHI_AUTH_INIT_FAILED: {err}"))?;
         let session =
@@ -597,6 +614,7 @@ struct HttpRangeSession {
     last_error: Mutex<Option<String>>,
     saw_cancel: AtomicBool,
     cancel: Option<CancelCheck>,
+    stall_timeout: Duration,
 }
 
 /// RAII guard for the `.part` output file created by a multilevel subset run.
@@ -1665,10 +1683,25 @@ fn ensure_http_range_vfd_id() -> Result<hid_t, String> {
 // ============================================================================
 
 impl HttpRangeSession {
+    #[cfg(test)]
     fn open(
         url: &str,
         persistent_target: Option<PersistentCacheSpec>,
         cancel: Option<CancelCheck>,
+    ) -> Result<Arc<Self>, String> {
+        Self::open_with_options(
+            url,
+            persistent_target,
+            cancel,
+            NisarMultilevelRuntimeOptions::default(),
+        )
+    }
+
+    fn open_with_options(
+        url: &str,
+        persistent_target: Option<PersistentCacheSpec>,
+        cancel: Option<CancelCheck>,
+        options: NisarMultilevelRuntimeOptions,
     ) -> Result<Arc<Self>, String> {
         if cancel.as_ref().is_some_and(|check| check()) {
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
@@ -1677,22 +1710,36 @@ impl HttpRangeSession {
         let is_loopback = crate::redirect_policy::is_loopback_url(&parsed);
         let is_bhoonidhi = crate::redirect_policy::is_bhoonidhi_host(&parsed);
         let is_earthdata = !is_bhoonidhi && crate::redirect_policy::is_earthdata_auth_host(&parsed);
+        let stall_timeout = options
+            .stall_timeout
+            .unwrap_or(crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT)
+            .max(Duration::from_millis(25));
+        let effective_proxy = if is_loopback {
+            insar_core::ProxyPolicy::Direct
+        } else {
+            options
+                .proxy_policy
+                .unwrap_or(insar_core::ProxyPolicy::System)
+        };
 
-        let mut builder = Client::builder()
-            .cookie_store(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(120))
-            .user_agent("EOStage-NisarSubset/1.0");
-        if is_loopback {
-            builder = builder.no_proxy();
-        }
+        let builder = insar_provider::network_proxy::blocking_builder_with_proxy(
+            Client::builder()
+                .cookie_store(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(120))
+                .user_agent("EOStage-NisarSubset/1.0"),
+            effective_proxy,
+        );
         let client = builder
             .build()
             .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))?;
 
         let auth = if is_bhoonidhi {
             RangeAuthMode::Bhoonidhi(Box::new(Mutex::new(Some(
-                BhoonidhiSessionGuard::authenticate()?,
+                BhoonidhiSessionGuard::authenticate_with_policy(provider_policy_from_route(
+                    effective_proxy,
+                ))?,
             ))))
         } else if is_earthdata {
             let auth = resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
@@ -1726,6 +1773,7 @@ impl HttpRangeSession {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel,
+            stall_timeout,
         };
 
         if let Some(meta) = loaded_meta {
@@ -2499,14 +2547,20 @@ impl HttpRangeSession {
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
-                let bytes = match resp.bytes() {
-                    Ok(b) => b.to_vec(),
+                let bytes = match read_response_bytes_with_stall_watchdog(
+                    resp,
+                    self.stall_timeout,
+                    self.cancel.as_ref(),
+                    &self.saw_cancel,
+                ) {
+                    Ok(b) => b,
+                    Err(err) if err == "NISAR_SUBSET_CANCELLED" => return Err(err),
                     Err(err) => {
                         if attempt < 4 {
                             thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
                             continue;
                         }
-                        return Err(format!("RANGE_BODY_READ_FAILED: {err}"));
+                        return Err(err);
                     }
                 };
                 let parsed_total = cr
@@ -2538,10 +2592,22 @@ impl HttpRangeSession {
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty());
-                let bytes = resp
-                    .bytes()
-                    .map_err(|err| format!("RANGE_200_BODY_READ_FAILED: {err}"))?
-                    .to_vec();
+                let bytes = match read_response_bytes_with_stall_watchdog(
+                    resp,
+                    self.stall_timeout,
+                    self.cancel.as_ref(),
+                    &self.saw_cancel,
+                ) {
+                    Ok(b) => b,
+                    Err(err) if err == "NISAR_SUBSET_CANCELLED" => return Err(err),
+                    Err(err) => {
+                        if attempt < 4 {
+                            thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
+                            continue;
+                        }
+                        return Err(format!("RANGE_200_BODY_READ_FAILED: {err}"));
+                    }
+                };
                 let total = bytes.len() as u64;
                 self.check_mid_transfer_identity(total, &etag, &last_modified)?;
                 self.requests_count.fetch_add(1, Ordering::Relaxed);
@@ -2576,13 +2642,55 @@ impl HttpRangeSession {
     }
 }
 
+fn read_response_bytes_with_stall_watchdog(
+    response: reqwest::blocking::Response,
+    stall_timeout: Duration,
+    cancel: Option<&CancelCheck>,
+    saw_cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut watchdog = crate::stream_health::NoByteStallWatchdog::new(true, stall_timeout);
+    let mut reader = crate::stream_health::WatchdogStreamReader::new(
+        response,
+        watchdog.is_enabled(),
+        64 * 1024,
+        stall_timeout,
+    );
+    let mut body = Vec::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        if cancel.is_some_and(|check| check()) {
+            saw_cancel.store(true, Ordering::Relaxed);
+            return Err("NISAR_SUBSET_CANCELLED".to_owned());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                watchdog.record_bytes(n, Instant::now());
+                body.extend_from_slice(&buf[..n]);
+            }
+            Err(ref err) if watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) => {
+                if watchdog.is_stalled(Instant::now()) {
+                    return Err(format!(
+                        "RANGE_BODY_STALLED: 数据流长时间无响应 ({}ms) transport_cause=stream_stalled",
+                        stall_timeout.as_millis()
+                    ));
+                }
+                continue;
+            }
+            Err(err) => return Err(format!("RANGE_BODY_READ_FAILED: {err}")),
+        }
+    }
+    Ok(body)
+}
+
 fn open_remote_hdf5(
     url: &str,
     persistent_target: Option<PersistentCacheSpec>,
     cancel: Option<CancelCheck>,
+    options: NisarMultilevelRuntimeOptions,
 ) -> Result<(H5File, Arc<HttpRangeSession>, String), String> {
     let driver_id = ensure_http_range_vfd_id()?;
-    let session = HttpRangeSession::open(url, persistent_target, cancel)?;
+    let session = HttpRangeSession::open_with_options(url, persistent_target, cancel, options)?;
     let key = format!(
         "vfd-key-{}-{}",
         std::process::id(),
@@ -5249,6 +5357,7 @@ fn run_subset_internal(
     req: &NisarMultilevelSubsetRequest,
     execute_copy: bool,
     cancel: Option<CancelCheck>,
+    options: NisarMultilevelRuntimeOptions,
 ) -> Result<
     (
         Option<NisarMultilevelSubsetPreflight>,
@@ -5285,7 +5394,7 @@ fn run_subset_internal(
     };
 
     let (src_file, session, session_key) =
-        open_remote_hdf5(&req.url, persistent_target, cancel.clone())?;
+        open_remote_hdf5(&req.url, persistent_target, cancel.clone(), options)?;
     let guard = RemoteHdf5Guard {
         file: Some(src_file),
         session: Arc::clone(&session),
@@ -6501,15 +6610,21 @@ fn run_subset_with_guard(
 pub fn preflight_remote_nisar_subset(
     req: &NisarMultilevelSubsetRequest,
 ) -> Result<NisarMultilevelSubsetPreflight, String> {
-    let (pre, _) = run_subset_internal(req, false, None)?;
+    preflight_remote_nisar_subset_with_options(req, NisarMultilevelRuntimeOptions::default())
+}
+
+pub fn preflight_remote_nisar_subset_with_options(
+    req: &NisarMultilevelSubsetRequest,
+    options: NisarMultilevelRuntimeOptions,
+) -> Result<NisarMultilevelSubsetPreflight, String> {
+    let (pre, _) = run_subset_internal(req, false, None, options)?;
     pre.ok_or_else(|| "NISAR_PREFLIGHT_EMPTY".to_owned())
 }
 
 pub fn execute_remote_nisar_subset(
     req: &NisarMultilevelSubsetRequest,
 ) -> Result<NisarMultilevelSubsetResult, String> {
-    let (_, res) = run_subset_internal(req, true, None)?;
-    res.ok_or_else(|| "NISAR_SUBSET_EMPTY".to_owned())
+    execute_remote_nisar_subset_with_options(req, NisarMultilevelRuntimeOptions::default(), None)
 }
 
 /// Execute with a cooperative cancellation flag checked at bounded HTTP/HDF5 intervals.
@@ -6526,7 +6641,19 @@ pub fn execute_remote_nisar_subset_until(
     req: &NisarMultilevelSubsetRequest,
     is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<NisarMultilevelSubsetResult, String> {
-    let (_, res) = run_subset_internal(req, true, Some(Arc::new(is_cancelled)))?;
+    execute_remote_nisar_subset_with_options(
+        req,
+        NisarMultilevelRuntimeOptions::default(),
+        Some(Arc::new(is_cancelled)),
+    )
+}
+
+pub fn execute_remote_nisar_subset_with_options(
+    req: &NisarMultilevelSubsetRequest,
+    options: NisarMultilevelRuntimeOptions,
+    is_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+) -> Result<NisarMultilevelSubsetResult, String> {
+    let (_, res) = run_subset_internal(req, true, is_cancelled, options)?;
     res.ok_or_else(|| "NISAR_SUBSET_EMPTY".to_owned())
 }
 
@@ -7161,6 +7288,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
         };
         let resp = edl_session
             .fetch_range_raw(0, 3)
@@ -14152,6 +14280,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
         };
         session
             .set_cache_remote_identity(total_size, Some("\"packed-v2\"".to_owned()), None)
@@ -14214,6 +14343,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
         };
         let mut reloaded_stitched = vec![0u8; 17];
         reopened_session
@@ -14227,5 +14357,74 @@ mod tests {
 
         drop(reopened_session);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multilevel_fetch_range_raw_detects_half_open_stall_and_retries_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            // Connection 1: send HTTP 206 + partial body bytes, then silently stall without closing.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Length: 16\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nHALF",
+                );
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(600));
+            }
+            // Connection 2: retry succeeds immediately.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-15/16\r\nContent-Length: 16\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n0123456789ABCDEF",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let session = HttpRangeSession {
+            url: format!("http://{addr}/nisar.h5"),
+            total_size: 16,
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: None,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            auth: RangeAuthMode::None,
+            is_bhoonidhi: false,
+            last_request_at: Mutex::new(None),
+            cache: Mutex::new(SparseCacheState {
+                file: None,
+                segments: Vec::new(),
+                blocks_len: 0,
+                ephemeral_path: None,
+                persistent: None,
+                disposition: CacheDisposition::Remove,
+                total_size: 16,
+                etag: Some("\"v1\"".to_owned()),
+                last_modified: None,
+            }),
+            requests_count: AtomicU64::new(0),
+            bytes_fetched: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+            saw_cancel: AtomicBool::new(false),
+            cancel: None,
+            stall_timeout: Duration::from_millis(120),
+        };
+        let started = Instant::now();
+        let res = session
+            .fetch_range_raw(0, 15)
+            .expect("retry after half-open stall should succeed");
+        assert_eq!(&res.bytes, b"0123456789ABCDEF");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stall retry must complete rapidly"
+        );
+        let _ = server.join();
     }
 }

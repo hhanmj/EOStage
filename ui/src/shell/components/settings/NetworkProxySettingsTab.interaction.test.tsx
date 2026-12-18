@@ -92,3 +92,70 @@ test("saved Direct mode is the first render after re-entry from another page", a
     assert.equal((second.container.querySelector('input[value="direct"]') as HTMLInputElement).checked, true);
   });
 });
+
+test("per-channel routing renders all 8 channels with GEE and Bhoonidhi default proxy and supports selective manual override + reset", async () => {
+  let persisted: Record<string, unknown> = {
+    ...directSettings,
+    global_mode: "direct",
+  };
+  const savedPayloads: Record<string, unknown>[] = [];
+  const application = {
+    getNetworkSettings: async () => ({ ...persisted }),
+    saveNetworkSettings: async (settings: Record<string, unknown>) => {
+      savedPayloads.push(settings);
+      persisted = { ...settings };
+      return settings;
+    },
+  };
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    application,
+  } as unknown as DesktopShellBridge);
+
+  const view = render(<ProxiedNetworkProxySettingsTab />);
+  await waitFor(() => {
+    assert.ok(view.getByTestId("network-channel-row-gee"));
+    assert.ok(view.getByTestId("network-channel-default-badge-gee"));
+    assert.ok(view.getByTestId("network-channel-default-badge-bhoonidhi"));
+    assert.equal(view.queryByTestId("network-channel-default-badge-earthdata"), null);
+    assert.match(view.getByTestId("network-channel-effective-gee").textContent || "", /系统代理/);
+    assert.match(view.getByTestId("network-channel-effective-earthdata").textContent || "", /直连/);
+  });
+
+  // Configure manual port 7897 while global_mode stays direct, then set GEE to manual
+  const portInput = view.container.querySelector("#network-proxy-port") as HTMLInputElement;
+  fireEvent.change(portInput, { target: { value: "7897" } });
+  fireEvent.blur(portInput);
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 1);
+    assert.equal(savedPayloads[0]!.proxy_url, "http://127.0.0.1:7897");
+    assert.equal(savedPayloads[0]!.global_mode, "direct");
+  });
+
+  // Open GEE channel SpSelect and select "手动代理"
+  const geeTrigger = view.getByTestId("network-channel-select-gee");
+  fireEvent.click(geeTrigger);
+  const manualOpt = await view.findByRole("option", { name: "手动代理" });
+  fireEvent.click(manualOpt);
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 2);
+    const overrides = savedPayloads[1]!.source_overrides as Record<string, string>;
+    assert.equal(overrides.gee, "manual");
+    assert.equal(overrides.bhoonidhi, "system");
+    assert.equal(overrides.earthdata, "follow_global");
+    assert.equal(savedPayloads[1]!.global_mode, "direct");
+    assert.equal(savedPayloads[1]!.proxy_enabled, false);
+    assert.equal(savedPayloads[1]!.proxy_url, "http://127.0.0.1:7897");
+  });
+
+  // Click reset to defaults
+  fireEvent.click(view.getByTestId("network-reset-channel-defaults"));
+  await waitFor(() => {
+    assert.equal(savedPayloads.length, 3);
+    const overrides = savedPayloads[2]!.source_overrides as Record<string, string>;
+    assert.equal(overrides.gee, "system");
+    assert.equal(overrides.bhoonidhi, "system");
+    assert.equal(overrides.earthdata, "follow_global");
+    assert.equal(savedPayloads[2]!.global_mode, "direct");
+  });
+});

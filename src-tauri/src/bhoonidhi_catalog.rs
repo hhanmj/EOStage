@@ -32,8 +32,12 @@ struct LiveBhoonidhiSession {
 }
 
 impl LiveBhoonidhiSession {
-    fn authenticate() -> Result<Self, String> {
-        let guard = BhoonidhiSessionGuard::authenticate()?;
+    fn authenticate(app_data_dir: &Path) -> Result<Self, String> {
+        let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+        let policy =
+            insar_core::resolve_channel_proxy(&parsed, insar_core::NetworkSourceChannel::Bhoonidhi)
+                .to_provider_policy();
+        let guard = BhoonidhiSessionGuard::authenticate_with_policy(policy)?;
         Ok(Self { guard: Some(guard) })
     }
 }
@@ -1413,7 +1417,7 @@ pub(crate) fn execute_bhoonidhi_catalog_query(
     req: &OpenGeodataQueryRequest,
 ) -> Result<Value, String> {
     let factory = || -> Result<Box<dyn BhoonidhiSessionOps>, String> {
-        Ok(Box::new(LiveBhoonidhiSession::authenticate()?))
+        Ok(Box::new(LiveBhoonidhiSession::authenticate(app_data_dir)?))
     };
     let download_url = format!(
         "{}{}",

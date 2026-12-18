@@ -1626,6 +1626,41 @@ fn apply_geodata_client_proxy(
     Ok((builder, loopback_tls_bypass))
 }
 
+fn effective_mode_for_geodata(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    channel: Option<insar_core::NetworkSourceChannel>,
+) -> insar_core::GlobalProxyMode {
+    match channel {
+        Some(ch) => match parsed
+            .source_overrides
+            .get(&ch)
+            .copied()
+            .unwrap_or_else(|| ch.default_override())
+        {
+            insar_core::SourceProxyOverride::FollowGlobal => parsed.global_mode,
+            insar_core::SourceProxyOverride::Direct => insar_core::GlobalProxyMode::Direct,
+            insar_core::SourceProxyOverride::System => insar_core::GlobalProxyMode::System,
+            insar_core::SourceProxyOverride::Manual => insar_core::GlobalProxyMode::Manual,
+        },
+        None => parsed.global_mode,
+    }
+}
+
+fn validated_manual_proxy_from_parsed(
+    parsed: &insar_core::ParsedNetworkProxyFile,
+    effective_mode: insar_core::GlobalProxyMode,
+) -> Result<Option<String>, String> {
+    if effective_mode == insar_core::GlobalProxyMode::Manual {
+        let raw = parsed.proxy_url.trim();
+        if !raw.is_empty() {
+            reqwest::Proxy::all(raw).map_err(|err| format!("INVALID_PROXY_URL ({raw}): {err}"))?;
+            validate_proxy_target_url(raw)?;
+            return Ok(Some(raw.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_geodata_proxy_setting_for_url(
     app_data_dir: &Path,
     target_url: &reqwest::Url,
@@ -1633,60 +1668,40 @@ fn resolve_geodata_proxy_setting_for_url(
 ) -> Result<(bool, bool, Option<String>), String> {
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
-    let mut force_direct = loopback_tls_bypass;
-    let mut manual_proxy_url: Option<String> = None;
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
+    if loopback_tls_bypass {
+        return Ok((true, true, None));
+    }
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
-                }
+    let channel = insar_core::NetworkSourceChannel::from_url(target_url);
+    let effective_mode = effective_mode_for_geodata(&parsed, channel);
+    if let Some(proxy_url) = validated_manual_proxy_from_parsed(&parsed, effective_mode)? {
+        return Ok((false, false, Some(proxy_url)));
+    }
+    let resolved = match channel {
+        Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+        None => {
+            if app_data_dir.join("network-settings.json").is_file() {
+                insar_core::resolve_global_proxy(&parsed)
+            } else {
+                insar_core::ResolvedProxyPolicy::System
             }
         }
+    };
+    match resolved {
+        insar_core::ResolvedProxyPolicy::Direct => return Ok((false, true, None)),
+        insar_core::ResolvedProxyPolicy::Manual(proxy_url) => {
+            reqwest::Proxy::all(&proxy_url)
+                .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
+            validate_proxy_target_url(&proxy_url)?;
+            return Ok((false, false, Some(proxy_url)));
+        }
+        insar_core::ResolvedProxyPolicy::System => {}
     }
 
-    if force_direct {
-        return Ok((loopback_tls_bypass, true, None));
-    }
-    if let Some(proxy_url) = manual_proxy_url {
-        reqwest::Proxy::all(&proxy_url)
-            .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-        validate_proxy_target_url(&proxy_url)?;
-        return Ok((loopback_tls_bypass, false, Some(proxy_url)));
-    }
     let scheme = target_url.scheme();
     let host = target_url.host_str().unwrap_or("");
     let port = target_url.port_or_known_default().unwrap_or(443);
@@ -1695,17 +1710,17 @@ fn resolve_geodata_proxy_setting_for_url(
             validate_proxy_target_url(&proxy_url)?;
             reqwest::Proxy::all(&proxy_url)
                 .map_err(|err| format!("INVALID_PROXY_URL ({proxy_url}): {err}"))?;
-            Ok((loopback_tls_bypass, false, Some(proxy_url)))
+            Ok((false, false, Some(proxy_url)))
         }
-        GeodataEnvProxy::Bypass => Ok((loopback_tls_bypass, false, None)),
+        GeodataEnvProxy::Bypass => Ok((false, false, None)),
         GeodataEnvProxy::Unset => {
             if let Some(sys_proxy_url) = resolve_os_system_proxy_for_url(scheme, host, port) {
                 validate_proxy_target_url(&sys_proxy_url)?;
                 reqwest::Proxy::all(&sys_proxy_url)
                     .map_err(|err| format!("INVALID_PROXY_URL ({sys_proxy_url}): {err}"))?;
-                Ok((loopback_tls_bypass, false, Some(sys_proxy_url)))
+                Ok((false, false, Some(sys_proxy_url)))
             } else {
-                Ok((loopback_tls_bypass, false, None))
+                Ok((false, false, None))
             }
         }
     }
@@ -1727,9 +1742,30 @@ fn apply_geodata_client_proxy_for_url(
 }
 
 fn apply_geodata_client_proxy_for_url_with<F>(
+    builder: reqwest::blocking::ClientBuilder,
+    app_data_dir: &Path,
+    target_url: Option<&reqwest::Url>,
+    honor_loopback: bool,
+    ambient_env_fn: F,
+) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
+where
+    F: FnOnce() -> bool,
+{
+    apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        target_url,
+        None,
+        honor_loopback,
+        ambient_env_fn,
+    )
+}
+
+fn apply_geodata_client_proxy_for_channel_with<F>(
     mut builder: reqwest::blocking::ClientBuilder,
     app_data_dir: &Path,
     target_url: Option<&reqwest::Url>,
+    explicit_channel: Option<insar_core::NetworkSourceChannel>,
     honor_loopback: bool,
     ambient_env_fn: F,
 ) -> Result<(reqwest::blocking::ClientBuilder, bool, bool), String>
@@ -1753,50 +1789,32 @@ where
         return Ok((builder, loopback_tls_bypass, using_proxy));
     }
 
+    let net_path = app_data_dir.join("network-settings.json");
+    let has_settings_file = net_path.is_file();
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
     let mut loopback_tls_bypass =
         honor_loopback && read_loopback_mpc_base_url(app_data_dir).is_some();
+    if honor_loopback && parsed.test_loopback {
+        loopback_tls_bypass = true;
+    }
     let mut force_direct = loopback_tls_bypass;
     let mut manual_proxy_url: Option<String> = None;
 
-    let net_path = app_data_dir.join("network-settings.json");
-    if net_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&net_path) {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
-                if honor_loopback
-                    && cfg!(debug_assertions)
-                    && parsed.get("test_loopback").and_then(Value::as_bool) == Some(true)
-                {
-                    loopback_tls_bypass = true;
-                    force_direct = true;
-                }
-                let proxy_enabled_opt = parsed.get("proxy_enabled").and_then(Value::as_bool);
-                let proxy_url = parsed["proxy_url"]
-                    .as_str()
-                    .or_else(|| parsed["https_proxy"].as_str())
-                    .or_else(|| parsed["http_proxy"].as_str())
-                    .or_else(|| parsed["all_proxy"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                let proxy_mode = parsed["proxy_mode"]
-                    .as_str()
-                    .or_else(|| parsed["mode"].as_str())
-                    .map(str::trim)
-                    .unwrap_or("");
-                if !loopback_tls_bypass {
-                    if proxy_mode.eq_ignore_ascii_case("direct") || proxy_enabled_opt == Some(false)
-                    {
-                        force_direct = true;
-                    } else if !proxy_url.is_empty()
-                        && (proxy_enabled_opt == Some(true)
-                            || (proxy_enabled_opt.is_none()
-                                && (proxy_mode.eq_ignore_ascii_case("manual")
-                                    || proxy_mode.eq_ignore_ascii_case("custom")
-                                    || proxy_mode.is_empty())))
-                    {
-                        manual_proxy_url = Some(proxy_url.to_owned());
-                    }
+    if !loopback_tls_bypass && (has_settings_file || explicit_channel.is_some()) {
+        let effective_mode = effective_mode_for_geodata(&parsed, explicit_channel);
+        manual_proxy_url = validated_manual_proxy_from_parsed(&parsed, effective_mode)?;
+        let resolved = match explicit_channel {
+            Some(ch) => insar_core::resolve_channel_proxy(&parsed, ch),
+            None => insar_core::resolve_global_proxy(&parsed),
+        };
+        match resolved {
+            insar_core::ResolvedProxyPolicy::Direct => force_direct = true,
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                if manual_proxy_url.is_none() {
+                    manual_proxy_url = Some(url);
                 }
             }
+            insar_core::ResolvedProxyPolicy::System => {}
         }
     }
 
@@ -1814,7 +1832,6 @@ where
         builder = builder.no_proxy().proxy(proxy);
         using_proxy = true;
     } else if ambient_env_fn() {
-        // Keep caller's Policy::none(), timeouts, user-agent, and reqwest ambient env/NO_PROXY routing intact.
         using_proxy = true;
     } else {
         #[cfg(target_os = "macos")]
@@ -1921,6 +1938,40 @@ pub(crate) fn build_http_client_with_timeout(
     builder
         .build()
         .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+pub(crate) fn build_http_client_for_channel(
+    app_data_dir: &Path,
+    channel: insar_core::NetworkSourceChannel,
+    timeout_secs: u64,
+) -> Result<reqwest::blocking::Client, String> {
+    let builder = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent("EOStage-GeoDataTools/1.0");
+    let (builder, _, _) = apply_geodata_client_proxy_for_channel_with(
+        builder,
+        app_data_dir,
+        None,
+        Some(channel),
+        true,
+        has_ambient_proxy_env,
+    )?;
+    builder
+        .build()
+        .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))
+}
+
+fn channel_proxy_policy_for_app_dir(app_data_dir: &Path, url: &str) -> insar_core::ProxyPolicy {
+    let parsed = insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+    let ch = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+        .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+    insar_core::resolve_channel_proxy(&parsed, ch)
+        .to_provider_policy()
+        .route()
 }
 
 fn http_get_with_retry(
@@ -12610,7 +12661,8 @@ fn execute_gem15_public_gcs_query(
     let band_label = if is_dsm { "DSM" } else { "DTM" };
     let resolved = resolve_open_dem_tiles(product, bbox)?;
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
-    let probe_client = build_http_client(app_data_dir)?;
+    let probe_client =
+        build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
     let items = filter_gem15_live_tiles_with_probe(&raw_tiles, band_label, &mut |url| {
         let resp = probe_client
             .head(url)
@@ -23310,7 +23362,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             };
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let has_track_or_frame_filter = req_track.is_some() || req_frame.is_some();
             let page_size = if has_track_or_frame_filter { 100 } else { 25 };
             let max_pages = if has_track_or_frame_filter { 5 } else { 1 };
@@ -25476,7 +25532,11 @@ pub fn execute_open_geodata_query_with_progress(
                 format!("{raw_end}T23:59:59Z")
             };
             let temporal = format!("{win_start},{win_end}");
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Earthdata,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://cmr.earthdata.nasa.gov/search/granules.json",
@@ -25612,7 +25672,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "{mission_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end}"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -25861,7 +25925,11 @@ pub fn execute_open_geodata_query_with_progress(
             let filter_str = format!(
                 "Collection/Name eq '{coll_name}'{name_clause} and ContentDate/Start ge {win_start} and ContentDate/Start le {win_end} and OData.CSC.Intersects(area=geography'{poly_wkt}')"
             );
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Cdse,
+                30,
+            )?;
             let resp = http_get_with_retry(
                 &client,
                 "https://catalogue.dataspace.copernicus.eu/odata/v1/Products",
@@ -26450,7 +26518,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_api_base = validate_gee_api_base_url_for_dir(app_data_dir, &api_base)?;
             // 1. Strictly exchange / validate Bearer token (NEVER swallow RSA / OAuth2 failures!)
             let bearer_token = resolve_gee_bearer_token(app_data_dir, &client, &secret)?;
@@ -26673,7 +26745,11 @@ pub fn execute_open_geodata_query_with_progress(
                 ));
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let safe_name = sanitize_gee_route2_safe_name(gee_asset_id);
             let min_lon = bbox[0].min(bbox[2]);
             let min_lat = bbox[1].min(bbox[3]);
@@ -27278,7 +27354,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
             }
 
-            let client = build_http_client(app_data_dir)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Gee,
+                30,
+            )?;
             let mut official_auth_err: Option<String> = None;
 
             // 1. Attempt official authenticated GEE Maps REST API when credentials are present
@@ -27516,10 +27596,25 @@ pub fn execute_open_geodata_query_with_progress(
                 || (has_search_only_token(req.keyword.as_deref())
                     && !tool_name_eq(req, "download"));
 
+            let bhoonidhi_policy = {
+                let parsed =
+                    insar_core::ParsedNetworkProxyFile::load_from_app_data_dir(app_data_dir);
+                insar_core::resolve_channel_proxy(
+                    &parsed,
+                    insar_core::NetworkSourceChannel::Bhoonidhi,
+                )
+                .to_provider_policy()
+            };
             let sess_guard =
-                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate()?;
+                insar_download::nisar_multilevel_subset::BhoonidhiSessionGuard::authenticate_with_policy(
+                    bhoonidhi_policy,
+                )?;
             let (mut bearer_tok, mut tok_gen) = sess_guard.access_token()?;
-            let client = build_http_client_with_timeout(app_data_dir, 90)?;
+            let client = build_http_client_for_channel(
+                app_data_dir,
+                insar_core::NetworkSourceChannel::Bhoonidhi,
+                90,
+            )?;
 
             let search_url = insar_provider::bhoonidhi::BHOONIDHI_SEARCH_URL;
             let date_windows = split_bhoonidhi_date_windows(&start, &end);
@@ -27946,11 +28041,22 @@ pub fn execute_open_geodata_query_with_progress(
                 estimated_subset_bytes: None,
                 frequencies,
             };
+            let subset_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                proxy_policy: Some(channel_proxy_policy_for_app_dir(app_data_dir, &sub_req.url)),
+                stall_timeout: None,
+            };
             if tool_name_eq(req, "preflight") {
-                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset(&sub_req)?;
+                let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                )?;
                 serde_json::to_value(pre).map_err(|e| format!("NISAR_PREFLIGHT_SERIALIZE: {e}"))
             } else {
-                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset(&sub_req)?;
+                let res = insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
+                    &sub_req,
+                    subset_opts,
+                    None,
+                )?;
                 let out_str = res.output_path.to_string_lossy().to_string();
                 Ok(json!({
                     "ok": true,
@@ -28927,12 +29033,29 @@ pub fn submit_nisar_subset_download_background(
         }
         let service_for_cancel = service.clone();
         let task_id_for_cancel = pending_task_id_for_job.clone();
+        let nisar_channel = reqwest::Url::parse(&request.url)
+            .ok()
+            .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+            .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+        let nisar_proxy = service
+            .get_network_settings()
+            .map(|s| {
+                insar_core::resolve_channel_proxy(&s, nisar_channel)
+                    .to_provider_policy()
+                    .route()
+            })
+            .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+        let nisar_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+            proxy_policy: Some(nisar_proxy),
+            stall_timeout: None,
+        };
         let result =
-            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 &request,
-                move || {
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
                     service_for_cancel.pending_external_download_task_cancelled(&task_id_for_cancel)
-                },
+                })),
             ) {
                 Ok(res) => {
                     let value =
@@ -29131,9 +29254,29 @@ pub fn submit_nisar_subset_download_batch_background(
             }
             let cancel_service = service_for_cancel.clone();
             let cancel_task = task_id_for_job.clone();
-            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_until(
+            let nisar_channel = reqwest::Url::parse(&request.url)
+                .ok()
+                .and_then(|parsed| insar_core::NetworkSourceChannel::from_url(&parsed))
+                .unwrap_or(insar_core::NetworkSourceChannel::Earthdata);
+            let nisar_proxy = service
+                .get_network_settings()
+                .map(|s| {
+                    insar_core::resolve_channel_proxy(&s, nisar_channel)
+                        .to_provider_policy()
+                        .route()
+                })
+                .unwrap_or_else(|_| nisar_channel.default_fallback_policy().route());
+            let nisar_opts =
+                insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
+                    proxy_policy: Some(nisar_proxy),
+                    stall_timeout: None,
+                };
+            match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 request,
-                move || cancel_service.pending_external_download_task_cancelled(&cancel_task),
+                nisar_opts,
+                Some(std::sync::Arc::new(move || {
+                    cancel_service.pending_external_download_task_cancelled(&cancel_task)
+                })),
             ) {
                 Ok(result) => {
                     completed_paths.push(result.output_path.clone());

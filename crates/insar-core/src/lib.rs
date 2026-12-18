@@ -60,7 +60,10 @@ pub use longitude_envelope::{
     WrappedAoiEnvelope, MAX_PROJECTED_RENDER_LONGITUDE,
 };
 pub use network_policy::{
-    dns_name_matches, normalize_dns_name, ManualProxy, ProviderNetworkPolicy, ProxyPolicy,
+    default_source_overrides, dns_name_matches, normalize_dns_name, resolve_channel_proxy,
+    resolve_global_proxy, ChannelProxyPolicies, GlobalProxyMode, ManualProxy,
+    NetworkProxySettingsView, NetworkSourceChannel, ParsedNetworkProxyFile, ProviderNetworkPolicy,
+    ProxyPolicy, ResolvedProxyPolicy, SourceProxyOverride,
 };
 pub use nisar_subset::*;
 pub use nisar_subset_plan_v2::*;

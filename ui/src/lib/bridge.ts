@@ -995,6 +995,8 @@ export type NetworkSettings = {
   ok: true;
   proxy_enabled: boolean;
   proxy_url: string;
+  global_mode?: "direct" | "system" | "manual";
+  source_overrides?: Record<string, "follow_global" | "direct" | "system" | "manual">;
   cache_enabled: boolean;
   cache_dir: string;
   cache_limit_mb: number;
@@ -3762,6 +3764,8 @@ export async function saveNetworkSettings(
     cache_limit_mb: Number.isFinite(Number(settings.cache_limit_mb)) ? Number(settings.cache_limit_mb) : 0,
     tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
     asf_ssl_verify: settings.asf_ssl_verify !== false,
+    ...(settings.global_mode ? { global_mode: settings.global_mode } : {}),
+    ...(settings.source_overrides ? { source_overrides: settings.source_overrides } : {}),
   };
   if (isTauriDesktopHost()) {
     const route = getDesktopShellBridge().application.saveNetworkSettings;

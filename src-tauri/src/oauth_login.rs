@@ -11,7 +11,7 @@ use insar_agent_model::channels::{ChannelConfig, ChannelStore};
 use insar_agent_model::transport::ModelRoute;
 use insar_agent_model::ReasoningMode;
 use insar_agent_model::Zeroizing;
-use insar_application_service::{AgentApplication, NetworkProxyMode};
+use insar_application_service::AgentApplication;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -125,6 +125,14 @@ pub fn build_http_client(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, String> {
+    build_http_client_for_channel(application, timeout, None)
+}
+
+pub fn build_http_client_for_channel(
+    application: &AgentApplication,
+    timeout: Duration,
+    channel: Option<insar_core::NetworkSourceChannel>,
+) -> Result<reqwest::blocking::Client, String> {
     let settings = application
         .0
         .get_network_settings()
@@ -132,18 +140,17 @@ pub fn build_http_client(
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")));
-    builder = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => builder,
-        NetworkProxyMode::Direct => builder.no_proxy(),
-        NetworkProxyMode::Manual => {
-            let proxy_url = settings.proxy_url.trim();
-            if proxy_url.is_empty() {
-                builder
-            } else {
-                let proxy =
-                    reqwest::Proxy::all(proxy_url).map_err(|e| format!("代理地址无效: {e}"))?;
-                builder.no_proxy().proxy(proxy)
-            }
+    let policy = match channel {
+        Some(ch) => insar_core::resolve_channel_proxy(&settings, ch),
+        None => insar_core::resolve_global_proxy(&settings),
+    };
+    builder = match policy {
+        insar_core::ResolvedProxyPolicy::System => builder,
+        insar_core::ResolvedProxyPolicy::Direct => builder.no_proxy(),
+        insar_core::ResolvedProxyPolicy::Manual(proxy_url) => {
+            let proxy =
+                reqwest::Proxy::all(&proxy_url).map_err(|e| format!("代理地址无效: {e}"))?;
+            builder.no_proxy().proxy(proxy)
         }
     };
     builder

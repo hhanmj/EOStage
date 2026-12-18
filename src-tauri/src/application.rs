@@ -193,8 +193,13 @@ fn native_optical_derived_execute(
     validate_all_scene_sources(&request)?;
 
     let network_policy = store_path
-        .map(insar_application_service::read_network_policy_for_store_path)
-        .unwrap_or_else(insar_core::ProviderNetworkPolicy::system);
+        .map(|path| {
+            insar_application_service::read_channel_proxy_policy_for_store_path(
+                path,
+                insar_core::NetworkSourceChannel::Mpc,
+            )
+        })
+        .unwrap_or_else(|| insar_core::NetworkSourceChannel::Mpc.default_fallback_policy());
     insar_application_service::sign_mpc_optical_request_in_memory(
         &mut request,
         network_policy,
@@ -620,8 +625,13 @@ fn current_dem_proxy_policy(
     {
         return None;
     }
-    store_path
-        .map(|path| insar_application_service::read_network_policy_for_store_path(path).route())
+    store_path.map(|path| {
+        insar_application_service::read_channel_proxy_policy_for_store_path(
+            path,
+            insar_core::NetworkSourceChannel::Dem,
+        )
+        .route()
+    })
 }
 
 fn native_dem_download(

@@ -3631,7 +3631,7 @@ export function createTauriDesktopShellBridge(
     ) {
       return applicationFailed();
     }
-    return {
+    const parsed: DesktopNetworkSettings = {
       proxy_enabled: record.proxy_enabled,
       proxy_url: record.proxy_url,
       cache_enabled: record.cache_enabled,
@@ -3640,6 +3640,27 @@ export function createTauriDesktopShellBridge(
       tianditu_token: typeof record.tianditu_token === "string" ? record.tianditu_token : "",
       asf_ssl_verify: record.asf_ssl_verify,
     };
+    if (
+      record.global_mode === "direct" ||
+      record.global_mode === "system" ||
+      record.global_mode === "manual"
+    ) {
+      parsed.global_mode = record.global_mode;
+    }
+    if (
+      record.source_overrides &&
+      typeof record.source_overrides === "object" &&
+      !Array.isArray(record.source_overrides)
+    ) {
+      const overrides: Record<string, "follow_global" | "direct" | "system" | "manual"> = {};
+      for (const [k, v] of Object.entries(record.source_overrides as Record<string, unknown>)) {
+        if (v === "follow_global" || v === "direct" || v === "system" || v === "manual") {
+          overrides[k] = v;
+        }
+      }
+      parsed.source_overrides = overrides;
+    }
+    return parsed;
   };
 
   const getNetworkSettings = async (): Promise<DesktopNetworkSettings | DesktopApplicationError> => {
@@ -3663,6 +3684,16 @@ export function createTauriDesktopShellBridge(
         tianditu_token: typeof settings.tianditu_token === "string" ? settings.tianditu_token : "",
         asf_ssl_verify: settings.asf_ssl_verify !== false,
       };
+      if (
+        settings.global_mode === "direct" ||
+        settings.global_mode === "system" ||
+        settings.global_mode === "manual"
+      ) {
+        sanitizedSettings.global_mode = settings.global_mode;
+      }
+      if (settings.source_overrides && typeof settings.source_overrides === "object") {
+        sanitizedSettings.source_overrides = { ...settings.source_overrides };
+      }
       return parseNetworkSettings(
         await dependencies.invoke("application_save_network_settings", {
           settings: sanitizedSettings,

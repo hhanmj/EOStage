@@ -4,7 +4,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use insar_core::{ManualProxy, ProxyPolicy};
+use insar_core::{ChannelProxyPolicies, ManualProxy, NetworkSourceChannel, ProxyPolicy};
 
 /// Identity of the route a newly built client will use. It includes both the
 /// product policy and the effective ambient route, because a System client
@@ -42,7 +42,23 @@ impl ProxyFingerprint {
 
     pub fn for_policy(policy: ProxyPolicy) -> Self {
         let mut hash = StableHasher::default();
-        format!("{policy:?}").hash(&mut hash);
+        Self::hash_policy(&mut hash, policy);
+        Self(hash.finish())
+    }
+
+    pub fn for_channel_policies(policies: ChannelProxyPolicies) -> Self {
+        let mut hash = StableHasher::default();
+        for ch in NetworkSourceChannel::ALL {
+            ch.as_str().hash(&mut hash);
+            Self::hash_policy(&mut hash, policies.for_channel(ch).route());
+        }
+        "fallback".hash(&mut hash);
+        Self::hash_policy(&mut hash, policies.fallback.route());
+        Self(hash.finish())
+    }
+
+    fn hash_policy(hash: &mut StableHasher, policy: ProxyPolicy) {
+        format!("{policy:?}").hash(hash);
         if policy == ProxyPolicy::System {
             for key in [
                 "HTTP_PROXY",
@@ -54,22 +70,21 @@ impl ProxyFingerprint {
                 "NO_PROXY",
                 "no_proxy",
             ] {
-                key.hash(&mut hash);
-                std::env::var_os(key).hash(&mut hash);
+                key.hash(hash);
+                std::env::var_os(key).hash(hash);
             }
             #[cfg(target_os = "macos")]
             {
-                "macos-system-configuration".hash(&mut hash);
-                macos_proxy_state().hash(&mut hash);
+                "macos-system-configuration".hash(hash);
+                macos_proxy_state().hash(hash);
             }
             #[cfg(target_os = "windows")]
             {
-                "windows-wininet".hash(&mut hash);
-                windows_proxy_state().hash(&mut hash);
+                "windows-wininet".hash(hash);
+                windows_proxy_state().hash(hash);
             }
             // Linux system clients follow the environment variables above.
         }
-        Self(hash.finish())
     }
 }
 
