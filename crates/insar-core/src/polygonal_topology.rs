@@ -1,6 +1,5 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ops::Bound;
 
 use geo::kernels::{Kernel, Orientation, RobustKernel};
 use geo::sweep::{Cross, Intersections, LineOrPoint};
@@ -459,7 +458,7 @@ fn valid_authoritative_union_component(polygon: &Polygon<f64>) -> bool {
         return false;
     }
 
-    if rings_pass_intersection_sweep(std::slice::from_ref(polygon)).is_none() {
+    if rings_pass_intersection_sweep(std::slice::from_ref(polygon), false).is_none() {
         return false;
     }
 
@@ -525,16 +524,42 @@ fn valid_authoritative_polygon_areas(polygon: &Polygon<f64>) -> bool {
 
 /// Validates any structurally valid authoritative MultiPolygon (no arbitrary
 /// vertex-, ring-, or component-count bypass) using an O((n + k) log n)
-/// Bentley-Ottmann intersection sweep and an O(n log n) sweep-line
+/// Bentley-Ottmann intersection sweep, O(k log k) exact local interior-sector
+/// validation around every shared contact point, and an O(n log n) sweep-line
 /// containment-tree check.
 fn valid_authoritative_multipolygon(geometry: &MultiPolygon<f64>) -> bool {
     if geometry.0.is_empty() || !geometry.0.iter().all(valid_authoritative_polygon_areas) {
         return false;
     }
-    let Some(touch_points) = rings_pass_intersection_sweep(&geometry.0) else {
+    let Some(contacts) = rings_pass_intersection_sweep(&geometry.0, true) else {
         return false;
     };
-    authoritative_containment_is_valid(&geometry.0, &touch_points)
+    authoritative_topology_is_valid(&geometry.0, &contacts)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LocalRingVisit {
+    Corner { ring_id: usize, vertex_idx: usize },
+    EdgeInterior { ring_id: usize, edge_id: usize },
+}
+
+fn local_visit_for_edge(edge: &AuthoritativeRingEdge, point: Coord<f64>) -> LocalRingVisit {
+    if point == edge.line.start {
+        LocalRingVisit::Corner {
+            ring_id: edge.ring_id,
+            vertex_idx: edge.edge_id,
+        }
+    } else if point == edge.line.end {
+        LocalRingVisit::Corner {
+            ring_id: edge.ring_id,
+            vertex_idx: (edge.edge_id + 1) % edge.edge_count,
+        }
+    } else {
+        LocalRingVisit::EdgeInterior {
+            ring_id: edge.ring_id,
+            edge_id: edge.edge_id,
+        }
+    }
 }
 
 /// Runs an O((n + k) log n) Bentley-Ottmann sweep over all edges of all rings
@@ -542,12 +567,26 @@ fn valid_authoritative_multipolygon(geometry: &MultiPolygon<f64>) -> bool {
 ///
 /// - Same ring: only adjacent edges sharing their exact common endpoint as a
 ///   non-proper single point are permitted.
-/// - Distinct rings in the same polygon: no intersections or touches allowed.
-/// - Distinct polygons: only non-proper single-point touches are permitted, and
-///   their exact coordinates are returned for containment verification.
-fn rings_pass_intersection_sweep(polygons: &[Polygon<f64>]) -> Option<HashSet<(u64, u64)>> {
+/// - Distinct rings: collinear overlaps and proper crossings are rejected.
+///   When `allow_intra_polygon_vertex_touch` is false, distinct rings in the
+///   same polygon may not touch at all; otherwise all non-proper single-point
+///   contacts (vertex-vertex and vertex-edge-interior T-junctions) are
+///   returned for exact local interior-sector verification.
+fn rings_pass_intersection_sweep(
+    polygons: &[Polygon<f64>],
+    allow_intra_polygon_vertex_touch: bool,
+) -> Option<HashMap<(u64, u64), HashSet<LocalRingVisit>>> {
     let mut ring_id = 0usize;
-    let mut edges = Vec::new();
+    let total_edges: usize = polygons
+        .iter()
+        .map(|polygon| {
+            std::iter::once(polygon.exterior())
+                .chain(polygon.interiors().iter())
+                .map(|ring| ring.0.len() - 1)
+                .sum::<usize>()
+        })
+        .sum();
+    let mut edges = Vec::with_capacity(total_edges);
     for (polygon_id, polygon) in polygons.iter().enumerate() {
         for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
             let edge_count = ring.0.len() - 1;
@@ -564,7 +603,7 @@ fn rings_pass_intersection_sweep(polygons: &[Polygon<f64>]) -> Option<HashSet<(u
         }
     }
 
-    let mut touch_points = HashSet::new();
+    let mut contacts: HashMap<(u64, u64), HashSet<LocalRingVisit>> = HashMap::new();
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         for (first, second, intersection) in Intersections::from_iter(edges) {
             if first.ring_id == second.ring_id {
@@ -590,17 +629,17 @@ fn rings_pass_intersection_sweep(polygons: &[Polygon<f64>]) -> Option<HashSet<(u
                 ) {
                     return false;
                 }
-            } else if first.polygon_id == second.polygon_id {
-                // Exterior-hole and hole-hole touches or crossings are disallowed.
+            } else if !allow_intra_polygon_vertex_touch && first.polygon_id == second.polygon_id {
                 return false;
             } else {
-                // Distinct polygons may share isolated boundary vertices only.
                 match intersection {
                     LineIntersection::SinglePoint {
                         intersection: point,
                         is_proper: false,
                     } => {
-                        touch_points.insert((point.x.to_bits(), point.y.to_bits()));
+                        let visits = contacts.entry(coord_key(point)).or_default();
+                        visits.insert(local_visit_for_edge(&first, point));
+                        visits.insert(local_visit_for_edge(&second, point));
                     }
                     _ => return false,
                 }
@@ -610,7 +649,7 @@ fn rings_pass_intersection_sweep(polygons: &[Polygon<f64>]) -> Option<HashSet<(u
     }))
     .unwrap_or(false);
 
-    ok.then_some(touch_points)
+    ok.then_some(contacts)
 }
 
 #[derive(Clone, Debug)]
@@ -635,31 +674,247 @@ struct AuthoritativeRingMeta<'a> {
     exterior_ring_id: usize,
     is_exterior: bool,
     ring: &'a LineString<f64>,
-    abs_area: f64,
-    leftmost: Coord<f64>,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
+    signed_area: f64,
+}
+
+fn ray_half_plane(origin: Coord<f64>, target: Coord<f64>) -> u8 {
+    if target.y > origin.y || (target.y == origin.y && target.x > origin.x) {
+        0
+    } else {
+        1
+    }
+}
+
+fn compare_ray_dirs(origin: Coord<f64>, a: Coord<f64>, b: Coord<f64>) -> Ordering {
+    match ray_half_plane(origin, a).cmp(&ray_half_plane(origin, b)) {
+        Ordering::Equal => match RobustKernel::orient2d(origin, a, b) {
+            Orientation::CounterClockwise => Ordering::Less,
+            Orientation::Clockwise => Ordering::Greater,
+            Orientation::Collinear => Ordering::Equal,
+        },
+        other => other,
+    }
+}
+
+/// Checks exact local angular-sector disjointness around a single shared
+/// contact point `origin` (handling vertex-vertex contacts, T-junctions,
+/// exterior-hole touches, hole-hole touches, and multi-polygon contacts) in
+/// O(d log d) time with exact `RobustKernel::orient2d` polar ordering.
+fn local_sectors_are_valid(
+    origin: Coord<f64>,
+    visits: &HashSet<LocalRingVisit>,
+    rings: &[AuthoritativeRingMeta<'_>],
+) -> bool {
+    if visits.len() < 2 {
+        return true;
+    }
+
+    // Each wedge is (polygon_id, is_hole, arc_start_target, arc_end_target),
+    // representing the open CCW angular sector (arc_start, arc_end) of the
+    // ring's own interior (solid interior for an exterior ring, cutout for a
+    // hole ring).
+    let mut wedges: Vec<(usize, bool, Coord<f64>, Coord<f64>)> = Vec::with_capacity(visits.len());
+    let mut rays: Vec<Coord<f64>> = Vec::with_capacity(visits.len() * 2);
+    let mut ext_incident: HashSet<usize> = HashSet::new();
+    let mut hole_incident: HashSet<usize> = HashSet::new();
+
+    for &visit in visits {
+        let (ring_id, raw_in, raw_out) = match visit {
+            LocalRingVisit::Corner {
+                ring_id,
+                vertex_idx,
+            } => {
+                let ring = &rings[ring_id].ring.0;
+                let n = ring.len() - 1;
+                (
+                    ring_id,
+                    ring[(vertex_idx + n - 1) % n],
+                    ring[(vertex_idx + 1) % n],
+                )
+            }
+            LocalRingVisit::EdgeInterior { ring_id, edge_id } => {
+                let ring = &rings[ring_id].ring.0;
+                (ring_id, ring[edge_id], ring[edge_id + 1])
+            }
+        };
+        let meta = &rings[ring_id];
+        if raw_in == origin || raw_out == origin {
+            return false;
+        }
+        let (in_pt, out_pt) = if meta.signed_area > 0.0 {
+            (raw_in, raw_out)
+        } else {
+            (raw_out, raw_in)
+        };
+        if compare_ray_dirs(origin, out_pt, in_pt) == Ordering::Equal {
+            return false;
+        }
+        let is_hole = !meta.is_exterior;
+        if is_hole {
+            hole_incident.insert(meta.polygon_id);
+        } else if !ext_incident.insert(meta.polygon_id) {
+            return false;
+        }
+        wedges.push((meta.polygon_id, is_hole, out_pt, in_pt));
+        rays.push(out_pt);
+        rays.push(in_pt);
+    }
+
+    rays.sort_by(|a, b| compare_ray_dirs(origin, *a, *b));
+    let mut unique_rays: Vec<Coord<f64>> = Vec::with_capacity(rays.len());
+    for ray in rays {
+        if unique_rays
+            .last()
+            .is_none_or(|prev| compare_ray_dirs(origin, *prev, ray) != Ordering::Equal)
+        {
+            unique_rays.push(ray);
+        }
+    }
+    let ray_count = unique_rays.len();
+    if ray_count < 2 {
+        return false;
+    }
+
+    let mut ext_state: HashMap<usize, i32> = HashMap::new();
+    let mut hole_state: HashMap<usize, i32> = HashMap::new();
+    let mut invalid_polys: HashSet<usize> = HashSet::new();
+    let mut solid_polys: HashSet<usize> = HashSet::new();
+
+    // If a polygon's hole touches `origin` without its exterior touching
+    // `origin`, `origin` lies strictly inside that exterior (verified by the
+    // containment sweep), so its exterior covers all sectors around `origin`.
+    for &polygon_id in &hole_incident {
+        if !ext_incident.contains(&polygon_id) {
+            ext_state.insert(polygon_id, 1);
+            solid_polys.insert(polygon_id);
+        }
+    }
+
+    let update_poly = |polygon_id: usize,
+                       ext_state: &HashMap<usize, i32>,
+                       hole_state: &HashMap<usize, i32>,
+                       ext_incident: &HashSet<usize>,
+                       invalid_polys: &mut HashSet<usize>,
+                       solid_polys: &mut HashSet<usize>| {
+        let ext = *ext_state.get(&polygon_id).unwrap_or(&0);
+        let hole = *hole_state.get(&polygon_id).unwrap_or(&0);
+        let invalid = ext < 0
+            || hole < 0
+            || ext > 1
+            || hole > 1
+            || (ext_incident.contains(&polygon_id) && hole > ext);
+        if invalid {
+            invalid_polys.insert(polygon_id);
+        } else {
+            invalid_polys.remove(&polygon_id);
+        }
+        if ext > 0 && hole == 0 {
+            solid_polys.insert(polygon_id);
+        } else {
+            solid_polys.remove(&polygon_id);
+        }
+    };
+
+    let mut events: Vec<(usize, usize, bool, i32)> = Vec::with_capacity(wedges.len() * 2);
+    for (polygon_id, is_hole, start_pt, end_pt) in wedges {
+        let Ok(s_idx) = unique_rays.binary_search_by(|r| compare_ray_dirs(origin, *r, start_pt))
+        else {
+            return false;
+        };
+        let Ok(e_idx) = unique_rays.binary_search_by(|r| compare_ray_dirs(origin, *r, end_pt))
+        else {
+            return false;
+        };
+        if s_idx == e_idx {
+            return false;
+        }
+        if s_idx > e_idx {
+            if is_hole {
+                *hole_state.entry(polygon_id).or_default() += 1;
+            } else {
+                *ext_state.entry(polygon_id).or_default() += 1;
+            }
+            update_poly(
+                polygon_id,
+                &ext_state,
+                &hole_state,
+                &ext_incident,
+                &mut invalid_polys,
+                &mut solid_polys,
+            );
+            events.push((e_idx, polygon_id, is_hole, -1));
+            events.push((s_idx, polygon_id, is_hole, 1));
+        } else {
+            events.push((s_idx, polygon_id, is_hole, 1));
+            events.push((e_idx, polygon_id, is_hole, -1));
+        }
+    }
+
+    events.sort_by_key(|event| event.0);
+
+    let mut cursor = 0usize;
+    while cursor < events.len() && events[cursor].0 == 0 {
+        let (_, polygon_id, is_hole, delta) = events[cursor];
+        if is_hole {
+            *hole_state.entry(polygon_id).or_default() += delta;
+        } else {
+            *ext_state.entry(polygon_id).or_default() += delta;
+        }
+        update_poly(
+            polygon_id,
+            &ext_state,
+            &hole_state,
+            &ext_incident,
+            &mut invalid_polys,
+            &mut solid_polys,
+        );
+        cursor += 1;
+    }
+    if !invalid_polys.is_empty() || solid_polys.len() > 1 {
+        return false;
+    }
+
+    while cursor < events.len() {
+        let sector_idx = events[cursor].0;
+        if sector_idx >= ray_count {
+            break;
+        }
+        while cursor < events.len() && events[cursor].0 == sector_idx {
+            let (_, polygon_id, is_hole, delta) = events[cursor];
+            if is_hole {
+                *hole_state.entry(polygon_id).or_default() += delta;
+            } else {
+                *ext_state.entry(polygon_id).or_default() += delta;
+            }
+            update_poly(
+                polygon_id,
+                &ext_state,
+                &hole_state,
+                &ext_incident,
+                &mut invalid_polys,
+                &mut solid_polys,
+            );
+            cursor += 1;
+        }
+        if !invalid_polys.is_empty() || solid_polys.len() > 1 {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug)]
 enum ContainmentSweepEvent {
-    Remove { x: f64, y: f64, edge_id: usize },
-    Insert { x: f64, y: f64, edge_id: usize },
-    Query { x: f64, y: f64, ring_id: usize },
-}
-
-impl ContainmentSweepEvent {
-    fn key(self) -> (f64, u8, f64) {
-        match self {
-            Self::Remove { x, y, .. } => (x, 0, y),
-            Self::Insert { x, y, .. } => (x, 1, y),
-            // Process queries at the same x from top to bottom so siblings
-            // resolve cleanly in one pass whenever possible.
-            Self::Query { x, y, .. } => (x, 2, -y),
-        }
-    }
+    Remove {
+        x: f64,
+        y: f64,
+        edge_id: usize,
+    },
+    Insert {
+        left: Coord<f64>,
+        right: Coord<f64>,
+        edge_id: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -667,19 +922,16 @@ struct ContainmentSweepEdge {
     ring_id: usize,
     left: Coord<f64>,
     right: Coord<f64>,
-    interior_is_below: bool,
+    interior_is_above: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ActiveContainmentEntry {
-    Edge {
-        edge_id: usize,
-        ring_id: usize,
-        left: Coord<f64>,
-        right: Coord<f64>,
-        interior_is_below: bool,
-    },
-    Query(Coord<f64>),
+struct ActiveContainmentEdge {
+    edge_id: usize,
+    ring_id: usize,
+    left: Coord<f64>,
+    right: Coord<f64>,
+    interior_is_above: bool,
 }
 
 fn compare_active_edges(
@@ -714,65 +966,42 @@ fn compare_active_edges(
     }
 }
 
-impl ActiveContainmentEntry {
+impl ActiveContainmentEdge {
     fn from_edge(edge_id: usize, edge: ContainmentSweepEdge) -> Self {
-        Self::Edge {
+        Self {
             edge_id,
             ring_id: edge.ring_id,
             left: edge.left,
             right: edge.right,
-            interior_is_below: edge.interior_is_below,
+            interior_is_above: edge.interior_is_above,
         }
     }
 }
 
-impl PartialEq for ActiveContainmentEntry {
+impl PartialEq for ActiveContainmentEdge {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for ActiveContainmentEntry {}
+impl Eq for ActiveContainmentEdge {}
 
-impl PartialOrd for ActiveContainmentEntry {
+impl PartialOrd for ActiveContainmentEdge {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for ActiveContainmentEntry {
+impl Ord for ActiveContainmentEdge {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (*self, *other) {
-            (
-                Self::Edge {
-                    edge_id: a_id,
-                    left: a_left,
-                    right: a_right,
-                    ..
-                },
-                Self::Edge {
-                    edge_id: b_id,
-                    left: b_left,
-                    right: b_right,
-                    ..
-                },
-            ) => compare_active_edges(a_left, a_right, a_id, b_left, b_right, b_id),
-            (Self::Query(p), Self::Edge { left, right, .. }) => {
-                match RobustKernel::orient2d(left, right, p) {
-                    Orientation::CounterClockwise => Ordering::Greater,
-                    Orientation::Clockwise | Orientation::Collinear => Ordering::Less,
-                }
-            }
-            (Self::Edge { left, right, .. }, Self::Query(p)) => {
-                match RobustKernel::orient2d(left, right, p) {
-                    Orientation::CounterClockwise => Ordering::Less,
-                    Orientation::Clockwise | Orientation::Collinear => Ordering::Greater,
-                }
-            }
-            (Self::Query(a), Self::Query(b)) => {
-                a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x))
-            }
-        }
+        compare_active_edges(
+            self.left,
+            self.right,
+            self.edge_id,
+            other.left,
+            other.right,
+            other.edge_id,
+        )
     }
 }
 
@@ -780,90 +1009,23 @@ fn coord_key(coord: Coord<f64>) -> (u64, u64) {
     (coord.x.to_bits(), coord.y.to_bits())
 }
 
-fn fallback_parent_ring(
-    ring_id: usize,
-    rings: &[AuthoritativeRingMeta<'_>],
-    touch_points: &HashSet<(u64, u64)>,
-) -> Option<Option<usize>> {
-    let target = &rings[ring_id];
-    let probe = find_non_boundary_probe_point(ring_id, rings, touch_points)?;
-    let mut best_parent: Option<(f64, usize)> = None;
-    for (other_id, other) in rings.iter().enumerate() {
-        if other_id == ring_id || other.abs_area <= target.abs_area {
-            continue;
-        }
-        if !(other.min_x < probe.x
-            && probe.x < other.max_x
-            && other.min_y < probe.y
-            && probe.y < other.max_y)
-        {
-            continue;
-        }
-        if coord_pos_relative_to_ring(probe, other.ring) == CoordPos::Inside {
-            match best_parent {
-                Some((best_area, _)) if other.abs_area >= best_area => {}
-                _ => best_parent = Some((other.abs_area, other_id)),
-            }
-        }
-    }
-    Some(best_parent.map(|(_, parent_id)| parent_id))
-}
-
-fn find_non_boundary_probe_point(
-    ring_id: usize,
-    rings: &[AuthoritativeRingMeta<'_>],
-    touch_points: &HashSet<(u64, u64)>,
-) -> Option<Coord<f64>> {
-    let target = &rings[ring_id];
-    let is_clear = |point: Coord<f64>| -> bool {
-        if touch_points.contains(&coord_key(point)) {
-            return false;
-        }
-        rings.iter().enumerate().all(|(other_id, other)| {
-            if other_id == ring_id
-                || point.x < other.min_x
-                || point.x > other.max_x
-                || point.y < other.min_y
-                || point.y > other.max_y
-            {
-                return true;
-            }
-            coord_pos_relative_to_ring(point, other.ring) != CoordPos::OnBoundary
-        })
-    };
-
-    for &vertex in &target.ring.0[..target.ring.0.len() - 1] {
-        if is_clear(vertex) {
-            return Some(vertex);
-        }
-    }
-    for edge in target.ring.0.windows(2) {
-        for t in [0.5_f64, 0.25, 0.75] {
-            let candidate = Coord {
-                x: edge[0].x + (edge[1].x - edge[0].x) * t,
-                y: edge[0].y + (edge[1].y - edge[0].y) * t,
-            };
-            if candidate.x.is_finite() && candidate.y.is_finite() && is_clear(candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Verifies the full laminar containment hierarchy after intersection-sweep
-/// simplicity has already been proven:
+/// Validates exact local interior sectors at every shared contact point and
+/// verifies the full laminar containment hierarchy in strictly O(n log n) time:
 ///
+/// - When inserting the first (leftmost-lowest) non-vertical edge `e` of ring
+///   `R` (ordered by `(x, y, slope)`), `interior_is_above(e)` is always true,
+///   so the single immediate predecessor edge `below` in the active `BTreeSet`
+///   determines `parent(R)` in O(log n) with zero linear scans or fallbacks.
 /// - Every hole's immediate enclosing ring must be its own polygon's exterior.
 /// - Every exterior's immediate enclosing ring must be `None` or a hole of a
 ///   different polygon (allowing islands inside lakes while rejecting any
 ///   overlapping polygon interiors).
-fn authoritative_containment_is_valid(
+fn authoritative_topology_is_valid(
     polygons: &[Polygon<f64>],
-    touch_points: &HashSet<(u64, u64)>,
+    contacts: &HashMap<(u64, u64), HashSet<LocalRingVisit>>,
 ) -> bool {
     let total_rings: usize = polygons.iter().map(|p| 1 + p.interiors().len()).sum();
-    if total_rings <= 1 {
+    if total_rings <= 1 && contacts.is_empty() {
         return true;
     }
 
@@ -883,31 +1045,12 @@ fn authoritative_containment_is_valid(
             if !abs_area.is_finite() || abs_area <= 0.0 {
                 return false;
             }
-            let mut leftmost = ring.0[0];
-            let mut min_x = leftmost.x;
-            let mut max_x = leftmost.x;
-            let mut min_y = leftmost.y;
-            let mut max_y = leftmost.y;
-            for &coord in &ring.0[1..ring.0.len() - 1] {
-                if coord.x < leftmost.x || (coord.x == leftmost.x && coord.y < leftmost.y) {
-                    leftmost = coord;
-                }
-                min_x = min_x.min(coord.x);
-                max_x = max_x.max(coord.x);
-                min_y = min_y.min(coord.y);
-                max_y = max_y.max(coord.y);
-            }
             rings.push(AuthoritativeRingMeta {
                 polygon_id,
                 exterior_ring_id,
                 is_exterior: offset == 0,
                 ring,
-                abs_area,
-                leftmost,
-                min_x,
-                max_x,
-                min_y,
-                max_y,
+                signed_area,
             });
             for edge in ring.0.windows(2) {
                 let a = edge[0];
@@ -917,17 +1060,17 @@ fn authoritative_containment_is_valid(
                 }
                 let goes_right = a.x < b.x;
                 let (left, right) = if goes_right { (a, b) } else { (b, a) };
-                let interior_is_below = (signed_area > 0.0) != goes_right;
+                let interior_is_above = (signed_area > 0.0) == goes_right;
                 let edge_id = sweep_edges.len();
                 sweep_edges.push(ContainmentSweepEdge {
                     ring_id,
                     left,
                     right,
-                    interior_is_below,
+                    interior_is_above,
                 });
                 events.push(ContainmentSweepEvent::Insert {
-                    x: left.x,
-                    y: left.y,
+                    left,
+                    right,
                     edge_id,
                 });
                 events.push(ContainmentSweepEvent::Remove {
@@ -936,86 +1079,102 @@ fn authoritative_containment_is_valid(
                     edge_id,
                 });
             }
-            if !touch_points.contains(&coord_key(leftmost)) {
-                events.push(ContainmentSweepEvent::Query {
-                    x: leftmost.x,
-                    y: leftmost.y,
-                    ring_id,
-                });
-            }
         }
     }
 
-    let mut parents: Vec<Option<Option<usize>>> = vec![None; total_rings];
-    for ring_id in 0..total_rings {
-        if touch_points.contains(&coord_key(rings[ring_id].leftmost)) {
-            let Some(parent) = fallback_parent_ring(ring_id, &rings, touch_points) else {
-                return false;
-            };
-            parents[ring_id] = Some(parent);
+    // Validate local angular sectors at every shared contact point before
+    // trusting the containment sweep.
+    for (&(x_bits, y_bits), visits) in contacts {
+        let origin = Coord {
+            x: f64::from_bits(x_bits),
+            y: f64::from_bits(y_bits),
+        };
+        if !local_sectors_are_valid(origin, visits, &rings) {
+            return false;
         }
     }
 
-    events.sort_by(|left, right| {
-        let (lx, lr, ly) = left.key();
-        let (rx, rr, ry) = right.key();
-        lx.total_cmp(&rx)
-            .then_with(|| lr.cmp(&rr))
+    if total_rings <= 1 {
+        return true;
+    }
+
+    events.sort_by(|left, right| match (*left, *right) {
+        (
+            ContainmentSweepEvent::Remove {
+                x: lx,
+                y: ly,
+                edge_id: lid,
+            },
+            ContainmentSweepEvent::Remove {
+                x: rx,
+                y: ry,
+                edge_id: rid,
+            },
+        ) => lx
+            .total_cmp(&rx)
             .then_with(|| ly.total_cmp(&ry))
+            .then_with(|| lid.cmp(&rid)),
+        (
+            ContainmentSweepEvent::Remove { x: lx, .. },
+            ContainmentSweepEvent::Insert { left: r, .. },
+        ) => lx.total_cmp(&r.x).then(Ordering::Less),
+        (
+            ContainmentSweepEvent::Insert { left: l, .. },
+            ContainmentSweepEvent::Remove { x: rx, .. },
+        ) => l.x.total_cmp(&rx).then(Ordering::Greater),
+        (
+            ContainmentSweepEvent::Insert {
+                left: ll,
+                right: lr,
+                edge_id: lid,
+            },
+            ContainmentSweepEvent::Insert {
+                left: rl,
+                right: rr,
+                edge_id: rid,
+            },
+        ) => {
+            ll.x.total_cmp(&rl.x)
+                .then_with(|| ll.y.total_cmp(&rl.y))
+                .then_with(|| match RobustKernel::orient2d(ll, lr, rr) {
+                    Orientation::CounterClockwise => Ordering::Less,
+                    Orientation::Clockwise => Ordering::Greater,
+                    Orientation::Collinear => lid.cmp(&rid),
+                })
+        }
     });
 
-    let mut active: BTreeSet<ActiveContainmentEntry> = BTreeSet::new();
+    let mut parents: Vec<Option<Option<usize>>> = vec![None; total_rings];
+    let mut active: BTreeSet<ActiveContainmentEdge> = BTreeSet::new();
     for event in events {
         match event {
             ContainmentSweepEvent::Remove { edge_id, .. } => {
-                let entry = ActiveContainmentEntry::from_edge(edge_id, sweep_edges[edge_id]);
+                let entry = ActiveContainmentEdge::from_edge(edge_id, sweep_edges[edge_id]);
                 active.remove(&entry);
             }
             ContainmentSweepEvent::Insert { edge_id, .. } => {
-                let entry = ActiveContainmentEntry::from_edge(edge_id, sweep_edges[edge_id]);
-                active.insert(entry);
-            }
-            ContainmentSweepEvent::Query { ring_id, .. } => {
-                let p = rings[ring_id].leftmost;
-                let mut entered_above: HashMap<usize, usize> = HashMap::new();
-                let mut resolved_parent: Option<usize> = None;
-                for entry in active.range((
-                    Bound::Excluded(ActiveContainmentEntry::Query(p)),
-                    Bound::Unbounded,
-                )) {
-                    let ActiveContainmentEntry::Edge {
-                        ring_id: edge_ring_id,
-                        interior_is_below,
-                        ..
-                    } = *entry
-                    else {
-                        continue;
-                    };
-                    if edge_ring_id == ring_id {
-                        continue;
+                let edge = sweep_edges[edge_id];
+                let entry = ActiveContainmentEdge::from_edge(edge_id, edge);
+                if parents[edge.ring_id].is_none() {
+                    if !edge.interior_is_above {
+                        return false;
                     }
-                    if interior_is_below {
-                        if let Some(count) = entered_above.get_mut(&edge_ring_id) {
-                            if *count <= 1 {
-                                entered_above.remove(&edge_ring_id);
+                    let resolved_parent = match active.range(..entry).next_back() {
+                        None => None,
+                        Some(below) => {
+                            if below.interior_is_above {
+                                Some(below.ring_id)
                             } else {
-                                *count -= 1;
+                                let Some(parent_of_below) = parents[below.ring_id] else {
+                                    return false;
+                                };
+                                parent_of_below
                             }
-                            continue;
                         }
-                        resolved_parent = Some(edge_ring_id);
-                        break;
-                    } else if entered_above.is_empty() && rings[edge_ring_id].leftmost.x < p.x {
-                        if let Some(parent_of_sibling) = parents[edge_ring_id] {
-                            resolved_parent = parent_of_sibling;
-                            break;
-                        }
-                        *entered_above.entry(edge_ring_id).or_default() += 1;
-                    } else {
-                        *entered_above.entry(edge_ring_id).or_default() += 1;
-                    }
+                    };
+                    parents[edge.ring_id] = Some(resolved_parent);
                 }
-                parents[ring_id] = Some(resolved_parent);
+                active.insert(entry);
             }
         }
     }

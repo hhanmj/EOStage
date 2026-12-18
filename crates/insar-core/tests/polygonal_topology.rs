@@ -274,8 +274,8 @@ fn already_canonical_validates_oversized_inter_ring_and_multipolygon_topology() 
         validated_already_canonical_polygonal_geojson(nested_hole.as_object().unwrap()).is_none()
     );
 
-    // Hole touching exterior at a single vertex (> 2,048 vertices).
-    let touching_hole = json!({
+    // Hole touching exterior at a single vertex from inside (> 2,048 vertices).
+    let touching_hole_inside = json!({
         "type": "Polygon",
         "coordinates": [
             outer,
@@ -285,9 +285,26 @@ fn already_canonical_validates_oversized_inter_ring_and_multipolygon_topology() 
             )
         ]
     });
-    assert!(
-        validated_already_canonical_polygonal_geojson(touching_hole.as_object().unwrap()).is_none()
-    );
+    assert!(validated_already_canonical_polygonal_geojson(
+        touching_hole_inside.as_object().unwrap()
+    )
+    .is_some());
+
+    // Hole touching exterior at a single vertex while poking outside (> 2,048 vertices).
+    let touching_hole_outside = json!({
+        "type": "Polygon",
+        "coordinates": [
+            outer,
+            subdivided_coords(
+                &[[0.0, 10.0], [-4.0, 8.0], [-4.0, 12.0], [0.0, 10.0]],
+                min_edges,
+            )
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        touching_hole_outside.as_object().unwrap()
+    )
+    .is_none());
 
     // Inside-out hole wrapping the exterior (> 2,048 vertices).
     let inside_out = json!({
@@ -402,4 +419,226 @@ fn already_canonical_validates_oversized_inter_ring_and_multipolygon_topology() 
         island_touching_lake.as_object().unwrap()
     )
     .is_some());
+}
+
+#[test]
+fn already_canonical_validates_local_sectors_for_vertex_crossings_and_t_junctions() {
+    // (a) Overlapping rectangles [0,6]x[2,4] and [2,4]x[0,6] with explicit
+    // vertices inserted at all four crossings (2,2), (4,2), (4,4), (2,4).
+    let cross_split = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[
+                [0.0, 2.0], [2.0, 2.0], [4.0, 2.0], [6.0, 2.0],
+                [6.0, 4.0], [4.0, 4.0], [2.0, 4.0], [0.0, 4.0],
+                [0.0, 2.0]
+            ]],
+            [[
+                [2.0, 0.0], [4.0, 0.0], [4.0, 2.0], [4.0, 4.0],
+                [4.0, 6.0], [2.0, 6.0], [2.0, 4.0], [2.0, 2.0],
+                [2.0, 0.0]
+            ]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(cross_split.as_object().unwrap()).is_none(),
+        "overlapping rectangles split at all 4 crossing vertices must be rejected"
+    );
+
+    // (a-variant) True vertex-vertex crossing without collinear rays (diamond
+    // overlapping square with explicit corner vertices).
+    let vertex_crossing = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 2.0], [2.0, 2.0], [4.0, 2.0], [6.0, 2.0], [6.0, 4.0], [0.0, 4.0], [0.0, 2.0]]],
+            [[[2.0, 2.0], [3.0, 0.0], [4.0, 2.0], [3.0, 3.0], [2.0, 2.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(vertex_crossing.as_object().unwrap())
+            .is_none(),
+        "polygon poking through another polygon's explicit vertices must be rejected"
+    );
+
+    // (b) Legitimate single-vertex corner touch between two disjoint polygons.
+    let corner_touch = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0], [10.0, 10.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(corner_touch.as_object().unwrap()).is_some()
+    );
+
+    // (c) T-junction: vertex touches interior of another polygon's edge from
+    // outside (valid) vs poking inside (rejected).
+    let t_junction_outside = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[5.0, 0.0], [3.0, -3.0], [7.0, -3.0], [5.0, 0.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(t_junction_outside.as_object().unwrap())
+            .is_some()
+    );
+
+    let t_junction_inside = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[5.0, 0.0], [7.0, 3.0], [3.0, 3.0], [5.0, 0.0]]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(t_junction_inside.as_object().unwrap())
+            .is_none()
+    );
+
+    // (d) Hole touching exterior at a single vertex from inside (valid) vs
+    // poking outside (rejected). Also verify valid/invalid hole-hole vertex
+    // touches and island poking out of a lake hole into the surrounding polygon.
+    let hole_inside_touch = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[0.0, 5.0], [4.0, 7.0], [4.0, 3.0], [0.0, 5.0]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(hole_inside_touch.as_object().unwrap())
+            .is_some()
+    );
+
+    let hole_outside_poke = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[0.0, 5.0], [-4.0, 3.0], [-4.0, 7.0], [0.0, 5.0]]
+        ]
+    });
+    assert!(
+        validated_already_canonical_polygonal_geojson(hole_outside_poke.as_object().unwrap())
+            .is_none()
+    );
+
+    let hole_straddling_exterior = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+            [[0.0, 5.0], [-3.0, 7.0], [4.0, 7.0], [0.0, 5.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        hole_straddling_exterior.as_object().unwrap()
+    )
+    .is_none());
+
+    let two_holes_disjoint_touch = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+            [[10.0, 10.0], [6.0, 8.0], [6.0, 12.0], [10.0, 10.0]],
+            [[10.0, 10.0], [14.0, 12.0], [14.0, 8.0], [10.0, 10.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        two_holes_disjoint_touch.as_object().unwrap()
+    )
+    .is_some());
+
+    let two_holes_overlapping_at_vertex = json!({
+        "type": "Polygon",
+        "coordinates": [
+            [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+            [[10.0, 10.0], [14.0, 14.0], [6.0, 14.0], [10.0, 10.0]],
+            [[10.0, 10.0], [12.0, 16.0], [8.0, 16.0], [10.0, 10.0]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        two_holes_overlapping_at_vertex.as_object().unwrap()
+    )
+    .is_none());
+
+    let island_poking_into_parent = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+                [[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0], [5.0, 5.0]]
+            ],
+            [
+                [[5.0, 10.0], [2.0, 8.0], [2.0, 12.0], [5.0, 10.0]]
+            ]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        island_poking_into_parent.as_object().unwrap()
+    )
+    .is_none());
+
+    // Island touching lake hole at a corner from inside, with exterior NOT at
+    // the contact point.
+    let island_touching_lake_valid = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [
+                [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 0.0]],
+                [[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0], [5.0, 5.0]]
+            ],
+            [
+                [[5.0, 10.0], [8.0, 8.0], [8.0, 12.0], [5.0, 10.0]]
+            ]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        island_touching_lake_valid.as_object().unwrap()
+    )
+    .is_some());
+
+    // Triangle whose interior touches another polygon from inside at its
+    // leftmost vertex (must be rejected even though leftmost is a touch point).
+    let nested_triangle_left_touch = json!({
+        "type": "MultiPolygon",
+        "coordinates": [
+            [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+            [[[0.0, 5.0], [4.0, 3.0], [4.0, 7.0], [0.0, 5.0]]]
+        ]
+    });
+    assert!(validated_already_canonical_polygonal_geojson(
+        nested_triangle_left_touch.as_object().unwrap()
+    )
+    .is_none());
+}
+
+#[test]
+fn already_canonical_scales_on_two_thousand_stacked_rectangles_with_shared_min_x() {
+    let count = 2_000usize;
+    let components = (0..count)
+        .map(|index| {
+            let south = -80.0 + index as f64 * 0.05;
+            vec![vec![
+                json!([0.0, south]),
+                json!([1.0, south]),
+                json!([1.0, south + 0.02]),
+                json!([0.0, south + 0.02]),
+                json!([0.0, south]),
+            ]]
+        })
+        .collect::<Vec<_>>();
+    let stacked = json!({"type": "MultiPolygon", "coordinates": components});
+
+    let started = std::time::Instant::now();
+    let validated = validated_already_canonical_polygonal_geojson(stacked.as_object().unwrap())
+        .expect("2,000 stacked disjoint rectangles sharing min_x = 0.0 must pass");
+    let elapsed = started.elapsed();
+    println!("2,000 stacked shared-min_x rectangles validation: {elapsed:?}");
+    assert_eq!(validated.geometry.0.len(), count);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "2,000 stacked rectangles took {elapsed:?}"
+    );
 }
