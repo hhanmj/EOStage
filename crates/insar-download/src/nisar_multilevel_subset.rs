@@ -3045,7 +3045,7 @@ fn polar_stereo_to_lonlat(x: f64, y: f64, north: bool) -> (f64, f64) {
     (lon.to_degrees(), sign * phi.to_degrees())
 }
 
-fn unproject_xy_to_lonlat(x: f64, y: f64, epsg: i64) -> Option<(f64, f64)> {
+pub(crate) fn unproject_xy_to_lonlat(x: f64, y: f64, epsg: i64) -> Option<(f64, f64)> {
     match epsg {
         4326 => Some((x, y)),
         32601..=32660 => Some(utm_to_lonlat(x, y, epsg - 32600, false)),
@@ -3241,7 +3241,7 @@ fn apply_captured_attributes(dst_id: hid_t, attrs: &[CapturedHdf5Attr]) -> Resul
     Ok(())
 }
 
-fn copy_object_attributes(
+pub(crate) fn copy_object_attributes(
     src_id: hid_t,
     dst_id: hid_t,
     attr_names: &[String],
@@ -3251,7 +3251,7 @@ fn copy_object_attributes(
     apply_captured_attributes(dst_id, &captured)
 }
 
-fn ensure_group_path(root: &H5Group, rel_path: &str) -> Result<H5Group, String> {
+pub(crate) fn ensure_group_path(root: &H5Group, rel_path: &str) -> Result<H5Group, String> {
     let mut current = root
         .group(".")
         .map_err(|err| format!("HDF5_GROUP_HANDLE_FAILED: {err}"))?;
@@ -3312,7 +3312,7 @@ fn container_has_science_datasets(container: &GridContainerWindow) -> bool {
         .any(|rel| !is_ancillary_mask_dataset(rel))
 }
 
-fn copy_dataset_hyperslab_raw(
+pub(crate) fn copy_dataset_hyperslab_raw(
     src_ds: &hdf5::Dataset,
     dst_parent: &H5Group,
     name: &str,
@@ -3744,7 +3744,7 @@ fn coalesce_and_prefetch_2d_chunks(
 // Targeted NISAR Level Resolvers & Subsetting Pipeline
 // ============================================================================
 
-fn detect_science_band(file: &H5File, hint: &str) -> Result<String, String> {
+pub(crate) fn detect_science_band(file: &H5File, hint: &str) -> Result<String, String> {
     let prefer =
         if hint.trim().eq_ignore_ascii_case("S") || hint.trim().eq_ignore_ascii_case("SSAR") {
             ["SSAR", "LSAR"]
@@ -3801,7 +3801,7 @@ fn read_projection_epsg(group: &H5Group) -> Result<i64, String> {
     read_scalar_epsg_from_dataset(&ds).ok_or_else(|| "NISAR_PROJECTION_EPSG_UNREADABLE".to_owned())
 }
 
-fn resolve_ancestor_projection_epsg(
+pub(crate) fn resolve_ancestor_projection_epsg(
     freq_grp: &H5Group,
     rel_path: &str,
 ) -> Result<(i64, String), String> {
@@ -4349,7 +4349,7 @@ fn collect_targeted_datasets(
     }
 }
 
-fn copy_metadata_group_recursive(
+pub(crate) fn copy_metadata_group_recursive(
     source: &H5Group,
     destination: &H5Group,
     relative_path: &str,
@@ -4395,7 +4395,7 @@ fn copy_metadata_group_recursive(
     Ok(())
 }
 
-fn read_string_list(dataset: &hdf5::Dataset) -> Result<Vec<String>, String> {
+pub(crate) fn read_string_list(dataset: &hdf5::Dataset) -> Result<Vec<String>, String> {
     let ty = dataset
         .dtype()
         .map_err(|err| format!("HDF5_LIST_DTYPE_FAILED: {err}"))?;
@@ -4459,7 +4459,7 @@ fn read_string_list(dataset: &hdf5::Dataset) -> Result<Vec<String>, String> {
     }
 }
 
-fn read_scalar_string(dataset: &hdf5::Dataset) -> Result<String, String> {
+pub(crate) fn read_scalar_string(dataset: &hdf5::Dataset) -> Result<String, String> {
     let ty = dataset
         .dtype()
         .map_err(|err| format!("HDF5_STR_DTYPE_FAILED: {err}"))?;
@@ -4523,7 +4523,7 @@ fn read_scalar_string(dataset: &hdf5::Dataset) -> Result<String, String> {
     }
 }
 
-fn write_scalar_string_preserving_kind(
+pub(crate) fn write_scalar_string_preserving_kind(
     group: &H5Group,
     name: &str,
     value: &str,
@@ -4718,7 +4718,7 @@ fn write_raw_fixed_string_list(
         .map_err(|err| format!("HDF5_LIST_WRITE_FAILED ({name}): {err}"))
 }
 
-fn write_fixed_ascii_list_with_source(
+pub(crate) fn write_fixed_ascii_list_with_source(
     group: &H5Group,
     name: &str,
     values: &[String],
@@ -5365,7 +5365,11 @@ fn update_derived_identification_metadata(
     Ok(())
 }
 
-fn rebuild_dimension_scales(src_file: &H5File, dst_file: &H5File, copied_paths: &[String]) {
+pub(crate) fn rebuild_dimension_scales(
+    src_file: &H5File,
+    dst_file: &H5File,
+    copied_paths: &[String],
+) {
     let mut graphs: Vec<(String, dimension_scales::DimensionScaleGraphV1)> = Vec::new();
     for path in copied_paths {
         let Ok(src_ds) = src_file.dataset(path) else {

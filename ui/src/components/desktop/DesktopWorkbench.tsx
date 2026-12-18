@@ -392,6 +392,7 @@ import {
   createApplicationAsfFullSceneTask,
   createNisarSubsetTaskFromScenesV2,
   submitNisarSubsetDownloadBatch,
+  writeNisarMultiframeManifest,
   isTauriDesktopHost,
   getNisarRemoteSubsetCapability,
   getApplicationEffectiveCapability,
@@ -533,6 +534,7 @@ import { thumbnailUrlFor } from "@/shell/api/thumbnailLogic";
 import { NisarSubsetWorkspace } from "@/components/NisarSubsetWorkspace";
 import { NisarSubsetConfirmation } from "@/components/NisarSubsetConfirmation";
 import { NisarMultiLevelSubsetModal } from "@/components/desktop/NisarMultiLevelSubsetModal";
+import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
 import { OpticalAoiClipModal } from "@/components/desktop/OpticalAoiClipModal";
 import {
   precheckOpticalAoiCoverage,
@@ -14676,6 +14678,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
               await taskOverviewSource.refreshNow();
             }
+            if (groupSamePassAdjacentFrames(targetSceneIds).length > 0) {
+              void writeNisarMultiframeManifest({
+                output_dir: cleanOut,
+                product_level: session.productLevel,
+                band: session.band,
+                bbox_wgs84: [
+                  (aoiGeometry as any)?.bbox?.[0] ?? workingAoi?.west ?? 0,
+                  (aoiGeometry as any)?.bbox?.[1] ?? workingAoi?.south ?? 0,
+                  (aoiGeometry as any)?.bbox?.[2] ?? workingAoi?.east ?? 0,
+                  (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
+                ],
+                granule_ids: targetSceneIds,
+              }).catch(() => undefined);
+            }
             if (
               searchRunTokenRef.current === confirmSearchToken &&
               sourceSwitchGenerationRef.current === confirmSourceGen &&
@@ -14688,7 +14704,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
             }
           }}
-          onSubmitBackgroundBatchSubset={async ({ requests }) => {
+          onSubmitBackgroundBatchSubset={async ({ requests, mosaicAdjacentFrames }) => {
             const res = (await submitNisarSubsetDownloadBatch(
               requests.map((req) => ({
                 url: req.url,
@@ -14701,6 +14717,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
                 datasets: req.datasets,
               })),
+              { mosaic_adjacent_frames: mosaicAdjacentFrames === true },
             )) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {
               return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };
