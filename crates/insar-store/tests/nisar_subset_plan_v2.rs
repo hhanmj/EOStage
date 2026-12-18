@@ -1075,6 +1075,65 @@ fn archived_recovery_provenance_cannot_be_updated_or_deleted() {
 }
 
 #[test]
+fn delete_history_rejects_source_with_active_archived_recovery_dependent_inside_transaction() {
+    let database = TempDatabase::new("delete-blocked-by-archived-recovery");
+    let mut store = TaskStore::open(database.path()).unwrap();
+    let source = archived_recovery_source(&mut store, database.path());
+    let request = archived_recovery_request(&source, "recovery-blocking-delete");
+    let successor = store.create_nisar_archived_recovery_v2(&request).unwrap();
+
+    // Deleting source history while successor is active (paused) must fail inside
+    // the IMMEDIATE transaction with NisarArchivedRecoveryDependentActive.
+    let err = store
+        .delete_history(&insar_core::StoreDeleteHistoryRequest {
+            task_id: source.snapshot.task_id.clone(),
+            deleted_at: "2026-08-29T00:05:00Z".to_owned(),
+        })
+        .expect_err(
+            "source history deletion must fail while archived recovery dependent is active",
+        );
+    assert!(
+        matches!(err, StoreError::NisarArchivedRecoveryDependentActive),
+        "expected NisarArchivedRecoveryDependentActive, got {err:?}"
+    );
+    assert_eq!(err.code(), "NISAR_ARCHIVED_RECOVERY_DEPENDENT_ACTIVE");
+    assert!(store.load_task(&source.snapshot.task_id).unwrap().is_some());
+
+    // Once the successor is cancelled, archived, and deleted, source history deletion succeeds.
+    let cancelled = store
+        .update_task(&insar_core::StoreUpdateTaskRequest {
+            task_id: successor.snapshot.task_id.clone(),
+            expected_revision: successor.runtime.revision,
+            command: insar_core::StoreTaskCommand {
+                kind: insar_core::TaskStateCommandKind::CancelTask,
+                item_ids: Vec::new(),
+            },
+            event_id: "cancel-recovery-successor".to_owned(),
+            occurred_at: "2026-08-29T00:05:10Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .archive_task(&insar_core::StoreArchiveTaskRequest {
+            task_id: cancelled.snapshot.task_id.clone(),
+            expected_revision: cancelled.runtime.revision,
+            archived_at: "2026-08-29T00:05:20Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .delete_history(&insar_core::StoreDeleteHistoryRequest {
+            task_id: cancelled.snapshot.task_id.clone(),
+            deleted_at: "2026-08-29T00:05:30Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .delete_history(&insar_core::StoreDeleteHistoryRequest {
+            task_id: source.snapshot.task_id.clone(),
+            deleted_at: "2026-08-29T00:06:00Z".to_owned(),
+        })
+        .expect("source history deletion succeeds after dependent successor is tombstoned");
+}
+
+#[test]
 fn prepared_intent_geometry_envelopes_roundtrip_canonically() {
     let shapes = [
         rectangle(1.0, 1.0, 3.0, 3.0),

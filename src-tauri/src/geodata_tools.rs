@@ -28867,6 +28867,8 @@ pub fn submit_nisar_subset_download_background(
     let app = app.clone();
     let service = service.clone();
     let request = request.clone();
+    let cache_key =
+        insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(&request).ok();
     // Create a VISIBLE queued Download Center row immediately so users can
     // track live progress / cancel / inspect the job long before completion.
     let (pending_task_id, already_recorded) = {
@@ -28886,6 +28888,7 @@ pub fn submit_nisar_subset_download_background(
             datasets: request.datasets.clone().unwrap_or_default(),
             band: Some(request.band.clone()),
             product_level: Some(request.product_level.clone()),
+            cache_key,
         };
         match service.record_pending_external_download_task(&pending_request) {
             Ok(recorded) => (recorded.task_id, recorded.already_recorded),
@@ -28958,6 +28961,7 @@ pub fn submit_nisar_subset_download_background(
                                 datasets: Vec::new(),
                                 band: Some(request.band.clone()),
                                 product_level: Some(request.product_level.clone()),
+                                cache_key: None,
                             },
                             &pending_task_id_for_job,
                             &saved,
@@ -29006,25 +29010,8 @@ pub fn submit_nisar_subset_download_background(
                     value
                 }
                 Err(err) => {
-                    let clean_id: String = request
-                        .granule_id
-                        .chars()
-                        .map(|c| {
-                            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                                c
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let _ = std::fs::remove_file(
-                        request
-                            .output_dir
-                            .join(format!("{clean_id}_SUBSET.h5.part")),
-                    );
-                    let _ = std::fs::remove_file(
-                        request.output_dir.join(format!("{clean_id}_SUBSET.h5")),
-                    );
+                    // Partial `.part` cleanup is handled by the RAII guard inside
+                    // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
                     // Persist the failure onto the Store row so Download Center
                     // shows it cleanly (never a stuck Queued row).
                     if !service.pending_external_download_task_cancelled(&pending_task_id_for_job) {
@@ -29097,6 +29084,11 @@ pub fn submit_nisar_subset_download_batch_background(
                 datasets: request.datasets.clone().unwrap_or_default(),
                 band: Some(request.band.clone()),
                 product_level: Some(request.product_level.clone()),
+                cache_key:
+                    insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(
+                        request,
+                    )
+                    .ok(),
             },
         )
         .collect::<Vec<_>>();
@@ -29159,25 +29151,8 @@ pub fn submit_nisar_subset_download_batch_background(
                     });
                 }
                 Err(error) => {
-                    let clean_id: String = request
-                        .granule_id
-                        .chars()
-                        .map(|ch| {
-                            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
-                                ch
-                            } else {
-                                '_'
-                            }
-                        })
-                        .collect();
-                    let _ = std::fs::remove_file(
-                        request
-                            .output_dir
-                            .join(format!("{clean_id}_SUBSET.h5.part")),
-                    );
-                    let _ = std::fs::remove_file(
-                        request.output_dir.join(format!("{clean_id}_SUBSET.h5")),
-                    );
+                    // Partial `.part` cleanup is handled by the RAII guard inside
+                    // `nisar_multilevel_subset`; never delete pre-existing `*_SUBSET.h5`.
                     results.push(insar_core::DownloadItemResult {
                         task_id: task_id_for_job.clone(),
                         item_id: request.granule_id.clone(),
