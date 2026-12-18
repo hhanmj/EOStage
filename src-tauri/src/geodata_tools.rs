@@ -29324,6 +29324,19 @@ pub fn submit_nisar_subset_download_batch_background(
         let mut completed_paths = Vec::new();
         let mut completed_by_granule =
             std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+        // Hold items belonging to L2 mosaic groups unsettled until mosaicking finishes so
+        // `finalize_pending_external_download_batch` persists the durable mosaic destination
+        // path in the Download Center store BEFORE deleting temporary constituent files!
+        let mosaic_member_ids: std::collections::BTreeSet<String> = if mosaic_adjacent_frames {
+            let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
+            insar_core::group_same_pass_adjacent_frames(&all_ids)
+                .into_iter()
+                .filter(|g| g.can_seamless_mosaic)
+                .flat_map(|g| g.member_ids)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         for request in &requests {
             if service.pending_external_download_task_cancelled(&task_id_for_job) {
                 results.push(insar_core::DownloadItemResult {
@@ -29390,11 +29403,14 @@ pub fn submit_nisar_subset_download_batch_background(
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
                     };
-                    if !settle_nisar_subset_batch_granule_in_store(
-                        &service,
-                        &task_id_for_job,
-                        &item_result,
-                    ) {
+                    let defer_settle_for_mosaic = mosaic_member_ids.contains(&request.granule_id);
+                    if defer_settle_for_mosaic
+                        || !settle_nisar_subset_batch_granule_in_store(
+                            &service,
+                            &task_id_for_job,
+                            &item_result,
+                        )
+                    {
                         completed_paths.push(output_path.clone());
                     }
                     completed_by_granule.insert(request.granule_id.clone(), output_path);
@@ -29432,19 +29448,68 @@ pub fn submit_nisar_subset_download_batch_background(
                 "granule_id": request.granule_id, "completed": results.len(), "total": requests.len(),
             }));
         }
+        let cancelled_before_finalize =
+            service.pending_external_download_task_cancelled(&task_id_for_job);
+        let (mosaic_dest_by_granule, pending_cleanup, mosaic_events, manifest_written) =
+            if !cancelled_before_finalize {
+                prepare_nisar_batch_multiframe(
+                    &task_id_for_job,
+                    &requests,
+                    &completed_by_granule,
+                    mosaic_adjacent_frames,
+                )
+            } else {
+                (
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+            };
+
+        // Rewrite mosaic-group member destinations in `results` to the durable mosaic output
+        // path BEFORE persisting to the task store / Download Center.
+        for item_result in &mut results {
+            if item_result.outcome == insar_core::DownloadOutcome::Completed {
+                if let Some(mosaic_path) = mosaic_dest_by_granule.get(&item_result.item_id) {
+                    item_result.destination = mosaic_path.clone();
+                }
+            }
+        }
+
         match service.finalize_pending_external_download_batch(
             &task_id_for_job,
             &results,
             started.elapsed().as_millis() as u64,
         ) {
             Ok(true) => {
-                finalize_nisar_batch_multiframe(
-                    &app,
-                    &task_id_for_job,
-                    &requests,
-                    &completed_by_granule,
-                    mosaic_adjacent_frames,
-                );
+                // ONLY delete constituent temporary `_SUBSET.h5` files AFTER:
+                // 1) deep-verified mosaic succeeded,
+                // 2) durable Download Center store persistence returned Ok(true),
+                // 3) durable multiframe_manifest.json write succeeded, and
+                // 4) mosaic file is verified intact (regular non-symlink, exact byte size).
+                if manifest_written {
+                    for (mosaic_path, inputs, expected_bytes) in pending_cleanup {
+                        let mosaic_intact = std::fs::symlink_metadata(&mosaic_path)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && m.is_file()
+                                    && m.len() == expected_bytes
+                                    && expected_bytes > 0
+                            })
+                            .unwrap_or(false);
+                        if mosaic_intact {
+                            for p in &inputs {
+                                if *p != mosaic_path {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                for event in mosaic_events {
+                    let _ = app.emit("nisar:subset-mosaic-done", event);
+                }
             }
             Ok(false) => {
                 for path in completed_paths {
@@ -29461,25 +29526,42 @@ pub fn submit_nisar_subset_download_batch_background(
     )
 }
 
-fn finalize_nisar_batch_multiframe(
-    app: &tauri::AppHandle,
+type PreparedNisarMultiframe = (
+    std::collections::BTreeMap<String, std::path::PathBuf>,
+    Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)>,
+    Vec<serde_json::Value>,
+    bool,
+);
+
+fn prepare_nisar_batch_multiframe(
     task_id: &str,
     requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
     completed_by_granule: &std::collections::BTreeMap<String, std::path::PathBuf>,
     mosaic_adjacent_frames: bool,
-) {
-    use tauri::Emitter;
+) -> PreparedNisarMultiframe {
     if requests.is_empty() {
-        return;
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
     }
     let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
     let groups = insar_core::group_same_pass_adjacent_frames(&all_ids);
     if groups.is_empty() {
-        return;
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
     }
     let output_dir = &requests[0].output_dir;
     let mut manifest_groups = Vec::with_capacity(groups.len());
     let mut pending_cleanup: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)> = Vec::new();
+    let mut mosaic_dest_by_granule =
+        std::collections::BTreeMap::<String, std::path::PathBuf>::new();
     let mut mosaic_events: Vec<serde_json::Value> = Vec::new();
 
     for group in groups {
@@ -29520,6 +29602,10 @@ fn finalize_nisar_batch_multiframe(
                 };
                 match insar_download::nisar_l2_mosaic::execute_nisar_l2_mosaic(&mosaic_req) {
                     Ok(mosaic_res) => {
+                        for gid in &group.member_ids {
+                            mosaic_dest_by_granule
+                                .insert(gid.clone(), mosaic_res.output_path.clone());
+                        }
                         pending_cleanup.push((
                             mosaic_res.output_path.clone(),
                             inputs,
@@ -29618,31 +29704,14 @@ fn finalize_nisar_batch_multiframe(
         bbox_wgs84: first.bbox_wgs84,
         groups: manifest_groups,
     };
-
-    // Only delete constituent temporary `_SUBSET.h5` files AFTER the durable manifest
-    // has been synced and renamed AND each mosaic output file is verified intact on disk!
-    if insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok() {
-        for (mosaic_path, inputs, expected_bytes) in pending_cleanup {
-            let mosaic_intact = std::fs::symlink_metadata(&mosaic_path)
-                .map(|m| {
-                    !m.file_type().is_symlink()
-                        && m.is_file()
-                        && m.len() == expected_bytes
-                        && expected_bytes > 0
-                })
-                .unwrap_or(false);
-            if mosaic_intact {
-                for p in &inputs {
-                    if *p != mosaic_path {
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-            }
-        }
-    }
-    for event in mosaic_events {
-        let _ = app.emit("nisar:subset-mosaic-done", event);
-    }
+    let manifest_written =
+        insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok();
+    (
+        mosaic_dest_by_granule,
+        pending_cleanup,
+        mosaic_events,
+        manifest_written,
+    )
 }
 
 /// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.

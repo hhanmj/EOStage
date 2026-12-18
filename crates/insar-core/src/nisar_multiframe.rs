@@ -454,8 +454,24 @@ pub struct NisarAnchorOrdering {
     pub selection_reason: String,
 }
 
-/// Orders mosaic candidate frames by the owner-mandated total order:
-/// 1. Largest AOI overlap area (`desc`, treating relative differences `<= 1e-12` as equal)
+/// Quantization scale for converting floating-point AOI overlap areas into a
+/// strict total-order integer bucket key (avoids non-transitive pairwise epsilon comparisons).
+const ANCHOR_AREA_QUANTIZE_SCALE: f64 = 1_000_000.0;
+
+fn quantized_area_bucket(area: f64) -> u128 {
+    if !area.is_finite() || area <= 0.0 {
+        return 0;
+    }
+    let scaled = area * ANCHOR_AREA_QUANTIZE_SCALE;
+    if !scaled.is_finite() || scaled >= (u128::MAX as f64) {
+        u128::MAX
+    } else {
+        scaled.round() as u128
+    }
+}
+
+/// Orders mosaic candidate frames by the owner-mandated strict total order:
+/// 1. Largest quantized AOI overlap area (`desc`)
 /// 2. Largest valid pixel count (`desc`)
 /// 3. Lowest frame number (`asc`)
 /// 4. Lexicographically smallest granule ID (`asc`)
@@ -467,35 +483,22 @@ pub fn order_nisar_mosaic_anchors(candidates: &[NisarFrameAnchorMetrics]) -> Nis
         };
     }
 
-    let sanitize_area = |v: f64| -> f64 {
-        if v.is_finite() && v > 0.0 {
-            v
-        } else {
-            0.0
-        }
-    };
-
     let mut ranked: Vec<&NisarFrameAnchorMetrics> = candidates.iter().collect();
-    ranked.sort_by(|a, b| {
-        let area_a = sanitize_area(a.aoi_overlap_area);
-        let area_b = sanitize_area(b.aoi_overlap_area);
-        let scale = area_a.max(area_b).max(1.0);
-        if (area_b - area_a).abs() > 1e-12 * scale {
-            return area_b.total_cmp(&area_a);
-        }
-        b.valid_pixel_count
-            .cmp(&a.valid_pixel_count)
-            .then_with(|| a.frame_number.cmp(&b.frame_number))
-            .then_with(|| a.granule_id.cmp(&b.granule_id))
-            .then_with(|| a.frame_index.cmp(&b.frame_index))
+    ranked.sort_by_key(|c| {
+        (
+            std::cmp::Reverse(quantized_area_bucket(c.aoi_overlap_area)),
+            std::cmp::Reverse(c.valid_pixel_count),
+            c.frame_number,
+            c.granule_id.as_str(),
+            c.frame_index,
+        )
     });
 
     let first = ranked[0];
     let second = ranked[1];
-    let a0 = sanitize_area(first.aoi_overlap_area);
-    let a1 = sanitize_area(second.aoi_overlap_area);
-    let scale = a0.max(a1).max(1.0);
-    let selection_reason = if (a0 - a1).abs() > 1e-12 * scale {
+    let selection_reason = if quantized_area_bucket(first.aoi_overlap_area)
+        != quantized_area_bucket(second.aoi_overlap_area)
+    {
         "largest_aoi_overlap"
     } else if first.valid_pixel_count != second.valid_pixel_count {
         "tie_valid_pixel_count"

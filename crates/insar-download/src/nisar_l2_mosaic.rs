@@ -27,7 +27,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hdf5::types::{FixedAscii, VarLenAscii, VarLenUnicode};
 use hdf5::{File as H5File, Group as H5Group};
-use hdf5_sys::h5a::{H5Aclose, H5Acreate2, H5Adelete, H5Aexists, H5Aread, H5Awrite};
+use hdf5_sys::h5a::{
+    H5Aclose, H5Acreate2, H5Adelete, H5Aexists, H5Aget_space, H5Aget_type, H5Aread, H5Awrite,
+};
 use hdf5_sys::h5d::{
     H5D_fill_value_t, H5Dclose, H5Dcreate2, H5Dget_create_plist, H5Dget_type, H5Dread, H5Dwrite,
 };
@@ -36,7 +38,10 @@ use hdf5_sys::h5p::{
     H5Pclose, H5Pcreate, H5Pfill_value_defined, H5Pget_fill_value, H5Pset_chunk, H5Pset_deflate,
     H5Pset_fill_value, H5P_CLS_DATASET_CREATE, H5P_DEFAULT,
 };
-use hdf5_sys::h5s::{H5S_class_t, H5Sclose, H5Screate, H5Screate_simple, H5S_ALL};
+use hdf5_sys::h5s::{
+    H5S_class_t, H5Sclose, H5Screate, H5Screate_simple, H5Sget_simple_extent_npoints,
+    H5Sget_simple_extent_type, H5S_ALL,
+};
 use hdf5_sys::h5t::{
     H5T_class_t, H5T_cset_t, H5T_str_t, H5Tclose, H5Tcopy, H5Tget_class, H5Tget_member_offset,
     H5Tget_member_type, H5Tget_nmembers, H5Tget_sign, H5Tget_size, H5Tset_cset, H5Tset_size,
@@ -124,6 +129,15 @@ pub enum NisarL2MosaicError {
         found: usize,
         required: usize,
     },
+    #[error("NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER: dataset '{dataset}' missing required quality layer '{missing_layer}'")]
+    MissingGunwQualityLayer {
+        dataset: String,
+        missing_layer: String,
+    },
+    #[error("NISAR_MOSAIC_DISCONNECTED_FRAME: grid '{grid}' frame {frame_number} has no valid overlap with the anchor component")]
+    DisconnectedFrame { grid: String, frame_number: u32 },
+    #[error("NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA: dataset '{dataset}': {reason}")]
+    InconsistentRasterSchema { dataset: String, reason: String },
     #[error("NISAR_MOSAIC_NO_COMMON_GRIDS: no geocoded grid containers with xCoordinates/yCoordinates found")]
     NoCommonGrids,
     #[error("NISAR_MOSAIC_UNSAFE_PATH: {0}")]
@@ -143,6 +157,9 @@ impl NisarL2MosaicError {
                 | Self::IncompatibleGridPhase { .. }
                 | Self::GridTooLarge { .. }
                 | Self::InsufficientGunwTiePoints { .. }
+                | Self::MissingGunwQualityLayer { .. }
+                | Self::DisconnectedFrame { .. }
+                | Self::InconsistentRasterSchema { .. }
                 | Self::UnsupportedDatasetType { .. }
         )
     }
@@ -426,10 +443,58 @@ fn verify_regular_non_symlink(path: &Path) -> Result<fs::Metadata, String> {
     Ok(meta)
 }
 
-#[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
+fn placements_overlap(a: &FramePlacement, b: &FramePlacement) -> bool {
+    let a_r_end = a.row_offset.saturating_add(a.ny);
+    let b_r_end = b.row_offset.saturating_add(b.ny);
+    let a_c_end = a.col_offset.saturating_add(a.nx);
+    let b_c_end = b.col_offset.saturating_add(b.nx);
+    a.row_offset < b_r_end
+        && b.row_offset < a_r_end
+        && a.col_offset < b_c_end
+        && b.col_offset < a_c_end
+}
+
+/// Orders placements in connected-overlap BFS order starting from the highest-ranked
+/// anchor frame. Frontier ties are broken by the same strict deterministic anchor rank.
+/// Fails closed with `DisconnectedFrame` if any frame has no overlap path to the anchor.
+fn order_placements_bfs(
+    placements: &[FramePlacement],
+    rank_of_frame: &BTreeMap<usize, usize>,
+    frame_numbers: &[u32],
+    grid_label: &str,
+) -> Result<Vec<FramePlacement>, NisarL2MosaicError> {
+    if placements.len() <= 1 {
+        return Ok(placements.to_vec());
+    }
+    let rank = |p: &FramePlacement| -> usize {
+        rank_of_frame
+            .get(&p.frame_idx)
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    let mut remaining: Vec<FramePlacement> = placements.to_vec();
+    remaining.sort_by_key(|p| rank(p));
+
+    let mut ordered: Vec<FramePlacement> = Vec::with_capacity(remaining.len());
+    ordered.push(remaining.remove(0));
+
+    while !remaining.is_empty() {
+        let next_pos = remaining.iter().position(|cand| {
+            ordered
+                .iter()
+                .any(|placed| placements_overlap(placed, cand))
+        });
+        let Some(idx) = next_pos else {
+            let disc = &remaining[0];
+            return Err(NisarL2MosaicError::DisconnectedFrame {
+                grid: grid_label.to_owned(),
+                frame_number: frame_numbers.get(disc.frame_idx).copied().unwrap_or(0),
+            });
+        };
+        ordered.push(remaining.remove(idx));
+    }
+
+    Ok(ordered)
 }
 
 fn check_target_not_symlink(target: &Path) -> Result<(), String> {
@@ -608,9 +673,9 @@ fn read_dataset_raw_bytes(ds: &hdf5::Dataset) -> Result<(Vec<usize>, Vec<u8>, Sc
     Ok((shape, buf, kind))
 }
 
-/// Reads an EXPLICIT fill value from either the `_FillValue` attribute or
-/// `H5D_FILL_VALUE_USER_DEFINED`. Never treats HDF5's implicit default `0` / `0.0`
-/// as nodata!
+/// Reads an EXPLICIT scalar/1-element fill value from either the `_FillValue` attribute
+/// or `H5D_FILL_VALUE_USER_DEFINED`. Validates dataspace extent == 1 and matching type
+/// class/size before calling `H5Aread` so multi-element attributes can never overflow.
 fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<Vec<u8>> {
     let elem_size = kind.elem_size();
     let cname = CString::new("_FillValue").ok()?;
@@ -619,15 +684,38 @@ fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<
         if H5Aexists(src_ds.id(), cname.as_ptr()) > 0 {
             let aid = hdf5_sys::h5a::H5Aopen(src_ds.id(), cname.as_ptr(), H5P_DEFAULT);
             if aid >= 0 {
-                let tid = H5Dget_type(src_ds.id());
+                let space_id = H5Aget_space(aid);
+                let is_single_elem = if space_id >= 0 {
+                    let sclass = H5Sget_simple_extent_type(space_id);
+                    let ok = match sclass {
+                        H5S_class_t::H5S_SCALAR => true,
+                        H5S_class_t::H5S_SIMPLE => H5Sget_simple_extent_npoints(space_id) == 1,
+                        _ => false,
+                    };
+                    H5Sclose(space_id);
+                    ok
+                } else {
+                    false
+                };
+                let attr_tid = H5Aget_type(aid);
+                let ds_tid = H5Dget_type(src_ds.id());
+                let type_matches = attr_tid >= 0
+                    && ds_tid >= 0
+                    && H5Tget_class(attr_tid) == H5Tget_class(ds_tid)
+                    && H5Tget_size(attr_tid) == elem_size
+                    && H5Tget_size(ds_tid) == elem_size;
                 let mut fill = vec![0u8; elem_size];
-                let rc = if tid >= 0 {
-                    let read_rc = H5Aread(aid, tid, fill.as_mut_ptr() as *mut c_void);
-                    H5Tclose(tid);
-                    read_rc
+                let rc = if is_single_elem && type_matches {
+                    H5Aread(aid, ds_tid, fill.as_mut_ptr() as *mut c_void)
                 } else {
                     -1
                 };
+                if attr_tid >= 0 {
+                    H5Tclose(attr_tid);
+                }
+                if ds_tid >= 0 {
+                    H5Tclose(ds_tid);
+                }
                 H5Aclose(aid);
                 if rc >= 0 {
                     return Some(fill);
@@ -1286,16 +1374,19 @@ fn median_in_place(values: &mut [f64]) -> Option<f64> {
     }
 }
 
-fn read_frame_scalar_layer_if_present(
+type ScalarLayerWithFill = (Vec<u8>, ScalarKind, Option<Vec<u8>>);
+
+fn read_frame_scalar_layer_with_fill(
     group: &H5Group,
     name: &str,
     expected_ny: usize,
     expected_nx: usize,
-) -> Option<(Vec<u8>, ScalarKind)> {
+) -> Option<ScalarLayerWithFill> {
     let ds = group.dataset(name).ok()?;
     let (shape, buf, kind) = read_dataset_raw_bytes(&ds).ok()?;
     if shape.len() == 2 && shape[0] == expected_ny && shape[1] == expected_nx {
-        Some((buf, kind))
+        let explicit_fill = read_explicit_fill_bytes(&ds, kind);
+        Some((buf, kind, explicit_fill))
     } else {
         None
     }
@@ -1316,17 +1407,35 @@ struct GunwOverlapContext<'a> {
     sec_ny: usize,
     sec_nx: usize,
     sec_data: &'a [u8],
-    sec_coh: Option<&'a (Vec<u8>, ScalarKind)>,
-    sec_cc: Option<&'a (Vec<u8>, ScalarKind)>,
+    sec_explicit_fill: Option<&'a [u8]>,
+    sec_coh: Option<&'a ScalarLayerWithFill>,
+    sec_cc: Option<&'a ScalarLayerWithFill>,
 }
 
-/// Strictly computes unwrapped-phase tie offset using high-coherence, valid connected-component
-/// overlap pixels. Fails closed with `InsufficientGunwTiePoints` when valid tie pixels are absent
-/// or below `GUNW_MIN_HIGH_COH_OVERLAP`.
+/// Strictly computes unwrapped-phase tie offset requiring explicit presence of BOTH
+/// `coherenceMagnitude` and `connectedComponents`, finite non-fill phase values on both
+/// primary and secondary frames, high coherence (`>= 0.5`), valid `connectedComponents > 0`,
+/// and minimum overlap count (`>= GUNW_MIN_HIGH_COH_OVERLAP`).
 fn compute_gunw_phase_offset(
     ctx: &GunwOverlapContext<'_>,
 ) -> Result<GunwPhaseOffsetRecord, NisarL2MosaicError> {
+    let (Some(mcoh), Some((sc_buf, sc_kind, sc_fill))) = (ctx.merged_coh, ctx.sec_coh) else {
+        return Err(NisarL2MosaicError::MissingGunwQualityLayer {
+            dataset: ctx.dataset_path.to_owned(),
+            missing_layer: "coherenceMagnitude".to_owned(),
+        });
+    };
+    let (Some(mcc), Some((scc_buf, scc_kind, scc_fill))) = (ctx.merged_cc, ctx.sec_cc) else {
+        return Err(NisarL2MosaicError::MissingGunwQualityLayer {
+            dataset: ctx.dataset_path.to_owned(),
+            missing_layer: "connectedComponents".to_owned(),
+        });
+    };
+
     let mut high_coh_diffs: Vec<f64> = Vec::new();
+    let elem_size = ctx.merged_kind.elem_size();
+    let coh_elem_size = sc_kind.elem_size();
+    let cc_elem_size = scc_kind.elem_size();
 
     for ry in 0..ctx.sec_ny {
         let my = ctx.sec_r0 + ry;
@@ -1343,6 +1452,13 @@ fn compute_gunw_phase_offset(
                 continue;
             }
             let sidx = ry * ctx.sec_nx + rx;
+            let ss = sidx * elem_size;
+            if ctx
+                .sec_explicit_fill
+                .is_some_and(|fill| &ctx.sec_data[ss..ss + elem_size] == fill)
+            {
+                continue;
+            }
             let (Some(p_val), Some(s_val)) = (
                 read_as_f64_scalar(ctx.merged_data, midx, ctx.merged_kind),
                 read_as_f64_scalar(ctx.sec_data, sidx, ctx.merged_kind),
@@ -1352,33 +1468,36 @@ fn compute_gunw_phase_offset(
             if !p_val.is_finite() || !s_val.is_finite() {
                 continue;
             }
-            let coh_ok = match (ctx.merged_coh, ctx.sec_coh) {
-                (Some(mcoh), Some((sc_buf, sc_kind))) => {
-                    let pc = mcoh[midx];
-                    let sc = read_as_f64_scalar(sc_buf, sidx, *sc_kind).unwrap_or(f64::NAN);
-                    pc.is_finite()
-                        && sc.is_finite()
-                        && pc >= GUNW_HIGH_COH_THRESHOLD
-                        && sc >= GUNW_HIGH_COH_THRESHOLD
-                }
-                (Some(_), None) | (None, Some(_)) => false,
-                (None, None) => true,
-            };
-            if !coh_ok {
+
+            let cs = sidx * coh_elem_size;
+            if sc_fill
+                .as_deref()
+                .is_some_and(|fill| &sc_buf[cs..cs + coh_elem_size] == fill)
+            {
                 continue;
             }
-            let cc_ok = match (ctx.merged_cc, ctx.sec_cc) {
-                (Some(mcc), Some((scc_buf, scc_kind))) => {
-                    let Some(pc) = mcc[midx] else {
-                        continue;
-                    };
-                    let sc = read_as_f64_scalar(scc_buf, sidx, *scc_kind).unwrap_or(0.0) as i64;
-                    pc > 0 && sc > 0
-                }
-                (Some(_), None) | (None, Some(_)) => false,
-                (None, None) => true,
+            let pc = mcoh[midx];
+            let sc = read_as_f64_scalar(sc_buf, sidx, *sc_kind).unwrap_or(f64::NAN);
+            if !(pc.is_finite()
+                && sc.is_finite()
+                && pc >= GUNW_HIGH_COH_THRESHOLD
+                && sc >= GUNW_HIGH_COH_THRESHOLD)
+            {
+                continue;
+            }
+
+            let ccs = sidx * cc_elem_size;
+            if scc_fill
+                .as_deref()
+                .is_some_and(|fill| &scc_buf[ccs..ccs + cc_elem_size] == fill)
+            {
+                continue;
+            }
+            let Some(pc_cc) = mcc[midx] else {
+                continue;
             };
-            if cc_ok {
+            let sc_cc = read_as_f64_scalar(scc_buf, sidx, *scc_kind).unwrap_or(0.0) as i64;
+            if pc_cc > 0 && sc_cc > 0 {
                 high_coh_diffs.push(p_val - s_val);
             }
         }
@@ -1415,7 +1534,7 @@ fn compute_gunw_phase_offset(
         applied_offset_rad,
         integer_cycles: k_cycles,
         overlap_pixel_count: overlap_count,
-        high_coherence_used: ctx.merged_coh.is_some() && ctx.sec_coh.is_some(),
+        high_coherence_used: true,
         median_residual_rad,
         offset_mode,
     })
@@ -1592,11 +1711,12 @@ fn compute_frame_anchor_metrics(
             }
             (inside as f64) * cell_area
         } else {
-            // Fast bbox intersection fallback for huge grids.
+            // Consistent projected square meters (m^2) for ALL grid sizes — never mixes m^2 and deg^2!
             let x0 = info.x[0].min(*info.x.last().unwrap_or(&info.x[0]));
             let x1 = info.x[0].max(*info.x.last().unwrap_or(&info.x[0]));
             let y0 = info.y[0].min(*info.y.last().unwrap_or(&info.y[0]));
             let y1 = info.y[0].max(*info.y.last().unwrap_or(&info.y[0]));
+            let frame_area_m2 = ((nx as f64) * info.dx.abs()) * ((ny as f64) * info.dy.abs());
             let mut min_lon = f64::INFINITY;
             let mut max_lon = f64::NEG_INFINITY;
             let mut min_lat = f64::INFINITY;
@@ -1609,9 +1729,16 @@ fn compute_frame_anchor_metrics(
                     max_lat = max_lat.max(lat);
                 }
             }
-            let iw = (max_lon.min(e) - min_lon.max(w)).max(0.0);
-            let ih = (max_lat.min(n) - min_lat.max(s)).max(0.0);
-            iw * ih
+            let frame_lon_span = (max_lon - min_lon).max(0.0);
+            let frame_lat_span = (max_lat - min_lat).max(0.0);
+            if frame_lon_span > 0.0 && frame_lat_span > 0.0 {
+                let iw = (max_lon.min(e) - min_lon.max(w)).max(0.0);
+                let ih = (max_lat.min(n) - min_lat.max(s)).max(0.0);
+                let frac = ((iw / frame_lon_span) * (ih / frame_lat_span)).clamp(0.0, 1.0);
+                frac * frame_area_m2
+            } else {
+                0.0
+            }
         }
     } else {
         (valid_pixel_count as f64) * cell_area
@@ -1971,15 +2098,22 @@ pub fn execute_nisar_l2_mosaic(
         rank_of_frame.insert(fidx, rank);
     }
 
-    // Reorder every grid plan's placements so the primary anchor frame is ALWAYS placement 0!
-    // Also restore exact projection_rel from the anchor frame if available.
+    // Order every grid plan's placements via connected-overlap BFS starting from the
+    // primary anchor frame (so bridging frame F74 is ALWAYS placed before F75 in a
+    // F73 - F74 - F75 chain, even when F75 has larger AOI overlap than F74!).
     for (freq, plan, _, _) in &mut raw_plans {
-        plan.placements.sort_by_key(|p| {
-            rank_of_frame
-                .get(&p.frame_idx)
-                .copied()
-                .unwrap_or(usize::MAX)
-        });
+        let grid_label = if plan.rel_container.is_empty() {
+            freq.clone()
+        } else {
+            format!("{freq}/{}", plan.rel_container)
+        };
+        let ordered_bfs = order_placements_bfs(
+            &plan.placements,
+            &rank_of_frame,
+            &frame_numbers,
+            &grid_label,
+        )?;
+        plan.placements = ordered_bfs;
         let freq_path = format!("/science/{primary_band}/{primary_level}/grids/{freq}");
         if let Some(lead) = plan.placements.first() {
             if let Ok(fg) = files[lead.frame_idx].group(&freq_path) {
@@ -2037,47 +2171,50 @@ pub fn execute_nisar_l2_mosaic(
             .push((plan, rel_ds, rel_sub));
     }
 
-    // All validation passed! Now create real output dir & exclusively reserved temp `.part` file.
+    // All validation passed! Create staging `.part` HDF5 directly with H5F_ACC_EXCL
+    // using a unique CSPRNG/SHA-256 nonce filename (zero create-close-reopen TOCTOU!).
+    ensure_real_dir(&req.output_dir).map_err(NisarL2MosaicError::UnsafePath)?;
     let target_path = req.output_dir.join(&output_filename);
     check_target_not_symlink(&target_path).map_err(NisarL2MosaicError::UnsafePath)?;
-    let (part_path, part_handle) = create_exclusive_temp_file(&req.output_dir, "nisar_mosaic")
-        .map_err(NisarL2MosaicError::Io)?;
-    #[cfg(unix)]
-    let expected_part_id = file_identity(
-        &part_handle
-            .metadata()
-            .map_err(|err| NisarL2MosaicError::Io(err.to_string()))?,
-    );
-    drop(part_handle);
-    let mut part_guard = PartGuard::new(part_path.clone());
-
-    // Verify `.part` is still our exact regular non-symlink before HDF5 opens it.
-    {
-        let meta =
-            verify_regular_non_symlink(&part_path).map_err(NisarL2MosaicError::UnsafePath)?;
-        #[cfg(unix)]
-        if file_identity(&meta) != expected_part_id {
-            return Err(NisarL2MosaicError::UnsafePath(
-                "mosaic staging temp file changed unexpectedly before HDF5 open".to_owned(),
-            ));
-        }
-        #[cfg(not(unix))]
-        let _ = meta;
-    }
 
     let mut datasets_mosaicked = Vec::new();
-    let mut expected_dataset_shapes: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut expected_dataset_checks: Vec<(String, Vec<usize>, ScalarKind, usize)> = Vec::new();
     let mut expected_axis_checks: Vec<(String, usize, f64, f64)> = Vec::new();
     let mut overlap_stats = Vec::new();
     let mut gunw_phase_offsets = Vec::new();
     let mut copied_abs_paths = Vec::new();
     let mut written_paths = HashSet::new();
 
-    // Scope the HDF5 writer handle so it flushes & closes cleanly before read-back verification.
-    {
-        let dst = H5File::create(&part_path)
-            .map_err(|err| NisarL2MosaicError::Io(format!("HDF5 create failed: {err}")))?;
+    let (part_path, mut part_guard) = {
+        let mut created: Option<(PathBuf, H5File)> = None;
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nonce = unique_nonce_hex("nisar_mosaic", seq);
+            let candidate = req
+                .output_dir
+                .join(format!(".eostage_nisar_mosaic_{pid}_{seq}_{nonce}.part"));
+            match H5File::create_excl(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(_) if candidate.exists() => continue,
+                Err(err) => {
+                    return Err(NisarL2MosaicError::Io(format!(
+                        "HDF5 H5F_ACC_EXCL create failed: {err}"
+                    )))
+                }
+            }
+        }
+        let Some((path, dst)) = created else {
+            return Err(NisarL2MosaicError::Io(
+                "exhausted unique H5F_ACC_EXCL staging filenames".to_owned(),
+            ));
+        };
+        let guard = PartGuard::new(path.clone());
 
+        // Scope the HDF5 writer handle so it flushes & closes cleanly before read-back verification.
         let anchor_file = &files[anchor_frame_idx];
         if let Ok(root_attrs) = anchor_file.attr_names() {
             copy_object_attributes(anchor_file.id(), dst.id(), &root_attrs, false)
@@ -2396,19 +2533,43 @@ pub fn execute_nisar_l2_mosaic(
                         } else {
                             format!("{abs_container}/{parent_rel}")
                         };
-                        let Ok(frame_grp) = files[p.frame_idx].group(&abs_parent) else {
-                            continue;
-                        };
-                        let Ok(frame_ds) = frame_grp.dataset(ds_name) else {
-                            continue;
-                        };
+                        let frame_grp = files[p.frame_idx].group(&abs_parent).map_err(|err| {
+                            NisarL2MosaicError::InconsistentRasterSchema {
+                                dataset: abs_ds.clone(),
+                                reason: format!(
+                                    "frame {} missing parent group '{abs_parent}': {err}",
+                                    frame_numbers[p.frame_idx]
+                                ),
+                            }
+                        })?;
+                        let frame_ds = frame_grp.dataset(ds_name).map_err(|err| {
+                            NisarL2MosaicError::InconsistentRasterSchema {
+                                dataset: abs_ds.clone(),
+                                reason: format!(
+                                    "frame {} missing required raster '{ds_name}': {err}",
+                                    frame_numbers[p.frame_idx]
+                                ),
+                            }
+                        })?;
                         let (fshape, fbuf, fkind) =
                             read_dataset_raw_bytes(&frame_ds).map_err(NisarL2MosaicError::Io)?;
                         if fkind != kind {
-                            continue;
+                            return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                dataset: abs_ds.clone(),
+                                reason: format!(
+                                    "frame {} dtype mismatch: expected {kind:?}, got {fkind:?}",
+                                    frame_numbers[p.frame_idx]
+                                ),
+                            });
                         }
                         if is_2d && (fshape.len() != 2 || fshape[0] != p.ny || fshape[1] != p.nx) {
-                            continue;
+                            return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                dataset: abs_ds.clone(),
+                                reason: format!(
+                                    "frame {} shape mismatch: expected [{}, {}], got {fshape:?}",
+                                    frame_numbers[p.frame_idx], p.ny, p.nx
+                                ),
+                            });
                         }
                         if is_3d
                             && (fshape.len() != 3
@@ -2416,20 +2577,26 @@ pub fn execute_nisar_l2_mosaic(
                                 || fshape[1] != p.ny
                                 || fshape[2] != p.nx)
                         {
-                            continue;
+                            return Err(NisarL2MosaicError::InconsistentRasterSchema {
+                                dataset: abs_ds.clone(),
+                                reason: format!(
+                                    "frame {} shape mismatch: expected [{nbands}, {}, {}], got {fshape:?}",
+                                    frame_numbers[p.frame_idx], p.ny, p.nx
+                                ),
+                            });
                         }
                         let frame_explicit_fill = read_explicit_fill_bytes(&frame_ds, fkind)
                             .or_else(|| explicit_fill.clone());
 
                         // Strictly gate GUNW unwrapped-phase offset estimation for secondary frames.
                         let phase_shift_rad = if is_2d && is_unwrapped_phase && placement_pos > 0 {
-                            let sec_coh = read_frame_scalar_layer_if_present(
+                            let sec_coh = read_frame_scalar_layer_with_fill(
                                 &frame_grp,
                                 "coherenceMagnitude",
                                 p.ny,
                                 p.nx,
                             );
-                            let sec_cc = read_frame_scalar_layer_if_present(
+                            let sec_cc = read_frame_scalar_layer_with_fill(
                                 &frame_grp,
                                 "connectedComponents",
                                 p.ny,
@@ -2450,6 +2617,7 @@ pub fn execute_nisar_l2_mosaic(
                                 sec_ny: p.ny,
                                 sec_nx: p.nx,
                                 sec_data: &fbuf,
+                                sec_explicit_fill: frame_explicit_fill.as_deref(),
                                 sec_coh: sec_coh.as_ref(),
                                 sec_cc: sec_cc.as_ref(),
                             })?;
@@ -2597,10 +2765,17 @@ pub fn execute_nisar_l2_mosaic(
                         explicit_fill.as_deref(),
                     )
                     .map_err(NisarL2MosaicError::Io)?;
+                    let expected_valid_count =
+                        count_valid_elements(&out_bytes, kind, explicit_fill.as_deref());
                     written_paths.insert(abs_ds.clone());
                     copied_abs_paths.push(abs_ds.clone());
                     datasets_mosaicked.push(abs_ds.clone());
-                    expected_dataset_shapes.push((abs_ds.clone(), out_shape));
+                    expected_dataset_checks.push((
+                        abs_ds.clone(),
+                        out_shape,
+                        kind,
+                        expected_valid_count,
+                    ));
                     overlap_stats.push(MosaicOverlapStats {
                         dataset_path: abs_ds,
                         overlap_pixels,
@@ -2742,12 +2917,13 @@ pub fn execute_nisar_l2_mosaic(
         rebuild_dimension_scales(anchor_file, &dst, &copied_abs_paths);
         dst.flush()
             .map_err(|err| NisarL2MosaicError::Io(format!("HDF5 flush failed: {err}")))?;
-    }
+        (path, guard)
+    };
 
     drop(files);
 
-    // Full structural read-back verification of ALL grids, axes, identification provenance,
-    // and every single mosaicked raster dataset BEFORE promoting `.part` -> target!
+    // Deep read-back verification of ALL grids, axes, identification provenance, root
+    // attributes, AND full dataset payloads + valid-pixel coverage BEFORE promoting `.part`!
     {
         let verify = H5File::open(&part_path).map_err(|err| {
             NisarL2MosaicError::Io(format!("mosaic read-back verification failed: {err}"))
@@ -2771,6 +2947,18 @@ pub fn execute_nisar_l2_mosaic(
                 ))
             })?;
         }
+        let root_attrs = verify.attr_names().unwrap_or_default();
+        for req_attr in [
+            "eostage_mosaic",
+            "eostage_mosaic_frame_span",
+            "eostage_mosaic_anchor_frame",
+        ] {
+            if !root_attrs.iter().any(|a| a == req_attr) {
+                return Err(NisarL2MosaicError::Io(format!(
+                    "mosaic missing root provenance attribute '{req_attr}'"
+                )));
+            }
+        }
         for (axis_path, expected_len, expected_first, expected_last) in &expected_axis_checks {
             let ds = verify.dataset(axis_path).map_err(|err| {
                 NisarL2MosaicError::Io(format!("mosaic missing axis {axis_path}: {err}"))
@@ -2788,20 +2976,39 @@ pub fn execute_nisar_l2_mosaic(
                 )));
             }
         }
-        for (ds_path, expected_shape) in &expected_dataset_shapes {
+        for (ds_path, expected_shape, expected_kind, expected_valid) in &expected_dataset_checks {
             let ds = verify.dataset(ds_path).map_err(|err| {
                 NisarL2MosaicError::Io(format!("mosaic missing dataset {ds_path}: {err}"))
             })?;
-            if ds.shape() != *expected_shape {
+            let (read_shape, read_buf, read_kind) = read_dataset_raw_bytes(&ds).map_err(|err| {
+                NisarL2MosaicError::Io(format!("mosaic payload read failed for {ds_path}: {err}"))
+            })?;
+            if read_shape != *expected_shape {
                 return Err(NisarL2MosaicError::Io(format!(
-                    "mosaic dataset shape mismatch for {ds_path}: got {:?}, expected {:?}",
-                    ds.shape(),
-                    expected_shape
+                    "mosaic dataset shape mismatch for {ds_path}: got {read_shape:?}, expected {expected_shape:?}"
                 )));
             }
-            if classify_dataset_scalar_kind(&ds).is_none() {
+            if read_kind != *expected_kind {
                 return Err(NisarL2MosaicError::Io(format!(
-                    "mosaic dataset dtype unreadable for {ds_path}"
+                    "mosaic dataset dtype mismatch for {ds_path}: got {read_kind:?}, expected {expected_kind:?}"
+                )));
+            }
+            let expected_bytes = expected_shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .and_then(|n| n.checked_mul(expected_kind.elem_size()))
+                .ok_or_else(|| NisarL2MosaicError::Io("verify byte overflow".to_owned()))?;
+            if read_buf.len() != expected_bytes {
+                return Err(NisarL2MosaicError::Io(format!(
+                    "mosaic payload byte length mismatch for {ds_path}: got {}, expected {expected_bytes}",
+                    read_buf.len()
+                )));
+            }
+            let read_fill = read_explicit_fill_bytes(&ds, read_kind);
+            let actual_valid = count_valid_elements(&read_buf, read_kind, read_fill.as_deref());
+            if actual_valid != *expected_valid {
+                return Err(NisarL2MosaicError::Io(format!(
+                    "mosaic payload coverage mismatch for {ds_path}: got {actual_valid} valid elements, expected {expected_valid}"
                 )));
             }
         }
@@ -3887,6 +4094,315 @@ mod tests {
         assert_eq!(parsed.groups[0].members.len(), 2);
         assert_eq!(parsed.groups[0].status, "pass_grouped_separate");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignores_multi_element_fill_value_attribute_without_overflow() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("multi_elem_fill");
+        let p73 = dir.join("m73.h5");
+        let p74 = dir.join("m74.h5");
+
+        let x: Vec<f64> = (0..4).map(|i| 500_000.0 + i as f64 * 20.0).collect();
+        let y73: Vec<f64> = (0..4).map(|i| 3_250_000.0 - i as f64 * 20.0).collect();
+        let y74: Vec<f64> = (2..6).map(|i| 3_250_000.0 - i as f64 * 20.0).collect();
+
+        for (p, fnum, y, fill_val) in [(&p73, 73, &y73, 99.0f32), (&p74, 74, &y74, 2.5f32)] {
+            let f = H5File::create(p).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743",
+                fnum,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:53"),
+            );
+            write_axes(&grp, &x, y);
+            let ds = grp
+                .new_dataset::<f32>()
+                .shape([4, 4])
+                .create("HHHH")
+                .unwrap();
+            ds.write_raw(&vec![fill_val; 16]).unwrap();
+            // Attach a hostile 2-element `_FillValue` attribute [99.0, 100.0].
+            if fnum == 73 {
+                let cname = CString::new("_FillValue").unwrap();
+                let dims = [2u64];
+                let bad_fill = [99.0f32, 100.0f32];
+                let _h5_lock = hdf5_sys::LOCK.lock();
+                unsafe {
+                    let sid = H5Screate_simple(1, dims.as_ptr(), std::ptr::null());
+                    let aid = H5Acreate2(
+                        ds.id(),
+                        cname.as_ptr(),
+                        *hdf5_sys::h5t::H5T_NATIVE_FLOAT,
+                        sid,
+                        H5P_DEFAULT,
+                        H5P_DEFAULT,
+                    );
+                    assert!(aid >= 0);
+                    assert!(
+                        H5Awrite(
+                            aid,
+                            *hdf5_sys::h5t::H5T_NATIVE_FLOAT,
+                            bad_fill.as_ptr() as *const c_void,
+                        ) >= 0
+                    );
+                    H5Aclose(aid);
+                    H5Sclose(sid);
+                }
+            }
+        }
+
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: dir.clone(),
+            output_filename: None,
+        })
+        .expect("2-element _FillValue must be safely ignored without crash");
+
+        let out = H5File::open(&res.output_path).unwrap();
+        let vals: Vec<f32> = out
+            .dataset("/science/LSAR/GCOV/grids/frequencyA/HHHH")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(vals[0], 99.0, "ignored multi-element _FillValue keeps 99.0");
+        assert_eq!(vals[23], 2.5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gunw_three_frame_chain_bridges_f74_before_f75() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("gunw_bfs_3frame");
+        let nx = 6usize;
+        let x: Vec<f64> = (0..nx).map(|i| 500_000.0 + i as f64 * 80.0).collect();
+
+        // F73: rows 0..12 (12 rows = largest, anchor)
+        // F74: rows 8..16  (8 rows  = smallest, bridge overlapping F73 on 8..12 and F75 on 12..16)
+        // F75: rows 12..22 (10 rows = larger than F74, DISJOINT from F73!)
+        // Without BFS, F75 would be attempted before F74 and fail/mis-anchor!
+        let y73: Vec<f64> = (0..12).map(|i| 3_250_000.0 - i as f64 * 80.0).collect();
+        let y74: Vec<f64> = (8..16).map(|i| 3_250_000.0 - i as f64 * 80.0).collect();
+        let y75: Vec<f64> = (12..22).map(|i| 3_250_000.0 - i as f64 * 80.0).collect();
+
+        let true_phase =
+            |gr: usize, c: usize| -> f32 { (0.25 * gr as f64 + 0.05 * c as f64) as f32 };
+        let unw73: Vec<f32> = (0..12)
+            .flat_map(|r| (0..nx).map(move |c| true_phase(r, c)))
+            .collect();
+        let unw74: Vec<f32> = (8..16)
+            .flat_map(|r| (0..nx).map(move |c| (true_phase(r, c) as f64 - 2.0 * PI * 2.0) as f32))
+            .collect();
+        let unw75: Vec<f32> = (12..22)
+            .flat_map(|r| (0..nx).map(move |c| (true_phase(r, c) as f64 + 2.0 * PI * 5.0) as f32))
+            .collect();
+
+        let p73 = dir.join("c73.h5");
+        let p74 = dir.join("c74.h5");
+        let p75 = dir.join("c75.h5");
+        for (p, fnum, y, unw, ny) in [
+            (&p73, 73, &y73, &unw73, 12usize),
+            (&p74, 74, &y74, &unw74, 8usize),
+            (&p75, 75, &y75, &unw75, 10usize),
+        ] {
+            let f = H5File::create(p).unwrap();
+            let freq = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GUNW",
+                &format!("NISAR_L2_PR_GUNW_037_163_D_{fnum:03}_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001"),
+                fnum,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:53"),
+            );
+            let unw_parent = freq.create_group("unwrappedInterferogram").unwrap();
+            write_axes(&unw_parent, &x, y);
+            let hh = unw_parent.create_group("HH").unwrap();
+            hh.new_dataset::<f32>()
+                .shape([ny, nx])
+                .create("unwrappedPhase")
+                .unwrap()
+                .write_raw(unw)
+                .unwrap();
+            hh.new_dataset::<f32>()
+                .shape([ny, nx])
+                .create("coherenceMagnitude")
+                .unwrap()
+                .write_raw(&vec![0.9f32; ny * nx])
+                .unwrap();
+            hh.new_dataset::<u8>()
+                .shape([ny, nx])
+                .create("connectedComponents")
+                .unwrap()
+                .write_raw(&vec![1u8; ny * nx])
+                .unwrap();
+        }
+
+        // Pad AOI slightly outside union so every cell is strictly contained (no UTM corner clipping).
+        let (w_lon, s_lat) = unproject_xy_to_lonlat(499_800.0, 3_248_000.0, 32646).unwrap();
+        let (e_lon, n_lat) = unproject_xy_to_lonlat(500_600.0, 3_250_500.0, 32646).unwrap();
+
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p75, p74],
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 75, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([w_lon, s_lat, e_lon, n_lat]),
+            output_dir: dir.clone(),
+            output_filename: None,
+        })
+        .expect("3-frame BFS bridge mosaic should succeed");
+
+        assert_eq!(res.primary_anchor_frame, 73);
+        assert_eq!(res.gunw_phase_offsets.len(), 2);
+        // BFS bridges F74 (index 2, +2 cycles) BEFORE F75 (index 1, -5 cycles)!
+        assert_eq!(res.gunw_phase_offsets[0].secondary_frame_index, 2);
+        assert_eq!(res.gunw_phase_offsets[0].integer_cycles, 2);
+        assert_eq!(res.gunw_phase_offsets[1].secondary_frame_index, 1);
+        assert_eq!(res.gunw_phase_offsets[1].integer_cycles, -5);
+
+        let out = H5File::open(&res.output_path).unwrap();
+        let merged_unw: Vec<f32> = out
+            .dataset("/science/LSAR/GUNW/grids/frequencyA/unwrappedInterferogram/HH/unwrappedPhase")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(merged_unw.len(), 22 * nx);
+        for r in 0..22 {
+            for c in 0..nx {
+                let err = (merged_unw[r * nx + c] - true_phase(r, c)).abs();
+                assert!(err < 1e-5, "3-frame seam error at ({r},{c}): {err}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gunw_refuses_when_quality_layer_missing() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("gunw_missing_qual");
+        let p73 = dir.join("mq73.h5");
+        let p74 = dir.join("mq74.h5");
+        let x: Vec<f64> = (0..6).map(|i| 500_000.0 + i as f64 * 80.0).collect();
+        let y73: Vec<f64> = (0..6).map(|i| 3_250_000.0 - i as f64 * 80.0).collect();
+        let y74: Vec<f64> = (4..10).map(|i| 3_250_000.0 - i as f64 * 80.0).collect();
+
+        for (p, fnum, y) in [(&p73, 73, &y73), (&p74, 74, &y74)] {
+            let f = H5File::create(p).unwrap();
+            let freq = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GUNW",
+                "NISAR_L2_PR_GUNW_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001",
+                fnum,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:53"),
+            );
+            let unw_parent = freq.create_group("unwrappedInterferogram").unwrap();
+            write_axes(&unw_parent, &x, y);
+            let hh = unw_parent.create_group("HH").unwrap();
+            hh.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("unwrappedPhase")
+                .unwrap()
+                .write_raw(&vec![1.0f32; 36])
+                .unwrap();
+            // Intentionally omit coherenceMagnitude and connectedComponents!
+        }
+
+        let err = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GUNW".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: dir.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NisarL2MosaicError::MissingGunwQualityLayer { .. }
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_inconsistent_raster_schema_across_frames() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("bad_schema");
+        let p73 = dir.join("s73.h5");
+        let p74 = dir.join("s74.h5");
+        let x: Vec<f64> = (0..4).map(|i| 500_000.0 + i as f64 * 10.0).collect();
+        let y73: Vec<f64> = (0..4).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+        let y74: Vec<f64> = (2..6).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+
+        {
+            let f = H5File::create(&p73).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743",
+                73,
+                32646,
+                ("2026-12-06T22:57:43", "2026-12-06T22:58:18"),
+            );
+            write_axes(&grp, &x, &y73);
+            grp.new_dataset::<f32>()
+                .shape([4, 4])
+                .create("HHHH")
+                .unwrap()
+                .write_raw(&vec![1.0f32; 16])
+                .unwrap();
+        }
+        {
+            let f = H5File::create(&p74).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818",
+                74,
+                32646,
+                ("2026-12-06T22:58:18", "2026-12-06T22:58:53"),
+            );
+            write_axes(&grp, &x, &y74);
+            // Mismatched dtype (f64 instead of f32)!
+            grp.new_dataset::<f64>()
+                .shape([4, 4])
+                .create("HHHH")
+                .unwrap()
+                .write_raw(&vec![1.0f64; 16])
+                .unwrap();
+        }
+
+        let err = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p73, p74],
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: dir.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            NisarL2MosaicError::InconsistentRasterSchema { .. }
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }
