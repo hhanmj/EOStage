@@ -724,6 +724,52 @@ fn open_cache_lock_file(path: &Path, create: bool) -> Result<File, String> {
     Ok(file)
 }
 
+fn acquire_sibling_cache_lock_verified(lock_path: &Path, create: bool) -> Result<File, String> {
+    for _ in 0..5 {
+        let file = open_cache_lock_file(lock_path, create)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err("NISAR_CACHE_BUSY".to_owned()),
+            Err(TryLockError::Error(err)) => {
+                return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            match fs::symlink_metadata(lock_path) {
+                Ok(path_md) => {
+                    if path_md.file_type().is_symlink() || !path_md.is_file() {
+                        return Err("NISAR_CACHE_LOCK_UNSAFE".to_owned());
+                    }
+                    let handle_md = file
+                        .metadata()
+                        .map_err(|err| format!("NISAR_CACHE_LOCK_STAT_FAILED: {err}"))?;
+                    if handle_md.dev() == path_md.dev() && handle_md.ino() == path_md.ino() {
+                        return Ok(file);
+                    }
+                    // Inode was replaced concurrently; drop stale lock and retry.
+                    drop(file);
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    drop(file);
+                    if !create {
+                        return Err("NISAR_CACHE_LOCK_OPEN_FAILED: not found".to_owned());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(format!("NISAR_CACHE_LOCK_STAT_FAILED: {err}")),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Ok(file);
+        }
+    }
+    Err("NISAR_CACHE_BUSY".to_owned())
+}
+
 #[cfg(windows)]
 fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
@@ -931,20 +977,13 @@ pub fn cleanup_nisar_multilevel_cache_if_unlocked(
         Err(err) => return Err(err),
     }
     let lock_path = sibling_cache_lock_path(&cache_root, cache_key);
-    let lock_file = match open_cache_lock_file(&lock_path, true) {
+    let lock_file = match acquire_sibling_cache_lock_verified(&lock_path, true) {
         Ok(file) => file,
         Err(err) if err == "NISAR_CACHE_BUSY" || err == "NISAR_CACHE_LOCK_UNSAFE" => {
             return Ok(false);
         }
         Err(err) => return Err(err),
     };
-    match lock_file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(false),
-        Err(TryLockError::Error(err)) => {
-            return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
-        }
-    }
     remove_verified_cache_dir_under_lock(&cache_dir, &lock_path, lock_file)?;
     remove_dir_if_empty(&cache_root);
     Ok(true)
@@ -993,14 +1032,12 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
                 if entry_mtime_age_secs(&lock_path).unwrap_or(0)
                     > PERSISTENT_CACHE_CORRUPT_STALE_SECS
                 {
-                    if let Ok(lock_file) = open_cache_lock_file(&lock_path, false) {
-                        if lock_file.try_lock().is_ok() {
-                            let _ = remove_verified_cache_dir_under_lock(
-                                &orphan_dir,
-                                &lock_path,
-                                lock_file,
-                            );
-                        }
+                    if let Ok(lock_file) = acquire_sibling_cache_lock_verified(&lock_path, false) {
+                        let _ = remove_verified_cache_dir_under_lock(
+                            &orphan_dir,
+                            &lock_path,
+                            lock_file,
+                        );
                     }
                 }
             }
@@ -1049,12 +1086,9 @@ fn sweep_stale_nisar_cache(output_dir: &Path, skip_cache_key: Option<&str>) {
             continue;
         }
         let sibling_lock = sibling_cache_lock_path(&cache_root, name_str.as_ref());
-        let Ok(lock_file) = open_cache_lock_file(&sibling_lock, true) else {
+        let Ok(lock_file) = acquire_sibling_cache_lock_verified(&sibling_lock, true) else {
             continue;
         };
-        if lock_file.try_lock().is_err() {
-            continue;
-        }
         let _ = remove_verified_cache_dir_under_lock(&path, &sibling_lock, lock_file);
     }
     remove_dir_if_empty(&cache_root);
@@ -1694,16 +1728,7 @@ impl HttpRangeSession {
         let cache_root = spec.output_dir.join(PERSISTENT_CACHE_DIR_NAME);
         ensure_real_directory(&cache_root)?;
         let lock_path = sibling_cache_lock_path(&cache_root, &spec.cache_key);
-        let lock_file = open_cache_lock_file(&lock_path, true)?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => {
-                return Err("NISAR_CACHE_BUSY".to_owned());
-            }
-            Err(TryLockError::Error(err)) => {
-                return Err(format!("NISAR_CACHE_LOCK_FAILED: {err}"));
-            }
-        }
+        let lock_file = acquire_sibling_cache_lock_verified(&lock_path, true)?;
         let cache_dir = cache_root.join(&spec.cache_key);
         ensure_real_directory(&cache_dir)?;
 

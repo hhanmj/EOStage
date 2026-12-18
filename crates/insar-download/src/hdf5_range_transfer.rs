@@ -3655,7 +3655,14 @@ impl Hdf5RangeWorkspaceV1 {
                 return Err(Hdf5RangeTransferError::WorkspaceInvalid);
             }
             drop(lock);
-            workspace.cleanup_after_success()?;
+            let root = Arc::try_unwrap(workspace.root)
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+            let removed = root
+                .remove_empty_after_verify()
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+            if !removed {
+                return Ok(false);
+            }
         }
         if fs::symlink_metadata(parent)
             .ok()

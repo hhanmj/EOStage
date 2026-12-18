@@ -323,6 +323,26 @@ impl PinnedDirectory {
         drop(handle);
         fs::remove_dir_all(path)
     }
+
+    #[cfg(windows)]
+    pub(crate) fn remove_empty_after_verify(self) -> io::Result<bool> {
+        self.verify()?;
+        let path = self.path.clone();
+        let handle = self.handle;
+        drop(handle);
+        match fs::remove_dir(path) {
+            Ok(()) => Ok(true),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// The volume mount point that contains `path` (Review 2026-10-17 round 3,
