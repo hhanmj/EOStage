@@ -1326,10 +1326,8 @@ fn try_promote_no_clobber_once(
             return Ok(NoClobberPromoteOutcome::TargetExists);
         }
         Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-            ) => {}
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || should_fallback_from_no_replace_errno(&err) => {}
         Err(err) => return Err(format!("HDF5_SUBSET_RENAME_FAILED: {err}")),
     }
 
@@ -13944,6 +13942,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn locked_promotion_fallback_promotes_and_refuses_clobber_without_leaving_lockfile() {
+        assert!(should_fallback_from_no_replace_errno(
+            &std::io::Error::from_raw_os_error(libc::ENOTSUP)
+        ));
         let root = test_temp_root("locked_promote_fallback");
         fs::create_dir_all(&root).unwrap();
         let lock_path = root.join(PERSISTENT_CACHE_PROMOTE_LOCK);
