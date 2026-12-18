@@ -763,10 +763,7 @@ fn score_gazetteer_entry(entry: &ChinaGazetteerEntry, tokens: &[String]) -> Opti
             let (ref full, ref stripped) = entry_ancestors[idx];
             score_ancestor_match(full, stripped, anc_tok)
         });
-        match matched {
-            Some(idx) => anc_idx = idx + 1,
-            None => return None,
-        }
+        anc_idx = matched? + 1;
     }
     Some(leaf_score + 100)
 }
