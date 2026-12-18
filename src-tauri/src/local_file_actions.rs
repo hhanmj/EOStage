@@ -227,9 +227,7 @@ pub fn parse_dialog_filter(filter: &str) -> Option<(String, Vec<String>)> {
             .or_else(|| pattern.strip_prefix('.'))
             .unwrap_or(pattern);
         let mut chars = ext.chars();
-        let Some(first) = chars.next() else {
-            return None;
-        };
+        let first = chars.next()?;
         if !first.is_ascii_alphanumeric()
             || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         {
@@ -536,7 +534,7 @@ mod tests {
         );
         let big = dir.join("big.png");
         let mut big_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        big_bytes.extend(std::iter::repeat(0u8).take(MAX_LOCAL_IMAGE_PREVIEW_BYTES));
+        big_bytes.extend(std::iter::repeat_n(0u8, MAX_LOCAL_IMAGE_PREVIEW_BYTES));
         std::fs::write(&big, &big_bytes).unwrap();
         assert_eq!(
             read_local_file_image_preview(&big).unwrap_err(),
