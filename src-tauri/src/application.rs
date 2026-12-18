@@ -5683,11 +5683,21 @@ mod tests {
             sar_search_progress: Mutex::new(HashMap::new()),
             standalone_dem_running: std::sync::atomic::AtomicBool::new(false),
         };
-        let system = state
+        let direct_default = state
             .cdse_session_status()
             .expect("business status has no network request");
+        assert!(!direct_default.authenticated);
+        // Ordinary routes default to Direct while GEE and ISRO Bhoonidhi default to System.
+        assert_eq!(direct_default.network_mode, CdseNetworkMode::Direct);
+        assert_eq!(
+            state.cdse_network_policy().unwrap(),
+            CdseNetworkMode::Direct
+        );
+
+        let system = state
+            .set_cdse_network_policy(CdseNetworkMode::System)
+            .expect("route replacement has no network request");
         assert!(!system.authenticated);
-        // Since wave8, ordinary routes default to Auto/System proxy detection.
         assert_eq!(system.network_mode, CdseNetworkMode::System);
         assert_eq!(
             state.cdse_network_policy().unwrap(),
@@ -5699,6 +5709,10 @@ mod tests {
             .expect("route replacement has no network request");
         assert!(!direct.authenticated);
         assert_eq!(direct.network_mode, CdseNetworkMode::Direct);
+        assert_eq!(
+            state.cdse_network_policy().unwrap(),
+            CdseNetworkMode::Direct
+        );
         assert!(!path.exists());
         state.shutdown().unwrap();
     }

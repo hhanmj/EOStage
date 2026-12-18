@@ -1684,6 +1684,7 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
     let range0_ok = case.ok(0);
     let rest_ok = case.ok_from(1);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
 
     let range0_partial = {
@@ -1697,8 +1698,8 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
     let server = std::thread::spawn(move || {
         let mut idx = 0usize;
         let mut stalled_once = false;
+        let mut held_stalled = None;
         while !done_srv.load(Ordering::SeqCst) {
-            listener.set_nonblocking(true).ok();
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     stream.set_nonblocking(false).ok();
@@ -1708,7 +1709,18 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
                         stalled_once = true;
                         let _ = stream.write_all(&range0_partial);
                         let _ = stream.flush();
-                        std::thread::sleep(Duration::from_millis(600));
+                        // Hold the half-open Attempt 1 socket silent for 15s (or until test exit)
+                        // on a background thread so Attempt 2's accept loop is never blocked.
+                        let done_hold = Arc::clone(&done_srv);
+                        held_stalled = Some(std::thread::spawn(move || {
+                            let _keep_open = stream;
+                            let hold_deadline = Instant::now() + Duration::from_secs(15);
+                            while !done_hold.load(Ordering::SeqCst)
+                                && Instant::now() < hold_deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                        }));
                     } else if idx == 0 {
                         let _ = stream.write_all(&range0_ok);
                         let _ = stream.flush();
@@ -1720,10 +1732,13 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
                     }
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => break,
             }
+        }
+        if let Some(handle) = held_stalled {
+            let _ = handle.join();
         }
     });
 
@@ -1748,23 +1763,46 @@ fn science_range_stall_watchdog_aborts_half_open_stream_and_recovers_on_retry() 
         .unwrap(),
         anchor: &case.anchor,
     };
-    let executor = NisarSubsetScienceRangeExecutorV2::new(science_http(), asset)
+    let long_timeout_http = HttpTransfer::new_with_proxy_policy(
+        TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::ZERO,
+            timeout: Duration::from_secs(30),
+            chunk_size: 8,
+            ..TransferOptions::default()
+        },
+        ProxyPolicy::Direct,
+    )
+    .unwrap();
+    let executor = NisarSubsetScienceRangeExecutorV2::new(long_timeout_http, asset)
         .unwrap()
         .with_no_byte_stall_timeout_for_test(Duration::from_millis(100))
         .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
     let started = std::time::Instant::now();
+    let mut stalled_at: Option<Duration> = None;
     executor
-        .execute(
+        .execute_with_progress(
             &case.work,
             &case.completed,
             &authority,
             &WorkerControl::default(),
+            &mut |progress| {
+                if matches!(progress, Progress::Stalled) && stalled_at.is_none() {
+                    stalled_at = Some(started.elapsed());
+                }
+            },
         )
         .expect("stalled science range must abort quickly and succeed on retry");
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "science stall watchdog must trip in ~100ms rather than waiting for full TCP/HTTP timeout"
-    );
+    let total_elapsed = started.elapsed();
     done.store(true, Ordering::SeqCst);
     let _ = server.join();
+    let stalled_elapsed = stalled_at.expect("stall watchdog must emit Stalled progress event");
+    assert!(
+        stalled_elapsed < Duration::from_secs(5),
+        "science stall watchdog must trip in ~100ms rather than waiting for 15s stall / 30s HTTP timeout (stalled_elapsed={stalled_elapsed:?})"
+    );
+    assert!(
+        total_elapsed < Duration::from_secs(15),
+        "stalled science recovery must complete far below the 15s stall hold / 30s HTTP timeout (total_elapsed={total_elapsed:?})"
+    );
 }
