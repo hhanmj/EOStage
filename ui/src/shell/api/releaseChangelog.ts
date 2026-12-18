@@ -43,35 +43,35 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "fixes",
         items: [
-          "修复批量检索分页截断、限流重试断流、下载 100% 落盘卡顿及 macOS exFAT 外置盘兼容问题。",
-          "修复首次启动引导页底图黑屏与 3D 地球缩放时方位角自动回正北方向的问题。",
+          "修复批量检索分页截断、限流重试断流、下载 100% 落盘卡顿、非 RSLC 批量裁剪提交与 macOS/Windows exFAT 磁盘兼容问题。",
+          "修复首次启动引导页底图黑屏、3D 地球缩放自动回正北方向与整数经纬度研究区边界提交失败的问题。",
           "修复下载确认弹窗输入法回车误触发提交及任务创建失败缺少重试入口的问题。",
         ],
         itemsEn: [
-          "Fixed batch search pagination truncation, rate-limit retry drops, 100% completion stalls, and macOS exFAT drive compatibility.",
-          "Fixed the first-run onboarding mosaic black screen and unintended 3D globe bearing snap-to-north on zoom.",
+          "Fixed batch search pagination truncation, rate-limit retry drops, 100% completion stalls, non-RSLC batch subset submission, and macOS/Windows exFAT drive compatibility.",
+          "Fixed the first-run onboarding mosaic black screen, unintended 3D globe bearing snap-to-north on zoom, and integer-degree AOI boundary submission errors.",
           "Fixed accidental Enter submission during IME input in download confirmation and added retry support when task creation fails.",
         ],
         itemsJa: [
-          "一括検索のページング欠落、レート制限リトライ時の切断、100%完了時の停止、および macOS exFAT 外付けドライブの互換性を修正しました。",
-          "初回オンボーディング画面の黒画面と、3D 地球ズーム時に方位が自動で北へ戻る問題を修正しました。",
+          "一括検索のページング欠落、レート制限リトライ時の切断、100%完了時の停止、非 RSLC 一括切り出し送信、および macOS/Windows exFAT ドライブの互換性を修正しました。",
+          "初回オンボーディング画面の黒画面、3D 地球ズーム時に方位が自動で北へ戻る問題、および整数度の解析対象領域送信エラーを修正しました。",
           "ダウンロード確認画面での入力変換確定時の誤送信を防止し、タスク作成失敗時の再試行に対応しました。",
         ],
       },
       {
         category: "features",
         items: [
-          "全面支持 NISAR L/S 双波段全部 16 类官方产品在线空间裁剪，按研究区按需拉取显著减少下载体积，并兼容常用 InSAR 与遥感处理工具。",
+          "全面支持 NISAR L/S 双波段全部 16 类官方产品在线空间裁剪，提供跨次断点续传缓存与最高 16 GiB 大范围双极化流式输出，显著减少下载体积并兼容常用 InSAR 与遥感处理工具。",
           "智能体新增受控网页搜索与网页读取能力，支持自有密钥配置、来源引用展示与网页内容安全确认。",
           "地图工作台新增 2D/3D 地球视图切换、多格式矢量拖放导入与本地 GIS 图层管理，智能体支持本地文件扫描与多格式结果导出。",
         ],
         itemsEn: [
-          "Added online spatial subsetting across all 16 official NISAR L/S-band product types, significantly reducing transfer size for local AOIs while remaining compatible with common InSAR and remote-sensing tools.",
+          "Added online spatial subsetting across all 16 official NISAR L/S-band product types with cross-attempt resumable caching and up to 16 GiB streaming output for large or dual-pol AOIs, reducing transfer size while remaining compatible with common InSAR and remote-sensing tools.",
           "Added controlled web search and page fetch for the assistant with custom API key support, source citations, and web content safety confirmation.",
           "Added 2D/3D globe view switching, multi-format vector drag-and-drop import, and local GIS layer management, plus safe local file scanning and multi-format export in the assistant.",
         ],
         itemsJa: [
-          "NISAR L/S 両バンドの全 16 種類の公式プロダクトでオンライン空間切り出しに対応し、対象領域に応じた転送量削減と主要 InSAR・リモートセンシングツールとの互換性を確保しました。",
+          "NISAR L/S 両バンドの全 16 種類の公式プロダクトでオンライン空間切り出しに対応し、再試行をまたぐレジュームキャッシュと最大 16 GiB の大規模領域ストリーミング出力をサポートして転送量を抑えつつ主要 InSAR・リモートセンシングツールとの互換性を確保しました。",
           "アシスタントに制御された Web 検索・ページ取得を追加し、独自 API キー設定、出典表示、Web コンテンツ安全性確認に対応しました。",
           "2D/3D 地球ビュー切り替え、ベクタドラッグ＆ドロップ読込、ローカル GIS レイヤー管理を追加し、安全なローカルファイル参照と各種エクスポートに対応しました。",
         ],
@@ -79,15 +79,15 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "improvements",
         items: [
-          "统一任务中心 NISAR 分类与 L/S 波段微标展示，精简任务卡片视图并完善伴随 DEM 与下载目录确认提示。",
+          "统一任务中心 NISAR 分类与 L/S 波段微标展示，精简任务卡片并在取消或删除裁剪任务时自动回收临时工作区、保护已有输出，完善伴随 DEM 与下载目录确认提示。",
           "优化 3D 地球独立缩放手感，完善模型选择器交互与对话模型独立记忆，升级昼夜双主题视觉层次。",
         ],
         itemsEn: [
-          "Unified NISAR grouping and L/S-band badges in the Download Center, decluttered task cards, and refined companion DEM and directory confirmation prompts.",
+          "Unified NISAR grouping and L/S-band badges in the Download Center, decluttered task cards, automatically reclaimed temporary subset workspaces on cancel or delete while protecting existing outputs, and refined companion DEM and directory confirmation prompts.",
           "Tuned independent 3D globe zoom feel, improved model picker layout and per-chat model memory, and upgraded light and dark visual contrast.",
         ],
         itemsJa: [
-          "ダウンロードセンターの NISAR 分類と L/S バンドバッジを統一し、タスクカードを簡潔化して伴随 DEM と保存先確認の案内を改善しました。",
+          "ダウンロードセンターの NISAR 分類と L/S バンドバッジを統一し、タスクカードを簡潔化、キャンセル・削除時に既存の出力ファイルを保護しつつ一時作業ディレクトリを自動回収し、伴随 DEM と保存先確認の案内を改善しました。",
           "3D 地球の独立ズーム操作感、モデル選択の操作性と会話ごとのモデル記憶、ライト・ダーク両テーマの視認性を向上しました。",
         ],
       },
