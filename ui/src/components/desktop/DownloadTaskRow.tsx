@@ -65,9 +65,11 @@ import {
 } from "./taskDetailLogic.ts";
 import {
   isTauriDesktopHost,
+  loadPaginatedTaskEvents,
   loadApplicationTaskPage,
   revealLocalFile,
 } from "../../lib/bridge.ts";
+import { subscribeDesktopHostEvent } from "../../lib/desktopHostEvents.ts";
 import {
   detectMissingComponentsFromError,
   type RequiredRuntimeComponentId,
@@ -91,10 +93,13 @@ import {
   normalizeTaskProviderLabel,
   shouldHideRedundantDatasetToken,
   taskDataChannelLabel,
+  extractAllowlistedMultiframeCode,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
   type NisarHierarchyItemInput,
+  type TaskEventLike,
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
@@ -871,8 +876,142 @@ export function DownloadTaskRow({
     loadedCount: currentNisarItems.length,
     totalCount: currentNisarTotalCount,
   });
+  const liveSynthSeqRef = useRef(1_000_000_000);
+  const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
+  const [persistedSynthesisEvents, setPersistedSynthesisEvents] = useState<{
+    taskId: string;
+    revision: number;
+    status: "resolved" | "failed";
+    events: TaskEventLike[];
+  } | null>(null);
   const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
-  const stitchMeta = taskStitchMeta(task, currentNisarItems);
+  const rowEventLikes: readonly TaskEventLike[] = useMemo(() => {
+    const persisted =
+      persistedSynthesisEvents?.taskId === task.task_id &&
+      persistedSynthesisEvents.revision === task.revision
+        ? persistedSynthesisEvents.events
+        : [];
+    return [...persisted, ...liveSynthesisEvents];
+  }, [liveSynthesisEvents, persistedSynthesisEvents, task.task_id, task.revision]);
+  const synthesisSummary = useMemo(
+    () => taskMultiframeSynthesisSummary(task, currentNisarItems, rowEventLikes),
+    [task, currentNisarItems, rowEventLikes],
+  );
+  const stitchMeta = taskStitchMeta(task, currentNisarItems, rowEventLikes);
+
+  const hasCanonicalStitchedOutput = useMemo(
+    () =>
+      currentNisarItems.some((item) => {
+        const base = (item.destination ?? item.display_name ?? item.scene_id ?? "")
+          .split(/[\\/]/)
+          .pop() ?? "";
+        return /^NISAR_.*_(?:CONCAT|MOSAIC)(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i.test(base);
+      }),
+    [currentNisarItems],
+  );
+
+  useEffect(() => {
+    setLiveSynthesisEvents([]);
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "nisar:subset-mosaic-done",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.task_id !== task.task_id) return;
+        if (payload.warning_kind === "manifest_write_failed") return;
+        const rawMode = typeof payload.mode === "string" ? payload.mode : null;
+        const rawCode = typeof payload.code === "string" ? payload.code : null;
+        const cleanCode = extractAllowlistedMultiframeCode(rawCode);
+        const rawGroupId = typeof payload.group_id === "string" ? payload.group_id.trim() : "";
+        const isFallback = payload.fallback_separate === true;
+        const isOk = !isFallback && payload.ok === true;
+        if (!isFallback && !isOk) return;
+        liveSynthSeqRef.current += 1;
+        setLiveSynthesisEvents((prev) => [
+          ...prev,
+          {
+            sequence: liveSynthSeqRef.current,
+            group_id: rawGroupId || null,
+            ok: isOk,
+            fallback_separate: isFallback,
+            event_kind: "updated",
+            code: cleanCode,
+            payload: {
+              mode: rawMode,
+              group_id: rawGroupId || null,
+              ok: isOk,
+              fallback_separate: isFallback,
+              ...(cleanCode ? { code: cleanCode } : {}),
+            },
+          },
+        ]);
+      },
+    );
+  }, [task.task_id]);
+
+  // After restart, verify persisted task_events once for completed stitch-flagged tasks
+  // whose delivered outputs are separate _SUBSET.h5 files so fallback or unverified tasks
+  // never show a misleading Combine icon on the card row while pending or after failure.
+  const shouldCheckPersistedFallback =
+    task.status === "completed" &&
+    stitchMeta !== null &&
+    !hasCanonicalStitchedOutput &&
+    (persistedSynthesisEvents?.taskId !== task.task_id ||
+      persistedSynthesisEvents.revision !== task.revision);
+  useEffect(() => {
+    if (!shouldCheckPersistedFallback) return;
+    let cancelled = false;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    void loadPaginatedTaskEvents({
+      task_id: taskId,
+      expected_revision: revision,
+      page_size: 20,
+      isCancelled: () => cancelled,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const mapped: TaskEventLike[] = res.allItems.map((ev) => ({
+          sequence: ev.sequence,
+          item_label: ev.item_label,
+          event_kind: ev.event_kind,
+          code: ev.code,
+          message_zh: ev.message_zh,
+        }));
+        setPersistedSynthesisEvents({
+          taskId,
+          revision,
+          status: res.fullyResolved ? "resolved" : "failed",
+          events: mapped,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPersistedSynthesisEvents({
+            taskId,
+            revision,
+            status: "failed",
+            events: [],
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCheckPersistedFallback, task.task_id, task.revision]);
+  const persistedLookupResolved =
+    persistedSynthesisEvents?.taskId === task.task_id &&
+    persistedSynthesisEvents.revision === task.revision &&
+    persistedSynthesisEvents.status === "resolved";
+  const isTerminalStitchTask =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled";
+  const showStitchBadge =
+    stitchMeta !== null &&
+    (hasCanonicalStitchedOutput ||
+      synthesisSummary.hasAnyCompleted ||
+      !isTerminalStitchTask ||
+      persistedLookupResolved);
   const stitchTooltip = stitchMeta
     ? stitchMeta.mode === "rslc_concat"
       ? t("downloads.row.stitchRslcConcatTooltip")
@@ -1234,7 +1373,7 @@ export function DownloadTaskRow({
                   )}
                 </span>
               ) : null}
-              {stitchMeta && (
+              {showStitchBadge && stitchMeta && (
                 <span
                   data-testid="stitch-badge"
                   data-stitch-mode={stitchMeta.mode}

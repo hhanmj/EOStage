@@ -54,13 +54,14 @@ import {
   exportApplicationDownloadTaskManifestCsv,
   getGacosRequestStatus,
   isTauriDesktopHost,
-  loadApplicationTaskEventPage,
+  loadPaginatedTaskEvents,
   loadApplicationTaskPage,
   openApplicationTaskOutput,
   revealLocalFile,
   updateApplicationDownloadTask,
   type TaskEventProjection,
 } from "@/lib/bridge";
+import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { MAX_UI_TASK_PAGE_SIZE } from "@/lib/coreRestoreProjection";
 import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
 import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
@@ -137,8 +138,11 @@ import {
   taskDataTypeLabel,
   taskMatchesStatusFilter,
   taskScienceParamSummary,
+  extractAllowlistedMultiframeCode,
+  taskMultiframeSynthesisSummary,
   taskStitchMeta,
   type DownloadStatusFilter,
+  type TaskEventLike,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
@@ -2047,6 +2051,9 @@ export function TaskDetailView({
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
+  const [synthesisEvents, setSynthesisEvents] = useState<TaskEventProjection[]>([]);
+  const liveSynthSeqRef = useRef(1_000_000_000);
+  const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
   const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
   const [itemQuery, setItemQuery] = useState("");
@@ -2122,6 +2129,7 @@ export function TaskDetailView({
     setCsvExporting(false);
     setTaskPage(null);
     setEvents([]);
+    setSynthesisEvents([]);
     setGacosStatus(null);
     setPageLoading(true);
 
@@ -2148,14 +2156,17 @@ export function TaskDetailView({
       try {
         const bridgeApp = getOptionalApplicationBridge();
         if (bridgeApp?.taskEventPage) {
-          const eventRes = await loadApplicationTaskEventPage({
+          const eventRes = await loadPaginatedTaskEvents({
             task_id: task.task_id,
             expected_revision: task.revision,
-            before_sequence: null,
             page_size: 50,
+            isCancelled: () => cancelled,
           });
           if (!cancelled && eventRes.ok) {
-            setEvents(eventRes.items);
+            setEvents(eventRes.feedItems);
+            setSynthesisEvents(eventRes.allItems);
+          } else if (!cancelled && eventRes.allItems.length > 0) {
+            setSynthesisEvents(eventRes.allItems);
           }
         }
       } catch {
@@ -2187,6 +2198,44 @@ export function TaskDetailView({
       setCsvExporting(false);
     };
   }, [task.task_id, task.revision, detailKind]);
+
+  useEffect(() => {
+    setLiveSynthesisEvents([]);
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "nisar:subset-mosaic-done",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.task_id !== task.task_id) return;
+        if (payload.warning_kind === "manifest_write_failed") return;
+        const rawMode = typeof payload.mode === "string" ? payload.mode : null;
+        const rawCode = typeof payload.code === "string" ? payload.code : null;
+        const cleanCode = extractAllowlistedMultiframeCode(rawCode);
+        const rawGroupId = typeof payload.group_id === "string" ? payload.group_id.trim() : "";
+        const isFallback = payload.fallback_separate === true;
+        const isOk = !isFallback && payload.ok === true;
+        if (!isFallback && !isOk) return;
+        liveSynthSeqRef.current += 1;
+        setLiveSynthesisEvents((prev) => [
+          ...prev,
+          {
+            sequence: liveSynthSeqRef.current,
+            group_id: rawGroupId || null,
+            ok: isOk,
+            fallback_separate: isFallback,
+            event_kind: "updated",
+            code: cleanCode,
+            payload: {
+              mode: rawMode,
+              group_id: rawGroupId || null,
+              ok: isOk,
+              fallback_separate: isFallback,
+              ...(cleanCode ? { code: cleanCode } : {}),
+            },
+          },
+        ]);
+      },
+    );
+  }, [task.task_id]);
 
   const handleResumeClick = async () => {
     if (!onResume) return;
@@ -2290,7 +2339,28 @@ export function TaskDetailView({
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
-  const detailStitchMeta = taskStitchMeta(task, allPageHierarchyItems);
+  const detailEventLikes: readonly TaskEventLike[] = useMemo(
+    () => [
+      ...synthesisEvents.map((ev) => ({
+        sequence: ev.sequence,
+        item_label: ev.item_label,
+        event_kind: ev.event_kind,
+        code: ev.code,
+        message_zh: ev.message_zh,
+      })),
+      ...liveSynthesisEvents,
+    ],
+    [synthesisEvents, liveSynthesisEvents],
+  );
+  const detailSynthesis = useMemo(
+    () => taskMultiframeSynthesisSummary(task, allPageHierarchyItems, detailEventLikes),
+    [task, allPageHierarchyItems, detailEventLikes],
+  );
+  const detailFallbackMeta = detailSynthesis.fallbackMeta;
+  const detailStitchMeta =
+    detailFallbackMeta && !detailSynthesis.hasAnyCompleted
+      ? null
+      : taskStitchMeta(task, allPageHierarchyItems, detailEventLikes);
   const detailStitchModeLabel = detailStitchMeta
     ? detailStitchMeta.mode === "rslc_concat"
       ? t("downloads.detail.stitchRslcConcatMode")
@@ -2963,6 +3033,29 @@ export function TaskDetailView({
             </div>
           )}
         </div>
+
+        {detailFallbackMeta && (
+          <div
+            data-testid="detail-stitch-fallback-note"
+            className="pt-2 border-t border-sp-divider"
+          >
+            <div className="rounded-sp-sm border border-sp-line bg-sp-warning-bg p-3 text-xs text-sp-warning-text leading-relaxed">
+              <div className="font-semibold">
+                {t("downloads.detail.stitchFallbackTitle")}
+              </div>
+              <div className="mt-1 text-sp-text-secondary">
+                {t("downloads.detail.stitchFallbackHint")}
+              </div>
+              {detailFallbackMeta.reason && (
+                <div className="mt-1 font-mono text-xs text-sp-text-muted break-words">
+                  {t("downloads.detail.stitchFallbackReasonLabel", {
+                    reason: detailFallbackMeta.reason,
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {task.status === "failed" && (() => {
           const reason = failureReasonLine(task);

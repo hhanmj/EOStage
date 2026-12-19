@@ -15,6 +15,8 @@ import {
   shouldHideRedundantDatasetToken,
   taskDataTypeKey,
   taskDataTypeLabel,
+  taskMultiframeFallbackMeta,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
@@ -1279,6 +1281,132 @@ test("taskStitchMeta detects L2 mosaic & RSLC concat for canonical NISAR outputs
   );
 });
 
+test("Item 108: taskMultiframeFallbackMeta uses strict static-code allowlist, suppresses arbitrary secrets/paths with spaces, and hides taskStitchMeta", () => {
+  // 1. Known static codes map cleanly across zh-CN, en, and ja.
+  for (const [locale, expectedIo, expectedGrid, expectedPhase] of [
+    ["zh-CN", /读写|HDF5/, /网格/, /相位/],
+    ["en", /I\/O|HDF5/, /grid/i, /phase/i],
+    ["ja", /入出力|HDF5/, /グリッド/, /位相/],
+  ] as const) {
+    setCurrentLocale(locale);
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
+          multiframe_status: "fallback_separate",
+          code: "NISAR_RSLC_CONCAT_IO",
+        },
+      })?.reason ?? "",
+      expectedIo,
+    );
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
+          multiframe_status: "fallback_separate",
+          code: "NISAR_RSLC_CONCAT_GRID_MISMATCH",
+        },
+      })?.reason ?? "",
+      expectedGrid,
+    );
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
+          multiframe_status: "fallback_separate",
+          code: "NISAR_RSLC_CONCAT_PHASE_MISMATCH",
+        },
+      })?.reason ?? "",
+      expectedPhase,
+    );
+  }
+  setCurrentLocale("zh-CN");
+
+  // 2. Arbitrary strings containing bearer tokens, paths with spaces, or URLs MUST be 100% suppressed.
+  const hostileStrings = [
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret",
+    "Failed opening /data/my user/My Downloads/f14.h5",
+    "Failed writing C:\\My Docs\\secret folder\\f14.h5",
+    "GET https://earthdata.example/granule.h5?token=supersecret",
+  ];
+  for (const hostile of hostileStrings) {
+    const meta = taskMultiframeFallbackMeta({
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      items: [
+        {
+          destination: "/data/F013_SUBSET.h5",
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+            multiframe_status: "fallback_separate",
+            multiframe_diagnostic: hostile,
+          },
+        },
+      ],
+    });
+    assert.ok(meta !== null);
+    assert.equal(meta.code, null);
+    assert.equal(meta.reason, "跨帧一致性校验未通过或合并过程未完成");
+    assert.equal(meta.reason.includes("Bearer"), false);
+    assert.equal(meta.reason.includes("eyJ"), false);
+    assert.equal(meta.reason.includes("my user"), false);
+    assert.equal(meta.reason.includes("My Docs"), false);
+    assert.equal(meta.reason.includes("supersecret"), false);
+    assert.equal(taskStitchMeta({
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      items: [
+        {
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+            multiframe_status: "fallback_separate",
+          },
+        },
+      ],
+    }), null);
+  }
+
+  // 3. Static code inside persisted task event or live event payload maps cleanly & hides stitch badge.
+  const taskWithManifestAndEvent = {
+    dataset: "NISAR_L2_GSLC",
+    task_type: "nisar_subset",
+    frozen_search_params: { mosaic_adjacent_frames: true },
+  };
+  const evMeta = taskMultiframeFallbackMeta(taskWithManifestAndEvent, null, [
+    {
+      event_kind: "updated",
+      code: "NISAR_L2_MOSAIC_GRID_MISMATCH",
+      message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+    },
+  ]);
+  assert.deepEqual(evMeta, {
+    mode: "l2_mosaic",
+    code: "NISAR_L2_MOSAIC_GRID_MISMATCH",
+    reason: "相邻帧斜距或像元网格不一致",
+    frameSpan: null,
+    constituentFrames: [],
+    fallbackGroupCount: 1,
+    completedGroupCount: 0,
+    isMixed: false,
+  });
+  assert.equal(
+    taskStitchMeta(taskWithManifestAndEvent, null, [
+      { payload: { fallback_separate: true } },
+    ]),
+    null,
+  );
+});
+
 test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badge, canonical IDs, and paired rows", () => {
   const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST";
   const burstTask = {
@@ -1489,4 +1617,88 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
     }),
     { done: 2, total: 131, unit: "files" },
   );
+});
+
+test("Round 3: fixed-code allowlist rejects unknown prefix codes, latest event per group_id supersedes stale fallback, and mixed groups stay accurate", () => {
+  setCurrentLocale("zh-CN");
+  try {
+    const baseTask = {
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      frozen_search_params: { concat_adjacent_rslc_frames: true },
+    };
+
+    // Unknown prefix-only codes must be rejected (mapped to generic reason, code=null).
+    const bogusMeta = taskMultiframeFallbackMeta(baseTask, null, [
+      {
+        sequence: 1,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_ARBITRARY_SECRET_123",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ]);
+    assert.ok(bogusMeta !== null);
+    assert.equal(bogusMeta.code, null);
+    assert.equal(bogusMeta.reason.includes("ARBITRARY_SECRET"), false);
+
+    // Retry succeeding on group g1 supersedes an earlier fallback_separate on g1.
+    const retriedEvents = [
+      {
+        sequence: 20,
+        item_label: "g1",
+        event_kind: "updated",
+        code: null,
+        message_zh: "跨帧合成已完成",
+      },
+      {
+        sequence: 10,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ];
+    const retriedSummary = taskMultiframeSynthesisSummary(baseTask, null, retriedEvents);
+    assert.equal(retriedSummary.hasAnyFallback, false);
+    assert.equal(retriedSummary.hasAnyCompleted, true);
+    assert.equal(retriedSummary.isMixed, false);
+    assert.equal(taskMultiframeFallbackMeta(baseTask, null, retriedEvents), null);
+    assert.ok(taskStitchMeta(baseTask, null, retriedEvents) !== null);
+
+    // Mixed groups: g1 completed + g2 fallback keeps BOTH stitch badge AND fallback meta.
+    const mixedEvents = [
+      {
+        sequence: 30,
+        item_label: "g2",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+      {
+        sequence: 25,
+        item_label: "g1",
+        event_kind: "updated",
+        code: null,
+        message_zh: "跨帧合成已完成",
+      },
+      {
+        sequence: 10,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ];
+    const mixedSummary = taskMultiframeSynthesisSummary(baseTask, null, mixedEvents);
+    assert.equal(mixedSummary.hasAnyFallback, true);
+    assert.equal(mixedSummary.hasAnyCompleted, true);
+    assert.equal(mixedSummary.isMixed, true);
+    assert.equal(mixedSummary.completedGroupCount, 1);
+    assert.equal(mixedSummary.fallbackGroupCount, 1);
+    assert.equal(mixedSummary.fallbackMeta?.code, "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP");
+    assert.ok(taskStitchMeta(baseTask, null, mixedEvents) !== null);
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
 });
