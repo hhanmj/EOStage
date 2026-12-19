@@ -4641,15 +4641,21 @@ impl TaskStore {
                 )
                 .optional()?;
             let Some((outcome, result_json)) = row else {
-                continue;
+                return Err(StoreError::invalid(format!(
+                    "completed download result missing for item {item_id} in task {task_id}"
+                )));
             };
             if outcome != "completed" {
-                continue;
+                return Err(StoreError::invalid(format!(
+                    "download result for item {item_id} in task {task_id} is not completed ({outcome})"
+                )));
             }
             let mut result: insar_core::DownloadItemResult =
                 serde_json::from_str(&result_json).map_err(StoreError::Corrupt)?;
             if result.outcome != insar_core::DownloadOutcome::Completed {
-                continue;
+                return Err(StoreError::invalid(format!(
+                    "download result payload for item {item_id} in task {task_id} is not completed"
+                )));
             }
             result.destination = new_destination.clone();
             result.validate().map_err(StoreError::invalid)?;
@@ -5131,6 +5137,135 @@ mod streaming_batch_blob_tests {
         assert_eq!(batch_count, 0, "search_batches must roll back completely");
         assert_eq!(task_count, 0, "task_snapshots must roll back completely");
         assert_eq!(runtime_count, 0, "task_runtime must roll back completely");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_completed_item_destinations_rolls_back_atomically_on_missing_or_incomplete_item() {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_store_dest_rollback_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.sqlite");
+        let mut store = TaskStore::open(&db).unwrap();
+        let out_dir = dir.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let item1_id = "scene-1".to_owned();
+        let item2_id = "scene-2".to_owned();
+        let mk_item = |id: &str| insar_core::SnapshotItem {
+            item_id: id.to_owned(),
+            provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+            display_name: id.to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let batch_req = insar_core::StoreSearchBatchRequest {
+            batch: insar_core::FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "batch-dest-rollback".to_owned(),
+                provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+                created_at: "2026-12-18T00:00:00Z".to_owned(),
+                aoi_name: "AOI".to_owned(),
+                aoi_geojson: None,
+                query: serde_json::Map::new(),
+                search_stats: None,
+                candidates: vec![mk_item(&item1_id), mk_item(&item2_id)],
+            },
+            workbench: insar_core::SearchWorkbenchState {
+                batch_id: "batch-dest-rollback".to_owned(),
+                checked_item_ids: vec![item1_id.clone(), item2_id.clone()],
+                page_index: 0,
+                page_size: 10,
+                revision: 0,
+            },
+            activate_workbench: false,
+        };
+        store.save_search_batch(&batch_req).unwrap();
+        let create_req = insar_core::StoreCreateTaskRequest {
+            task_id: "task-dest-rollback".to_owned(),
+            batch_id: "batch-dest-rollback".to_owned(),
+            selected_item_ids: vec![item1_id.clone(), item2_id.clone()],
+            checked_item_ids: vec![item1_id.clone(), item2_id.clone()],
+            page_index: 0,
+            page_size: 10,
+            output_root: out_dir.clone(),
+            layout: insar_core::DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+        };
+        store.create_task(&create_req).unwrap();
+        let orig_dest1 = out_dir.join("scene1_SUBSET.h5");
+        let orig_dest2 = out_dir.join("scene2_SUBSET.h5");
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: "task-dest-rollback".to_owned(),
+                item_id: item1_id.clone(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: orig_dest1.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-18T00:00:01Z".to_owned(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: "task-dest-rollback".to_owned(),
+                item_id: item2_id.clone(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: orig_dest2,
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "ERR".to_owned(),
+                    reason_zh: "failed".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: "2026-12-18T00:00:01Z".to_owned(),
+            },
+        ];
+        store
+            .finalize_external_download_batch_atomic(
+                "task-dest-rollback",
+                &results,
+                "2026-12-18T00:00:02Z",
+            )
+            .unwrap();
+
+        let new_dest = out_dir.join("concat.h5");
+        let err = store
+            .update_completed_item_destinations_atomic(
+                "task-dest-rollback",
+                &[(item1_id.clone(), new_dest.clone()), (item2_id, new_dest)],
+            )
+            .expect_err("updating a batch containing a failed row must fail atomically");
+        assert!(
+            matches!(err, StoreError::InvalidSnapshot { ref reason } if reason.contains("not completed")),
+            "unexpected error: {err:?}"
+        );
+
+        let stored_json: String = store
+            .connection
+            .query_row(
+                "SELECT result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                params!["task-dest-rollback", item1_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: insar_core::DownloadItemResult = serde_json::from_str(&stored_json).unwrap();
+        assert_eq!(
+            stored.destination, orig_dest1,
+            "first item destination MUST roll back when second item fails"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

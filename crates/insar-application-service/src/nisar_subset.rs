@@ -1641,7 +1641,12 @@ impl ApplicationService {
                 selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
             };
-            let context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            let mut context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            context.prepared.intent = context
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
             intents.push(context.prepared);
         }
         if intents.is_empty() {
@@ -1819,9 +1824,16 @@ impl ApplicationService {
                     .collect(),
                 selected_polarizations: item.prepared_intent.selected_polarizations.clone(),
             };
-            let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
-            if prepared.prepared.intent.canonical_intent_sha256
-                != item.prepared_intent.canonical_intent_sha256
+            let mut prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
+            prepared.prepared.intent = prepared
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
+            if item.prepared_intent.concat_adjacent_rslc_frames
+                != request.concat_adjacent_rslc_frames
+                || prepared.prepared.intent.canonical_intent_sha256
+                    != item.prepared_intent.canonical_intent_sha256
                 || prepared.prepared.intent != item.prepared_intent
             {
                 return Err(ApplicationServiceError::NisarSubsetV2PreparedIntentIdentityMismatch);

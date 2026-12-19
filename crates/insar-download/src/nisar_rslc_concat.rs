@@ -459,25 +459,57 @@ fn read_scalar_f64(group: &H5Group, name: &str) -> Option<f64> {
     }
 }
 
-fn read_scalar_i64(group: &H5Group, name: &str) -> Option<i64> {
-    let ds = group.dataset(name).ok()?;
+fn try_read_scalar_i64(group: &H5Group, name: &str) -> Result<Option<i64>, String> {
+    let Ok(ds) = group.dataset(name) else {
+        return Ok(None);
+    };
     if !is_scalar_dataset(&ds) {
-        return None;
+        return Err(format!("{name} is not a scalar dataset"));
     }
-    match classify_dataset_scalar_kind(&ds)? {
-        ScalarKind::I64 => ds.read_scalar::<i64>().ok(),
-        ScalarKind::U64 => ds
-            .read_scalar::<u64>()
-            .ok()
-            .and_then(|v| i64::try_from(v).ok()),
-        ScalarKind::I32 => ds.read_scalar::<i32>().ok().map(i64::from),
-        ScalarKind::U32 => ds.read_scalar::<u32>().ok().map(i64::from),
-        ScalarKind::I16 => ds.read_scalar::<i16>().ok().map(i64::from),
-        ScalarKind::U16 => ds.read_scalar::<u16>().ok().map(i64::from),
-        ScalarKind::I8 => ds.read_scalar::<i8>().ok().map(i64::from),
-        ScalarKind::U8 => ds.read_scalar::<u8>().ok().map(i64::from),
-        _ => None,
+    match classify_dataset_scalar_kind(&ds) {
+        Some(ScalarKind::I64) => ds
+            .read_scalar::<i64>()
+            .map(Some)
+            .map_err(|e| format!("{name} i64 read failed: {e}")),
+        Some(ScalarKind::U64) => {
+            let v = ds
+                .read_scalar::<u64>()
+                .map_err(|e| format!("{name} u64 read failed: {e}"))?;
+            i64::try_from(v)
+                .map(Some)
+                .map_err(|_| format!("{name} u64 value ({v}) exceeds i64::MAX"))
+        }
+        Some(ScalarKind::I32) => ds
+            .read_scalar::<i32>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} i32 read failed: {e}")),
+        Some(ScalarKind::U32) => ds
+            .read_scalar::<u32>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} u32 read failed: {e}")),
+        Some(ScalarKind::I16) => ds
+            .read_scalar::<i16>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} i16 read failed: {e}")),
+        Some(ScalarKind::U16) => ds
+            .read_scalar::<u16>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} u16 read failed: {e}")),
+        Some(ScalarKind::I8) => ds
+            .read_scalar::<i8>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} i8 read failed: {e}")),
+        Some(ScalarKind::U8) => ds
+            .read_scalar::<u8>()
+            .map(|v| Some(i64::from(v)))
+            .map_err(|e| format!("{name} u8 read failed: {e}")),
+        other => Err(format!("{name} has non-integer scalar dtype {other:?}")),
     }
+}
+
+#[cfg(test)]
+fn read_scalar_i64(group: &H5Group, name: &str) -> Option<i64> {
+    try_read_scalar_i64(group, name).ok().flatten()
 }
 
 fn read_ident_string(file: &H5File, band: &str, name: &str) -> Option<String> {
@@ -488,11 +520,16 @@ fn read_ident_string(file: &H5File, band: &str, name: &str) -> Option<String> {
     read_scalar_string(&ds).ok().map(|s| s.trim().to_owned())
 }
 
+fn try_read_ident_i64(file: &H5File, band: &str, name: &str) -> Result<Option<i64>, String> {
+    let Ok(grp) = file.group(&format!("/science/{band}/identification")) else {
+        return Ok(None);
+    };
+    try_read_scalar_i64(&grp, name)
+}
+
+#[cfg(test)]
 fn read_ident_i64(file: &H5File, band: &str, name: &str) -> Option<i64> {
-    let grp = file
-        .group(&format!("/science/{band}/identification"))
-        .ok()?;
-    read_scalar_i64(&grp, name)
+    try_read_ident_i64(file, band, name).ok().flatten()
 }
 
 fn median_f64(values: &mut [f64]) -> Option<f64> {
@@ -2515,13 +2552,16 @@ pub fn execute_nisar_rslc_concat(
     let ordered_files: Vec<&H5File> = entries.iter().map(|(i, _, _)| &raw_files[*i]).collect();
 
     // Check pass identity attributes across all frames.
-    let ref_track = read_ident_i64(ordered_files[0], &primary_band, "trackNumber");
+    let ref_track = try_read_ident_i64(ordered_files[0], &primary_band, "trackNumber")
+        .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?;
     let ref_pass = read_ident_string(ordered_files[0], &primary_band, "orbitPassDirection");
     let ref_look = read_ident_string(ordered_files[0], &primary_band, "lookDirection");
-    let ref_cycle = read_ident_i64(ordered_files[0], &primary_band, "cycleNumber");
+    let ref_cycle = try_read_ident_i64(ordered_files[0], &primary_band, "cycleNumber")
+        .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?;
     let ref_tok = parse_nisar_granule_tokens(&entries[0].2);
     for (pos, f) in ordered_files.iter().enumerate().skip(1) {
-        let trk = read_ident_i64(f, &primary_band, "trackNumber");
+        let trk = try_read_ident_i64(f, &primary_band, "trackNumber")
+            .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?;
         if ref_track.is_some() && trk.is_some() && ref_track != trk {
             return Err(NisarRslcConcatError::PassMismatch {
                 reason: format!("trackNumber mismatch {:?} vs {:?}", ref_track, trk),
@@ -2539,7 +2579,8 @@ pub fn execute_nisar_rslc_concat(
                 reason: format!("lookDirection mismatch {:?} vs {:?}", ref_look, look),
             });
         }
-        let cyc = read_ident_i64(f, &primary_band, "cycleNumber");
+        let cyc = try_read_ident_i64(f, &primary_band, "cycleNumber")
+            .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?;
         if ref_cycle.is_some() && cyc.is_some() && ref_cycle != cyc {
             return Err(NisarRslcConcatError::PassMismatch {
                 reason: format!("cycleNumber mismatch {:?} vs {:?}", ref_cycle, cyc),
@@ -2663,7 +2704,9 @@ pub fn execute_nisar_rslc_concat(
         let zt_start = zt_aligned[0];
         let zt_end = *zt_aligned.last().unwrap_or(&zt_start);
         let has_exc =
-            match read_ident_i64(ordered_files[pos], &primary_band, "hasInputDataException") {
+            match try_read_ident_i64(ordered_files[pos], &primary_band, "hasInputDataException")
+                .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?
+            {
                 Some(v) => {
                     u8::try_from(v).map_err(|_| NisarRslcConcatError::IncompatibleSchema {
                         reason: format!(
@@ -3114,7 +3157,9 @@ pub fn execute_nisar_rslc_concat(
     for (pos, f) in ordered_files.iter().enumerate() {
         let geo_path = format!("/science/{primary_band}/RSLC/metadata/geolocationGrid");
         if let Ok(geo) = f.group(&geo_path) {
-            if let Some(epsg) = read_scalar_i64(&geo, "epsg") {
+            if let Some(epsg) = try_read_scalar_i64(&geo, "epsg")
+                .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?
+            {
                 if let Some(re) = ref_epsg {
                     if re != epsg {
                         return Err(NisarRslcConcatError::IncompatibleSchema {
@@ -3376,11 +3421,19 @@ pub fn execute_nisar_rslc_concat(
         req.output_filename.as_deref(),
         &concat_fp,
     )?;
-    // If any candidate already holds the exact same eostage_concat_identity, reuse it cleanly.
+    // If any candidate already holds the exact same eostage_concat_identity AND passes
+    // full structural/payload verification, reuse it cleanly; if a pre-existing file
+    // has a matching attribute but is corrupted/truncated, skip it so we build a fresh
+    // verified staging file and promote to a non-clobbering suffixed filename.
     for (cand_path, cand_name, is_alt) in &candidates {
         if cand_path.exists() || cand_path.symlink_metadata().is_ok() {
             check_target_not_symlink(cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
-            if existing_file_matches_identity(cand_path, &concat_fp) {
+            if existing_file_matches_identity(cand_path, &concat_fp)
+                && verify_regular_non_symlink(cand_path).is_ok()
+                && verify_concat_output(cand_path, &primary_band, total_az, &freq_plans, 0, 0, None)
+                    .is_ok()
+                && verify_existing_optional_metadata(cand_path, &primary_band).is_ok()
+            {
                 let meta =
                     verify_regular_non_symlink(cand_path).map_err(NisarRslcConcatError::Io)?;
                 let mut freq_shapes_out = BTreeMap::new();
@@ -3708,16 +3761,21 @@ pub fn execute_nisar_rslc_concat(
         }
 
         // Merge validSamplesSubSwath{1..N}, shifting valid column indices by col_start.
-        let max_subswaths = ordered_files
-            .iter()
-            .filter_map(|f| {
-                f.group(&format!("/{freq_rel}"))
-                    .ok()
-                    .and_then(|g| read_scalar_i64(&g, "numberOfSubSwaths"))
-            })
-            .max()
-            .unwrap_or(0)
-            .max(0) as usize;
+        let mut max_subswaths = 0usize;
+        for f in &ordered_files {
+            if let Ok(g) = f.group(&format!("/{freq_rel}")) {
+                if let Some(n) = try_read_scalar_i64(&g, "numberOfSubSwaths")
+                    .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?
+                {
+                    let n_usize = usize::try_from(n).map_err(|_| {
+                        NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!("numberOfSubSwaths out of range ({n})"),
+                        }
+                    })?;
+                    max_subswaths = max_subswaths.max(n_usize);
+                }
+            }
+        }
         for s_idx in 1..=max_subswaths.max(1) {
             let name = format!("validSamplesSubSwath{s_idx}");
             if anchor_fg.dataset(&name).is_err() {
@@ -4240,7 +4298,18 @@ pub fn execute_nisar_rslc_concat(
     for (cand_path, cand_name, is_alt) in candidates {
         if cand_path.symlink_metadata().is_ok() {
             check_target_not_symlink(&cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
-            if existing_file_matches_identity(&cand_path, &concat_fp) {
+            if existing_file_matches_identity(&cand_path, &concat_fp)
+                && verify_concat_output(
+                    &cand_path,
+                    &primary_band,
+                    total_az,
+                    &freq_plans,
+                    orbit_epochs,
+                    attitude_epochs,
+                    geo_shape,
+                )
+                .is_ok()
+            {
                 let existing_meta =
                     verify_regular_non_symlink(&cand_path).map_err(NisarRslcConcatError::Io)?;
                 promoted = Some((cand_path, cand_name, is_alt, existing_meta.len()));
@@ -4258,7 +4327,18 @@ pub fn execute_nisar_rslc_concat(
             }
             NoClobberPromoteOutcome::TargetExists => {
                 check_target_not_symlink(&cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
-                if existing_file_matches_identity(&cand_path, &concat_fp) {
+                if existing_file_matches_identity(&cand_path, &concat_fp)
+                    && verify_concat_output(
+                        &cand_path,
+                        &primary_band,
+                        total_az,
+                        &freq_plans,
+                        orbit_epochs,
+                        attitude_epochs,
+                        geo_shape,
+                    )
+                    .is_ok()
+                {
                     let existing_meta =
                         verify_regular_non_symlink(&cand_path).map_err(NisarRslcConcatError::Io)?;
                     promoted = Some((cand_path, cand_name, is_alt, existing_meta.len()));
@@ -4491,6 +4571,86 @@ fn verify_concat_output(
         }
     }
 
+    Ok(())
+}
+
+/// Validates any present `orbit`, `attitude`, or `geolocationGrid` groups in an
+/// already-written concat candidate during the pre-staging reuse check, before
+/// exact expected epoch counts are computed.
+fn verify_existing_optional_metadata(path: &Path, band: &str) -> Result<(), NisarRslcConcatError> {
+    let f = H5File::open(path).map_err(|e| {
+        NisarRslcConcatError::VerificationFailed(format!("reopen candidate failed: {e}"))
+    })?;
+    if let Ok(orb) = f.group(&format!("/science/{band}/RSLC/metadata/orbit")) {
+        let ot = read_f64_1d(&orb, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
+        if ot.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "orbit/time empty in existing candidate".to_owned(),
+            ));
+        }
+        if ot.len() >= 2 {
+            validate_strict_monotonic_axis(&ot, "verify existing orbit/time")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+        for vec_name in ["position", "velocity"] {
+            if let Ok(ds) = orb.dataset(vec_name) {
+                if ds.shape().first().copied() != Some(ot.len()) {
+                    return Err(NisarRslcConcatError::VerificationFailed(format!(
+                        "orbit/{vec_name} shape mismatch in existing candidate"
+                    )));
+                }
+            }
+        }
+    }
+    if let Ok(att) = f.group(&format!("/science/{band}/RSLC/metadata/attitude")) {
+        let at = read_f64_1d(&att, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
+        if at.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "attitude/time empty in existing candidate".to_owned(),
+            ));
+        }
+        if at.len() >= 2 {
+            validate_strict_monotonic_axis(&at, "verify existing attitude/time")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+        if let Ok(qds) = att.dataset("quaternions") {
+            let (sh, qbytes, kind) =
+                read_dataset_raw_bytes(&qds).map_err(NisarRslcConcatError::VerificationFailed)?;
+            if sh.first().copied() != Some(at.len()) {
+                return Err(NisarRslcConcatError::VerificationFailed(
+                    "attitude/quaternions shape mismatch in existing candidate".to_owned(),
+                ));
+            }
+            if kind == ScalarKind::F64 && sh.len() == 2 && sh[1] == 4 {
+                for r in 1..sh[0] {
+                    let dot = (0..4)
+                        .map(|c| {
+                            read_f64_elem(&qbytes, (r - 1) * 4 + c)
+                                * read_f64_elem(&qbytes, r * 4 + c)
+                        })
+                        .sum::<f64>();
+                    if dot < -1e-6 {
+                        return Err(NisarRslcConcatError::VerificationFailed(
+                            "quaternion hemisphere flip in existing candidate".to_owned(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(geo) = f.group(&format!("/science/{band}/RSLC/metadata/geolocationGrid")) {
+        let gt = read_f64_1d(&geo, "zeroDopplerTime")
+            .map_err(NisarRslcConcatError::VerificationFailed)?;
+        if gt.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "geolocationGrid/zeroDopplerTime empty in existing candidate".to_owned(),
+            ));
+        }
+        if gt.len() >= 2 {
+            validate_strict_monotonic_axis(&gt, "verify existing geolocationGrid/zeroDopplerTime")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+    }
     Ok(())
 }
 
@@ -6407,6 +6567,227 @@ mod tests {
         assert!(
             err.to_string().contains("out of u8 range"),
             "unexpected oob error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_existing_file_with_matching_identity_is_not_reused_and_promotes_suffixed() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("corrupt_reuse");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.500000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+
+        let out_dir = dir.join("out");
+        let aoi = Some([94.0, 29.1, 94.9, 29.9]);
+        let first = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat should succeed");
+        assert!(!first.collision_renamed);
+
+        // Corrupt the pre-existing file by removing HH payload while preserving eostage_concat_identity!
+        {
+            let h5 = H5File::open_rw(&first.output_path).unwrap();
+            let fg = h5.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            fg.unlink("HH").unwrap();
+            h5.flush().unwrap();
+        }
+        let corrupt_bytes = fs::read(&first.output_path).unwrap();
+        assert!(existing_file_matches_identity(
+            &first.output_path,
+            &first.concat_fingerprint
+        ));
+
+        let second = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("corrupt existing file must be bypassed via no-clobber suffixed output");
+
+        assert!(second.collision_renamed);
+        assert_ne!(second.output_path, first.output_path);
+        assert!(second.output_filename.contains("_CONCAT_SUBSET-"));
+        assert_eq!(
+            fs::read(&first.output_path).unwrap(),
+            corrupt_bytes,
+            "corrupted occupied file must not be clobbered"
+        );
+        let check_h5 = H5File::open(&second.output_path).unwrap();
+        assert!(check_h5
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+            .is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_on_overflowing_u64_has_input_data_exception() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("u64_overflow_exc");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.500000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+        {
+            let h5 = H5File::open_rw(&f73).unwrap();
+            let g = h5.group("/science/LSAR/identification").unwrap();
+            let _ = g.unlink("hasInputDataException");
+            g.new_dataset::<u64>()
+                .create("hasInputDataException")
+                .unwrap()
+                .write_scalar(&u64::MAX)
+                .unwrap();
+            h5.flush().unwrap();
+        }
+        let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: dir.join("out"),
+            output_filename: None,
+        })
+        .expect_err("overflowing u64 hasInputDataException must fail closed");
+        assert!(
+            err.to_string().contains("exceeds i64::MAX"),
+            "unexpected u64 overflow error: {err}"
         );
 
         let _ = fs::remove_dir_all(&dir);

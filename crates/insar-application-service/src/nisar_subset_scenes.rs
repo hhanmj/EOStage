@@ -638,6 +638,10 @@ impl ApplicationService {
                     "delivery_kind".to_owned(),
                     Value::String("nisar_direct_rslc_subset_v2".to_owned()),
                 ),
+                (
+                    "concat_adjacent_rslc_frames".to_owned(),
+                    Value::Bool(request.concat_adjacent_rslc_frames),
+                ),
             ]),
             search_stats: None,
             candidates: candidates.clone(),
@@ -665,8 +669,15 @@ impl ApplicationService {
                 .load_search_batch(&batch_id)
                 .map_err(ApplicationServiceError::from)?
             {
-                if existing.candidates != candidates {
-                    return Err(invalid("NISAR 裁剪任务编号已用于不同来源"));
+                if existing.candidates != candidates
+                    || existing
+                        .query
+                        .get("concat_adjacent_rslc_frames")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        != request.concat_adjacent_rslc_frames
+                {
+                    return Err(invalid("NISAR 裁剪任务编号已用于不同来源或拼接模式"));
                 }
             } else {
                 store

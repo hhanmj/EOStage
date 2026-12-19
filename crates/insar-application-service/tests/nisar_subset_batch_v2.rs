@@ -3174,3 +3174,70 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
     service.shutdown().unwrap();
     let _ = fs::remove_dir_all(&output_root);
 }
+
+#[test]
+fn v2_batch_prepare_and_confirm_bind_rslc_concat_mode_into_intent_identity() {
+    let dir = std::env::temp_dir().join(format!(
+        "eostage_v2_batch_concat_identity_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("store.sqlite");
+    freeze_source(&db);
+    let service = fixture_service(&db);
+    let items = source_items();
+    let source_ids = vec![items[0].item_id.clone(), items[1].item_id.clone()];
+    let geometry = rectangle(2.0, 2.0, 28.0, 28.0);
+
+    let mut req_off = prepare_request(source_ids.clone(), geometry.clone());
+    req_off.concat_adjacent_rslc_frames = false;
+    let prepared_off = service.prepare_nisar_subset_batch_v2(&req_off).unwrap();
+
+    let mut req_on = prepare_request(source_ids, geometry);
+    req_on.concat_adjacent_rslc_frames = true;
+    let prepared_on = service.prepare_nisar_subset_batch_v2(&req_on).unwrap();
+
+    assert_eq!(prepared_off.intents.len(), prepared_on.intents.len());
+    for (off_it, on_it) in prepared_off.intents.iter().zip(prepared_on.intents.iter()) {
+        assert!(!off_it.intent.concat_adjacent_rslc_frames);
+        assert!(on_it.intent.concat_adjacent_rslc_frames);
+        assert_ne!(
+            off_it.intent.canonical_intent_sha256, on_it.intent.canonical_intent_sha256,
+            "toggling concat_adjacent_rslc_frames MUST change V2 prepared intent digest"
+        );
+    }
+
+    // Confirming a concat=false prepared intent with concat=true MUST fail closed.
+    let err = service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared_off.workbench_revision,
+            items: prepared_off
+                .intents
+                .into_iter()
+                .map(|entry| NisarConfirmSubsetBatchItemV2 {
+                    source_item_id: entry.source_item_id,
+                    prepared_intent: entry.intent,
+                })
+                .collect(),
+            task_id: "task-concat-mismatch".to_owned(),
+            output_root: dir.join("out"),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: true,
+        })
+        .expect_err("confirming with mismatched concat mode must fail closed");
+    assert_eq!(
+        err.code(),
+        "NISAR_SUBSET_V2_PREPARED_INTENT_IDENTITY_MISMATCH"
+    );
+
+    let _ = service.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

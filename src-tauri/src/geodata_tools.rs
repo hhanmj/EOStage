@@ -30021,6 +30021,81 @@ pub fn extract_geojson_bbox_wgs84(
     bounds
 }
 
+/// Resolve the canonical NISAR granule identifier for a persisted V2 task item.
+/// Prefers explicit metadata (`granule_id`, `provider_product_id`,
+/// `asset_access.reference.provider_product_id`, `display_name`) before falling
+/// back to the output filename stem (stripping `_SUBSET.h5` or `_SUBSET-<hash>.h5`)
+/// so collision-suffixed filenames and composite `provider_product_key` item IDs
+/// still group accurately into same-pass adjacent frame chains.
+pub fn resolve_nisar_granule_id_for_task_item(entry: &insar_core::StoreTaskPageItem) -> String {
+    let mut candidates: Vec<&str> = Vec::with_capacity(5);
+    if let Some(gid) = entry
+        .item
+        .metadata
+        .get("granule_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(gid);
+    }
+    if let Some(ppid) = entry
+        .item
+        .metadata
+        .get("provider_product_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(ppid);
+    }
+    if let Some(ppid) = entry
+        .item
+        .asset_access
+        .as_ref()
+        .map(|a| a.reference.provider_product_id.trim())
+        .filter(|s| !s.is_empty())
+    {
+        candidates.push(ppid);
+    }
+    let display = entry.item.display_name.trim();
+    if !display.is_empty() {
+        candidates.push(display);
+    }
+    let filename_stem = entry
+        .destination
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .and_then(|s| {
+            s.strip_suffix("_SUBSET.h5").or_else(|| {
+                let without_ext = s.strip_suffix(".h5")?;
+                let (stem, suffix) = without_ext.rsplit_once("_SUBSET-")?;
+                if !stem.is_empty() && !suffix.is_empty() {
+                    Some(stem)
+                } else {
+                    None
+                }
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(stem) = filename_stem {
+        candidates.push(stem);
+    }
+    if let Some(parsed) = candidates
+        .iter()
+        .copied()
+        .find(|cand| insar_core::parse_nisar_granule_tokens(cand).is_some())
+    {
+        return parsed.to_owned();
+    }
+    candidates
+        .first()
+        .map(|&s| s.to_owned())
+        .unwrap_or_else(|| entry.item.item_id.clone())
+}
+
 /// Post-download finalizer for V2 Store-backed L1 RSLC subset tasks.
 ///
 /// Reads completed task items from Store, groups same-pass adjacent frames, runs
@@ -30057,22 +30132,7 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
             break;
         }
         for entry in page.items {
-            let gid = entry
-                .item
-                .metadata
-                .get("granule_id")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    entry
-                        .destination
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .and_then(|s| s.strip_suffix("_SUBSET.h5"))
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| entry.item.item_id.clone());
+            let gid = resolve_nisar_granule_id_for_task_item(&entry);
             item_id_by_granule.insert(gid.clone(), entry.item.item_id);
             all_granule_ids.push(gid.clone());
             if entry.status == insar_core::DownloadItemStatus::Completed {
@@ -30177,62 +30237,91 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
                             .map(|item_id| (item_id.clone(), concat_res.output_path.clone()))
                     })
                     .collect();
-                let store_updated =
+                let store_update_result = if updates.len() != group.member_ids.len() {
+                    Err(format!(
+                        "STORE_DESTINATION_UPDATE_FAILED: missing item_id mapping ({}/{})",
+                        updates.len(),
+                        group.member_ids.len()
+                    ))
+                } else {
                     match service.update_completed_task_item_destinations(task_id, &updates) {
-                        Ok(count) => count == updates.len(),
-                        Err(err) => {
-                            events.push(serde_json::json!({
-                                "ok": false,
-                                "mode": "rslc_along_track_concat",
-                                "fallback_separate": true,
-                                "task_id": task_id,
-                                "group_id": group.group_id,
-                                "error": format!("STORE_DESTINATION_UPDATE_FAILED: {err}"),
-                            }));
-                            false
-                        }
-                    };
-                if store_updated {
-                    pending_cleanup.push((
-                        concat_res.output_path.clone(),
-                        inputs,
-                        concat_res.output_bytes,
-                    ));
+                        Ok(count) if count == updates.len() => Ok(()),
+                        Ok(count) => Err(format!(
+                            "STORE_DESTINATION_UPDATE_FAILED: updated {count}/{} completed rows",
+                            updates.len()
+                        )),
+                        Err(err) => Err(format!("STORE_DESTINATION_UPDATE_FAILED: {err}")),
+                    }
+                };
+                match store_update_result {
+                    Ok(()) => {
+                        pending_cleanup.push((
+                            concat_res.output_path.clone(),
+                            inputs,
+                            concat_res.output_bytes,
+                        ));
+                        events.push(serde_json::json!({
+                            "ok": true,
+                            "mode": "rslc_along_track_concat",
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": concat_res.output_path.to_string_lossy(),
+                            "output_filename": concat_res.output_filename,
+                            "output_bytes": concat_res.output_bytes,
+                            "collision_renamed": concat_res.collision_renamed,
+                            "store_updated": true,
+                            "frame_span": concat_res.frame_span_token,
+                            "primary_anchor_frame": concat_res.primary_anchor_frame,
+                            "anchor_selection_reason": concat_res.anchor_selection_reason,
+                            "total_azimuth_lines": concat_res.total_azimuth_lines,
+                            "seam_stats": concat_res.seam_stats,
+                            "warnings": concat_res.warnings,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id.clone(),
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames.clone(),
+                            frame_span_token: group.frame_span_token.clone(),
+                            pass_date: group.pass_date.clone(),
+                            status: "rslc_concat_completed".to_owned(),
+                            mosaic_output_file: Some(concat_res.output_filename),
+                            diagnostic: if concat_res.warnings.is_empty() {
+                                None
+                            } else {
+                                Some(concat_res.warnings.join("; "))
+                            },
+                            members,
+                        });
+                    }
+                    Err(diag) => {
+                        // NEVER report concat success or delete constituent temporary files
+                        // if durable Store destination persistence failed!
+                        events.push(serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "store_updated": false,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "error": diag,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id.clone(),
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames.clone(),
+                            frame_span_token: group.frame_span_token.clone(),
+                            pass_date: group.pass_date.clone(),
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
                 }
-                events.push(serde_json::json!({
-                    "ok": true,
-                    "mode": "rslc_along_track_concat",
-                    "task_id": task_id,
-                    "group_id": group.group_id,
-                    "output_path": concat_res.output_path.to_string_lossy(),
-                    "output_filename": concat_res.output_filename,
-                    "output_bytes": concat_res.output_bytes,
-                    "collision_renamed": concat_res.collision_renamed,
-                    "store_updated": store_updated,
-                    "frame_span": concat_res.frame_span_token,
-                    "primary_anchor_frame": concat_res.primary_anchor_frame,
-                    "anchor_selection_reason": concat_res.anchor_selection_reason,
-                    "total_azimuth_lines": concat_res.total_azimuth_lines,
-                    "seam_stats": concat_res.seam_stats,
-                    "warnings": concat_res.warnings,
-                }));
-                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
-                    group_id: group.group_id.clone(),
-                    cycle: group.cycle,
-                    track: group.track,
-                    direction: group.direction,
-                    frames: group.frames.clone(),
-                    frame_span_token: group.frame_span_token.clone(),
-                    pass_date: group.pass_date.clone(),
-                    status: "rslc_concat_completed".to_owned(),
-                    mosaic_output_file: Some(concat_res.output_filename),
-                    diagnostic: if concat_res.warnings.is_empty() {
-                        None
-                    } else {
-                        Some(concat_res.warnings.join("; "))
-                    },
-                    members,
-                });
             }
             Err(err) => {
                 let diag = err.to_string();
@@ -30298,6 +30387,98 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
     Ok((events, manifest_written))
 }
 
+/// Poll a V2 Store-backed L1 RSLC subset task until it reaches a terminal state
+/// (`Completed`, `Failed`, `Cancelled`, `Interrupted`, or removed), keeping the
+/// watcher alive across `Paused` intervals so resumed tasks still concatenate.
+pub fn watch_v2_rslc_concat_until_terminal<F>(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+    poll_interval: std::time::Duration,
+    mut emit_event: F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    loop {
+        match service.task_lifecycle_status_and_revision(task_id) {
+            Ok(Some((insar_core::TaskLifecycleStatus::Completed, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Failed, _))) => {
+                match finalize_nisar_rslc_concat_for_v2_task(
+                    service,
+                    task_id,
+                    output_dir,
+                    aoi_bbox_wgs84,
+                    band_hint,
+                ) {
+                    Ok((events, _)) => {
+                        for event in events {
+                            emit_event(event);
+                        }
+                    }
+                    Err(err) => {
+                        emit_event(serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "task_id": task_id,
+                            "error": format!("NISAR_RSLC_CONCAT_FINALIZE_FAILED: {err}"),
+                        }));
+                    }
+                }
+                break;
+            }
+            Ok(Some((insar_core::TaskLifecycleStatus::Cancelled, _))) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "cancelled": true,
+                    "status": "cancelled",
+                    "task_id": task_id,
+                    "diagnostic": "task_cancelled_before_rslc_concat",
+                }));
+                break;
+            }
+            Ok(Some((insar_core::TaskLifecycleStatus::Interrupted, _))) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "interrupted",
+                    "task_id": task_id,
+                    "diagnostic": "task_interrupted_before_rslc_concat",
+                }));
+                break;
+            }
+            Ok(None) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "missing",
+                    "task_id": task_id,
+                    "diagnostic": "task_not_found_before_rslc_concat",
+                }));
+                break;
+            }
+            Err(err) => {
+                emit_event(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "status": "error",
+                    "task_id": task_id,
+                    "diagnostic": format!("task_status_poll_failed: {err}"),
+                }));
+                break;
+            }
+            // Keep watching paused tasks: users can resume them later and complete.
+            Ok(Some((insar_core::TaskLifecycleStatus::Paused, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Queued, _)))
+            | Ok(Some((insar_core::TaskLifecycleStatus::Running, _))) => {}
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
 /// Spawn a non-blocking watcher that waits for a V2 Store-backed L1 RSLC subset task
 /// to settle, then runs `finalize_nisar_rslc_concat_for_v2_task` and emits events.
 pub fn spawn_nisar_rslc_concat_after_v2_task(
@@ -30310,46 +30491,17 @@ pub fn spawn_nisar_rslc_concat_after_v2_task(
 ) {
     use tauri::Emitter;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut ever_started = false;
-        let mut paused_ticks = 0u32;
-        loop {
-            match service.task_lifecycle_status_and_revision(&task_id) {
-                Ok(Some((insar_core::TaskLifecycleStatus::Completed, _)))
-                | Ok(Some((insar_core::TaskLifecycleStatus::Failed, _))) => {
-                    if let Ok((events, _)) = finalize_nisar_rslc_concat_for_v2_task(
-                        &service,
-                        &task_id,
-                        &output_dir,
-                        aoi_bbox_wgs84,
-                        &band_hint,
-                    ) {
-                        for event in events {
-                            let _ = app.emit("nisar:subset-mosaic-done", event);
-                        }
-                    }
-                    break;
-                }
-                Ok(Some((insar_core::TaskLifecycleStatus::Cancelled, _)))
-                | Ok(Some((insar_core::TaskLifecycleStatus::Interrupted, _)))
-                | Ok(None)
-                | Err(_) => {
-                    break;
-                }
-                Ok(Some((insar_core::TaskLifecycleStatus::Paused, _))) => {
-                    paused_ticks = paused_ticks.saturating_add(1);
-                    let max_paused = if ever_started { 300 } else { 60 };
-                    if paused_ticks >= max_paused {
-                        break;
-                    }
-                }
-                Ok(Some((insar_core::TaskLifecycleStatus::Queued, _)))
-                | Ok(Some((insar_core::TaskLifecycleStatus::Running, _))) => {
-                    ever_started = true;
-                    paused_ticks = 0;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs(1));
-        }
+        watch_v2_rslc_concat_until_terminal(
+            &service,
+            &task_id,
+            &output_dir,
+            aoi_bbox_wgs84,
+            &band_hint,
+            std::time::Duration::from_secs(1),
+            |event| {
+                let _ = app.emit("nisar:subset-mosaic-done", event);
+            },
+        );
     });
 }
 
@@ -48181,6 +48333,249 @@ mod raster_probe_source_tests {
             .find(|it| it.item.item_id == target_item_id)
             .unwrap();
         assert_eq!(item1.destination.as_deref(), Some(new_dest.as_path()));
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolve_nisar_granule_id_handles_provider_product_id_and_collision_filenames() {
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+
+        let mut meta1 = serde_json::Map::new();
+        meta1.insert("provider_product_id".to_owned(), json!(gid1));
+        let item1 = insar_core::StoreTaskPageItem {
+            ordinal: 0,
+            item: insar_core::SnapshotItem {
+                item_id: "asf.nisar.rslc::NISAR_L1_RSLC_BETA::composite-165".to_owned(),
+                provider_id: "asf.nisar.rslc".to_owned(),
+                display_name: "display-override".to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: meta1,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            },
+            checked: true,
+            status: insar_core::DownloadItemStatus::Completed,
+            bytes_completed: 100,
+            total_bytes: Some(100),
+            source_total_bytes: None,
+            local_reuse: None,
+            orbit_recheck: None,
+            bytes_per_second: 0.0,
+            attempt: 1,
+            destination: Some(PathBuf::from(format!("/tmp/{gid1}_SUBSET-a1b2c3d4.h5"))),
+            failure: None,
+            started_at: None,
+            finished_at: None,
+            retryable: false,
+        };
+        let item2 = insar_core::StoreTaskPageItem {
+            ordinal: 1,
+            item: insar_core::SnapshotItem {
+                item_id: "asf.nisar.rslc::NISAR_L1_RSLC_BETA::composite-166".to_owned(),
+                provider_id: "asf.nisar.rslc".to_owned(),
+                display_name: "display-override-2".to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            },
+            checked: true,
+            status: insar_core::DownloadItemStatus::Completed,
+            bytes_completed: 100,
+            total_bytes: Some(100),
+            source_total_bytes: None,
+            local_reuse: None,
+            orbit_recheck: None,
+            bytes_per_second: 0.0,
+            attempt: 1,
+            destination: Some(PathBuf::from(format!("/tmp/{gid2}_SUBSET-deadbeef.h5"))),
+            failure: None,
+            started_at: None,
+            finished_at: None,
+            retryable: false,
+        };
+
+        let r1 = resolve_nisar_granule_id_for_task_item(&item1);
+        let r2 = resolve_nisar_granule_id_for_task_item(&item2);
+        assert_eq!(r1, gid1);
+        assert_eq!(r2, gid2);
+        let groups = insar_core::group_same_pass_adjacent_frames(&[r1, r2]);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].can_along_track_concat);
+        assert_eq!(groups[0].frames, vec![165, 166]);
+    }
+
+    #[test]
+    fn watch_v2_rslc_concat_survives_paused_resume_and_reports_cancelled_diagnostic() {
+        let root =
+            std::env::temp_dir().join(format!("eostage_v2_rslc_watch_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        ));
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let f1 = out_dir.join(format!("{gid1}_SUBSET-1111aaaa.h5"));
+        let f2 = out_dir.join(format!("{gid2}_SUBSET-2222bbbb.h5"));
+        fs::write(&f1, b"not-hdf5-1").unwrap();
+        fs::write(&f2, b"not-hdf5-2").unwrap();
+
+        let mk_req =
+            |gid: &str, key: &str| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 10,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+            };
+        let rec_cancel = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "c1|rslc_concat=1"),
+                mk_req(gid2, "c2|rslc_concat=1"),
+            ])
+            .unwrap();
+        let (_, cancel_rev) = service
+            .task_lifecycle_status_and_revision(&rec_cancel.task_id)
+            .unwrap()
+            .unwrap();
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: rec_cancel.task_id.clone(),
+                expected_revision: cancel_rev,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-watch-test".to_owned(),
+                occurred_at: "2026-12-18T00:00:01Z".to_owned(),
+            })
+            .unwrap();
+        let mut cancel_events = Vec::new();
+        watch_v2_rslc_concat_until_terminal(
+            &service,
+            &rec_cancel.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+            std::time::Duration::from_millis(10),
+            |ev| cancel_events.push(ev),
+        );
+        assert_eq!(cancel_events.len(), 1);
+        assert_eq!(cancel_events[0]["cancelled"], true);
+        assert_eq!(cancel_events[0]["status"], "cancelled");
+
+        // Now pause a task, wait >100ms while paused, then finalize it to Completed
+        // and confirm the watcher stayed alive through Paused and ran finalization!
+        let rec_pause = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "p1|rslc_concat=1"),
+                mk_req(gid2, "p2|rslc_concat=1"),
+            ])
+            .unwrap();
+        let (_, pause_rev) = service
+            .task_lifecycle_status_and_revision(&rec_pause.task_id)
+            .unwrap()
+            .unwrap();
+        service
+            .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                task_id: rec_pause.task_id.clone(),
+                expected_revision: pause_rev,
+                command: insar_core::StoreTaskCommand {
+                    kind: insar_core::TaskStateCommandKind::PauseTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "pause-watch-test".to_owned(),
+                occurred_at: "2026-12-18T00:00:02Z".to_owned(),
+            })
+            .unwrap();
+
+        let svc_bg = service.clone();
+        let tid_bg = rec_pause.task_id.clone();
+        let f1_bg = f1.clone();
+        let f2_bg = f2.clone();
+        let resumer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let (_, r) = svc_bg
+                .task_lifecycle_status_and_revision(&tid_bg)
+                .unwrap()
+                .unwrap();
+            svc_bg
+                .update_download_task(&insar_core::StoreUpdateTaskRequest {
+                    task_id: tid_bg.clone(),
+                    expected_revision: r,
+                    command: insar_core::StoreTaskCommand {
+                        kind: insar_core::TaskStateCommandKind::ResumeTask,
+                        item_ids: Vec::new(),
+                    },
+                    event_id: "resume-watch-test".to_owned(),
+                    occurred_at: "2026-12-18T00:00:03Z".to_owned(),
+                })
+                .unwrap();
+            let results = vec![
+                insar_core::DownloadItemResult {
+                    task_id: tid_bg.clone(),
+                    item_id: gid1.to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f1_bg,
+                    bytes_written: 10,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-18T00:00:04Z".to_owned(),
+                },
+                insar_core::DownloadItemResult {
+                    task_id: tid_bg.clone(),
+                    item_id: gid2.to_owned(),
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f2_bg,
+                    bytes_written: 10,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-12-18T00:00:04Z".to_owned(),
+                },
+            ];
+            svc_bg
+                .finalize_pending_external_download_batch(&tid_bg, &results, 20)
+                .unwrap();
+        });
+
+        let mut events = Vec::new();
+        watch_v2_rslc_concat_until_terminal(
+            &service,
+            &rec_pause.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+            std::time::Duration::from_millis(10),
+            |ev| events.push(ev),
+        );
+        resumer.join().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "watcher must stay alive across Paused and finalize after Resume"
+        );
+        assert_eq!(events[0]["fallback_separate"], true);
+        assert!(f1.exists() && f2.exists());
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
