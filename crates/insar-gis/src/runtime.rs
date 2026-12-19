@@ -205,10 +205,110 @@ impl Drop for ThreadLocalGdalConfigGuard {
 }
 
 struct LoadedGisLibraries {
-    #[cfg(windows)]
-    _dll_directory: ProductDllDirectory,
     gdal: Option<Library>,
     proj: Library,
+    #[cfg(windows)]
+    _dll_directory: ProductDllDirectory,
+}
+
+enum LibraryLoadFailure {
+    #[cfg(windows)]
+    DirectoryInvalid { label: &'static str },
+    #[cfg(windows)]
+    DirectoryRegisterFailed { label: &'static str },
+    LibraryLoadFailed {
+        label: &'static str,
+        path: PathBuf,
+        error: libloading::Error,
+    },
+}
+
+impl LibraryLoadFailure {
+    fn into_native_error(self) -> NativeGisError {
+        match self {
+            #[cfg(windows)]
+            Self::DirectoryInvalid { label } => {
+                unavailable(format!("product-owned {label} DLL directory is invalid"))
+            }
+            #[cfg(windows)]
+            Self::DirectoryRegisterFailed { label } => unavailable(format!(
+                "product-owned {label} DLL directory could not be registered"
+            )),
+            Self::LibraryLoadFailed { label, path, error } => unavailable(format!(
+                "product-owned {label} runtime could not be loaded from {}: {error:?}",
+                path.display()
+            )),
+        }
+    }
+
+    fn into_sanitized_message(self) -> String {
+        match self {
+            #[cfg(windows)]
+            Self::DirectoryInvalid { label } => format!(
+                "{label} 动态库目录无效，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+            ),
+            #[cfg(windows)]
+            Self::DirectoryRegisterFailed { label } => format!(
+                "{label} 动态库目录无法注册，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+            ),
+            Self::LibraryLoadFailed { label, error, .. } => sanitized_loader_failure(label, &error),
+        }
+    }
+}
+
+fn load_raw_library(path: &Path, label: &'static str) -> Result<Library, LibraryLoadFailure> {
+    unsafe { load_library_with_product_search_path(path) }.map_err(|error| {
+        LibraryLoadFailure::LibraryLoadFailed {
+            label,
+            path: path.to_path_buf(),
+            error,
+        }
+    })
+}
+
+#[cfg(windows)]
+fn register_dll_directory(
+    lib_path: &Path,
+    label: &'static str,
+) -> Result<ProductDllDirectory, LibraryLoadFailure> {
+    let parent = lib_path
+        .parent()
+        .ok_or(LibraryLoadFailure::DirectoryInvalid { label })?;
+    ProductDllDirectory::add(parent)
+        .map_err(|_| LibraryLoadFailure::DirectoryRegisterFailed { label })
+}
+
+/// Single shared loader for full GDAL + PROJ runtime execution and preflight
+/// probing. Always registers only GDAL's directory on Windows and loads GDAL
+/// before PROJ so preflight probing can never diverge from runtime execution.
+fn load_gdal_and_proj_libraries(
+    gdal_path: &Path,
+    proj_path: &Path,
+) -> Result<LoadedGisLibraries, LibraryLoadFailure> {
+    #[cfg(windows)]
+    let dll_directory = register_dll_directory(gdal_path, "GDAL")?;
+    let gdal = load_raw_library(gdal_path, "GDAL")?;
+    let proj = load_raw_library(proj_path, "PROJ")?;
+    Ok(LoadedGisLibraries {
+        gdal: Some(gdal),
+        proj,
+        #[cfg(windows)]
+        _dll_directory: dll_directory,
+    })
+}
+
+/// Single shared loader for PROJ-only coordinate runtime execution and
+/// preflight probing. Always registers only PROJ's directory on Windows.
+fn load_proj_only_library(proj_path: &Path) -> Result<LoadedGisLibraries, LibraryLoadFailure> {
+    #[cfg(windows)]
+    let dll_directory = register_dll_directory(proj_path, "PROJ")?;
+    let proj = load_raw_library(proj_path, "PROJ")?;
+    Ok(LoadedGisLibraries {
+        gdal: None,
+        proj,
+        #[cfg(windows)]
+        _dll_directory: dll_directory,
+    })
 }
 
 type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), Arc<LoadedGisLibraries>>;
@@ -241,20 +341,10 @@ impl NativeGisRuntime {
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
             Arc::clone(existing)
         } else {
-            #[cfg(windows)]
-            let dll_directory = ProductDllDirectory::add(
-                gdal_path
-                    .parent()
-                    .ok_or_else(|| unavailable("product-owned GDAL DLL directory is invalid"))?,
-            )?;
-            let gdal = load_library(&gdal_path, "GDAL")?;
-            let proj = load_library(&proj_path, "PROJ")?;
-            let loaded = Arc::new(LoadedGisLibraries {
-                #[cfg(windows)]
-                _dll_directory: dll_directory,
-                gdal: Some(gdal),
-                proj,
-            });
+            let loaded = Arc::new(
+                load_gdal_and_proj_libraries(&gdal_path, &proj_path)
+                    .map_err(LibraryLoadFailure::into_native_error)?,
+            );
             guard.insert(canonical_key, Arc::clone(&loaded));
             loaded
         };
@@ -285,19 +375,10 @@ impl NativeGisRuntime {
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
             Arc::clone(existing)
         } else {
-            #[cfg(windows)]
-            let dll_directory = ProductDllDirectory::add(
-                proj_path
-                    .parent()
-                    .ok_or_else(|| unavailable("product-owned PROJ DLL directory is invalid"))?,
-            )?;
-            let proj = load_library(&proj_path, "PROJ")?;
-            let loaded = Arc::new(LoadedGisLibraries {
-                #[cfg(windows)]
-                _dll_directory: dll_directory,
-                gdal: None,
-                proj,
-            });
+            let loaded = Arc::new(
+                load_proj_only_library(&proj_path)
+                    .map_err(LibraryLoadFailure::into_native_error)?,
+            );
             guard.insert(canonical_key, Arc::clone(&loaded));
             loaded
         };
@@ -619,16 +700,6 @@ unsafe extern "system" {
     fn RemoveDllDirectory(cookie: *mut c_void) -> i32;
 }
 
-fn load_library(path: &Path, name: &str) -> Result<Library, NativeGisError> {
-    let library = unsafe { load_library_with_product_search_path(path) }.map_err(|error| {
-        unavailable(format!(
-            "product-owned {name} runtime could not be loaded from {}: {error:?}",
-            path.display()
-        ))
-    })?;
-    Ok(library)
-}
-
 #[cfg(windows)]
 unsafe fn load_library_with_product_search_path(path: &Path) -> Result<Library, libloading::Error> {
     use libloading::os::windows::{
@@ -687,16 +758,18 @@ fn sanitized_loader_failure(label: &str, error: &libloading::Error) -> String {
     }
 }
 
-/// Probe that both `proj_library` and `gdal_library` in `manifest` can
-/// actually be loaded by the host OS dynamic linker. Failures are NEVER cached
-/// so reinstalling the runtime or repairing system libraries recovers cleanly.
-/// Returns a sanitized error message without full host filesystem paths.
+/// Probe that both `gdal_library` and `proj_library` in `manifest` can
+/// actually be loaded using the exact same helper, search-path registration,
+/// and load order (GDAL first, then PROJ) as [`NativeGisRuntime::load_identity`].
+/// Failures are NEVER cached so reinstalling the runtime or repairing system
+/// libraries recovers cleanly. Returns a sanitized error message without full
+/// host filesystem paths.
 pub fn probe_runtime_libraries(
     root: &Path,
     manifest: &NativeGisRuntimeManifest,
 ) -> Result<(), String> {
-    let proj_path = root.join(&manifest.proj_library);
     let gdal_path = root.join(&manifest.gdal_library);
+    let proj_path = root.join(&manifest.proj_library);
     let canonical_key = (
         Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
         fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
@@ -709,35 +782,36 @@ pub fn probe_runtime_libraries(
             return Ok(());
         }
     }
-    #[cfg(windows)]
-    let _proj_dll_dir = {
-        let parent = proj_path.parent().ok_or_else(|| {
-            sanitized_loader_failure("PROJ", &libloading::Error::IncompatibleSize)
-        })?;
-        ProductDllDirectory::add(parent).map_err(|_| {
-            "PROJ 动态库目录无法注册，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
-                .to_owned()
-        })?
-    };
-    #[cfg(windows)]
-    let _gdal_dll_dir = {
-        let proj_parent = proj_path.parent();
-        let gdal_parent = gdal_path.parent();
-        if let Some(parent) = gdal_parent.filter(|p| Some(*p) != proj_parent) {
-            Some(ProductDllDirectory::add(parent).map_err(|_| {
-                "GDAL 动态库目录无法注册，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
-                    .to_owned()
-            })?)
-        } else {
-            None
+    let loaded = load_gdal_and_proj_libraries(&gdal_path, &proj_path)
+        .map_err(LibraryLoadFailure::into_sanitized_message)?;
+    drop(loaded);
+    Ok(())
+}
+
+/// Probe that `proj_library` in `manifest` can be loaded using the exact same
+/// helper and Windows DLL search-path registration as
+/// [`NativeGisRuntime::load_identity_for_proj`], without requiring GDAL to be
+/// loadable. Failures are NEVER cached.
+pub fn probe_runtime_proj_library(
+    root: &Path,
+    manifest: &NativeGisRuntimeManifest,
+) -> Result<(), String> {
+    let proj_path = root.join(&manifest.proj_library);
+    let canonical_key = (
+        None,
+        fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
+    );
+    if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(&canonical_key) {
+            return Ok(());
         }
-    };
-    let proj = unsafe { load_library_with_product_search_path(&proj_path) }
-        .map_err(|error| sanitized_loader_failure("PROJ", &error))?;
-    let gdal = unsafe { load_library_with_product_search_path(&gdal_path) }
-        .map_err(|error| sanitized_loader_failure("GDAL", &error))?;
-    drop(gdal);
-    drop(proj);
+    }
+    let loaded =
+        load_proj_only_library(&proj_path).map_err(LibraryLoadFailure::into_sanitized_message)?;
+    drop(loaded);
     Ok(())
 }
 

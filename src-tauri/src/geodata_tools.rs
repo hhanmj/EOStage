@@ -197,7 +197,7 @@ pub fn discover_native_gis_engine_for_coordinate() -> LazyNativeGisEngine {
     discover_native_gis_engine_for_coordinate_inner(
         &insar_gis::RuntimeRootInputs::from_process(),
         true,
-        insar_gis::probe_gis_runtime_libraries,
+        insar_gis::probe_gis_runtime_proj_library,
     )
 }
 
@@ -208,7 +208,7 @@ pub(crate) fn discover_native_gis_engine_for_coordinate_with(
     discover_native_gis_engine_for_coordinate_inner(
         inputs,
         false,
-        insar_gis::probe_gis_runtime_libraries,
+        insar_gis::probe_gis_runtime_proj_library,
     )
 }
 

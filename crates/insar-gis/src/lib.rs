@@ -62,10 +62,10 @@ pub use runtime::{
 };
 pub use runtime_roots::{
     has_any_runtime_component, probe_gis_runtime_libraries, probe_gis_runtime_loadable,
-    resolve_lossless, runtime_id_matches_host, validate_and_select_grid_root,
-    validate_gis_runtime_dir, validate_legacy_runtime_root, validate_vertical_grid_dir,
-    validate_vertical_grid_model, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
-    LEGACY_HOME_RUNTIME_BRANDS,
+    probe_gis_runtime_proj_library, resolve_lossless, runtime_id_matches_host,
+    validate_and_select_grid_root, validate_gis_runtime_dir, validate_legacy_runtime_root,
+    validate_vertical_grid_dir, validate_vertical_grid_model, RuntimeRootInputs,
+    LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
 };
 pub use vector::{import_vector, normalize_geojson_polygon_rings};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
@@ -964,7 +964,7 @@ impl LazyNativeGisEngine {
     }
 
     pub fn discover_product_for_coordinate_with(inputs: &RuntimeRootInputs) -> Self {
-        Self::discover_product_for_coordinate_with_probe(inputs, probe_gis_runtime_libraries)
+        Self::discover_product_for_coordinate_with_probe(inputs, probe_gis_runtime_proj_library)
     }
 
     pub fn discover_product_for_coordinate_with_probe<F>(

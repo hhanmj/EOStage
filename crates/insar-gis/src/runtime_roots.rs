@@ -473,13 +473,23 @@ pub fn validate_gis_runtime_dir(gis_dir: &Path) -> Result<super::NativeGisRuntim
     .map(|()| identity)
 }
 
-/// Probe dynamic-library loadability (`proj_library` + `gdal_library`) for an
-/// already manifest-validated `runtime/gis` directory. Never caches failures.
+/// Probe dynamic-library loadability (`gdal_library` then `proj_library`) for
+/// an already manifest-validated `runtime/gis` directory. Never caches failures.
 pub fn probe_gis_runtime_libraries(
     gis_dir: &Path,
     identity: &super::NativeGisRuntimeIdentity,
 ) -> Result<(), String> {
     super::runtime::probe_runtime_libraries(gis_dir, identity.manifest())
+}
+
+/// Probe PROJ-only dynamic-library loadability (`proj_library`) for an already
+/// manifest-validated `runtime/gis` directory, without requiring GDAL to load.
+/// Never caches failures.
+pub fn probe_gis_runtime_proj_library(
+    gis_dir: &Path,
+    identity: &super::NativeGisRuntimeIdentity,
+) -> Result<(), String> {
+    super::runtime::probe_runtime_proj_library(gis_dir, identity.manifest())
 }
 
 /// Full manifest closure, host runtime-ID, AND live dynamic-library loadability
@@ -1394,6 +1404,127 @@ mod tests {
         });
         assert_eq!(probed, vec![exe_gis, user_gis.clone()]);
         assert_eq!(selected, Some((user_gis, user_grids)));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_dirs_probe_matches_gdal_first_order_and_preserves_proj_only_discovery() {
+        let base = temp_root("split-dirs-gdal-first-proj-only");
+        let user_root = base.join("appdata/EOStage");
+        let lib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else if cfg!(windows) {
+            "dll"
+        } else {
+            "so"
+        };
+        let gis = user_root.join("runtime/gis");
+        let gdal_dir = gis.join("bin_gdal");
+        let proj_dir = gis.join("bin_proj");
+        let proj_data = gis.join("share/proj");
+        let gdal_data = gis.join("share/gdal");
+        fs::create_dir_all(&gdal_dir).unwrap();
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&proj_data).unwrap();
+        fs::create_dir_all(&gdal_data).unwrap();
+
+        let gdal_rel = format!("bin_gdal/libgdal.{lib_ext}");
+        let proj_rel = format!("bin_proj/libproj.{lib_ext}");
+        let gdal_bytes = b"CORRUPT_SPLIT_GDAL_LIBRARY";
+        let proj_bytes = b"CORRUPT_SPLIT_PROJ_LIBRARY";
+        let proj_db_bytes = b"SQLite format 3\0PROJ_DB_FIXTURE";
+        let gdal_data_bytes = b"GDAL_DATA_FIXTURE";
+
+        fs::write(gis.join(&gdal_rel), gdal_bytes).unwrap();
+        fs::write(gis.join(&proj_rel), proj_bytes).unwrap();
+        fs::write(proj_data.join("proj.db"), proj_db_bytes).unwrap();
+        fs::write(gdal_data.join("pcs.csv"), gdal_data_bytes).unwrap();
+
+        let manifest = json!({
+            "schema_version": 1,
+            "runtime_id": host_runtime_id(),
+            "gdal_version": "3.10.0",
+            "proj_version": "9.5.0",
+            "gdal_library": gdal_rel,
+            "proj_library": proj_rel,
+            "gdal_data_dir": "share/gdal",
+            "proj_data_dir": "share/proj",
+            "drivers": ["GTiff", "ENVI"],
+            "proj_network": "disabled",
+            "files": [
+                {
+                    "relative_path": gdal_rel,
+                    "bytes": gdal_bytes.len(),
+                    "sha256": sha256_hex(gdal_bytes)
+                },
+                {
+                    "relative_path": proj_rel,
+                    "bytes": proj_bytes.len(),
+                    "sha256": sha256_hex(proj_bytes)
+                },
+                {
+                    "relative_path": "share/proj/proj.db",
+                    "bytes": proj_db_bytes.len(),
+                    "sha256": sha256_hex(proj_db_bytes)
+                },
+                {
+                    "relative_path": "share/gdal/pcs.csv",
+                    "bytes": gdal_data_bytes.len(),
+                    "sha256": sha256_hex(gdal_data_bytes)
+                }
+            ]
+        });
+        fs::write(
+            gis.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        write_valid_grid_dir(&user_root);
+
+        let identity = validate_gis_runtime_dir(&gis).expect("manifest closure valid");
+
+        // Full probe MUST attempt GDAL before PROJ — matching NativeGisRuntime::load_identity
+        // exactly, even when PROJ lives in a separate directory.
+        let full_probe_err = probe_gis_runtime_libraries(&gis, &identity)
+            .expect_err("split corrupt GDAL must fail full probe");
+        assert!(
+            full_probe_err.contains("GDAL 动态库加载失败"),
+            "full probe must load GDAL first, got: {full_probe_err}"
+        );
+        let runtime_err = crate::runtime::NativeGisRuntime::load_identity(&identity)
+            .err()
+            .expect("production load_identity must also fail on GDAL first")
+            .to_string();
+        assert!(
+            runtime_err.contains("GDAL runtime could not be loaded"),
+            "production load_identity must fail on GDAL first, got: {runtime_err}"
+        );
+
+        // PROJ-only probe MUST target PROJ directly and never touch GDAL.
+        let proj_probe_err = probe_gis_runtime_proj_library(&gis, &identity)
+            .expect_err("corrupt PROJ must fail PROJ-only probe");
+        assert!(
+            proj_probe_err.contains("PROJ 动态库加载失败"),
+            "PROJ-only probe must report PROJ failure, got: {proj_probe_err}"
+        );
+
+        // Simulate broken GDAL with usable PROJ: PROJ-only coordinate discovery
+        // succeeds while full GDAL/DEM discovery fails closed.
+        let inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root,
+            legacy_roots: Vec::new(),
+        };
+        let coord_engine =
+            LazyNativeGisEngine::discover_product_for_coordinate_with_probe(&inputs, |_, _| Ok(()));
+        assert!(coord_engine.is_discovered());
+        let full_engine = LazyNativeGisEngine::discover_product_with_probe(&inputs, |_, _| {
+            Err("GDAL 动态库加载失败".to_owned())
+        });
+        assert!(!full_engine.is_discovered());
 
         let _ = fs::remove_dir_all(&base);
     }
