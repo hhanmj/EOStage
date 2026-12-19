@@ -154,6 +154,92 @@ export function bboxFromGeoJson(geojson: unknown): GeographicBbox | null {
   return { west, south, east, north };
 }
 
+/**
+ * Resolves a continuous geographic bounding box suitable for `fitBounds` when
+ * focusing a search result scene on the map. Handles antimeridian/dateline
+ * crossing footprints (both `footprint_bbox` with `west > east` and GeoJSON
+ * rings straddling +/-180 deg) by picking the minimal continuous longitude span
+ * so the map frames the scene instead of zooming out to the whole globe.
+ */
+export function resolveSceneFocusBbox(scene: {
+  footprint_bbox?: { west: number; south: number; east: number; north: number } | null;
+  footprint_geojson?: unknown;
+}): (GeographicBbox & { crs: string }) | null {
+  const validLat = (s: number, n: number) =>
+    Number.isFinite(s) && Number.isFinite(n) && s >= -90 && n <= 90 && s <= n;
+
+  const raw = scene.footprint_bbox;
+  if (raw && Number.isFinite(raw.west) && Number.isFinite(raw.east) && validLat(raw.south, raw.north)) {
+    if (raw.west <= raw.east) {
+      if (raw.east - raw.west <= 180) {
+        return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
+      }
+      // Unusually wide bbox (> 180 deg): check if wrapping across +/-180 gives a smaller span.
+      const wrappedSpan = 360 - (raw.east - raw.west);
+      if (wrappedSpan < raw.east - raw.west) {
+        return { west: raw.east, south: raw.south, east: raw.west + 360, north: raw.north, crs: "EPSG:4326" };
+      }
+      return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
+    }
+    // Explicit antimeridian wrap (e.g. west: 179.0, east: -179.0 -> [179.0, 181.0]).
+    const normEast = raw.east + 360;
+    if (normEast - raw.west <= 360) {
+      return { west: raw.west, south: raw.south, east: normEast, north: raw.north, crs: "EPSG:4326" };
+    }
+  }
+
+  // Fallback: compute minimal continuous longitude span directly from GeoJSON vertices.
+  const geo = scene.footprint_geojson;
+  if (geo && typeof geo === "object") {
+    const rec = geo as { type?: string; coordinates?: unknown };
+    const points: [number, number][] = [];
+    const visit = (node: unknown) => {
+      if (!Array.isArray(node)) return;
+      if (
+        node.length >= 2 &&
+        typeof node[0] === "number" &&
+        typeof node[1] === "number" &&
+        Number.isFinite(node[0]) &&
+        Number.isFinite(node[1])
+      ) {
+        points.push([node[0], node[1]]);
+        return;
+      }
+      for (const child of node) visit(child);
+    };
+    if (rec.type === "Point" || rec.type === "LineString" || rec.type === "Polygon" || rec.type === "MultiPolygon" || rec.type === "MultiLineString" || rec.type === "MultiPoint") {
+      visit(rec.coordinates);
+    }
+    if (points.length > 0) {
+      let minLat = Infinity;
+      let maxLat = -Infinity;
+      let minLon = Infinity;
+      let maxLon = -Infinity;
+      let minWrappedLon = Infinity;
+      let maxWrappedLon = -Infinity;
+      for (const [lon, lat] of points) {
+        if (!validLat(lat, lat)) continue;
+        minLat = Math.min(minLat, lat);
+        maxLat = Math.max(maxLat, lat);
+        minLon = Math.min(minLon, lon);
+        maxLon = Math.max(maxLon, lon);
+        const w = lon < 0 ? lon + 360 : lon;
+        minWrappedLon = Math.min(minWrappedLon, w);
+        maxWrappedLon = Math.max(maxWrappedLon, w);
+      }
+      if (Number.isFinite(minLat) && Number.isFinite(minLon)) {
+        const directSpan = maxLon - minLon;
+        const wrappedSpan = maxWrappedLon - minWrappedLon;
+        if (wrappedSpan < directSpan) {
+          return { west: minWrappedLon, south: minLat, east: maxWrappedLon, north: maxLat, crs: "EPSG:4326" };
+        }
+        return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };
+      }
+    }
+  }
+  return null;
+}
+
 export function computeNisarPolarizationScale(
   selectedPolarizations: readonly string[],
   availablePolarizations?: readonly string[] | null,

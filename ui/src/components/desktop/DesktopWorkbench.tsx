@@ -6057,6 +6057,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             lastTriggerErrorRef.current = errMsg;
             if (isCurrentSearch() && isCurrentResultContext()) {
+              if (!isExplicitDownload) {
+                geodataResultVersionRef.current += 1;
+                lastCompletedGeodataSearchRef.current = null;
+                displayedBatchRef.current = null;
+                setNonBatchScenesActive(false);
+                checkedScenesRef.current.clear();
+                setCheckedSceneIds(new Set());
+                setAllMatchingSelected(false);
+                setExcludedSceneIds(new Set());
+                setSelectedSceneId(null);
+                setScenes([]);
+                setBatchTotalCount(null);
+                setBatchDelivery(null);
+                setRowStates(new Map());
+              }
               setInlineToolResult({ ok: false, message: errMsg });
               setSearchError(errMsg);
             }
@@ -6767,6 +6782,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             lastTriggerErrorRef.current = errMsg;
             if (isCurrentSearch() && isCurrentResultContext()) {
+              if (!isExplicitDownload) {
+                geodataResultVersionRef.current += 1;
+                lastCompletedGeodataSearchRef.current = null;
+                displayedBatchRef.current = null;
+                setNonBatchScenesActive(false);
+                checkedScenesRef.current.clear();
+                setCheckedSceneIds(new Set());
+                setAllMatchingSelected(false);
+                setExcludedSceneIds(new Set());
+                setSelectedSceneId(null);
+                setScenes([]);
+                setBatchTotalCount(null);
+                setBatchDelivery(null);
+                setRowStates(new Map());
+              }
               setInlineToolResult({ ok: false, message: errMsg });
               setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               setSearchError(errMsg);

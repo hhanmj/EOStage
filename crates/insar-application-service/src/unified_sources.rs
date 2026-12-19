@@ -297,6 +297,8 @@ pub(crate) fn now_rfc3339() -> String {
 }
 
 const MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES: usize = 2000;
+const MAX_SOURCE_VIEW_AOI_JSON_BYTES: usize = 1024 * 1024;
+const MAX_SOURCE_VIEW_AOI_NAME_CHARS: usize = 256;
 
 /// Request to persist a dedicated non-unified search result batch (for example
 /// NISAR L-Band `nisar_products` or S-Band `bhoonidhi_sband_products`) as a
@@ -374,6 +376,18 @@ fn canonical_route_for_resource(resource_id: &str) -> Option<CanonicalRouteKeys>
         })
 }
 
+fn sanitize_persisted_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(obj) => {
+            serde_json::Value::Object(sanitize_persisted_json_map(obj))
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_persisted_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn sanitize_persisted_json_map(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -394,13 +408,7 @@ fn sanitize_persisted_json_map(
         {
             continue;
         }
-        let cleaned = match value {
-            serde_json::Value::Object(obj) => {
-                serde_json::Value::Object(sanitize_persisted_json_map(obj))
-            }
-            other => other.clone(),
-        };
-        out.insert(key.clone(), cleaned);
+        out.insert(key.clone(), sanitize_persisted_json_value(value));
     }
     out
 }
@@ -630,6 +638,13 @@ impl ApplicationService {
                 ),
             });
         }
+        if request.expected_batch_id.as_deref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+        }) {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid expected source view batch ID".to_owned(),
+            });
+        }
         if let Some(ref cutoff) = request.cutoff_at {
             if chrono::DateTime::parse_from_rfc3339(cutoff).is_err() {
                 return Err(ApplicationServiceError::InvalidRequest {
@@ -637,6 +652,25 @@ impl ApplicationService {
                 });
             }
         }
+        let sanitized_aoi_geojson = match request.aoi_geojson.as_ref() {
+            Some(raw_aoi) => {
+                let raw_bytes = serde_json::to_vec(raw_aoi).map_err(|err| {
+                    ApplicationServiceError::InvalidRequest {
+                        reason: format!("invalid source view AOI GeoJSON: {err}"),
+                    }
+                })?;
+                if raw_bytes.len() > MAX_SOURCE_VIEW_AOI_JSON_BYTES {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: format!(
+                            "source view AOI GeoJSON exceeds maximum size ({MAX_SOURCE_VIEW_AOI_JSON_BYTES} bytes)"
+                        ),
+                    });
+                }
+                let cleaned = sanitize_persisted_json_map(raw_aoi);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }
+            None => None,
+        };
         let Some(CanonicalRouteKeys {
             provider_id,
             logical_dataset,
@@ -720,13 +754,18 @@ impl ApplicationService {
         }
 
         let now = now_rfc3339();
-        let aoi_name = request
+        let aoi_name: String = request
             .aoi_name
             .as_deref()
-            .map(str::trim)
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .take(MAX_SOURCE_VIEW_AOI_NAME_CHARS)
+                    .collect::<String>()
+            })
             .filter(|s| !s.is_empty())
-            .unwrap_or("AOI")
-            .to_owned();
+            .unwrap_or_else(|| "AOI".to_owned());
         let batch_id = format!("batch-view-{}", uuid::Uuid::new_v4());
         let stats_source =
             if query.get("source_kind").and_then(|v| v.as_str()) == Some("nisar_products") {
@@ -740,7 +779,7 @@ impl ApplicationService {
             provider_id,
             created_at: now.clone(),
             aoi_name,
-            aoi_geojson: request.aoi_geojson,
+            aoi_geojson: sanitized_aoi_geojson,
             query,
             search_stats: request.remote_total.map(|remote_total| {
                 let count = deduped.len() as u64;
@@ -764,7 +803,13 @@ impl ApplicationService {
         let mut store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        let saved = store.save_source_view_batch(&resource_id, &batch, &now)?;
+        let saved = store.save_source_view_batch(
+            &resource_id,
+            &batch,
+            &now,
+            request.expected_batch_id.as_deref(),
+            request.cutoff_at.as_deref(),
+        )?;
         Ok(insar_core::SourceView {
             resource_id: saved.resource_id,
             batch_id: saved.batch_id.clone(),

@@ -903,6 +903,42 @@ export function DownloadTaskRow({
       return metaProv.includes("bhoonidhi") || metaProv.includes("isro") || metaBand === "S";
     });
   }, [task.provider, task.source_provider_id, task.dataset, task.scene_ids, currentNisarItems]);
+  const prevCooldownProgressRef = useRef({
+    status: task.status,
+    doneBytes: task.done_bytes,
+    completedCount: task.completed_items_count ?? 0,
+    failedCount: task.failed_items_count ?? 0,
+  });
+  useEffect(() => {
+    const prev = prevCooldownProgressRef.current;
+    const next = {
+      status: task.status,
+      doneBytes: task.done_bytes,
+      completedCount: task.completed_items_count ?? 0,
+      failedCount: task.failed_items_count ?? 0,
+    };
+    prevCooldownProgressRef.current = next;
+    if (!isActiveTaskForLiveRefresh) {
+      setCooldownUntilMs(0);
+      return;
+    }
+    const progressChanged =
+      prev.status !== next.status ||
+      prev.doneBytes !== next.doneBytes ||
+      prev.completedCount !== next.completedCount ||
+      prev.failedCount !== next.failedCount;
+    const flowing = typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+    if (progressChanged || flowing) {
+      setCooldownUntilMs(0);
+    }
+  }, [
+    isActiveTaskForLiveRefresh,
+    task.status,
+    task.done_bytes,
+    task.bytes_per_second,
+    task.completed_items_count,
+    task.failed_items_count,
+  ]);
   useEffect(() => {
     if (!isActiveTaskForLiveRefresh) {
       setCooldownUntilMs(0);
@@ -1024,13 +1060,13 @@ export function DownloadTaskRow({
     );
   }, [task.task_id]);
 
-  // After restart, verify persisted task_events once for completed stitch-flagged tasks
-  // whose delivered outputs are separate _SUBSET.h5 files so fallback or unverified tasks
-  // never show a misleading Combine icon on the card row while pending or after failure.
+  // After restart, always verify persisted task_events once for completed
+  // stitch-flagged tasks (even when a canonical _CONCAT/_MOSAIC filename is
+  // present, because a mixed-group task can have both a stitched output and a
+  // separate fallback_separate group).
   const shouldCheckPersistedFallback =
     task.status === "completed" &&
     stitchMeta !== null &&
-    !hasCanonicalStitchedOutput &&
     (persistedSynthesisEvents?.taskId !== task.task_id ||
       persistedSynthesisEvents.revision !== task.revision);
   useEffect(() => {

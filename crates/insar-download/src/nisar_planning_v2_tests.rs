@@ -1737,7 +1737,8 @@ fn science_range_v2_transfers_canonical_dependency_and_science_ranges_with_exact
                 crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::TransferComplete => {
                     transfer_complete_after_bytes = Some(progress_deltas.len())
                 }
-                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled => {}
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled
+                | crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(_) => {}
             },
         )
         .unwrap();
@@ -16664,10 +16665,27 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             &work,
             physical,
             remote_source,
+            &|| None,
         );
     assert!(
         real_bytes > 0,
         "valid canonical checkpoint must credit bytes"
+    );
+
+    // 0) Stop/cancel signal during checkpoint SHA-256 verification must abort promptly (return 0).
+    let stopped_bytes =
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
+            &|| {
+                Some(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::Cancelled)
+            },
+        );
+    assert_eq!(
+        stopped_bytes, 0,
+        "cancelled/paused checkpoint verification must abort promptly"
     );
 
     let raw = ws.load_science_checkpoint_v2().unwrap().unwrap();
@@ -16680,6 +16698,7 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             &wrong_work,
             physical,
             remote_source,
+            &|| None,
         ),
         0
     );
@@ -16695,6 +16714,7 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             &work,
             physical,
             remote_source,
+            &|| None,
         ),
         0
     );
@@ -16715,6 +16735,7 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             &work,
             physical,
             remote_source,
+            &|| None,
         ),
         0
     );
@@ -16746,6 +16767,7 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             &work,
             physical,
             remote_source,
+            &|| None,
         ),
         0
     );

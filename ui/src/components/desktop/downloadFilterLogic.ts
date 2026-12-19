@@ -2994,9 +2994,17 @@ function absorbMultiframeRecordIntoMap(
       frames,
     });
   } else {
+    const codeStr =
+      typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
+    const inferredCompletedMode: TaskStitchMode =
+      codeStr === "l2_mosaic_completed"
+        ? "l2_mosaic"
+        : codeStr === "rslc_concat_completed"
+          ? "rslc_concat"
+          : (recMode ?? "rslc_concat");
     byGroup.set(gKey, {
       status: "completed",
-      mode: recMode ?? "rslc_concat",
+      mode: inferredCompletedMode,
       code: null,
       frameSpan,
       frames,
@@ -3149,7 +3157,11 @@ export function taskMultiframeSynthesisSummary(
       });
     } else if (isCompletedMsg) {
       const m: TaskStitchMode =
-        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText) ? "l2_mosaic" : null) ??
+        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
+          ? "l2_mosaic"
+          : /rslc|concat/i.test(codeText) || /rslc|concat/i.test(msgText)
+            ? "rslc_concat"
+            : null) ??
         readModeFromRecord(payloadRec) ??
         readModeFromRecord(dataRec) ??
         prevMode ??
@@ -3364,6 +3376,9 @@ export function taskStitchMeta(
     }
   }
 
+  if (!mode && synthesis.hasAnyCompleted && synthesis.completedMode) {
+    mode = synthesis.completedMode;
+  }
   if (!mode) return null;
 
   const uniqueFrames = [

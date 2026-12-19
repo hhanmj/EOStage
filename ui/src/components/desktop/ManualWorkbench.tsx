@@ -111,7 +111,7 @@ import type { UnifiedSearchRequest } from "@/lib/generated/v3-contracts";
 import { buildManualConditionTags, manualConditionsChanged } from "./manualSearchConditions";
 import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
-import { bboxFromGeoJson } from "@/lib/nisarSubsetEstimate";
+import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
@@ -605,34 +605,7 @@ export function ManualWorkbench({
     nonce: number;
   } | null>(null);
   const handleFocusScene = useCallback((scene: SceneRow) => {
-    const rawBox = scene.footprint_bbox;
-    const bbox: Bbox | null =
-      rawBox &&
-      Number.isFinite(rawBox.west) &&
-      Number.isFinite(rawBox.south) &&
-      Number.isFinite(rawBox.east) &&
-      Number.isFinite(rawBox.north) &&
-      rawBox.west <= rawBox.east &&
-      rawBox.south <= rawBox.north
-        ? {
-            west: rawBox.west,
-            south: rawBox.south,
-            east: rawBox.east,
-            north: rawBox.north,
-            crs: "EPSG:4326",
-          }
-        : (() => {
-            const derived = bboxFromGeoJson(scene.footprint_geojson);
-            return derived
-              ? {
-                  west: derived.west,
-                  south: derived.south,
-                  east: derived.east,
-                  north: derived.north,
-                  crs: "EPSG:4326",
-                }
-              : null;
-          })();
+    const bbox = resolveSceneFocusBbox(scene);
     if (!bbox) return;
     sceneFocusNonceRef.current += 1;
     setSceneFocusBoundsRequest({

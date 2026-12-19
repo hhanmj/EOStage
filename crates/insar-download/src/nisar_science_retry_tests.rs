@@ -762,7 +762,7 @@ fn science_transfer_v2_reports_transfer_complete_before_the_final_verification()
         .iter()
         .map(|event| match event {
             Progress::Bytes(bytes) => *bytes,
-            Progress::Stalled | Progress::TransferComplete => 0,
+            Progress::Stalled | Progress::TransferComplete | Progress::Committed(_) => 0,
         })
         .sum();
     let total: u64 = case.ranges.iter().map(|range| range.len().unwrap()).sum();

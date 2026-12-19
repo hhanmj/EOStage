@@ -397,6 +397,8 @@ struct NisarSubsetTransferProgressReporter<'a> {
     observed_bytes: u64,
     last_published_bytes: u64,
     planned_total_bytes: Option<u64>,
+    planning_bytes: u64,
+    committed_science_bytes: u64,
     suppress_pre_seed_emit: bool,
     transfer_complete_published: bool,
     waiting_for_output_published: bool,
@@ -431,6 +433,8 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             observed_bytes: 0,
             last_published_bytes: 0,
             planned_total_bytes: None,
+            planning_bytes: 0,
+            committed_science_bytes: 0,
             suppress_pre_seed_emit,
             transfer_complete_published: false,
             waiting_for_output_published: false,
@@ -465,10 +469,11 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     /// `total_bytes`, and publishes immediately when `planned_execution_bytes > 0`.
     fn seed_resumed_bytes(&mut self, verified_completed_bytes: u64, planned_execution_bytes: u64) {
         self.suppress_pre_seed_emit = false;
-        let planning_bytes = self.observed_bytes;
-        let total_bytes = planned_execution_bytes.saturating_add(planning_bytes);
+        self.planning_bytes = self.observed_bytes;
+        self.committed_science_bytes = verified_completed_bytes;
+        let total_bytes = planned_execution_bytes.saturating_add(self.planning_bytes);
         if verified_completed_bytes > 0 {
-            let seeded = planning_bytes.saturating_add(verified_completed_bytes);
+            let seeded = self.planning_bytes.saturating_add(verified_completed_bytes);
             let clamped = if total_bytes > 0 {
                 seeded.min(total_bytes)
             } else {
@@ -485,6 +490,33 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         }
     }
 
+    fn record_committed_science_bytes(&mut self, committed_science_bytes: u64) {
+        self.committed_science_bytes = self.committed_science_bytes.max(committed_science_bytes);
+    }
+
+    /// On pause/error/cancel, publish ONLY durably checkpoint-committed bytes
+    /// (planning bytes + verified/committed science range bytes), clamped to
+    /// `planned_total_bytes`. Never flush uncommitted in-flight response body
+    /// bytes so a subsequent resume never regresses below what pause showed.
+    fn publish_committed_only(&mut self) {
+        if self.suppress_pre_seed_emit {
+            return;
+        }
+        let committed = self
+            .planning_bytes
+            .saturating_add(self.committed_science_bytes);
+        if committed == 0 {
+            return;
+        }
+        let clamped = match self.planned_total_bytes {
+            Some(total) if total > 0 => committed.min(total),
+            _ => committed,
+        };
+        self.observed_bytes = clamped;
+        self.last_rate_sample_bytes = clamped;
+        self.publish_with(Some(0.0));
+    }
+
     fn observe_science(
         &mut self,
         event: crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2,
@@ -492,6 +524,9 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         match event {
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(delta) => {
                 self.observe(delta)
+            }
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(total) => {
+                self.record_committed_science_bytes(total)
             }
             crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled => {
                 self.publish_with(Some(0.0));
@@ -709,6 +744,38 @@ mod planned_bytes_tests {
             assert!(snap
                 .windows(2)
                 .all(|w| w[0].bytes_completed <= w[1].bytes_completed));
+        }
+    }
+
+    #[test]
+    fn publish_committed_only_drops_uncommitted_inflight_bytes_on_pause_or_error() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 2_000_000_000_u64;
+        let verified_checkpoint = 500_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-commit",
+                "item-commit",
+                true,
+                &mut sink,
+            );
+            reporter.observe(100_000);
+            reporter.seed_resumed_bytes(verified_checkpoint, planned_execution);
+
+            // Simulate uncommitted in-flight body reads that have NOT hit checkpoint commit yet.
+            reporter.observe(300_000_000);
+            // Only 100 MB more actually reached durable checkpoint commit.
+            reporter.record_committed_science_bytes(verified_checkpoint + 100_000_000);
+            // Pause/error path MUST snap back to committed bytes, NOT uncommitted 800 MB.
+            reporter.publish_committed_only();
+
+            let last = rows.borrow().last().unwrap().clone();
+            assert_eq!(
+                last.bytes_completed,
+                100_000 + verified_checkpoint + 100_000_000
+            );
+            assert_eq!(last.bytes_per_second, 0.0);
         }
     }
 }
@@ -1883,6 +1950,15 @@ impl ProductionDownloadWorker {
                         &work,
                         &physical,
                         &remote_source,
+                        &|| {
+                            if control.is_cancelled() {
+                                Some(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::Cancelled)
+                            } else if control.is_paused() {
+                                Some(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::Paused)
+                            } else {
+                                None
+                            }
+                        },
                     )
                 }
                 None => 0,
@@ -1893,6 +1969,9 @@ impl ProductionDownloadWorker {
         // Truthful Range V2 progress: seed verified checkpoint bytes (when
         // resuming) and publish the real planned subset transfer total before
         // any science byte moves — never the full-scene archive size.
+        if control.is_cancelled() || control.is_paused() {
+            return nisar_v2_stopped_result(&work, destination, &control);
+        }
         if planned_bytes > 0 || verified_completed_bytes > 0 {
             progress_reporter.seed_resumed_bytes(verified_completed_bytes, planned_bytes);
         }
@@ -2073,7 +2152,7 @@ impl ProductionDownloadWorker {
         let science = match science_result {
             Ok(science) => science,
             Err(error) => {
-                progress_reporter.flush();
+                progress_reporter.publish_committed_only();
                 return nisar_v2_science_execution_failure(
                     &work,
                     destination,

@@ -825,6 +825,8 @@ fn save_source_view_batch_persists_nisar_lband_across_reopen_without_touching_ot
                 "science.nisar.l.rslc.provisional.v1",
                 &batch,
                 "2026-12-19T08:00:00.000Z",
+                None,
+                None,
             )
             .unwrap();
         assert_eq!(saved.batch_id.as_deref(), Some("batch-view-nisar-l-1"));
@@ -849,6 +851,8 @@ fn save_source_view_batch_persists_nisar_lband_across_reopen_without_touching_ot
                 "science.sentinel-1.standard.v1",
                 &s1_batch,
                 "2026-12-19T08:01:00.000Z",
+                None,
+                None,
             )
             .unwrap();
     }
@@ -867,4 +871,110 @@ fn save_source_view_batch_persists_nisar_lband_across_reopen_without_touching_ot
         .find(|v| v.resource_id == "science.sentinel-1.standard.v1")
         .expect("Sentinel-1 source_views row must persist");
     assert_eq!(s1_view.batch_id.as_deref(), Some("batch-view-s1-1"));
+}
+
+#[test]
+fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards() {
+    let db = Temp::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    let make_batch =
+        |batch_id: &str, created_at: &str, candidates: Vec<SnapshotItem>| FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: batch_id.to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: created_at.to_owned(),
+            aoi_name: "Test AOI".to_owned(),
+            aoi_geojson: None,
+            query: json!({
+                "resource_id": "science.nisar.l.rslc.provisional.v1",
+                "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+                "native_collection_id": "C2853145197-ASF"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates,
+        };
+    let item = SnapshotItem {
+        item_id: "NISAR_L1_PR_RSLC_GUARD_1".to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        display_name: "NISAR_L1_PR_RSLC_GUARD_1.h5".to_owned(),
+        acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+        footprint_geojson: None,
+        metadata: Map::new(),
+        payload: Map::new(),
+        asset_access: None,
+        execution_policy: None,
+    };
+
+    // Empty batch must be rejected before inserting anything.
+    assert!(store
+        .save_source_view_batch(
+            "science.nisar.l.rslc.provisional.v1",
+            &make_batch("batch-empty", "2026-12-19T08:00:00Z", vec![]),
+            "2026-12-19T08:00:00Z",
+            None,
+            None,
+        )
+        .is_err());
+
+    // Valid initial batch advances view.
+    let saved = store
+        .save_source_view_batch(
+            "science.nisar.l.rslc.provisional.v1",
+            &make_batch("batch-v1", "2026-12-19T08:00:00Z", vec![item.clone()]),
+            "2026-12-19T08:00:00Z",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(saved.batch_id.as_deref(), Some("batch-v1"));
+
+    // Mismatched expected_batch_id declines cleanly without overwriting.
+    let declined_expected = store
+        .save_source_view_batch(
+            "science.nisar.l.rslc.provisional.v1",
+            &make_batch("batch-v2", "2026-12-19T08:05:00Z", vec![item.clone()]),
+            "2026-12-19T08:05:00Z",
+            Some("batch-wrong"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(declined_expected.batch_id.as_deref(), Some("batch-v1"));
+
+    // Older cutoff_at declines cleanly without overwriting.
+    let declined_cutoff = store
+        .save_source_view_batch(
+            "science.nisar.l.rslc.provisional.v1",
+            &make_batch("batch-v3", "2026-12-19T08:05:00Z", vec![item.clone()]),
+            "2026-12-19T08:05:00Z",
+            None,
+            Some("2026-12-19T07:59:00Z"),
+        )
+        .unwrap();
+    assert_eq!(declined_cutoff.batch_id.as_deref(), Some("batch-v1"));
+
+    // Active pending_request_id declines cleanly without overwriting.
+    store
+        .mark_source_view_pending(
+            "science.nisar.l.rslc.provisional.v1",
+            "req-live",
+            "2026-12-19T08:06:00Z",
+        )
+        .unwrap();
+    let declined_pending = store
+        .save_source_view_batch(
+            "science.nisar.l.rslc.provisional.v1",
+            &make_batch("batch-v4", "2026-12-19T08:10:00Z", vec![item]),
+            "2026-12-19T08:10:00Z",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(declined_pending.batch_id.as_deref(), Some("batch-v1"));
+    assert_eq!(
+        declined_pending.pending_request_id.as_deref(),
+        Some("req-live")
+    );
 }

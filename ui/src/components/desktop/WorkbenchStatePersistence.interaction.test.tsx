@@ -1494,3 +1494,108 @@ test("source switch during pending retireSourceView discards late GEE catalog ro
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
 });
+
+test("Round-1 Finding 2: dedicated search failure clears stale previous foreground rows", async () => {
+  cleanup();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  const staleSceneId = "NISAR_L1_PR_RSLC_STALE_BEFORE_FAIL";
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const aoi = {
+    type: "Polygon",
+    coordinates: [[[114, 30], [115, 30], [115, 31], [114, 31], [114, 30]]],
+  };
+  let openGeodataCalled = false;
+  try {
+    const base = createWorkbenchTestDesktopShellBridge();
+    window.localStorage.clear();
+    window.localStorage.setItem("eostage.workbench.activeResourceId", nisarResourceId);
+    updateWorkbenchToolOptions({ nisarProductLevel: "RSLC", nisarReleaseTiers: ["validated"] });
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        desktopActiveResourceGet: async () => nisarResourceId,
+        getWorkingAoi: async () => ({
+          source_kind: "drawn",
+          geometry: aoi,
+          bbox: { west: 114, south: 30, east: 115, north: 31 },
+          crs: "EPSG:4326",
+          display_name: "Test AOI",
+        }),
+        openGeodataQuery: async () => {
+          openGeodataCalled = true;
+          return { ok: false, error: "Upstream 503 failure", items: [] };
+        },
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [
+            {
+              resource_id: nisarResourceId,
+              group_id: "sar",
+              display_name_zh: "NISAR L波段 RSLC",
+              family: "sar",
+              search_mode: "sar",
+              filter_schema_id: null,
+              filter_schema_revision: null,
+              result_cap: 250,
+              accounts: ["earthdata"],
+              network_default: "direct",
+              availability: "available",
+              availability_reason_zh: null,
+            },
+          ],
+          sourceViews: async () => [
+            {
+              resource_id: nisarResourceId,
+              batch_id: "batch-stale-nisar",
+              revision: 0,
+              item_count: 1,
+              searched_at: new Date().toISOString(),
+              pending_request_id: null,
+              last_error: null,
+            },
+          ],
+          batchPage: async (batchId: string, revision: number, page: number, pageSize: number) => ({
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 1,
+            loaded_count: 1,
+            state: "complete",
+            items: [
+              {
+                item_id: staleSceneId,
+                provider_id: "asf.nasa.earthdata",
+                display_name: staleSceneId,
+                acquisition_datetime: "2026-12-10T00:00:00Z",
+                footprint_geojson: aoi,
+                metadata: { platform: "NISAR", product_type: "RSLC", release_tier: "validated" },
+                payload: {},
+              },
+            ],
+            rows: [],
+          }),
+          retireSourceView: async () => true,
+          recordSourceViewBatch: async () => null,
+        },
+      },
+    } as never);
+
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${staleSceneId}"]`) !== null),
+    );
+
+    fireEvent.click(rendered.getByTestId("btn-start-search") as HTMLButtonElement);
+    await waitFor(() => {
+      assert.equal(openGeodataCalled, true);
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${staleSceneId}"]`) === null);
+    });
+  } finally {
+    updateWorkbenchToolOptions({ selectedProviders: {} });
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});

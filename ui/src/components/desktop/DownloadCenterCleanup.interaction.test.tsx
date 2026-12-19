@@ -4299,3 +4299,107 @@ test("Fix 5: collapsed completed rslc_concat_completed history card renders 14px
   );
   assert.ok(fbView.queryByTestId("stitch-badge") === null);
 });
+
+test("Round-1 Finding 5: cooldown hint clears on progress advance/status change and canonical stitched card still checks fallback events", async () => {
+  cleanup();
+  const sbandTask = makeParentSarTask({
+    task_id: "nisar-sband-cooldown-reset",
+    revision: 4,
+    name: "NISAR S-Band RSLC",
+    provider: "ISRO Bhoonidhi",
+    source_provider_id: "isro.nrsc.bhoonidhi",
+    dataset: "NISAR_S1_RSLC",
+    task_type: "nisar_subset",
+    status: "running",
+    done_bytes: 1000,
+    bytes_per_second: 0,
+    items_count: 1,
+    completed_items_count: 0,
+    scene_ids: ["NISAR_S1_PR_RSLC_001_031_A_010_20261209"],
+  });
+  const row = render(
+    <I18nProvider>
+      <DownloadTaskRow task={sbandTask} />
+    </I18nProvider>,
+  );
+  emitLocalDesktopHostEvent("download:rate-limit-cooldown", {
+    provider_id: "isro.nrsc.bhoonidhi",
+    remaining_seconds: 50,
+    cooldown_until_ms: Date.now() + 50_000,
+  });
+  await waitFor(() => {
+    assert.ok(row.getByTestId("rate-limit-cooldown-hint") !== null);
+  });
+
+  // Progress advancing clears the stale cooldown hint immediately.
+  row.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...sbandTask, revision: 5, done_bytes: 2_000_000, bytes_per_second: 512_000 }} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(row.queryByTestId("rate-limit-cooldown-hint") === null);
+  });
+
+  // Completed task WITH canonical *_CONCAT_SUBSET.h5 output STILL queries taskEventPage.
+  cleanup();
+  let eventPageCalls = 0;
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskEventPage: async (req: { task_id: string; expected_revision: number; page_size: number }) => {
+        eventPageCalls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: req.task_id,
+            revision: req.expected_revision,
+            page_size: req.page_size,
+            has_more: false,
+            next_before_sequence: null,
+            items: [],
+          },
+        };
+      },
+    } as never,
+  });
+  try {
+    const f13 = "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001";
+    const stitched = makeParentSarTask({
+      task_id: "nisar-mixed-group-check",
+      revision: 9,
+      name: "NISAR L-Band Concat",
+      provider: "ASF",
+      source_provider_id: "nisar_hdf5_subset",
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: [f13],
+      frozen_search_params: { concat_adjacent_rslc_frames: true },
+      scene_items: [
+        {
+          scene_id: f13,
+          status: "completed",
+          destination: "output/NISAR_L1_PR_RSLC_037_155_A_F013-014_CONCAT_SUBSET.h5",
+          metadata: { band: "L", product_type: "RSLC", delivery_kind: "remote_derived_subset_v2" },
+        },
+      ] as never,
+    });
+    const stitchedView = render(
+      <I18nProvider>
+        <DownloadTaskRow task={stitched} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(eventPageCalls >= 1, "completed canonical concat card must still check persisted fallback events");
+    });
+    assert.ok(stitchedView.getByTestId("stitch-badge") !== null);
+  } finally {
+    registerTestDesktopShellBridge(fixtureBridge);
+  }
+});

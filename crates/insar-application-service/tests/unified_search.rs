@@ -2886,5 +2886,60 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
         .unwrap();
     assert_eq!(retired.batch_id, None);
     assert_eq!(retired.item_count, 0);
+
+    // 5. Reject oversized AOI GeoJSON (> 1 MiB) and invalid expected_batch_id before writing.
+    let huge_coords: Vec<serde_json::Value> = (0..60_000)
+        .map(|i| json!([i as f64 * 0.001, 30.0]))
+        .collect();
+    let mut huge_aoi = serde_json::Map::new();
+    huge_aoi.insert("type".to_owned(), json!("LineString"));
+    huge_aoi.insert(
+        "coordinates".to_owned(),
+        serde_json::Value::Array(huge_coords),
+    );
+    let huge_err = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Huge AOI".to_owned()),
+            aoi_geojson: Some(huge_aoi),
+            query: serde_json::Map::new(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "NISAR_L1_PR_RSLC_HUGE".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR_L1_PR_RSLC_HUGE.h5".to_owned(),
+                acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        huge_err,
+        insar_application_service::ApplicationServiceError::InvalidRequest { .. }
+    ));
+
+    let bad_expected = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("AOI".to_owned()),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            remote_total: Some(0),
+            expected_batch_id: Some("bad\ncontrol".to_owned()),
+            cutoff_at: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        bad_expected,
+        insar_application_service::ApplicationServiceError::InvalidRequest { .. }
+    ));
+
     restarted.shutdown().unwrap();
 }

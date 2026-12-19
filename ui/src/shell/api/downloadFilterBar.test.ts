@@ -1698,7 +1698,65 @@ test("Round 3: fixed-code allowlist rejects unknown prefix codes, latest event p
     assert.equal(mixedSummary.fallbackGroupCount, 1);
     assert.equal(mixedSummary.fallbackMeta?.code, "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP");
     assert.ok(taskStitchMeta(baseTask, null, mixedEvents) !== null);
+
+    // Round-1 Finding 6: code-only completion events without frozen flags, filename,
+    // payload.mode, or message_zh must still resolve taskStitchMeta cleanly.
+    const plainTask = {
+      task_id: "nisar-code-only-completion",
+      items_count: 2,
+      scene_ids: [],
+    };
+    const rslcCodeOnly = taskStitchMeta(plainTask, null, [{ sequence: 1, code: "rslc_concat_completed" }]);
+    assert.ok(rslcCodeOnly !== null);
+    assert.equal(rslcCodeOnly.mode, "rslc_concat");
+
+    const l2CodeOnly = taskStitchMeta(plainTask, null, [{ sequence: 1, code: "l2_mosaic_completed" }]);
+    assert.ok(l2CodeOnly !== null);
+    assert.equal(l2CodeOnly.mode, "l2_mosaic");
+
+    assert.equal(
+      taskStitchMeta(plainTask, null, [{ sequence: 1, code: "fallback_separate" }]),
+      null,
+    );
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("Round-1 Finding 3: resolveSceneFocusBbox normalizes antimeridian/dateline footprints to minimal continuous span", async () => {
+  const { resolveSceneFocusBbox } = await import("../../lib/nisarSubsetEstimate.ts");
+
+  // Explicit wrapped bbox [west: 179, east: -179] -> [179, 181] (2 deg span, not globe).
+  const wrappedBbox = resolveSceneFocusBbox({
+    footprint_bbox: { west: 179.0, south: -17.0, east: -179.0, north: -15.0 },
+  });
+  assert.ok(wrappedBbox !== null);
+  assert.equal(wrappedBbox.west, 179.0);
+  assert.equal(wrappedBbox.east, 181.0);
+  assert.equal(wrappedBbox.south, -17.0);
+  assert.equal(wrappedBbox.north, -15.0);
+
+  // GeoJSON Polygon straddling +/-180 deg -> minimal wrapped span [179, 181].
+  const geoWrapped = resolveSceneFocusBbox({
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, -17.0], [-179.0, -17.0], [-179.0, -15.0], [179.0, -15.0], [179.0, -17.0]]],
+    },
+  });
+  assert.ok(geoWrapped !== null);
+  assert.equal(geoWrapped.west, 179.0);
+  assert.equal(geoWrapped.east, 181.0);
+  assert.equal(geoWrapped.east - geoWrapped.west, 2.0);
+
+  // Ordinary mid-latitude bbox stays untouched.
+  const normal = resolveSceneFocusBbox({
+    footprint_bbox: { west: 114.0, south: 30.0, east: 115.5, north: 31.2 },
+  });
+  assert.deepEqual(normal, { west: 114.0, south: 30.0, east: 115.5, north: 31.2, crs: "EPSG:4326" });
+
+  // Invalid latitude fails closed.
+  assert.equal(
+    resolveSceneFocusBbox({ footprint_bbox: { west: 10, south: -95, east: 12, north: 10 } }),
+    null,
+  );
 });
