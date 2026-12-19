@@ -246,11 +246,11 @@ test("Bhoonidhi query invalid surfaces bounded Chinese polygon guidance when pro
   const withDetail = formatBridgeError({
     code: "BHOONIDHI_QUERY_INVALID",
     error: "application_service.unavailable",
-    context: "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选",
+    context: "研究区多边形范围无效，请重新框选研究区",
   });
   assert.equal(
     withDetail,
-    "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选。",
+    "研究区多边形范围无效，请重新框选研究区。",
   );
 
   const generic = formatBridgeError({ code: "BHOONIDHI_QUERY_INVALID" });

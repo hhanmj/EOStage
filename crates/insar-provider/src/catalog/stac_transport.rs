@@ -386,6 +386,7 @@ impl StacTransport {
     ///   query on the whole-response path.
     ///
     /// Only a bounded window (one page) is held.
+    #[cfg(test)]
     pub(crate) fn search_streaming<F, S>(
         &self,
         query: &CatalogSearchQuery,

@@ -112,9 +112,9 @@ pub use spatial::{authoritative_catalogue_geometry, PreparedCatalogueAoi};
 #[doc(hidden)]
 pub use stac::StacOfflineFixtureAdmission;
 pub use stac::{
-    build_stac_search_request, map_stac_complete_search_response, map_stac_item,
-    stac_sorts_newest_first, StacAssetRoleBinding, StacCollectionBinding, StacHttpMethod,
-    StacQueryOperator, StacQueryValueKind, StacQueryableBinding, StacRouteProfile,
+    build_stac_search_request, compact_complex_request_aoi, map_stac_complete_search_response,
+    map_stac_item, stac_sorts_newest_first, StacAssetRoleBinding, StacCollectionBinding,
+    StacHttpMethod, StacQueryOperator, StacQueryValueKind, StacQueryableBinding, StacRouteProfile,
     StacSearchRequest,
 };
 #[doc(hidden)]
@@ -232,6 +232,7 @@ pub fn validate_catalog_search_query(
         ) => {
             let normalized = mpc_reviewed::normalize_query(&clamped)?;
             stac::validate_optional_datetime(&normalized)?;
+            stac::compact_complex_request_aoi(&normalized)?;
             Ok(())
         }
         (BHOONIDHI_PROVIDER_ID, BHOONIDHI_LOGICAL_DATASET) => {

@@ -838,142 +838,168 @@ pub fn execute_mapgis_convert(req: &MapGisConvertRequest) -> Result<Value, Strin
 /// AWS Open Data, OpenTopography S3, and Microsoft Planetary Computer Blob,
 /// returning both direct HTTPS URLs and `/vsicurl/` streaming paths.
 pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value, String> {
-    let [west, south, east, north] = bbox;
-    if !west.is_finite()
-        || !south.is_finite()
-        || !east.is_finite()
-        || !north.is_finite()
-        || west >= east
-        || south >= north
-        || west < -180.0
-        || east > 180.0
-        || south < -90.0
-        || north > 90.0
-    {
+    resolve_open_dem_tiles_for_windows(product_raw, &[bbox])
+}
+
+/// Resolve 1°x1° open DEM tiles across one or more wrapped non-antimeridian
+/// bbox windows (`[west, south, east, north]`), deduplicating shared tiles and
+/// enforcing the 64-tile ceiling on the combined tile count.
+pub(crate) fn resolve_open_dem_tiles_for_windows(
+    product_raw: &str,
+    windows: &[[f64; 4]],
+) -> Result<Value, String> {
+    if windows.is_empty() {
         return Err("INVALID_BBOX: 经纬度范围无效，需满足 [west, south, east, north]".to_owned());
     }
     let product = product_raw.trim().to_ascii_lowercase();
-    let lat_min = south.floor() as i32;
-    let lat_max = (north - 1e-9).floor() as i32;
-    let lon_min = west.floor() as i32;
-    let lon_max = (east - 1e-9).floor() as i32;
-    if (lat_max - lat_min + 1) * (lon_max - lon_min + 1) > 64 {
-        return Err("TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned());
-    }
-
-    let mut tiles = Vec::new();
-    for lat in lat_min..=lat_max {
-        for lon in lon_min..=lon_max {
-            let ns_upper = if lat >= 0 { 'N' } else { 'S' };
-            let ew_upper = if lon >= 0 { 'E' } else { 'W' };
-            let ns_lower = if lat >= 0 { 'n' } else { 's' };
-            let ew_lower = if lon >= 0 { 'e' } else { 'w' };
-            let lat_abs = lat.unsigned_abs();
-            let lon_abs = lon.unsigned_abs();
-
-            let (primary_url, mirror_urls, tile_id) = match product.as_str() {
-                "cop90" | "copernicus90" | "glo90" => {
-                    let stem = format!(
-                        "Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
-                    );
-                    let aws =
-                        format!("https://copernicus-dem-90m.s3.amazonaws.com/{stem}/{stem}.tif");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/COP90/COP90_hh/Copernicus_DSM_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    let pc = format!(
-                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP90_hh/Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    (aws.clone(), vec![aws, ot, pc], stem)
-                }
-                "nasadem" => {
-                    let id = format!("NASADEM_HGT_{ns_lower}{lat_abs:02}{ew_lower}{lon_abs:03}");
-                    let pc = format!(
-                        "https://nasademeuwest.blob.core.windows.net/nasadem-cog/v001/{id}.tif"
-                    );
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/NASADEM/NASADEM_be/{id}.tif"
-                    );
-                    (ot.clone(), vec![ot, pc], id)
-                }
-                "aw3d30" | "alos" => {
-                    let id = format!("ALPSMLC30_{ns_upper}{lat_abs:03}{ew_upper}{lon_abs:03}_DSM");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/AW3D30/AW3D30_global/{id}.tif"
-                    );
-                    let pc = format!(
-                        "https://ai4edataeuwest.blob.core.windows.net/alos-dem/AW3D30_global/{id}.tif"
-                    );
-                    (ot.clone(), vec![ot, pc], id)
-                }
-                "fabdem" | "fabdem_v1_2" => {
-                    if let Ok((stem, url)) = crate::application::fabdem_tile_url(lat, lon) {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
+    let mut tile_coords: Vec<(i32, i32)> = Vec::new();
+    let mut seen_coords = std::collections::HashSet::<(i32, i32)>::new();
+    for &bbox in windows {
+        let [west, south, east, north] = bbox;
+        if !west.is_finite()
+            || !south.is_finite()
+            || !east.is_finite()
+            || !north.is_finite()
+            || west >= east
+            || south >= north
+            || west < -180.0
+            || east > 180.0
+            || south < -90.0
+            || north > 90.0
+        {
+            return Err(
+                "INVALID_BBOX: 经纬度范围无效，需满足 [west, south, east, north]".to_owned(),
+            );
+        }
+        let lat_min = south.floor() as i32;
+        let lat_max = (north - 1e-9).floor() as i32;
+        let lon_min = west.floor() as i32;
+        let lon_max = (east - 1e-9).floor() as i32;
+        let lat_count = (lat_max - lat_min + 1).max(0) as usize;
+        let lon_count = (lon_max - lon_min + 1).max(0) as usize;
+        if lat_count.saturating_mul(lon_count) > 64 {
+            return Err("TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned());
+        }
+        for lat in lat_min..=lat_max {
+            for lon in lon_min..=lon_max {
+                if seen_coords.insert((lat, lon)) {
+                    tile_coords.push((lat, lon));
+                    if tile_coords.len() > 64 {
+                        return Err(
+                            "TOO_MANY_TILES: 单次解析的 1°×1° DEM 瓦片数量上限为 64 幅".to_owned()
+                        );
                     }
-                }
-                "gem15_dtm" | "gem15" => {
-                    if let Ok((stem, url)) =
-                        crate::application::gem15_tile_url("GEM15_DTM", lat, lon)
-                    {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
-                    }
-                }
-                "gem15_dsm" => {
-                    if let Ok((stem, url)) =
-                        crate::application::gem15_tile_url("GEM15_DSM", lat, lon)
-                    {
-                        (url.clone(), vec![url], stem)
-                    } else {
-                        continue;
-                    }
-                }
-                _ => {
-                    let stem = format!(
-                        "Copernicus_DSM_COG_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
-                    );
-                    let aws =
-                        format!("https://copernicus-dem-30m.s3.amazonaws.com/{stem}/{stem}.tif");
-                    let ot = format!(
-                        "https://opentopography.s3.sdsc.edu/raster/COP30/COP30_hh/Copernicus_DSM_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
-                    );
-                    let pc = format!(
-                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/{stem}.tif"
-                    );
-                    (aws.clone(), vec![aws, ot, pc], stem)
-                }
-            };
-            let mut tile_entry = json!({
-                "tile_id": tile_id,
-                "tile_bbox": [lon as f64, lat as f64, (lon + 1) as f64, (lat + 1) as f64],
-                "primary_url": primary_url,
-                "vsicurl_path": format!("/vsicurl/{primary_url}"),
-                "mirrors": mirror_urls,
-            });
-            if matches!(product.as_str(), "fabdem" | "fabdem_v1_2") {
-                if let Some(obj) = tile_entry.as_object_mut() {
-                    obj.insert(
-                        "license".to_owned(),
-                        json!("CC BY-NC-SA 4.0 (Non-Commercial)"),
-                    );
                 }
             }
-            if matches!(product.as_str(), "gem15" | "gem15_dtm" | "gem15_dsm") {
-                if let Some(obj) = tile_entry.as_object_mut() {
-                    obj.insert("license".to_owned(), json!("CC BY 4.0"));
-                    obj.insert(
-                        "coverage_note".to_owned(),
-                        json!("Excludes Mainland China, Russia, Mongolia, Greenland, and Antarctica in v1"),
-                    );
-                }
-            }
-            tiles.push(tile_entry);
         }
     }
 
+    let mut tiles = Vec::with_capacity(tile_coords.len());
+    for (lat, lon) in tile_coords {
+        let ns_upper = if lat >= 0 { 'N' } else { 'S' };
+        let ew_upper = if lon >= 0 { 'E' } else { 'W' };
+        let ns_lower = if lat >= 0 { 'n' } else { 's' };
+        let ew_lower = if lon >= 0 { 'e' } else { 'w' };
+        let lat_abs = lat.unsigned_abs();
+        let lon_abs = lon.unsigned_abs();
+
+        let (primary_url, mirror_urls, tile_id) = match product.as_str() {
+            "cop90" | "copernicus90" | "glo90" => {
+                let stem = format!(
+                    "Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
+                );
+                let aws = format!("https://copernicus-dem-90m.s3.amazonaws.com/{stem}/{stem}.tif");
+                let ot = format!(
+                        "https://opentopography.s3.sdsc.edu/raster/COP90/COP90_hh/Copernicus_DSM_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                let pc = format!(
+                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP90_hh/Copernicus_DSM_COG_30_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                (aws.clone(), vec![aws, ot, pc], stem)
+            }
+            "nasadem" => {
+                let id = format!("NASADEM_HGT_{ns_lower}{lat_abs:02}{ew_lower}{lon_abs:03}");
+                let pc = format!(
+                    "https://nasademeuwest.blob.core.windows.net/nasadem-cog/v001/{id}.tif"
+                );
+                let ot = format!(
+                    "https://opentopography.s3.sdsc.edu/raster/NASADEM/NASADEM_be/{id}.tif"
+                );
+                (ot.clone(), vec![ot, pc], id)
+            }
+            "aw3d30" | "alos" => {
+                let id = format!("ALPSMLC30_{ns_upper}{lat_abs:03}{ew_upper}{lon_abs:03}_DSM");
+                let ot = format!(
+                    "https://opentopography.s3.sdsc.edu/raster/AW3D30/AW3D30_global/{id}.tif"
+                );
+                let pc = format!(
+                    "https://ai4edataeuwest.blob.core.windows.net/alos-dem/AW3D30_global/{id}.tif"
+                );
+                (ot.clone(), vec![ot, pc], id)
+            }
+            "fabdem" | "fabdem_v1_2" => {
+                if let Ok((stem, url)) = crate::application::fabdem_tile_url(lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            "gem15_dtm" | "gem15" => {
+                if let Ok((stem, url)) = crate::application::gem15_tile_url("GEM15_DTM", lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            "gem15_dsm" => {
+                if let Ok((stem, url)) = crate::application::gem15_tile_url("GEM15_DSM", lat, lon) {
+                    (url.clone(), vec![url], stem)
+                } else {
+                    continue;
+                }
+            }
+            _ => {
+                let stem = format!(
+                    "Copernicus_DSM_COG_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM"
+                );
+                let aws = format!("https://copernicus-dem-30m.s3.amazonaws.com/{stem}/{stem}.tif");
+                let ot = format!(
+                        "https://opentopography.s3.sdsc.edu/raster/COP30/COP30_hh/Copernicus_DSM_10_{ns_upper}{lat_abs:02}_00_{ew_upper}{lon_abs:03}_00_DEM.tif"
+                    );
+                let pc = format!(
+                        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/{stem}.tif"
+                    );
+                (aws.clone(), vec![aws, ot, pc], stem)
+            }
+        };
+        let mut tile_entry = json!({
+            "tile_id": tile_id,
+            "tile_bbox": [lon as f64, lat as f64, (lon + 1) as f64, (lat + 1) as f64],
+            "primary_url": primary_url,
+            "vsicurl_path": format!("/vsicurl/{primary_url}"),
+            "mirrors": mirror_urls,
+        });
+        if matches!(product.as_str(), "fabdem" | "fabdem_v1_2") {
+            if let Some(obj) = tile_entry.as_object_mut() {
+                obj.insert(
+                    "license".to_owned(),
+                    json!("CC BY-NC-SA 4.0 (Non-Commercial)"),
+                );
+            }
+        }
+        if matches!(product.as_str(), "gem15" | "gem15_dtm" | "gem15_dsm") {
+            if let Some(obj) = tile_entry.as_object_mut() {
+                obj.insert("license".to_owned(), json!("CC BY 4.0"));
+                obj.insert(
+                        "coverage_note".to_owned(),
+                        json!("Excludes Mainland China, Russia, Mongolia, Greenland, and Antarctica in v1"),
+                    );
+            }
+        }
+        tiles.push(tile_entry);
+    }
+
+    let bbox = windows[0];
     let mut payload = json!({
         "ok": true,
         "dataset": "open_dem_tiles",
@@ -982,6 +1008,11 @@ pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value
         "tile_count": tiles.len(),
         "tiles": tiles,
     });
+    if windows.len() > 1 {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("bbox_windows".to_owned(), json!(windows));
+        }
+    }
     if product_raw.trim().eq_ignore_ascii_case("fabdem")
         || product_raw.trim().eq_ignore_ascii_case("fabdem_v1_2")
     {
@@ -1007,7 +1038,9 @@ pub fn resolve_open_dem_tiles(product_raw: &str, bbox: [f64; 4]) -> Result<Value
     Ok(payload)
 }
 
-fn closed_geojson_geometry_for_aoi_check(geom: &Value) -> Option<serde_json::Map<String, Value>> {
+pub(crate) fn closed_geojson_geometry_for_aoi_check(
+    geom: &Value,
+) -> Option<serde_json::Map<String, Value>> {
     let mut obj = geom.as_object()?.clone();
     if obj.get("type").and_then(Value::as_str) == Some("Polygon") {
         if let Some(rings) = obj.get_mut("coordinates").and_then(Value::as_array_mut) {
@@ -1100,6 +1133,100 @@ pub(crate) fn filter_open_geodata_items_by_aoi(
         }
         true
     });
+}
+
+fn filter_open_dem_tiles_by_aoi(payload: &mut Value, aoi_geojson: Option<&Value>) {
+    let Some(aoi_obj) = aoi_geojson.and_then(Value::as_object) else {
+        return;
+    };
+    let Some(prepared) = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(aoi_obj)
+    else {
+        return;
+    };
+    let Some(tiles) = payload.get_mut("tiles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    tiles.retain(|tile| {
+        let Some(arr) = tile.get("tile_bbox").and_then(Value::as_array) else {
+            return true;
+        };
+        if arr.len() < 4 {
+            return true;
+        }
+        if let (Some(w), Some(s), Some(e), Some(n)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        ) {
+            if w < e && s < n {
+                let rect = json!({
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                });
+                if let Some(rect_obj) = rect.as_object() {
+                    return prepared.intersects_footprint(rect_obj);
+                }
+            }
+        }
+        true
+    });
+    let new_count = tiles.len();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("tile_count".to_owned(), json!(new_count));
+    }
+}
+
+fn derive_dem_bbox_windows_from_aoi_geojson(aoi: &Value) -> Result<Vec<[f64; 4]>, String> {
+    let obj = aoi
+        .as_object()
+        .ok_or_else(|| "INVALID_AOI_GEOJSON: 研究区 GeoJSON 必须为对象".to_owned())?;
+    let geometry_obj = if obj.get("type").and_then(Value::as_str) == Some("Feature") {
+        obj.get("geometry")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "INVALID_AOI_GEOJSON: 研究区 Feature 缺少有效 geometry".to_owned())?
+    } else {
+        obj
+    };
+    if let Some(validated) = insar_core::validated_authoritative_polygonal_geojson(geometry_obj) {
+        if let Some(envelope) = insar_core::wrapped_aoi_envelope(&validated.geometry) {
+            if !envelope.request_windows.is_empty() {
+                return Ok(envelope
+                    .request_windows
+                    .into_iter()
+                    .map(|b| [b.west, b.south, b.east, b.north])
+                    .collect());
+            }
+        }
+    }
+    Ok(vec![validate_and_derive_bbox_from_aoi_geojson(aoi)?])
+}
+
+fn validate_and_derive_bbox_from_aoi_geojson(aoi: &Value) -> Result<[f64; 4], String> {
+    if !aoi.is_object() {
+        return Err("INVALID_AOI_GEOJSON: 研究区 GeoJSON 必须为对象".to_owned());
+    }
+    let bbox = insar_provider::bhoonidhi::derive_bbox_from_geojson(aoi).map_err(|err| {
+        format!(
+            "INVALID_AOI_GEOJSON: 研究区 GeoJSON 多边形无效 ({})",
+            err.user_message
+        )
+    })?;
+    Ok([bbox.west, bbox.south, bbox.east, bbox.north])
+}
+
+pub(crate) fn normalize_open_geodata_req_bbox(
+    req: &OpenGeodataQueryRequest,
+    derive_missing_bbox: bool,
+) -> Result<OpenGeodataQueryRequest, String> {
+    let mut normalized = req.clone();
+    if let Some(ref aoi_val) = req.aoi_geojson {
+        let derived = validate_and_derive_bbox_from_aoi_geojson(aoi_val)?;
+        if derive_missing_bbox && normalized.bbox.is_none() {
+            normalized.bbox = Some(derived);
+        }
+    }
+    Ok(normalized)
 }
 
 #[cfg(test)]
@@ -12600,6 +12727,21 @@ fn extract_ionex_dcb_block(ionex_text: &str) -> Option<String> {
     }
 }
 
+fn filter_gem15_live_tiles_for_aoi_with_probe(
+    raw_tiles: &[Value],
+    band_label: &str,
+    aoi_geojson: Option<&Value>,
+    probe: &mut dyn FnMut(&str) -> Result<bool, String>,
+) -> Result<Vec<Value>, String> {
+    let mut payload = json!({
+        "tiles": raw_tiles,
+        "tile_count": raw_tiles.len()
+    });
+    filter_open_dem_tiles_by_aoi(&mut payload, aoi_geojson);
+    let filtered_tiles = payload["tiles"].as_array().cloned().unwrap_or_default();
+    filter_gem15_live_tiles_with_probe(&filtered_tiles, band_label, probe)
+}
+
 fn filter_gem15_live_tiles_with_probe(
     raw_tiles: &[Value],
     band_label: &str,
@@ -12659,24 +12801,34 @@ fn execute_gem15_public_gcs_query(
     let is_dsm = band_str.to_ascii_lowercase().contains("dsm");
     let product = if is_dsm { "gem15_dsm" } else { "gem15_dtm" };
     let band_label = if is_dsm { "DSM" } else { "DTM" };
-    let resolved = resolve_open_dem_tiles(product, bbox)?;
+    let resolved = if let Some(ref aoi) = req.aoi_geojson {
+        let windows = derive_dem_bbox_windows_from_aoi_geojson(aoi)?;
+        resolve_open_dem_tiles_for_windows(product, &windows)?
+    } else {
+        resolve_open_dem_tiles(product, bbox)?
+    };
     let raw_tiles = resolved["tiles"].as_array().cloned().unwrap_or_default();
     let probe_client =
         build_http_client_for_channel(app_data_dir, insar_core::NetworkSourceChannel::Dem, 30)?;
-    let items = filter_gem15_live_tiles_with_probe(&raw_tiles, band_label, &mut |url| {
-        let resp = probe_client
-            .head(url)
-            .send()
-            .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
-        let st = resp.status().as_u16();
-        if resp.status().is_success() {
-            Ok(true)
-        } else if st == 404 {
-            Ok(false)
-        } else {
-            Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
-        }
-    })?;
+    let items = filter_gem15_live_tiles_for_aoi_with_probe(
+        &raw_tiles,
+        band_label,
+        req.aoi_geojson.as_ref(),
+        &mut |url| {
+            let resp = probe_client
+                .head(url)
+                .send()
+                .map_err(|e| format!("GEM15_GCS_PROBE_FAILED: {e}"))?;
+            let st = resp.status().as_u16();
+            if resp.status().is_success() {
+                Ok(true)
+            } else if st == 404 {
+                Ok(false)
+            } else {
+                Err(format!("GEM15_GCS_HTTP_ERROR: HTTP {st}"))
+            }
+        },
+    )?;
 
     let should_download = (kw_download || tool_name_eq(req, "download"))
         && !is_search_or_preview_tool(req)
@@ -13552,6 +13704,327 @@ fn licsar_frame_matches(frame_id: &str, req_frame: &str) -> bool {
         .to_ascii_uppercase()
         .split('_')
         .any(|seg| seg == f_up)
+}
+
+struct VerifiedLicsarScene {
+    item_id: String,
+    track: i32,
+    frame_id: String,
+    pair: Option<String>,
+    datetime_iso: String,
+    frame_bbox: [f64; 4],
+    polygon_ring: Vec<[f64; 2]>,
+    tif_url: String,
+    browse_png_url: Option<String>,
+    preview_data_url: Option<String>,
+    product_type: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_licsar_verified_scenes(
+    candidate_tracks: &[i32],
+    bbox: [f64; 4],
+    cy: f64,
+    req_frame: Option<&str>,
+    requested_item_tag: Option<&str>,
+    kw_sub_product: Option<&str>,
+    start_ymd: Option<&str>,
+    end_ymd: &str,
+    end_dt: &str,
+    exact_aoi: Option<&insar_provider::catalog::PreparedCatalogueAoi>,
+    max_scenes: usize,
+    fetch_text_retry: &dyn Fn(&str) -> Result<String, String>,
+    fetch_preview_data_url: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<VerifiedLicsarScene>, String) {
+    let [min_lon, min_lat, max_lon, max_lat] = bbox;
+    let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
+    let mut primary_endpoint = String::new();
+
+    for &track in candidate_tracks.iter().take(6) {
+        let public_track_url = format!(
+            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/"
+        );
+        if primary_endpoint.is_empty() {
+            primary_endpoint = public_track_url.clone();
+        }
+        let Ok(track_html) = fetch_text_retry(&public_track_url) else {
+            continue;
+        };
+        let prefix = format!("{track:03}");
+        let mut frame_candidates: Vec<(f64, String)> = Vec::new();
+        for part in track_html.split("href=\"") {
+            if let Some(end_q) = part.find('"') {
+                let link = part[..end_q].trim_end_matches('/');
+                if link.starts_with(&prefix)
+                    && link.len() >= 15
+                    && (link.contains('A') || link.contains('D'))
+                {
+                    let exact_requested_frame =
+                        requested_item_tag.is_some_and(|tag| tag.contains(link));
+                    let approx_lat_diff = if exact_requested_frame {
+                        -1.0
+                    } else {
+                        link.split('_')
+                            .nth(1)
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
+                            .unwrap_or(90.0)
+                    };
+                    if !frame_candidates.iter().any(|(_, f)| f == link) {
+                        frame_candidates.push((approx_lat_diff, link.to_owned()));
+                    }
+                }
+            }
+        }
+        frame_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some(f_filter) = req_frame {
+            frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
+        }
+
+        // Apply exact polygon filtering BEFORE per-track frame cap (3) and scene cap (max_scenes)
+        // so bbox-only false hits cannot starve genuine intersecting frames.
+        let mut accepted_frames_for_track = 0usize;
+        for (_, frame_id) in frame_candidates {
+            if accepted_frames_for_track >= 3 || verified_scenes.len() >= max_scenes {
+                break;
+            }
+            let poly_url = format!(
+                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
+            );
+            let Ok(poly_txt) = fetch_text_retry(&poly_url) else {
+                continue;
+            };
+            let mut ring: Vec<[f64; 2]> = Vec::new();
+            let mut f_min_lon = f64::INFINITY;
+            let mut f_max_lon = f64::NEG_INFINITY;
+            let mut f_min_lat = f64::INFINITY;
+            let mut f_max_lat = f64::NEG_INFINITY;
+            for line in poly_txt.lines() {
+                let mut nums = line.split_whitespace();
+                if let (Some(lon_s), Some(lat_s)) = (nums.next(), nums.next()) {
+                    if let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
+                        f_min_lon = f_min_lon.min(lon);
+                        f_max_lon = f_max_lon.max(lon);
+                        f_min_lat = f_min_lat.min(lat);
+                        f_max_lat = f_max_lat.max(lat);
+                        ring.push([lon, lat]);
+                    }
+                }
+            }
+            if ring.len() < 3 {
+                continue;
+            }
+            if ring.first() != ring.last() {
+                if let Some(&first_pt) = ring.first() {
+                    ring.push(first_pt);
+                }
+            }
+            let intersects = f_max_lon >= min_lon
+                && f_min_lon <= max_lon
+                && f_max_lat >= min_lat
+                && f_min_lat <= max_lat;
+            if !intersects {
+                continue;
+            }
+            if let Some(aoi) = exact_aoi {
+                let frame_geom = json!({
+                    "type": "Polygon",
+                    "coordinates": [ring.clone()]
+                });
+                let Some(geom_obj) = frame_geom.as_object() else {
+                    continue;
+                };
+                if insar_core::validated_polygonal_geojson(geom_obj).is_none()
+                    || !aoi.intersects_footprint(geom_obj)
+                {
+                    continue;
+                }
+            }
+            let frame_bbox = [f_min_lon, f_min_lat, f_max_lon, f_max_lat];
+            let meta_mli_png = format!(
+                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
+            );
+
+            let want_meta_dem = kw_sub_product
+                .map(|s| {
+                    s.to_ascii_uppercase().contains("DEM") || s.to_ascii_uppercase().contains("HGT")
+                })
+                .unwrap_or(false);
+            let mut added_for_frame = 0usize;
+            if !want_meta_dem {
+                let ifg_index_url = format!(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/{track}/{frame_id}/interferograms/"
+                );
+                if let Ok(ifg_html) = fetch_text_retry(&ifg_index_url) {
+                    let mut pairs: Vec<String> = Vec::new();
+                    for p in ifg_html.split("href=\"") {
+                        if let Some(eq) = p.find('"') {
+                            let entry = p[..eq].trim_end_matches('/');
+                            if entry.len() == 17
+                                && entry.as_bytes().get(8) == Some(&b'_')
+                                && entry.chars().all(|c| c.is_ascii_digit() || c == '_')
+                            {
+                                pairs.push(entry.to_owned());
+                            }
+                        }
+                    }
+                    pairs.sort();
+                    pairs.dedup();
+                    let mut candidate_pairs: Vec<String> = Vec::new();
+                    if let Some(tag) = requested_item_tag {
+                        for pr in &pairs {
+                            if tag.ends_with(pr) {
+                                candidate_pairs.push(pr.clone());
+                            }
+                        }
+                    }
+                    let filtered_by_date: Vec<String> = pairs
+                        .iter()
+                        .filter(|pr| {
+                            let sec = &pr[9..17];
+                            let after_start = start_ymd.map(|s| sec >= s).unwrap_or(true);
+                            let before_end = sec <= end_ymd;
+                            after_start && before_end
+                        })
+                        .cloned()
+                        .collect();
+                    let source_pool = if !filtered_by_date.is_empty() {
+                        &filtered_by_date
+                    } else {
+                        &pairs
+                    };
+                    for pr in source_pool.iter().rev().take(2) {
+                        if !candidate_pairs.contains(pr) {
+                            candidate_pairs.push(pr.clone());
+                        }
+                    }
+                    let pref_upper = kw_sub_product.unwrap_or("").to_ascii_uppercase();
+                    let explicit_unw_only = pref_upper.contains("UNW")
+                        && !pref_upper.contains("COH")
+                        && !pref_upper.contains("CC");
+
+                    for pair in candidate_pairs {
+                        let pair_dir = format!("{ifg_index_url}{pair}/");
+                        let Ok(pair_html) = fetch_text_retry(&pair_dir) else {
+                            continue;
+                        };
+                        let mut tifs: Vec<String> = Vec::new();
+                        let mut pngs: Vec<String> = Vec::new();
+                        for p in pair_html.split("href=\"") {
+                            if let Some(eq) = p.find('"') {
+                                let fn_entry = &p[..eq];
+                                if !fn_entry.contains('/') {
+                                    if fn_entry.ends_with(".tif") {
+                                        tifs.push(fn_entry.to_owned());
+                                    } else if fn_entry.ends_with(".png") {
+                                        pngs.push(fn_entry.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        let preferred_tif = if explicit_unw_only {
+                            tifs.iter()
+                                .find(|f| f.ends_with(".geo.unw.tif"))
+                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.cc.tif")))
+                                .or_else(|| tifs.first())
+                        } else {
+                            tifs.iter()
+                                .find(|f| f.ends_with(".geo.cc.tif"))
+                                .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.unw.tif")))
+                                .or_else(|| tifs.first())
+                        };
+                        let Some(tif_fn) = preferred_tif else {
+                            continue;
+                        };
+                        let preferred_png = if tif_fn.contains("unw") {
+                            pngs.iter()
+                                .find(|f| f.ends_with(".geo.unw.png"))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.diff_pha.png")))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.cc.png")))
+                                .or_else(|| pngs.first())
+                        } else {
+                            pngs.iter()
+                                .find(|f| f.ends_with(".geo.cc.png"))
+                                .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.unw.png")))
+                                .or_else(|| pngs.first())
+                        };
+                        let browse_png_url = preferred_png
+                            .map(|f| format!("{pair_dir}{f}"))
+                            .unwrap_or_else(|| meta_mli_png.clone());
+                        let preview_data_url =
+                            fetch_preview_data_url(&browse_png_url).or_else(|| {
+                                if browse_png_url != meta_mli_png {
+                                    fetch_preview_data_url(&meta_mli_png)
+                                } else {
+                                    None
+                                }
+                            });
+                        let ptype = if tif_fn.contains("unw") {
+                            "GEOCODED_UNW_GEOTIFF"
+                        } else if tif_fn.contains("cc") {
+                            "GEOCODED_COHERENCE_GEOTIFF"
+                        } else {
+                            "GEOCODED_IFG_GEOTIFF"
+                        };
+                        let sec_dt = format!(
+                            "{}-{}-{}T00:00:00Z",
+                            &pair[9..13],
+                            &pair[13..15],
+                            &pair[15..17]
+                        );
+                        verified_scenes.push(VerifiedLicsarScene {
+                            item_id: format!("LiCSAR_{frame_id}_{pair}"),
+                            track,
+                            frame_id: frame_id.clone(),
+                            pair: Some(pair),
+                            datetime_iso: sec_dt,
+                            frame_bbox,
+                            polygon_ring: ring.clone(),
+                            tif_url: format!("{pair_dir}{tif_fn}"),
+                            browse_png_url: Some(browse_png_url),
+                            preview_data_url,
+                            product_type: ptype.to_owned(),
+                        });
+                        added_for_frame += 1;
+                        if verified_scenes.len() >= max_scenes {
+                            break;
+                        }
+                    }
+                }
+            }
+            if added_for_frame == 0 && verified_scenes.len() < max_scenes {
+                let hgt_url = format!(
+                    "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.hgt.tif"
+                );
+                let preview_data_url = fetch_preview_data_url(&meta_mli_png);
+                verified_scenes.push(VerifiedLicsarScene {
+                    item_id: format!("LiCSAR_{frame_id}"),
+                    track,
+                    frame_id,
+                    pair: None,
+                    datetime_iso: format!("{end_dt}T00:00:00Z"),
+                    frame_bbox,
+                    polygon_ring: ring,
+                    tif_url: hgt_url,
+                    browse_png_url: Some(meta_mli_png),
+                    preview_data_url,
+                    product_type: "GEOCODED_HGT_GEOTIFF".to_owned(),
+                });
+                added_for_frame += 1;
+            }
+            if added_for_frame > 0 {
+                accepted_frames_for_track += 1;
+            }
+            if verified_scenes.len() >= max_scenes {
+                break;
+            }
+        }
+        if verified_scenes.len() >= max_scenes {
+            break;
+        }
+    }
+
+    (verified_scenes, primary_endpoint)
 }
 
 pub(crate) fn infer_orbit_direction_from_granule_id(granule_id: &str) -> Option<&'static str> {
@@ -17377,6 +17850,8 @@ fn parse_copernicus_pod_odata_entries(entries: &[Value]) -> Vec<Value> {
 pub(crate) fn preflight_validate_open_geodata_request(
     req: &OpenGeodataQueryRequest,
 ) -> Result<(), String> {
+    let normalized_req = normalize_open_geodata_req_bbox(req, true)?;
+    let req = &normalized_req;
     let dataset = req.dataset.trim().to_ascii_lowercase();
     if dataset.is_empty() {
         return Err("OPEN_GEODATA_INVALID_ARGS: 缺少 dataset 参数".to_owned());
@@ -17920,14 +18395,23 @@ pub fn execute_open_geodata_query_with_progress(
             req.gee_params.as_ref(),
         );
     }
+    let normalized_req = normalize_open_geodata_req_bbox(req, !is_cloud_suite_dispatch)?;
+    let req = &normalized_req;
     let default_out_dir = app_data_dir.join("open_geodata");
 
     match dataset.as_str() {
         "open_dem_tiles" | "dem_tiles" => {
             validate_supported_tool_name(req, &["search"], &dataset)?;
-            let bbox = validate_required_bbox(req.bbox, &dataset)?;
             let product = req.dem_product.as_deref().unwrap_or("cop30");
-            resolve_open_dem_tiles(product, bbox)
+            let mut payload = if let Some(ref aoi) = req.aoi_geojson {
+                let windows = derive_dem_bbox_windows_from_aoi_geojson(aoi)?;
+                resolve_open_dem_tiles_for_windows(product, &windows)?
+            } else {
+                let bbox = validate_required_bbox(req.bbox, &dataset)?;
+                resolve_open_dem_tiles(product, bbox)?
+            };
+            filter_open_dem_tiles_by_aoi(&mut payload, req.aoi_geojson.as_ref());
+            Ok(payload)
         }
         "mca_xzqh" => {
             validate_supported_tool_name(req, &["search", "download"], "mca_xzqh")?;
@@ -24548,21 +25032,11 @@ pub fn execute_open_geodata_query_with_progress(
                 }
 
                 // 2. Query JASMIN LiCSAR track directories & verify real frame footprints + real browse quicklooks
-                struct VerifiedLicsarScene {
-                    item_id: String,
-                    track: i32,
-                    frame_id: String,
-                    pair: Option<String>,
-                    datetime_iso: String,
-                    frame_bbox: [f64; 4],
-                    polygon_ring: Vec<[f64; 2]>,
-                    tif_url: String,
-                    browse_png_url: Option<String>,
-                    preview_data_url: Option<String>,
-                    product_type: String,
-                }
-                let mut verified_scenes: Vec<VerifiedLicsarScene> = Vec::new();
-                let mut primary_endpoint = String::new();
+                let exact_aoi = req
+                    .aoi_geojson
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .and_then(insar_provider::catalog::PreparedCatalogueAoi::from_geojson);
                 let max_scenes = if should_download && requested_item_tag.is_some() {
                     3
                 } else if should_download {
@@ -24570,278 +25044,21 @@ pub fn execute_open_geodata_query_with_progress(
                 } else {
                     6
                 };
-
-                for &track in candidate_tracks.iter().take(6) {
-                    let public_track_url = format!(
-                        "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/"
-                    );
-                    if primary_endpoint.is_empty() {
-                        primary_endpoint = public_track_url.clone();
-                    }
-                    let Ok(track_html) = fetch_text_retry(&public_track_url) else {
-                        continue;
-                    };
-                    let prefix = format!("{track:03}");
-                    let mut frame_candidates: Vec<(f64, String)> = Vec::new();
-                    for part in track_html.split("href=\"") {
-                        if let Some(end_q) = part.find('"') {
-                            let link = part[..end_q].trim_end_matches('/');
-                            if link.starts_with(&prefix)
-                                && link.len() >= 15
-                                && (link.contains('A') || link.contains('D'))
-                            {
-                                let exact_requested_frame = requested_item_tag
-                                    .is_some_and(|tag| tag.contains(link));
-                                let approx_lat_diff = if exact_requested_frame {
-                                    -1.0
-                                } else {
-                                    link.split('_')
-                                        .nth(1)
-                                        .and_then(|s| s.parse::<f64>().ok())
-                                        .map(|colat100| ((90.0 - colat100 / 100.0) - cy).abs())
-                                        .unwrap_or(90.0)
-                                };
-                                if !frame_candidates.iter().any(|(_, f)| f == link) {
-                                    frame_candidates.push((approx_lat_diff, link.to_owned()));
-                                }
-                            }
-                        }
-                    }
-                    frame_candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                    if let Some(ref f_filter) = req_frame {
-                        frame_candidates.retain(|(_, fid)| licsar_frame_matches(fid, f_filter));
-                    }
-
-                    for (_, frame_id) in frame_candidates.into_iter().take(3) {
-                        let poly_url = format!(
-                            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}-poly.txt"
-                        );
-                        let Ok(poly_txt) = fetch_text_retry(&poly_url) else {
-                            continue;
-                        };
-                        let mut ring: Vec<[f64; 2]> = Vec::new();
-                        let mut f_min_lon = f64::INFINITY;
-                        let mut f_max_lon = f64::NEG_INFINITY;
-                        let mut f_min_lat = f64::INFINITY;
-                        let mut f_max_lat = f64::NEG_INFINITY;
-                        for line in poly_txt.lines() {
-                            let mut nums = line.split_whitespace();
-                            if let (Some(lon_s), Some(lat_s)) = (nums.next(), nums.next()) {
-                                if let (Ok(lon), Ok(lat)) = (lon_s.parse::<f64>(), lat_s.parse::<f64>()) {
-                                    f_min_lon = f_min_lon.min(lon);
-                                    f_max_lon = f_max_lon.max(lon);
-                                    f_min_lat = f_min_lat.min(lat);
-                                    f_max_lat = f_max_lat.max(lat);
-                                    ring.push([lon, lat]);
-                                }
-                            }
-                        }
-                        if ring.len() < 3 {
-                            continue;
-                        }
-                        if ring.first() != ring.last() {
-                            if let Some(&first_pt) = ring.first() {
-                                ring.push(first_pt);
-                            }
-                        }
-                        let intersects = f_max_lon >= min_lon
-                            && f_min_lon <= max_lon
-                            && f_max_lat >= min_lat
-                            && f_min_lat <= max_lat;
-                        if !intersects {
-                            continue;
-                        }
-                        let frame_bbox = [f_min_lon, f_min_lat, f_max_lon, f_max_lat];
-                        let meta_mli_png = format!(
-                            "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.mli.png"
-                        );
-
-                        let want_meta_dem = kw_sub_product
-                            .as_deref()
-                            .map(|s| s.to_ascii_uppercase().contains("DEM") || s.to_ascii_uppercase().contains("HGT"))
-                            .unwrap_or(false);
-                        let mut added_for_frame = 0usize;
-                        if !want_meta_dem {
-                            let ifg_index_url = format!(
-                                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products.public/{track}/{frame_id}/interferograms/"
-                            );
-                            if let Ok(ifg_html) = fetch_text_retry(&ifg_index_url) {
-                                let mut pairs: Vec<String> = Vec::new();
-                                for p in ifg_html.split("href=\"") {
-                                    if let Some(eq) = p.find('"') {
-                                        let entry = p[..eq].trim_end_matches('/');
-                                        if entry.len() == 17
-                                            && entry.as_bytes().get(8) == Some(&b'_')
-                                            && entry.chars().all(|c| c.is_ascii_digit() || c == '_')
-                                        {
-                                            pairs.push(entry.to_owned());
-                                        }
-                                    }
-                                }
-                                pairs.sort();
-                                pairs.dedup();
-                                let mut candidate_pairs: Vec<String> = Vec::new();
-                                if let Some(tag) = requested_item_tag {
-                                    for pr in &pairs {
-                                        if tag.ends_with(pr) {
-                                            candidate_pairs.push(pr.clone());
-                                        }
-                                    }
-                                }
-                                let filtered_by_date: Vec<String> = pairs
-                                    .iter()
-                                    .filter(|pr| {
-                                        let sec = &pr[9..17];
-                                        let after_start = start_ymd
-                                            .as_deref()
-                                            .map(|s| sec >= s)
-                                            .unwrap_or(true);
-                                        let before_end = sec <= end_ymd.as_str();
-                                        after_start && before_end
-                                    })
-                                    .cloned()
-                                    .collect();
-                                let source_pool = if !filtered_by_date.is_empty() {
-                                    &filtered_by_date
-                                } else {
-                                    &pairs
-                                };
-                                for pr in source_pool.iter().rev().take(2) {
-                                    if !candidate_pairs.contains(pr) {
-                                        candidate_pairs.push(pr.clone());
-                                    }
-                                }
-                                let pref_upper = kw_sub_product
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .to_ascii_uppercase();
-                                let explicit_unw_only = pref_upper.contains("UNW")
-                                    && !pref_upper.contains("COH")
-                                    && !pref_upper.contains("CC");
-
-                                for pair in candidate_pairs {
-                                    let pair_dir = format!("{ifg_index_url}{pair}/");
-                                    let Ok(pair_html) = fetch_text_retry(&pair_dir) else {
-                                        continue;
-                                    };
-                                    let mut tifs: Vec<String> = Vec::new();
-                                    let mut pngs: Vec<String> = Vec::new();
-                                    for p in pair_html.split("href=\"") {
-                                        if let Some(eq) = p.find('"') {
-                                            let fn_entry = &p[..eq];
-                                            if !fn_entry.contains('/') {
-                                                if fn_entry.ends_with(".tif") {
-                                                    tifs.push(fn_entry.to_owned());
-                                                } else if fn_entry.ends_with(".png") {
-                                                    pngs.push(fn_entry.to_owned());
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let preferred_tif = if explicit_unw_only {
-                                        tifs.iter()
-                                            .find(|f| f.ends_with(".geo.unw.tif"))
-                                            .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.cc.tif")))
-                                            .or_else(|| tifs.first())
-                                    } else {
-                                        tifs.iter()
-                                            .find(|f| f.ends_with(".geo.cc.tif"))
-                                            .or_else(|| tifs.iter().find(|f| f.ends_with(".geo.unw.tif")))
-                                            .or_else(|| tifs.first())
-                                    };
-                                    let Some(tif_fn) = preferred_tif else {
-                                        continue;
-                                    };
-                                    let preferred_png = if tif_fn.contains("unw") {
-                                        pngs.iter()
-                                            .find(|f| f.ends_with(".geo.unw.png"))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.diff_pha.png")))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.cc.png")))
-                                            .or_else(|| pngs.first())
-                                    } else {
-                                        pngs.iter()
-                                            .find(|f| f.ends_with(".geo.cc.png"))
-                                            .or_else(|| pngs.iter().find(|f| f.ends_with(".geo.unw.png")))
-                                            .or_else(|| pngs.first())
-                                    };
-                                    let browse_png_url = preferred_png
-                                        .map(|f| format!("{pair_dir}{f}"))
-                                        .unwrap_or_else(|| meta_mli_png.clone());
-                                    let preview_data_url =
-                                        fetch_allowlisted_preview_data_url(app_data_dir, &browse_png_url)
-                                            .ok()
-                                            .or_else(|| {
-                                                if browse_png_url != meta_mli_png {
-                                                    fetch_allowlisted_preview_data_url(
-                                                        app_data_dir,
-                                                        &meta_mli_png,
-                                                    )
-                                                    .ok()
-                                                } else {
-                                                    None
-                                                }
-                                            });
-                                    let ptype = if tif_fn.contains("unw") {
-                                        "GEOCODED_UNW_GEOTIFF"
-                                    } else if tif_fn.contains("cc") {
-                                        "GEOCODED_COHERENCE_GEOTIFF"
-                                    } else {
-                                        "GEOCODED_IFG_GEOTIFF"
-                                    };
-                                    let sec_dt = format!(
-                                        "{}-{}-{}T00:00:00Z",
-                                        &pair[9..13],
-                                        &pair[13..15],
-                                        &pair[15..17]
-                                    );
-                                    verified_scenes.push(VerifiedLicsarScene {
-                                        item_id: format!("LiCSAR_{frame_id}_{pair}"),
-                                        track,
-                                        frame_id: frame_id.clone(),
-                                        pair: Some(pair),
-                                        datetime_iso: sec_dt,
-                                        frame_bbox,
-                                        polygon_ring: ring.clone(),
-                                        tif_url: format!("{pair_dir}{tif_fn}"),
-                                        browse_png_url: Some(browse_png_url),
-                                        preview_data_url,
-                                        product_type: ptype.to_owned(),
-                                    });
-                                    added_for_frame += 1;
-                                    if verified_scenes.len() >= max_scenes {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if added_for_frame == 0 && verified_scenes.len() < max_scenes {
-                            let hgt_url = format!(
-                                "https://gws-access.jasmin.ac.uk/public/nceo_geohazards/LiCSAR_products/{track}/{frame_id}/metadata/{frame_id}.geo.hgt.tif"
-                            );
-                            let preview_data_url =
-                                fetch_allowlisted_preview_data_url(app_data_dir, &meta_mli_png).ok();
-                            verified_scenes.push(VerifiedLicsarScene {
-                                item_id: format!("LiCSAR_{frame_id}"),
-                                track,
-                                frame_id,
-                                pair: None,
-                                datetime_iso: format!("{end_dt}T00:00:00Z"),
-                                frame_bbox,
-                                polygon_ring: ring,
-                                tif_url: hgt_url,
-                                browse_png_url: Some(meta_mli_png),
-                                preview_data_url,
-                                product_type: "GEOCODED_HGT_GEOTIFF".to_owned(),
-                            });
-                        }
-                        if verified_scenes.len() >= max_scenes {
-                            break;
-                        }
-                    }
-                    if verified_scenes.len() >= max_scenes {
-                        break;
-                    }
-                }
+                let (mut verified_scenes, primary_endpoint) = collect_licsar_verified_scenes(
+                    &candidate_tracks,
+                    bbox,
+                    cy,
+                    req_frame.as_deref(),
+                    requested_item_tag,
+                    kw_sub_product.as_deref(),
+                    start_ymd.as_deref(),
+                    &end_ymd,
+                    end_dt,
+                    exact_aoi.as_ref(),
+                    max_scenes,
+                    &fetch_text_retry,
+                    &|url| fetch_allowlisted_preview_data_url(app_data_dir, url).ok(),
+                );
 
                 let licsar_bbox_tag = bbox_cache_tag(bbox);
                 let mut items = Vec::new();
@@ -24889,6 +25106,12 @@ pub fn execute_open_geodata_query_with_progress(
                         }
                     }));
                 }
+                filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
+                verified_scenes.retain(|vs| {
+                    items
+                        .iter()
+                        .any(|it| it["id"].as_str() == Some(vs.item_id.as_str()))
+                });
 
                 let mut downloaded_file: Option<String> = None;
                 let mut downloaded_bytes: u64 = 0;
@@ -27838,6 +28061,7 @@ pub fn execute_open_geodata_query_with_progress(
                     "geometry": geometry,
                 }));
             }
+            filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
             let mut already_exists = false;
             let mut target_item_id_out: Option<String> = None;
@@ -28479,6 +28703,7 @@ fn execute_open_earth_env_dataset_query(
         }
         _ => unreachable!(),
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -30807,6 +31032,7 @@ fn execute_aws_sentinel1_grd_query(
         }
         items.push(item_json);
     }
+    filter_open_geodata_items_by_aoi(&mut items, req.aoi_geojson.as_ref());
 
     let mut downloaded_file: Option<String> = None;
     let mut downloaded_bytes: u64 = 0;
@@ -37457,6 +37683,286 @@ files = [\n\
                 "edge_straddling_concave"
             ]
         );
+    }
+
+    #[test]
+    fn open_geodata_20000_vertex_concave_polygon_derives_bbox_and_filters_dem_and_items() {
+        let mut ring = Vec::with_capacity(20_005);
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([110.0 + 5.0 * t, 18.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0, 18.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([115.0 - 3.0 * t, 20.0]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0, 20.0 + 2.0 * t]));
+        }
+        for i in 0..4_000 {
+            let t = i as f64 / 4_000.0;
+            ring.push(json!([112.0 - 2.0 * t, 22.0]));
+        }
+        ring.push(json!([110.0, 22.0]));
+        ring.push(json!([110.0, 18.0]));
+        assert!(ring.len() > 20_000);
+
+        let aoi = json!({ "type": "Polygon", "coordinates": [ring] });
+        let req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            bbox: None,
+            aoi_geojson: Some(aoi.clone()),
+            ..Default::default()
+        };
+        let normalized = normalize_open_geodata_req_bbox(&req, true)
+            .expect("20k-vertex concave AOI should derive conservative bbox without rejection");
+        assert_eq!(normalized.bbox, Some([110.0, 18.0, 115.0, 22.0]));
+
+        let mut dem_payload = json!({
+            "tile_count": 2,
+            "tiles": [
+                {"tile_id": "N18E110", "tile_bbox": [110.0, 18.0, 111.0, 19.0]},
+                {"tile_id": "NOTCH_MISS", "tile_bbox": [113.0, 20.5, 114.5, 21.5]}
+            ]
+        });
+        filter_open_dem_tiles_by_aoi(&mut dem_payload, Some(&aoi));
+        assert_eq!(dem_payload["tile_count"], 1);
+        assert_eq!(dem_payload["tiles"][0]["tile_id"], "N18E110");
+
+        let mut items = vec![
+            json!({"id": "arm_scene", "bbox": [110.2, 18.2, 111.2, 19.2]}),
+            json!({"id": "notch_miss_scene", "bbox": [113.0, 20.5, 114.5, 21.5]}),
+        ];
+        filter_open_geodata_items_by_aoi(&mut items, Some(&aoi));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "arm_scene");
+
+        // Malformed / out-of-range AOI must remain fail-closed.
+        let bad_req = OpenGeodataQueryRequest {
+            dataset: "copernicus_dem_glo30".into(),
+            aoi_geojson: Some(json!({
+                "type": "Polygon",
+                "coordinates": [[[250.0, 18.0], [251.0, 18.0], [251.0, 19.0], [250.0, 18.0]]]
+            })),
+            ..Default::default()
+        };
+        assert!(normalize_open_geodata_req_bbox(&bad_req, true).is_err());
+    }
+
+    #[test]
+    fn licsar_filters_exact_aoi_before_frame_and_scene_caps() {
+        // Concave L-shaped polygon over [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
+                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
+            ]]
+        });
+        let prepared = insar_provider::catalog::PreparedCatalogueAoi::from_geojson(
+            concave_aoi.as_object().unwrap(),
+        )
+        .expect("prepared concave AOI");
+
+        // 7 bbox-only notch false-hit frames (> per-track cap 3 and > max_scenes 6)
+        // precede 1 genuine intersecting frame in the L arm.
+        let mut frame_links = String::new();
+        for idx in 0..7 {
+            let fid = format!("042A_{:05}_131313", 7100 - idx);
+            frame_links.push_str(&format!("<a href=\"{fid}/\">{fid}/</a>\n"));
+        }
+        let genuine_fid = "042A_07000_131313";
+        frame_links.push_str(&format!("<a href=\"{genuine_fid}/\">{genuine_fid}/</a>\n"));
+
+        let fetch_text = move |url: &str| -> Result<String, String> {
+            if url.ends_with("/LiCSAR_products/42/") {
+                return Ok(frame_links.clone());
+            }
+            if url.contains(genuine_fid) && url.ends_with("-poly.txt") {
+                return Ok(
+                    "110.2 18.2\n110.8 18.2\n110.8 18.8\n110.2 18.8\n110.2 18.2\n".to_owned(),
+                );
+            }
+            if url.ends_with("-poly.txt") {
+                // Inside NE notch [111, 19]..[112, 20]: bbox intersects, exact polygon does NOT.
+                return Ok(
+                    "111.2 19.2\n111.8 19.2\n111.8 19.8\n111.2 19.8\n111.2 19.2\n".to_owned(),
+                );
+            }
+            Err("no interferograms in unit test".to_owned())
+        };
+
+        let (scenes, _) = collect_licsar_verified_scenes(
+            &[42],
+            [110.0, 18.0, 112.0, 20.0],
+            19.0,
+            None,
+            None,
+            None,
+            None,
+            "20240630",
+            "2024-06-30",
+            Some(&prepared),
+            6,
+            &fetch_text,
+            &|_| None,
+        );
+        assert_eq!(scenes.len(), 1);
+        assert_eq!(scenes[0].frame_id, genuine_fid);
+    }
+
+    #[test]
+    fn open_dem_tiles_antimeridian_narrow_polygon_splits_windows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_dem_antimeridian_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Narrow ±179° antimeridian polygon (1° wide across dateline, NOT 359° wide!).
+        let narrow_antimeridian = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [179.5, 10.2], [-179.5, 10.2], [-179.5, 10.8], [179.5, 10.8], [179.5, 10.2]
+            ]]
+        });
+        let res = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(narrow_antimeridian),
+                ..Default::default()
+            },
+        )
+        .expect(
+            "narrow ±179° antimeridian polygon must split cleanly without hitting 64-tile limit",
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["tile_count"], 2);
+        let tile_ids: Vec<&str> = res["tiles"]
+            .as_array()
+            .expect("tiles array")
+            .iter()
+            .map(|t| t["tile_id"].as_str().unwrap())
+            .collect();
+        assert!(tile_ids.iter().any(|id| id.contains("N10_00_E179")));
+        assert!(tile_ids.iter().any(|id| id.contains("N10_00_W180")));
+        assert_eq!(res["bbox_windows"].as_array().map(Vec::len), Some(2));
+
+        // Genuine >64-tile antimeridian polygon (2° lon x 40° lat = 80 tiles) must still fail closed.
+        let huge_antimeridian = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [179.1, 0.1], [-179.1, 0.1], [-179.1, 39.9], [179.1, 39.9], [179.1, 0.1]
+            ]]
+        });
+        let err = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(huge_antimeridian),
+                ..Default::default()
+            },
+        )
+        .expect_err("genuinely >64-tile antimeridian AOI must remain rejected");
+        assert!(err.contains("TOO_MANY_TILES"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gem15_and_dem_tiles_filter_concave_notch_before_probing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "test_gem15_concave_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // L-shaped concave AOI covering [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+        // Tiles: N18E110, N18E111, N19E110 intersect; N19E111 is strictly inside the notch.
+        let concave_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [110.0, 18.0], [112.0, 18.0], [112.0, 19.0],
+                [111.0, 19.0], [111.0, 20.0], [110.0, 20.0], [110.0, 18.0]
+            ]]
+        });
+        let windows = derive_dem_bbox_windows_from_aoi_geojson(&concave_aoi).unwrap();
+        let resolved = resolve_open_dem_tiles_for_windows("gem15_dtm", &windows).unwrap();
+        let raw_tiles = resolved["tiles"].as_array().unwrap();
+        assert_eq!(
+            raw_tiles.len(),
+            4,
+            "envelope contains 3 hit tiles + 1 notch tile"
+        );
+
+        let mut probed_urls = Vec::new();
+        let items = filter_gem15_live_tiles_for_aoi_with_probe(
+            raw_tiles,
+            "DTM",
+            Some(&concave_aoi),
+            &mut |url| {
+                probed_urls.push(url.to_owned());
+                Ok(true)
+            },
+        )
+        .expect("pre-probe AOI filtering should succeed");
+
+        assert_eq!(
+            probed_urls.len(),
+            3,
+            "concave-notch tile must never be HEAD-probed: {probed_urls:?}"
+        );
+        assert!(
+            probed_urls.iter().all(|u| !u.contains("N19E111")),
+            "notch tile N19E111 must be excluded before probing: {probed_urls:?}"
+        );
+        let item_ids: Vec<&str> = items.iter().map(|it| it["id"].as_str().unwrap()).collect();
+        assert_eq!(item_ids.len(), 3);
+        assert!(item_ids.iter().all(|id| !id.contains("N19E111")));
+
+        // Verify open_dem_tiles outermost entrypoint matches.
+        let dem_res = execute_open_geodata_query(
+            &tmp,
+            &OpenGeodataQueryRequest {
+                dataset: "open_dem_tiles".into(),
+                tool_name: Some("search".into()),
+                dem_product: Some("cop30".into()),
+                bbox: None,
+                aoi_geojson: Some(concave_aoi),
+                ..Default::default()
+            },
+        )
+        .expect("open_dem_tiles search should exclude notch tile");
+        assert_eq!(dem_res["tile_count"], 3);
+        let dem_ids: Vec<&str> = dem_res["tiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["tile_id"].as_str().unwrap())
+            .collect();
+        assert!(dem_ids.iter().all(|id| !id.contains("N19_00_E111")));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
