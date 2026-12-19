@@ -16153,3 +16153,1032 @@ fn dual_frequency_diagonal_footprint_crossing_aoi_builds_and_validates_v2_plan()
     );
     assert_eq!(proposed.selected_polarizations, ["HH"]);
 }
+
+struct TestBearerAuthHookV2 {
+    token: std::sync::Mutex<(String, u64)>,
+    refresh_calls: AtomicUsize,
+    current_error: Option<super::NisarBearerAuthErrorV2>,
+    refresh_error: Option<super::NisarBearerAuthErrorV2>,
+}
+
+impl TestBearerAuthHookV2 {
+    fn new(initial: &str, generation: u64) -> Self {
+        Self {
+            token: std::sync::Mutex::new((initial.to_owned(), generation)),
+            refresh_calls: AtomicUsize::new(0),
+            current_error: None,
+            refresh_error: None,
+        }
+    }
+
+    fn with_current_error(mut self, err: super::NisarBearerAuthErrorV2) -> Self {
+        self.current_error = Some(err);
+        self
+    }
+
+    fn with_refresh_error(mut self, err: super::NisarBearerAuthErrorV2) -> Self {
+        self.refresh_error = Some(err);
+        self
+    }
+
+    fn refreshes(&self) -> usize {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl super::NisarBearerAuthHookV2 for TestBearerAuthHookV2 {
+    fn current_bearer(
+        &self,
+        _control: &WorkerControl,
+    ) -> Result<Option<(crate::http_transfer::SecretString, u64)>, super::NisarBearerAuthErrorV2>
+    {
+        if let Some(err) = self.current_error {
+            return Err(err);
+        }
+        let (tok, gen) = self.token.lock().unwrap().clone();
+        Ok(Some((crate::http_transfer::SecretString::new(tok), gen)))
+    }
+
+    fn refresh_after_rejection(
+        &self,
+        failed_generation: u64,
+        _control: &WorkerControl,
+    ) -> Result<(crate::http_transfer::SecretString, u64), super::NisarBearerAuthErrorV2> {
+        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(err) = self.refresh_error {
+            return Err(err);
+        }
+        let mut guard = self.token.lock().unwrap();
+        if guard.1 == failed_generation {
+            let next_gen = failed_generation + 1;
+            *guard = ("fixture-refreshed-bearer".to_owned(), next_gen);
+        }
+        Ok((
+            crate::http_transfer::SecretString::new(guard.0.clone()),
+            guard.1,
+        ))
+    }
+}
+
+#[test]
+fn planning_metadata_discovery_401_refreshes_bearer_hook_and_succeeds() {
+    let payload = b"0123456789abcdef".to_vec();
+    let etag = "\"strong-etag-planning-401\"";
+    let server = ScienceServer::new(vec![
+        science_response(
+            "401 Unauthorized",
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        ),
+        science_response(
+            "206 Partial Content",
+            &[
+                ("ETag", etag.to_owned()),
+                ("Content-Range", format!("bytes 0-15/{}", payload.len())),
+                ("Content-Length", payload.len().to_string()),
+            ],
+            &payload,
+        ),
+    ]);
+    let url = format!("{}/source.h5", server.url_root.trim_end_matches('/'));
+    let mut asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+        .unwrap()
+        .with_expected_size(Some(payload.len() as u64));
+    asset
+        .set_bearer_authorization_for_test("fixture-stale-bearer")
+        .unwrap();
+    let root = PrefixLedgerTestRoot::new("planning-bearer-401-refresh");
+    let workspace = Hdf5RangeWorkspaceV1::new(root.0.join("workspace")).unwrap();
+    let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+    let bootstrap =
+        NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+            .unwrap()
+            .with_bearer_auth_hook(hook.clone());
+    let validator = NisarSubsetSourceValidatorV1 {
+        kind: NisarSubsetValidatorKind::StrongEtag,
+        value: etag.to_owned(),
+        content_length: payload.len() as u64,
+    };
+    bootstrap.bind_source_validator(&validator).unwrap();
+    let mut wait_budget = bootstrap.new_planning_wait_budget();
+    let mut range_wait = wait_budget.next_range_allowance();
+    let (body, request_count) = bootstrap
+        .fetch_exact_range(
+            "metadata_discovery",
+            (0, payload.len() as u64),
+            &validator,
+            2,
+            &mut range_wait,
+            &mut wait_budget,
+            &WorkerControl::default(),
+            &mut |_| {},
+        )
+        .expect("planning metadata discovery must refresh bearer on 401 and succeed");
+    assert_eq!(body, payload);
+    assert_eq!(request_count, 2);
+    assert_eq!(hook.refreshes(), 1);
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        science_request_header(&requests[0], "Authorization"),
+        Some("Bearer fixture-stale-bearer")
+    );
+    assert_eq!(
+        science_request_header(&requests[1], "Authorization"),
+        Some("Bearer fixture-refreshed-bearer")
+    );
+}
+
+#[test]
+fn planning_http_401_403_404_produce_distinct_codes_and_persist_discovery_failure() {
+    for (status_line, expected_error, expected_code) in [
+        (
+            "401 Unauthorized",
+            NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+            "NISAR_SUBSET_V2_AUTH_FAILED",
+        ),
+        (
+            "403 Forbidden",
+            NisarSubsetPlanningErrorV2::BootstrapForbidden,
+            "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
+        ),
+        (
+            "404 Not Found",
+            NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable,
+            "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE",
+        ),
+    ] {
+        let server = ScienceServer::new(vec![science_response(
+            status_line,
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        )]);
+        let url = format!("{}/source.h5", server.url_root.trim_end_matches('/'));
+        let asset = ResolvedAsset::new(&url, ResolvedMethod::Get)
+            .unwrap()
+            .with_expected_size(Some(64));
+        let root = PrefixLedgerTestRoot::new(&format!("planning-status-{expected_code}"));
+        let workspace = Hdf5RangeWorkspaceV1::new(root.0.join("workspace")).unwrap();
+        let bootstrap = NisarSubsetHttpMetadataBootstrapV2::new(
+            Arc::new(science_http()),
+            asset,
+            workspace.clone(),
+        )
+        .unwrap();
+        let validator = NisarSubsetSourceValidatorV1 {
+            kind: NisarSubsetValidatorKind::StrongEtag,
+            value: "\"etag-status\"".to_owned(),
+            content_length: 64,
+        };
+        bootstrap.bind_source_validator(&validator).unwrap();
+        let mut wait_budget = bootstrap.new_planning_wait_budget();
+        let mut range_wait = wait_budget.next_range_allowance();
+        let err = bootstrap
+            .fetch_exact_range(
+                "metadata_discovery",
+                (0, 16),
+                &validator,
+                2,
+                &mut range_wait,
+                &mut wait_budget,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect_err("non-206 status must fail");
+        let _ = server.finish();
+        match err {
+            super::NisarSubsetRangeFetchFailureV2::Parse(failure) => {
+                assert_eq!(failure.error, expected_error);
+                assert_eq!(super::planning_failure_code(failure.error), expected_code);
+                assert_eq!(
+                    super::planning_error_from_failure_code(expected_code),
+                    Some(expected_error)
+                );
+            }
+            super::NisarSubsetRangeFetchFailureV2::Planning(other) => {
+                panic!("expected Parse failure, got Planning({other:?})")
+            }
+        }
+        let persisted = workspace
+            .load_planning_discovery_failure_v2()
+            .unwrap()
+            .expect("metadata_discovery failure must be durably persisted");
+        assert!(persisted.contains(expected_code), "{persisted}");
+        assert!(persisted.contains("metadata_discovery"), "{persisted}");
+    }
+}
+
+#[test]
+fn science_range_v2_bearer_hook_refreshes_on_401_and_succeeds() {
+    let (case, intent, bootstrap, source_path) = concrete_fixture(
+        "science-v2-bearer-hook-401",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let physical = completed.physical_execution_plan();
+    let mut responses = vec![science_response(
+        "401 Unauthorized",
+        &[("Content-Length", "0".to_owned())],
+        &[],
+    )];
+    responses.extend(exact_science_responses(&source_path, physical, 0));
+    let server = ScienceServer::new(responses);
+    let stable_url = server.url_root.clone();
+    let strong_etag = physical.source_validator().value.clone();
+    let initial_asset =
+        science_asset_with_bearer(&stable_url, physical, &strong_etag, "fixture-stale-bearer");
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let authority = science_authority(
+        bootstrap.as_ref(),
+        &initial_asset,
+        &work,
+        &completed,
+        &anchor,
+    );
+    let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+    let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        initial_asset,
+    )
+    .unwrap()
+    .with_bearer_auth_hook(hook.clone());
+    let result = executor
+        .execute_with_progress(
+            &work,
+            &completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |_| {},
+        )
+        .expect("science bearer hook must refresh on 401 and complete");
+    assert!(result.complete());
+    assert_eq!(hook.refreshes(), 1);
+    let requests = server.finish();
+    assert!(requests.len() >= 2);
+    assert_eq!(
+        science_request_header(&requests[0], "Authorization"),
+        Some("Bearer fixture-stale-bearer")
+    );
+    assert_eq!(
+        science_request_header(&requests[1], "Authorization"),
+        Some("Bearer fixture-refreshed-bearer")
+    );
+}
+
+#[test]
+fn science_range_v2_bearer_hook_persistent_401_sends_exactly_two_requests_and_skips_auth_refresh() {
+    let (case, intent, bootstrap, _source_path) = concrete_fixture(
+        "science-v2-bearer-hook-persistent-401",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let physical = completed.physical_execution_plan();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_server);
+    let response_401 = science_response(
+        "401 Unauthorized",
+        &[("Content-Length", "0".to_owned())],
+        &[],
+    );
+    let server_handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    requests.push(read_science_request(&mut stream));
+                    let _ = stream.write_all(&response_401);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("unexpected accept error: {err}"),
+            }
+        }
+        requests
+    });
+    let stable_url = format!("http://{address}");
+    let strong_etag = physical.source_validator().value.clone();
+    let initial_asset =
+        science_asset_with_bearer(&stable_url, physical, &strong_etag, "fixture-stale-bearer");
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let authority = science_authority(
+        bootstrap.as_ref(),
+        &initial_asset,
+        &work,
+        &completed,
+        &anchor,
+    );
+    let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+    let auth_refresh_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut auth_refresh = |_rejected: &ResolvedAsset, _control: &WorkerControl| {
+        auth_refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::AuthRefreshFailed)
+    };
+    let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        initial_asset,
+    )
+    .unwrap()
+    .with_bearer_auth_hook(hook.clone());
+    let result = executor.execute_with_progress_and_auth_refresh(
+        &work,
+        &completed,
+        &authority,
+        &WorkerControl::default(),
+        &mut |_| {},
+        &mut auth_refresh,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stop_server.store(true, std::sync::atomic::Ordering::SeqCst);
+    let requests = server_handle.join().unwrap();
+    assert!(result.is_err(), "persistent 401 must fail cleanly");
+    assert_eq!(hook.refreshes(), 1, "must refresh bearer at most once");
+    assert_eq!(
+        auth_refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must not invoke fallback auth_refresh after bearer hook handled 401"
+    );
+    assert_eq!(
+        requests.len(),
+        2,
+        "persistent 401 must send exactly initial + 1 refreshed retry, never 3"
+    );
+    assert_eq!(
+        science_request_header(&requests[0], "Authorization"),
+        Some("Bearer fixture-stale-bearer")
+    );
+    assert_eq!(
+        science_request_header(&requests[1], "Authorization"),
+        Some("Bearer fixture-refreshed-bearer")
+    );
+}
+
+#[test]
+fn discovery_failure_persist_error_is_surfaced_in_planning_diagnostic() {
+    let (_case, _intent, orig_bootstrap, _source_path) = concrete_fixture(
+        "discovery-persist-err-plan",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_root = std::env::temp_dir().join(format!(
+        "eostage-discovery-persist-error-{}-{nanos}",
+        std::process::id()
+    ));
+    let workspace_root = temp_root.join(".nisar-subset-v2-recovery").join("ws");
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root.clone()).unwrap();
+    // Force `persist_planning_discovery_failure_v2` to fail by blocking its path with a directory.
+    std::fs::create_dir_all(workspace_root.join("planning-discovery-failure-v2.json")).unwrap();
+    let work = work(&_case, &_intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        orig_bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    let physical = completed.physical_execution_plan();
+    let asset = science_asset_with_bearer(
+        "http://127.0.0.1:1/test",
+        physical,
+        &physical.source_validator().value,
+        "tok",
+    );
+    let bootstrap =
+        NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+            .unwrap();
+    super::clear_nisar_v2_planning_diagnostic();
+    let obs = NisarSubsetRangeFailureObservationV2 {
+        stage: "metadata_discovery".to_owned(),
+        start: 10,
+        end_exclusive: 20,
+        source_size_bytes: 100,
+        disposition: "sent_response_rejected",
+        request_count: 1,
+        http_status: Some(401),
+        response_body_bytes: None,
+        transport_diagnostic: None,
+        validator_sha256: None,
+        failure_code: "NISAR_SUBSET_V2_AUTH_FAILED",
+        redirect_occurred: false,
+        redirect_hop_index: None,
+        redirect_source_host_class: None,
+        redirect_destination_host_class: None,
+        redirect_source_path_class: None,
+        redirect_destination_path_class: None,
+        redirect_same_origin: None,
+        redirect_scheme_transition: None,
+        redirect_policy_result: None,
+        redirect_rejection_reason: None,
+    };
+    bootstrap.record_range_failure_observation("metadata_discovery", &obs);
+    let diag = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("persistence error must be surfaced in planning diagnostic");
+    assert!(diag.contains("stage=metadata_discovery"), "{diag}");
+    assert!(diag.contains("http_status=401"), "{diag}");
+    assert!(diag.contains("range=10..20"), "{diag}");
+    assert!(diag.contains("discovery_persist_error="), "{diag}");
+    let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() {
+    let (case, intent, bootstrap, source_path) = concrete_fixture(
+        "verified-bytes-tampered-checkpoint",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let physical = completed.physical_execution_plan();
+    let responses = exact_science_responses(&source_path, physical, 0);
+    let server = ScienceServer::new(responses);
+    let strong_etag = physical.source_validator().value.clone();
+    let initial_asset =
+        science_asset_with_bearer(&server.url_root, physical, &strong_etag, "tok-valid");
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let authority = science_authority(
+        bootstrap.as_ref(),
+        &initial_asset,
+        &work,
+        &completed,
+        &anchor,
+    );
+    let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        initial_asset,
+    )
+    .unwrap();
+    let result = executor
+        .execute_with_progress(
+            &work,
+            &completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(result.complete());
+    let _ = server.finish();
+
+    use crate::nisar_science_transfer_v2::NisarSubsetScienceAuthorityV2;
+    let ws = bootstrap.science_workspace_v2();
+    let remote_source = authority.remote_source();
+    let real_bytes =
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
+        );
+    assert!(
+        real_bytes > 0,
+        "valid canonical checkpoint must credit bytes"
+    );
+
+    let raw = ws.load_science_checkpoint_v2().unwrap().unwrap();
+    // 1) Wrong task_id / item_id must credit 0 bytes even with valid checkpoint digest.
+    let mut wrong_work = work.clone();
+    wrong_work.item.item_id = "different-item".to_owned();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &wrong_work,
+            physical,
+            remote_source,
+        ),
+        0
+    );
+
+    // 2) Tampered checkpoint_sha256 (matching plan SHA) must credit 0 bytes.
+    let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    tampered["checkpoint_sha256"] = serde_json::Value::String("0".repeat(64));
+    ws.persist_science_checkpoint_v2(&serde_json::to_string(&tampered).unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
+        ),
+        0
+    );
+
+    // 3) Forged unverified/zero-evidence range (matching plan SHA) must credit 0 bytes.
+    let mut forged: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    if let Some(first) = forged["completed_ranges"]
+        .as_array_mut()
+        .and_then(|arr| arr.first_mut())
+    {
+        first["response_sha256"] = serde_json::Value::String("bad".to_owned());
+    }
+    ws.persist_science_checkpoint_v2(&serde_json::to_string(&forged).unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
+        ),
+        0
+    );
+
+    // 4) Untouched & valid checkpoint JSON, but 1 byte flipped inside ranges.part -> 0 bytes.
+    ws.persist_science_checkpoint_v2(&raw).unwrap();
+    let first_start = serde_json::from_str::<serde_json::Value>(&raw).unwrap()["completed_ranges"]
+        [0]["start"]
+        .as_u64()
+        .unwrap();
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ws.part_path())
+            .unwrap();
+        let mut b = [0_u8; 1];
+        f.seek(SeekFrom::Start(first_start)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(first_start)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
+        ),
+        0
+    );
+}
+
+#[test]
+fn science_bearer_hook_preserves_transient_vs_terminal_refresh_classification() {
+    use crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2 as ScienceErr;
+
+    // 1) Proactive current_bearer() transient failure -> AuthRefreshTransient (retryable).
+    {
+        let (case, intent, bootstrap, _source_path) = concrete_fixture(
+            "science-bearer-hook-proactive-transient",
+            NisarSubsetFrequency::A,
+            &["HH"],
+        );
+        let mut work = work(&case, &intent);
+        let completed = plan_and_freeze_nisar_subset_v2_with(
+            &work,
+            &WorkerControl::default(),
+            bootstrap.as_ref(),
+            |ready, _| Ok(ready.proposed_plan),
+        )
+        .unwrap();
+        embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan())
+            .unwrap();
+        let physical = completed.physical_execution_plan();
+        let strong_etag = physical.source_validator().value.clone();
+        let initial_asset = science_asset_with_bearer(
+            "http://127.0.0.1:1/unused",
+            physical,
+            &strong_etag,
+            "tok-init",
+        );
+        let anchor = ScienceCheckpointAnchorFixture::default();
+        let authority = science_authority(
+            bootstrap.as_ref(),
+            &initial_asset,
+            &work,
+            &completed,
+            &anchor,
+        );
+        let hook = Arc::new(TestBearerAuthHookV2::new("tok-init", 1).with_current_error(
+            super::NisarBearerAuthErrorV2::Transient("BHOONIDHI_AUTH_TIMEOUT"),
+        ));
+        let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+            science_http(),
+            initial_asset,
+        )
+        .unwrap()
+        .with_bearer_auth_hook(hook)
+        .with_retry_backoff_for_test(Arc::new(|_, _| std::time::Duration::ZERO));
+        let err = executor
+            .execute_with_progress(
+                &work,
+                &completed,
+                &authority,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect_err("proactive transient failure must fail range");
+        assert_eq!(err, ScienceErr::AuthRefreshTransient);
+        let diag = executor.failure_diagnostic_for(err).unwrap();
+        assert!(diag.transient);
+        assert!(diag.auth_refresh_failure);
+        assert_eq!(diag.transport_cause, Some("BHOONIDHI_AUTH_TIMEOUT"));
+    }
+
+    // 2) Reactive 401 refresh transient failure -> AuthRefreshTransient (retryable).
+    {
+        let (case, intent, bootstrap, _source_path) = concrete_fixture(
+            "science-bearer-hook-reactive-transient",
+            NisarSubsetFrequency::A,
+            &["HH"],
+        );
+        let mut work = work(&case, &intent);
+        let completed = plan_and_freeze_nisar_subset_v2_with(
+            &work,
+            &WorkerControl::default(),
+            bootstrap.as_ref(),
+            |ready, _| Ok(ready.proposed_plan),
+        )
+        .unwrap();
+        embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan())
+            .unwrap();
+        let physical = completed.physical_execution_plan();
+        let strong_etag = physical.source_validator().value.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let resp_401 = science_response(
+            "401 Unauthorized",
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        );
+        let server_thread = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_nodelay(true).unwrap();
+                        let _ = read_science_request(&mut stream);
+                        let _ = stream.write_all(&resp_401);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept error: {e}"),
+                }
+            }
+        });
+        let initial_asset = science_asset_with_bearer(
+            &format!("http://{addr}"),
+            physical,
+            &strong_etag,
+            "tok-stale",
+        );
+        let anchor = ScienceCheckpointAnchorFixture::default();
+        let authority = science_authority(
+            bootstrap.as_ref(),
+            &initial_asset,
+            &work,
+            &completed,
+            &anchor,
+        );
+        let hook = Arc::new(
+            TestBearerAuthHookV2::new("tok-stale", 1).with_refresh_error(
+                super::NisarBearerAuthErrorV2::Transient("BHOONIDHI_AUTH_TRANSPORT"),
+            ),
+        );
+        let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+            science_http(),
+            initial_asset,
+        )
+        .unwrap()
+        .with_bearer_auth_hook(hook)
+        .with_retry_backoff_for_test(Arc::new(|_, _| std::time::Duration::ZERO));
+        let err = executor
+            .execute_with_progress(
+                &work,
+                &completed,
+                &authority,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect_err("reactive transient failure must fail");
+        stop.store(true, Ordering::SeqCst);
+        server_thread.join().unwrap();
+        assert_eq!(err, ScienceErr::AuthRefreshTransient);
+        let diag = executor.failure_diagnostic_for(err).unwrap();
+        assert!(diag.transient);
+        assert_eq!(diag.transport_cause, Some("BHOONIDHI_AUTH_TRANSPORT"));
+    }
+
+    // 3) Reactive 401 refresh terminal failure -> AuthRefreshFailed (non-retryable).
+    {
+        let (case, intent, bootstrap, _source_path) = concrete_fixture(
+            "science-bearer-hook-reactive-terminal",
+            NisarSubsetFrequency::A,
+            &["HH"],
+        );
+        let mut work = work(&case, &intent);
+        let completed = plan_and_freeze_nisar_subset_v2_with(
+            &work,
+            &WorkerControl::default(),
+            bootstrap.as_ref(),
+            |ready, _| Ok(ready.proposed_plan),
+        )
+        .unwrap();
+        embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan())
+            .unwrap();
+        let physical = completed.physical_execution_plan();
+        let strong_etag = physical.source_validator().value.clone();
+        let server = ScienceServer::new(vec![science_response(
+            "401 Unauthorized",
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        )]);
+        let initial_asset =
+            science_asset_with_bearer(&server.url_root, physical, &strong_etag, "tok-stale");
+        let anchor = ScienceCheckpointAnchorFixture::default();
+        let authority = science_authority(
+            bootstrap.as_ref(),
+            &initial_asset,
+            &work,
+            &completed,
+            &anchor,
+        );
+        let hook = Arc::new(
+            TestBearerAuthHookV2::new("tok-stale", 1).with_refresh_error(
+                super::NisarBearerAuthErrorV2::Terminal("BHOONIDHI_AUTH_REJECTED"),
+            ),
+        );
+        let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+            science_http(),
+            initial_asset,
+        )
+        .unwrap()
+        .with_bearer_auth_hook(hook)
+        .with_retry_backoff_for_test(Arc::new(|_, _| std::time::Duration::ZERO));
+        let err = executor
+            .execute_with_progress(
+                &work,
+                &completed,
+                &authority,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect_err("reactive terminal failure must fail");
+        let _ = server.finish();
+        assert_eq!(err, ScienceErr::AuthRefreshFailed);
+        let diag = executor.failure_diagnostic_for(err).unwrap();
+        assert!(!diag.transient);
+        assert_eq!(diag.transport_cause, Some("BHOONIDHI_AUTH_REJECTED"));
+    }
+}
+
+#[test]
+fn planning_401_retry_respects_bootstrap_ledger_request_budget_for_range_and_preflight() {
+    let payload = b"0123456789abcdef".to_vec();
+    let etag = "\"strong-etag-budget-401\"";
+
+    // 1) Planning exact range with only 1 request slot remaining: sends exactly 1 request and returns BootstrapBudgetExceeded.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let resp_401 = science_response(
+            "401 Unauthorized",
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        );
+        let server_thread = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_nodelay(true).unwrap();
+                        let _ = read_science_request(&mut stream);
+                        let _ = stream.write_all(&resp_401);
+                        let _ = stream.flush();
+                        count += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept error: {e}"),
+                }
+            }
+            count
+        });
+        let mut asset = ResolvedAsset::new(&format!("http://{addr}/scene.h5"), ResolvedMethod::Get)
+            .unwrap()
+            .with_expected_size(Some(payload.len() as u64));
+        asset
+            .set_bearer_authorization_for_test("fixture-stale-bearer")
+            .unwrap();
+        let root = PrefixLedgerTestRoot::new("planning-range-401-budget-1");
+        let workspace = Hdf5RangeWorkspaceV1::new(root.0.join("workspace")).unwrap();
+        let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+        let bootstrap =
+            NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+                .unwrap()
+                .with_bearer_auth_hook(hook.clone());
+        let validator = NisarSubsetSourceValidatorV1 {
+            kind: NisarSubsetValidatorKind::StrongEtag,
+            value: etag.to_owned(),
+            content_length: payload.len() as u64,
+        };
+        bootstrap.bind_source_validator(&validator).unwrap();
+        let mut wait_budget = bootstrap.new_planning_wait_budget();
+        let mut range_wait = wait_budget.next_range_allowance();
+        let err = bootstrap
+            .fetch_exact_range(
+                "metadata_discovery",
+                (0, payload.len() as u64),
+                &validator,
+                1,
+                &mut range_wait,
+                &mut wait_budget,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect_err("range 401 with 1 slot remaining must not issue unbudgeted retry");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        stop.store(true, Ordering::SeqCst);
+        let sent = server_thread.join().unwrap();
+        assert_eq!(sent, 1, "must send exactly 1 HTTP request when budget is 1");
+        assert_eq!(
+            hook.refreshes(),
+            0,
+            "must not refresh when retry slot unavailable"
+        );
+        match err {
+            super::NisarSubsetRangeFetchFailureV2::Parse(failure) => {
+                assert_eq!(
+                    failure.error,
+                    NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded
+                );
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    // 2) Preflight with max_request_count = 1: sends exactly 1 request and returns BootstrapBudgetExceeded.
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let resp_401 = science_response(
+            "401 Unauthorized",
+            &[("Content-Length", "0".to_owned())],
+            &[],
+        );
+        let server_thread = std::thread::spawn(move || {
+            let mut count = 0usize;
+            while !stop_flag.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_nodelay(true).unwrap();
+                        let _ = read_science_request(&mut stream);
+                        let _ = stream.write_all(&resp_401);
+                        let _ = stream.flush();
+                        count += 1;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept error: {e}"),
+                }
+            }
+            count
+        });
+        let mut asset = ResolvedAsset::new(&format!("http://{addr}/scene.h5"), ResolvedMethod::Get)
+            .unwrap()
+            .with_expected_size(Some(payload.len() as u64));
+        asset
+            .set_bearer_authorization_for_test("fixture-stale-bearer")
+            .unwrap();
+        let root = PrefixLedgerTestRoot::new("planning-preflight-401-budget-1");
+        let workspace = Hdf5RangeWorkspaceV1::new(root.0.join("workspace")).unwrap();
+        let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+        let bootstrap =
+            NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+                .unwrap()
+                .with_bearer_auth_hook(hook.clone());
+        let mut wait_budget = bootstrap.new_planning_wait_budget();
+        let mut ledger = super::BootstrapLedger::new_preflight_with_request_limit(
+            payload.len() as u64,
+            NISAR_LIVE_MAX_REQUESTS,
+        )
+        .unwrap();
+        ledger.charged_failure_requests = NISAR_LIVE_MAX_REQUESTS - 1;
+        let err = match bootstrap.preflight_and_bind_with_ledger(
+            ledger,
+            &mut wait_budget,
+            &WorkerControl::default(),
+            &mut |_| {},
+        ) {
+            Ok(_) => panic!("preflight 401 with budget=1 must fail with BootstrapBudgetExceeded"),
+            Err(err) => err,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        stop.store(true, Ordering::SeqCst);
+        let sent = server_thread.join().unwrap();
+        assert_eq!(
+            sent, 1,
+            "preflight must send exactly 1 HTTP request when budget is 1"
+        );
+        assert_eq!(hook.refreshes(), 0);
+        assert_eq!(err, NisarSubsetPlanningErrorV2::BootstrapBudgetExceeded);
+    }
+
+    // 3) Preflight with max_request_count = 2: refreshes on 401 and succeeds with 2 requests.
+    {
+        let server = ScienceServer::new(vec![
+            science_response(
+                "401 Unauthorized",
+                &[("Content-Length", "0".to_owned())],
+                &[],
+            ),
+            science_response(
+                "206 Partial Content",
+                &[
+                    ("ETag", etag.to_owned()),
+                    ("Content-Range", format!("bytes 0-0/{}", payload.len())),
+                    ("Content-Length", "1".to_owned()),
+                ],
+                &payload[..1],
+            ),
+        ]);
+        let mut asset = ResolvedAsset::new(
+            &format!("{}/scene.h5", server.url_root),
+            ResolvedMethod::Get,
+        )
+        .unwrap()
+        .with_expected_size(Some(payload.len() as u64));
+        asset
+            .set_bearer_authorization_for_test("fixture-stale-bearer")
+            .unwrap();
+        let root = PrefixLedgerTestRoot::new("planning-preflight-401-budget-2");
+        let workspace = Hdf5RangeWorkspaceV1::new(root.0.join("workspace")).unwrap();
+        let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+        let bootstrap =
+            NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+                .unwrap()
+                .with_bearer_auth_hook(hook.clone());
+        let mut wait_budget = bootstrap.new_planning_wait_budget();
+        let mut ledger = super::BootstrapLedger::new_preflight_with_request_limit(
+            payload.len() as u64,
+            NISAR_LIVE_MAX_REQUESTS,
+        )
+        .unwrap();
+        ledger.charged_failure_requests = NISAR_LIVE_MAX_REQUESTS - 2;
+        let (validator, _ledger) = bootstrap
+            .preflight_and_bind_with_ledger(
+                ledger,
+                &mut wait_budget,
+                &WorkerControl::default(),
+                &mut |_| {},
+            )
+            .expect("preflight with 2 request slots must refresh on 401 and succeed");
+        assert_eq!(validator.value, etag);
+        assert_eq!(hook.refreshes(), 1);
+        assert_eq!(server.finish().len(), 2);
+    }
+}

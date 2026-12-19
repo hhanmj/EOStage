@@ -6962,3 +6962,267 @@ fn v1_writer_widens_fixed_ascii27_identification_timestamps_to_29_without_z() {
         assert!(ds.attr("description").is_ok());
     }
 }
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_security_deadline_exceeded_maps_to_retryable_persistence_with_subreason() {
+    use crate::artifact_validation::{ArtifactValidationError, ArtifactValidationIssue};
+    use crate::nisar_hdf5_validation::validate_v2_derived_hdf5_security_with_deadline;
+
+    super::clear_v2_writer_validation_subreason();
+    let deadline_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::structure_invalid(ArtifactValidationIssue::DeadlineExceeded),
+    );
+    assert_eq!(deadline_err, super::NisarSubsetWriteError::Persistence);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:DeadlineExceeded")
+    );
+
+    let local_read_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::local_read_failed(ArtifactValidationIssue::Hdf5Open),
+    );
+    assert_eq!(local_read_err, super::NisarSubsetWriteError::Persistence);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:Hdf5Open")
+    );
+
+    let security_err = super::map_v2_security_validation_error(
+        ArtifactValidationError::structure_invalid(ArtifactValidationIssue::LinkNotHard),
+    );
+    assert_eq!(
+        security_err,
+        super::NisarSubsetWriteError::PostWriteScienceValidation
+    );
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("security:LinkNotHard")
+    );
+
+    // Zero-deadline check against a real HDF5 file must report DeadlineExceeded
+    // (which maps to retryable Persistence, not PostWriteScienceValidation).
+    let case = validated_asymmetric_dual_frequency_ready_case("v2-security-zero-deadline");
+    let err = validate_v2_derived_hdf5_security_with_deadline(
+        &case.source_path,
+        &[],
+        std::time::Duration::ZERO,
+    )
+    .expect_err("zero deadline must expire");
+    assert_eq!(err.issue(), ArtifactValidationIssue::DeadlineExceeded);
+    assert_eq!(
+        super::map_v2_security_validation_error(err),
+        super::NisarSubsetWriteError::Persistence
+    );
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_verify_identity_error_maps_to_recovery_invalid_and_keeps_exfat_guard_strict_on_non_exfat() {
+    let err = super::v2_verify_identity_error();
+    assert_eq!(err, super::NisarSubsetWriteError::RecoveryInvalid);
+    assert_eq!(
+        super::take_last_nisar_v2_writer_validation_subreason().as_deref(),
+        Some("identity_mismatch")
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let dir = TempDirectory::new("nisar-v2-guard-identity");
+        let path = dir.0.join("cand.h5");
+        let file = fs::File::create(&path).unwrap();
+        let exact = super::candidate_file_identity(&file).unwrap();
+        assert!(super::candidate_guard_identity_compatible(
+            &exact, &exact, &file
+        ));
+        let ephemeral = super::CandidateFileIdentity {
+            platform: "unix".to_owned(),
+            device_id: exact.device_id,
+            file_id: 18_446_744_073_707_489_407_u64,
+            size: exact.size,
+        };
+        assert!(
+            !super::candidate_guard_identity_compatible(&ephemeral, &exact, &file),
+            "ephemeral->committed transition must remain rejected on non-ExFAT mounts"
+        );
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+fn v2_dual_frequency_partial_edge_chunk_writes_and_validates_bit_exact() {
+    let case = validated_asymmetric_dual_frequency_ready_case("v2-dual-freq-partial-edge");
+    let source = File::open(&case.source_path).unwrap();
+    let shape = source
+        .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+        .unwrap()
+        .shape();
+    assert!(
+        shape[0] > 0 && shape[1] > 0,
+        "fixture must contain non-empty dual-frequency science arrays"
+    );
+    let output_root = case._root.0.join("output");
+    let result = writer(&output_root)
+        .write_and_validate(
+            &case.request,
+            &case.plan,
+            &case.transfer,
+            &case.workspace,
+            &case.metadata,
+            &|| false,
+        )
+        .expect("dual-frequency fixture must write and validate bit-exact");
+    assert!(result.artifact_path().is_file());
+    // Also verify the derived V2 security check passes with the production 60 s deadline.
+    crate::nisar_hdf5_validation::validate_v2_derived_hdf5_security(result.artifact_path(), &[])
+        .expect("derived dual-frequency candidate must pass V2 security check");
+}
+
+#[cfg(feature = "nisar-subset-production")]
+#[test]
+#[ignore = "requires INSAR_F015_RECOVERY_DIR, INSAR_F015_META_JSON, INSAR_F015_OUTPUT_DIR"]
+fn real_f015_write_and_validate_v2_on_output_dir() {
+    let recovery_dir =
+        PathBuf::from(std::env::var("INSAR_F015_RECOVERY_DIR").expect("INSAR_F015_RECOVERY_DIR"));
+    let meta_json_path =
+        PathBuf::from(std::env::var("INSAR_F015_META_JSON").expect("INSAR_F015_META_JSON"));
+    let output_dir =
+        PathBuf::from(std::env::var("INSAR_F015_OUTPUT_DIR").expect("INSAR_F015_OUTPUT_DIR"));
+    fs::create_dir_all(&output_dir).unwrap();
+
+    let pw: serde_json::Value =
+        serde_json::from_slice(&fs::read(recovery_dir.join("planning-workspace-v2.json")).unwrap())
+            .unwrap();
+    let sc: serde_json::Value =
+        serde_json::from_slice(&fs::read(recovery_dir.join("science-checkpoint-v2.json")).unwrap())
+            .unwrap();
+    let meta_json: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&fs::read(&meta_json_path).unwrap()).unwrap();
+
+    let prepared_intent = insar_store::parse_nisar_subset_prepared_intent_v2_envelope(&meta_json)
+        .unwrap()
+        .unwrap()
+        .intent()
+        .unwrap();
+    let frozen_plan = insar_store::parse_nisar_subset_plan_v2_envelope(&meta_json)
+        .unwrap()
+        .unwrap()
+        .plan()
+        .unwrap();
+    let physical_plan: crate::nisar_planning_v2::NisarSubsetPhysicalExecutionPlanV2 =
+        serde_json::from_value(pw["physical_plan"].clone()).unwrap();
+
+    let selection = super::VerifiedSubsetWriteSelection {
+        task_id: sc["task_id"].as_str().unwrap().to_owned(),
+        item_id: sc["item_id"].as_str().unwrap().to_owned(),
+        prepared_intent,
+        frozen_plan,
+        physical_plan,
+        completed_range_request_counts: Vec::new(),
+        science_checkpoint_sha256: sc["checkpoint_sha256"].as_str().unwrap().to_owned(),
+        completed_range_evidence_sha256: "0".repeat(64),
+        science_accounting: super::VerifiedScienceAccountingBindingV2 {
+            planning_request_count: sc["committed_planning_request_count"].as_u64().unwrap(),
+            planning_response_body_bytes: sc["committed_planning_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            reserved_science_request_count: sc["reserved_science_request_count"].as_u64().unwrap(),
+            reserved_science_response_body_bytes: sc["reserved_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            issued_science_request_count: sc["issued_science_request_count"].as_u64().unwrap(),
+            observed_science_response_body_bytes: sc["observed_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            committed_science_request_count: sc["committed_science_request_count"]
+                .as_u64()
+                .unwrap(),
+            committed_science_response_body_bytes: sc["committed_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            failed_science_request_count: sc["failed_science_request_count"].as_u64().unwrap(),
+            indeterminate_science_request_count: sc["indeterminate_science_request_count"]
+                .as_u64()
+                .unwrap(),
+            indeterminate_science_response_body_bytes: sc
+                ["indeterminate_science_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            coalesced_gap_response_body_bytes: sc["coalesced_gap_response_body_bytes"]
+                .as_u64()
+                .unwrap(),
+            coalesced_follower_range_count: sc["coalesced_follower_range_count"].as_u64().unwrap(),
+            resumed_bytes: sc["resumed_bytes"].as_u64().unwrap(),
+        },
+        derived_artifact_id: "nisar-rslc-subset-f015-item105-verify".to_owned(),
+        artifact_file_name: "F015_ITEM105_VERIFY.h5".to_owned(),
+        selection_sha256: "1".repeat(64),
+    };
+
+    // Open owner's ranges.part strictly read-only.
+    let source_path = recovery_dir.join("ranges.part");
+    let descriptors = super::build_v2_window_materials(&selection).unwrap();
+    let t_meta = std::time::Instant::now();
+    let metadata = super::capture_v2_writer_metadata_closure(&selection, &source_path, &|| false)
+        .expect("F015 metadata closure capture");
+    eprintln!(
+        "F015_META_CAPTURE elapsed_ms={}",
+        t_meta.elapsed().as_millis()
+    );
+    let t_win = std::time::Instant::now();
+    let materials =
+        super::capture_v2_window_materials(&selection, &source_path, descriptors, &|| false)
+            .expect("F015 window material capture");
+    eprintln!(
+        "F015_WINDOW_CAPTURE elapsed_ms={}",
+        t_win.elapsed().as_millis()
+    );
+
+    let cand_path = output_dir.join("F015_ITEM105_VERIFY.h5.tmp");
+    let _ = fs::remove_file(&cand_path);
+    let mut bootstrap = super::V2CandidateBootstrap::create(&cand_path).unwrap();
+    eprintln!("F015_BOOTSTRAP_IDENTITY={:?}", bootstrap.identity());
+    bootstrap.persist_for_write().unwrap();
+    bootstrap.verify_for_write().unwrap();
+
+    let t_write = std::time::Instant::now();
+    super::write_v2_candidate(
+        &bootstrap.hdf5_path(),
+        &selection,
+        &metadata,
+        &materials,
+        &source_path,
+        &|| false,
+    )
+    .expect("F015 write_v2_candidate");
+    eprintln!("F015_WRITE elapsed_ms={}", t_write.elapsed().as_millis());
+
+    bootstrap.sync().expect("F015 bootstrap.sync");
+    let candidate = bootstrap.seal().expect("F015 bootstrap.seal");
+    eprintln!("F015_SEALED_IDENTITY={:?}", candidate.identity);
+
+    let t_val = std::time::Instant::now();
+    let validation = super::validate_v2_candidate(
+        &candidate,
+        &selection,
+        &metadata,
+        &materials,
+        &source_path,
+        &|| false,
+        super::WriterFailpointV2::None,
+    );
+    let val_ms = t_val.elapsed().as_millis();
+    let subreason = super::take_last_nisar_v2_writer_validation_subreason();
+    let _ = fs::remove_file(&cand_path);
+    match validation {
+        Ok(v) => {
+            eprintln!(
+                "F015_VALIDATE_OK elapsed_ms={val_ms} size={} sha256={}",
+                v.artifact_size_bytes, v.artifact_sha256
+            );
+        }
+        Err(err) => {
+            panic!("F015_VALIDATE_ERR elapsed_ms={val_ms} err={err:?} subreason={subreason:?}");
+        }
+    }
+}

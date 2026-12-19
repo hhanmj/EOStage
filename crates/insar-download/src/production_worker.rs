@@ -1272,12 +1272,28 @@ impl ProductionDownloadWorker {
         progress: &mut dyn FnMut(DownloadItemProgress),
     ) -> DownloadItemResult {
         let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
+        let output_root = work.task.output_root.clone();
         let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
         if result.outcome == DownloadOutcome::Cancelled {
             // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
             // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
             // only this item's temporary recovery workspace if unlocked.
             let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
+            // Once the final subset artifact and manifest are durably promoted on
+            // the destination volume, reclaim only dedicated off-volume sparse
+            // staging (never touching on-volume recovery or destination outputs).
+            if let Some(staging_base) = default_sparse_recovery_staging_base() {
+                if let Err(error) = cleanup_off_volume_sparse_staging_if_unlocked(
+                    &workspace_root,
+                    &output_root,
+                    &staging_base,
+                ) {
+                    eprintln!(
+                        "warning: failed to reclaim completed off-volume sparse staging error={error:?}"
+                    );
+                }
+            }
         }
         result
     }
@@ -1384,12 +1400,22 @@ impl ProductionDownloadWorker {
         // Design 2026-10-17 §6.1: once a Store science anchor exists, the
         // recovery workspace must already exist; open it, never recreate it
         // (a removed old-path junction must not yield a fresh empty root).
-        let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
         let anchored = stored_science_anchor.is_some();
-        let opened = if anchored {
-            Hdf5RangeWorkspaceV1::open_existing(workspace_root)
-        } else {
-            Hdf5RangeWorkspaceV1::new(workspace_root)
+        let opened = match try_nisar_subset_v2_recovery_workspace_root_pinned(&work) {
+            Ok((workspace_root, Some(pinned))) => {
+                let result =
+                    open_and_verify_pinned_staging_workspace(&pinned, &workspace_root, anchored);
+                pinned.release();
+                result
+            }
+            Ok((workspace_root, None)) => {
+                if anchored {
+                    Hdf5RangeWorkspaceV1::open_existing(workspace_root)
+                } else {
+                    Hdf5RangeWorkspaceV1::new(workspace_root)
+                }
+            }
+            Err(error) => Err(error),
         };
         let workspace = match opened {
             Ok(workspace) => workspace,
@@ -1608,13 +1634,31 @@ impl ProductionDownloadWorker {
             work.task.task_id.clone(),
             work.item.item_id.clone(),
         );
+        let bhoonidhi_bearer_hook: Option<
+            Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>,
+        > = if work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
+            self.resolver_runtime_for_use()
+                .bhoonidhi_session()
+                .map(|session| {
+                    Arc::new(BhoonidhiBearerAuthHookV2(session))
+                        as Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>
+                })
+        } else {
+            None
+        };
         let subset_transfer = self.nisar_subset_transfer(&work.item.provider_id);
         let bootstrap = match crate::nisar_planning_v2::NisarSubsetHttpMetadataBootstrapV2::new(
             Arc::clone(&subset_transfer),
             asset,
             workspace,
         ) {
-            Ok(bootstrap) => bootstrap.with_body_activity(body_activity.clone()),
+            Ok(bootstrap) => {
+                let bootstrap = bootstrap.with_body_activity(body_activity.clone());
+                match &bhoonidhi_bearer_hook {
+                    Some(hook) => bootstrap.with_bearer_auth_hook(Arc::clone(hook)),
+                    None => bootstrap,
+                }
+            }
             Err(error) => {
                 return nisar_v2_planning_failure(&work, destination, error, None, &control)
             }
@@ -1715,10 +1759,47 @@ impl ProductionDownloadWorker {
         }
         // Issue #8 slice 6: a frozen plan, including one frozen before output
         // admission existed, is admitted again before any science request.
-        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output(
+        let off_volume_staging_dir = nisar_subset_v2_off_volume_staging_dir(
+            &work.task.output_root,
+            &work.task.task_id,
+            &work.item.item_id,
+        );
+        let staging_pending_bytes = if off_volume_staging_dir.is_some() {
+            let planned_bytes = physical
+                .estimated_execution_transfer_response_bytes()
+                .unwrap_or(0);
+            let verified_completed_bytes = match bootstrap.resolved_asset_v2().ok().and_then(|asset| {
+                crate::nisar_science_transfer_v2::NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+                    asset.effective_url(),
+                    &work,
+                    &completed,
+                    &physical,
+                )
+                .ok()
+            }) {
+                Some(remote_source) => {
+                    crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+                        bootstrap.science_workspace_v2(),
+                        &work,
+                        &physical,
+                        &remote_source,
+                    )
+                }
+                None => 0,
+            };
+            remaining_staging_transfer_bytes(
+                planned_bytes,
+                verified_completed_bytes,
+                part_file_physical_bytes(&bootstrap.science_workspace_v2().part_path()),
+            )
+        } else {
+            0
+        };
+        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging(
             &physical,
             &work.task.output_root,
-            0,
+            off_volume_staging_dir.as_deref(),
+            staging_pending_bytes,
         ) {
             let failure = crate::nisar_output_diagnostics_v2::nisar_v2_output_refusal(
                 "pre_science_admission",
@@ -1799,6 +1880,10 @@ impl ProductionDownloadWorker {
             ) {
                 Ok(executor) => {
                     let executor = executor.with_body_activity(body_activity);
+                    let executor = match &bhoonidhi_bearer_hook {
+                        Some(hook) => executor.with_bearer_auth_hook(Arc::clone(hook)),
+                        None => executor,
+                    };
                     if !cfg!(test) {
                         executor
                             .with_parallel_range_workers(nisar_science_parallel_range_workers(
@@ -1835,8 +1920,8 @@ impl ProductionDownloadWorker {
             science_executor
         };
         let mut science_auth_cause = None;
-        let science_result = if work.item.provider_id
-            == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        let science_result = if bhoonidhi_bearer_hook.is_none()
+            && work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
         {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
@@ -5057,7 +5142,7 @@ fn normalize_sentinel_product_type(value: &str) -> Option<String> {
     matches!(family, "SLC" | "GRD" | "RAW" | "OCN").then(|| family.to_string())
 }
 
-pub fn nisar_subset_v2_recovery_workspace_root_for(
+fn legacy_nisar_subset_v2_recovery_workspace_root_for(
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
@@ -5071,6 +5156,1201 @@ pub fn nisar_subset_v2_recovery_workspace_root_for(
     output_root
         .join(".nisar-subset-v2-recovery")
         .join(format!("{:x}", digest.finalize()))
+}
+
+fn first_existing_ancestor(path: &std::path::Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        match std::fs::symlink_metadata(candidate) {
+            Ok(md) if md.file_type().is_symlink() => return None,
+            Ok(_) => return Some(candidate.to_path_buf()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                current = candidate.parent();
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+struct ProbeDirFd(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+fn open_pinned_non_symlink_dir(dir: &std::path::Path) -> Option<ProbeDirFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let md = std::fs::symlink_metadata(dir).ok()?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return None;
+    }
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_dir` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW rejects symlinks and non-dirs.
+    let fd = unsafe { libc::open(c_dir.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `libc::open`.
+    Some(ProbeDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+struct ProbeFileUnlinkGuard<'a> {
+    dir_fd: std::os::fd::RawFd,
+    name: &'a std::ffi::CStr,
+}
+
+#[cfg(unix)]
+impl Drop for ProbeFileUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `dir_fd` outlives this guard and `name` is a NUL-terminated filename.
+        unsafe {
+            libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dir_fd_is_known_non_sparse(dir_fd: std::os::fd::RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `dir_fd` is a live directory descriptor and `stat` is writable storage.
+    if unsafe { libc::fstatfs(dir_fd, stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstatfs` returned 0 so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: `f_fstypename` is a NUL-terminated ASCII C string populated by `fstatfs`.
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    let name = fs_type.to_bytes();
+    name.eq_ignore_ascii_case(b"exfat")
+        || name.eq_ignore_ascii_case(b"msdos")
+        || name.eq_ignore_ascii_case(b"fat32")
+}
+
+#[cfg(unix)]
+fn unix_probe_dir_fd_supports_sparse(dir_fd: std::os::fd::RawFd) -> Option<bool> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    const PROBE_OFFSET: u64 = 16 * 1024 * 1024;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_name = std::ffi::CString::new(format!(".eostage-sparse-probe-{pid}-{nanos}")).ok()?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a pinned non-symlink directory descriptor and `probe_name`
+    // is a single NUL-terminated basename created with O_CREAT | O_EXCL | O_NOFOLLOW.
+    let fd = unsafe { libc::openat(dir_fd, probe_name.as_ptr(), flags, 0o600_u32) };
+    if fd < 0 {
+        return None;
+    }
+    let _unlink = ProbeFileUnlinkGuard {
+        dir_fd,
+        name: &probe_name,
+    };
+    // SAFETY: `fd` is a newly created owned descriptor returned by `openat`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let result = file
+        .seek(SeekFrom::Start(PROBE_OFFSET))
+        .and_then(|_| file.write_all(&[1_u8]))
+        .and_then(|_| file.metadata());
+    drop(file);
+    match result {
+        Ok(metadata) => Some(metadata.blocks().saturating_mul(512) < PROBE_OFFSET / 2),
+        Err(_) => None,
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(unix)]
+fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let pinned = open_pinned_non_symlink_dir(dir)?;
+    unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
+}
+
+#[cfg(windows)]
+fn windows_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
+    let wide = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut root_buf = vec![0_u16; wide.len().max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `root_buf` is writable storage.
+    let ok =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let mut flags = 0_u32;
+    // SAFETY: `root_buf` is NUL-terminated UTF-16 populated by `GetVolumePathNameW`.
+    let info_ok = unsafe {
+        GetVolumeInformationW(
+            root_buf.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (info_ok != 0).then_some(flags & FILE_SUPPORTS_SPARSE_FILES != 0)
+}
+
+#[cfg(all(unix, test))]
+fn directory_supports_sparse_files_strict_under_base(
+    base: &std::path::Path,
+    target: &std::path::Path,
+) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let rel = target.strip_prefix(base).ok()?;
+    let mut current = open_pinned_non_symlink_dir(base)?;
+    for component in rel.components() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        current = open_pinned_child_non_symlink_dir(current.0.as_raw_fd(), name)?;
+    }
+    #[cfg(target_os = "macos")]
+    if macos_dir_fd_is_known_non_sparse(current.0.as_raw_fd()) {
+        return Some(false);
+    }
+    unix_probe_dir_fd_supports_sparse(current.0.as_raw_fd())
+}
+
+fn directory_supports_sparse_files_strict(dir: &std::path::Path) -> Option<bool> {
+    let existing = first_existing_ancestor(dir)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let pinned = open_pinned_non_symlink_dir(&existing)?;
+        if macos_dir_fd_is_known_non_sparse(pinned.0.as_raw_fd()) {
+            return Some(false);
+        }
+        unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        unix_probe_directory_supports_sparse(&existing)
+    }
+    #[cfg(windows)]
+    {
+        let md = std::fs::symlink_metadata(&existing).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+        windows_directory_supports_sparse(&existing)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        Some(true)
+    }
+}
+
+/// Returns `false` when `dir` (or its closest existing ancestor) is on a
+/// non-sparse filesystem such as ExFAT/FAT32 where seeking near EOF zero-fills
+/// the entire multi-gigabyte gap synchronously.
+pub(crate) fn directory_supports_sparse_files(dir: &std::path::Path) -> bool {
+    directory_supports_sparse_files_strict(dir).unwrap_or(true)
+}
+
+#[cfg(unix)]
+fn open_pinned_child_non_symlink_dir(
+    parent_fd: std::os::fd::RawFd,
+    child_name: &std::ffi::OsStr,
+) -> Option<ProbeDirFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = child_name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return None;
+    }
+    let c_name = std::ffi::CString::new(bytes).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `parent_fd` is a live directory descriptor and `c_name` is a single
+    // NUL-terminated basename; O_DIRECTORY | O_NOFOLLOW rejects symlinks and non-dirs.
+    let fd = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `openat`.
+    Some(ProbeDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn mkdirat_and_open_child_non_symlink_dir(
+    parent_fd: std::os::fd::RawFd,
+    child_name: &std::ffi::OsStr,
+) -> Result<ProbeDirFd, Hdf5RangeTransferError> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = child_name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    let c_name =
+        std::ffi::CString::new(bytes).map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+    // SAFETY: `parent_fd` is a live directory descriptor and `c_name` is a single basename.
+    let rc = unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), 0o700) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+    }
+    open_pinned_child_non_symlink_dir(parent_fd, child_name)
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)
+}
+
+#[cfg(unix)]
+fn remove_dir_contents_at(
+    dir_fd: std::os::fd::RawFd,
+    skip_top_level_name: Option<&std::ffi::CStr>,
+) -> Result<(), Hdf5RangeTransferError> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: duplicating a live directory descriptor gives `fdopendir` its own FD to close.
+    let dup_fd = unsafe { libc::dup(dir_fd) };
+    if dup_fd < 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `dup_fd` is a valid directory FD transferred exclusively to `fdopendir`.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid `DIR*` from `fdopendir`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let guard = DirGuard(dirp);
+    let mut entries: Vec<(std::ffi::CString, u8)> = Vec::new();
+    loop {
+        // SAFETY: `guard.0` is valid and used on this thread only.
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated filename inside the returned `dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if skip_top_level_name == Some(name) {
+            continue;
+        }
+        // SAFETY: `entry` is non-null from `readdir`.
+        let d_type = unsafe { (*entry).d_type };
+        entries.push((name.to_owned(), d_type));
+    }
+    drop(guard);
+    for (name, d_type) in entries {
+        let is_real_dir = if d_type == libc::DT_DIR {
+            true
+        } else if d_type == libc::DT_UNKNOWN {
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `dir_fd` is live, `name` is NUL-terminated, `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+            if unsafe {
+                libc::fstatat(
+                    dir_fd,
+                    name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            // SAFETY: `fstatat` succeeded.
+            let mode = unsafe { st.assume_init().st_mode };
+            (mode & libc::S_IFMT) == libc::S_IFDIR
+        } else {
+            false
+        };
+        if is_real_dir {
+            use std::os::fd::AsRawFd;
+            let child_fd = open_pinned_child_non_symlink_dir(
+                dir_fd,
+                std::ffi::OsStr::from_bytes(name.as_bytes()),
+            )
+            .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            remove_dir_contents_at(child_fd.0.as_raw_fd(), None)?;
+            drop(child_fd);
+            // SAFETY: `dir_fd` is pinned and `AT_REMOVEDIR` removes only an empty child directory.
+            if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+        } else {
+            // SAFETY: `dir_fd` is pinned and `unlinkat(..., 0)` unlinks files/symlinks without following targets.
+            if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn try_acquire_lock_at_dirfd(
+    workspace_fd: std::os::fd::RawFd,
+) -> Result<std::fs::File, Hdf5RangeTransferError> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let c_lock = c"range-workspace-v1.lock";
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `workspace_fd` is pinned and `O_NOFOLLOW` refuses symlinks.
+    let fd = unsafe { libc::openat(workspace_fd, c_lock.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `openat`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let md = file
+        .metadata()
+        .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+    if !md.is_file() || md.nlink() != 1 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Hdf5RangeTransferError::WorkspaceBusy),
+        Err(std::fs::TryLockError::Error(_)) => Err(Hdf5RangeTransferError::WorkspaceInvalid),
+    }
+}
+
+#[cfg(unix)]
+struct PinnedStagingParentGuard {
+    _base_fd: ProbeDirFd,
+    _output_key_fd: ProbeDirFd,
+    recovery_fd: ProbeDirFd,
+    item_hash_name: std::ffi::OsString,
+    workspace_fd: Option<ProbeDirFd>,
+}
+
+#[cfg(not(unix))]
+struct PinnedStagingParentGuard;
+
+impl PinnedStagingParentGuard {
+    fn release(self) {}
+}
+
+#[cfg(unix)]
+fn unix_dir_fd_identity_marker(fd: std::os::fd::RawFd) -> Result<String, Hdf5RangeTransferError> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live directory descriptor and `st` is writable storage.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok(format!("unix:{}:{}", st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn open_and_verify_pinned_staging_workspace(
+    pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+    anchored: bool,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    use std::os::fd::AsRawFd;
+    let created_ws_fd;
+    let expected_fd = if let Some(existing_fd) = pinned.workspace_fd.as_ref() {
+        existing_fd.0.as_raw_fd()
+    } else if anchored {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    } else {
+        created_ws_fd = mkdirat_and_open_child_non_symlink_dir(
+            pinned.recovery_fd.0.as_raw_fd(),
+            &pinned.item_hash_name,
+        )?;
+        created_ws_fd.0.as_raw_fd()
+    };
+    let expected_identity = unix_dir_fd_identity_marker(expected_fd)?;
+    let workspace = Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())?;
+    let (_, opened_identity) = workspace.planning_workspace_identity_v2()?;
+    if opened_identity != expected_identity {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    Ok(workspace)
+}
+
+#[cfg(not(unix))]
+fn open_and_verify_pinned_staging_workspace(
+    _pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+    anchored: bool,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    if anchored {
+        Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())
+    } else {
+        Hdf5RangeWorkspaceV1::new(workspace_root.to_path_buf())
+    }
+}
+
+#[cfg(unix)]
+fn pin_staging_workspace_chain(
+    staging_base: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> Option<(
+    ProbeDirFd,
+    std::ffi::CString,
+    ProbeDirFd,
+    ProbeDirFd,
+    std::ffi::CString,
+    ProbeDirFd,
+)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let recovery_parent = workspace_root.parent()?;
+    if recovery_parent.file_name().and_then(|n| n.to_str()) != Some(".nisar-subset-v2-recovery") {
+        return None;
+    }
+    let output_key_dir = recovery_parent.parent()?;
+    if output_key_dir.parent() != Some(staging_base) {
+        return None;
+    }
+    let output_key_name = output_key_dir.file_name()?;
+    let item_hash_name = workspace_root.file_name()?;
+    let base_fd = open_pinned_non_symlink_dir(staging_base)?;
+    let output_key_fd = open_pinned_child_non_symlink_dir(base_fd.0.as_raw_fd(), output_key_name)?;
+    let recovery_fd = open_pinned_child_non_symlink_dir(
+        output_key_fd.0.as_raw_fd(),
+        std::ffi::OsStr::new(".nisar-subset-v2-recovery"),
+    )?;
+    let workspace_fd =
+        open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)?;
+    let output_key_cname = std::ffi::CString::new(output_key_name.as_bytes()).ok()?;
+    let item_hash_cname = std::ffi::CString::new(item_hash_name.as_bytes()).ok()?;
+    Some((
+        base_fd,
+        output_key_cname,
+        output_key_fd,
+        recovery_fd,
+        item_hash_cname,
+        workspace_fd,
+    ))
+}
+
+#[cfg(not(unix))]
+fn verify_non_symlink_dir_metadata(path: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn verify_staging_workspace_chain(
+    staging_base: &std::path::Path,
+    workspace_root: &std::path::Path,
+) -> bool {
+    let Some(recovery_parent) = workspace_root.parent() else {
+        return false;
+    };
+    if recovery_parent.file_name().and_then(|n| n.to_str()) != Some(".nisar-subset-v2-recovery") {
+        return false;
+    }
+    let Some(output_key_dir) = recovery_parent.parent() else {
+        return false;
+    };
+    if output_key_dir.parent() != Some(staging_base) {
+        return false;
+    }
+    verify_non_symlink_dir_metadata(staging_base)
+        && verify_non_symlink_dir_metadata(output_key_dir)
+        && verify_non_symlink_dir_metadata(recovery_parent)
+        && verify_non_symlink_dir_metadata(workspace_root)
+}
+
+#[cfg(unix)]
+fn part_file_physical_bytes(path: &std::path::Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|md| md.blocks().saturating_mul(512))
+}
+
+#[cfg(not(unix))]
+fn part_file_physical_bytes(_path: &std::path::Path) -> Option<u64> {
+    // Never fall back to `metadata().len()`, which equals the full remote
+    // archive size on sparse files (for example Windows NTFS sparse files).
+    None
+}
+
+/// Exact remaining transfer bytes to admit on the off-volume sparse cache.
+/// Never reads logical file length; verified checkpoint bytes are additionally
+/// capped by real allocated physical bytes when the platform reports them.
+pub(crate) fn remaining_staging_transfer_bytes(
+    planned_bytes: u64,
+    verified_completed_bytes: u64,
+    part_physical_bytes: Option<u64>,
+) -> u64 {
+    let credited = match part_physical_bytes {
+        Some(physical) => verified_completed_bytes.min(physical),
+        None => verified_completed_bytes,
+    };
+    planned_bytes.saturating_sub(credited)
+}
+
+pub(crate) fn default_sparse_recovery_staging_base() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            PathBuf::from(local)
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(cache)
+                    .join("EOStage")
+                    .join("nisar-subset-v2-sparse-recovery"),
+            );
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Normalizes Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), slash separators,
+/// duplicate interior separators, trailing slashes, and ASCII drive-letter case
+/// so online canonicalized paths (e.g. `\\?\D:\Out`) and disconnected raw paths
+/// (e.g. `d:/Out\`) produce the exact same offline cache key.
+pub(crate) fn normalize_sparse_output_root_key_input(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let is_windows_verbatim_unc = raw.len() >= 8
+        && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4..8].eq_ignore_ascii_case(br"UNC\")
+        || (raw.len() >= 8
+            && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+            && raw.as_bytes()[4..7].eq_ignore_ascii_case(b"UNC")
+            && raw.as_bytes()[7] == b'/');
+    let is_windows_verbatim_drive = raw.len() >= 6
+        && (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4].is_ascii_alphabetic()
+        && raw.as_bytes()[5] == b':';
+    let is_windows_drive =
+        raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':';
+    let is_windows_unc = raw.starts_with(r"\\") || raw.starts_with("//");
+    if is_windows_verbatim_unc || is_windows_verbatim_drive || is_windows_drive || is_windows_unc {
+        let mut s = raw.replace('/', r"\");
+        if s.len() >= 8
+            && s.starts_with(r"\\?\")
+            && s.as_bytes()[4..8].eq_ignore_ascii_case(br"UNC\")
+        {
+            s = format!(r"\\{}", &s[8..]);
+        } else if s.len() >= 6
+            && s.starts_with(r"\\?\")
+            && s.as_bytes()[4].is_ascii_alphabetic()
+            && s.as_bytes()[5] == b':'
+        {
+            s = s[4..].to_owned();
+        }
+        let mut out = String::with_capacity(s.len());
+        let is_unc = s.starts_with(r"\\");
+        let rest = if is_unc {
+            out.push_str(r"\\");
+            s[2..].trim_start_matches('\\')
+        } else {
+            s.as_str()
+        };
+        let mut prev_slash = false;
+        for (i, ch) in rest.chars().enumerate() {
+            if ch == '\\' {
+                if !prev_slash {
+                    out.push('\\');
+                    prev_slash = true;
+                }
+            } else {
+                prev_slash = false;
+                if !is_unc && i == 0 && ch.is_ascii_alphabetic() {
+                    out.push(ch.to_ascii_uppercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        let is_drive_root =
+            out.len() == 3 && out.as_bytes()[1] == b':' && out.as_bytes()[2] == b'\\';
+        if !is_drive_root && out.len() > 2 {
+            while out.ends_with('\\') && out.len() > 2 {
+                out.pop();
+            }
+        }
+        return out;
+    }
+    let mut out = raw.into_owned();
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
+fn sparse_staging_workspace_root_for_path(
+    staging_base: &std::path::Path,
+    output_path: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let mut output_digest = Sha256::new();
+    output_digest.update(b"NisarSubsetV2SparseOutputRoot");
+    output_digest.update(normalize_sparse_output_root_key_input(output_path).as_bytes());
+    let output_key = format!("{:x}", output_digest.finalize());
+    legacy_nisar_subset_v2_recovery_workspace_root_for(
+        &staging_base.join(output_key),
+        task_id,
+        item_id,
+    )
+}
+
+pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let canonical_output =
+        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
+    sparse_staging_workspace_root_for_path(staging_base, &canonical_output, task_id, item_id)
+}
+
+fn find_existing_off_volume_sparse_staging_workspace_pinned(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<(PathBuf, PinnedStagingParentGuard)> {
+    let canonical_candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    );
+    let raw_candidate =
+        sparse_staging_workspace_root_for_path(staging_base, output_root, task_id, item_id);
+    for candidate in [canonical_candidate, raw_candidate] {
+        #[cfg(unix)]
+        if let Some((base_fd, _ok_c, output_key_fd, recovery_fd, _ih_c, workspace_fd)) =
+            pin_staging_workspace_chain(staging_base, &candidate)
+        {
+            let Some(item_hash_name) = candidate.file_name().map(|n| n.to_os_string()) else {
+                continue;
+            };
+            return Some((
+                candidate,
+                PinnedStagingParentGuard {
+                    _base_fd: base_fd,
+                    _output_key_fd: output_key_fd,
+                    recovery_fd,
+                    item_hash_name,
+                    workspace_fd: Some(workspace_fd),
+                },
+            ));
+        }
+        #[cfg(not(unix))]
+        if verify_staging_workspace_chain(staging_base, &candidate) {
+            return Some((candidate, PinnedStagingParentGuard));
+        }
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+fn find_existing_off_volume_sparse_staging_workspace(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    find_existing_off_volume_sparse_staging_workspace_pinned(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    )
+    .map(|(path, _)| path)
+}
+
+fn ensure_and_pin_staging_workspace_path(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Result<(PathBuf, PinnedStagingParentGuard), Hdf5RangeTransferError> {
+    let candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    );
+    let recovery_parent = candidate
+        .parent()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let output_key_dir = recovery_parent
+        .parent()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let output_key_name = output_key_dir
+        .file_name()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    let item_hash_name = candidate
+        .file_name()
+        .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if matches!(
+            std::fs::symlink_metadata(staging_base),
+            Ok(ref md) if md.file_type().is_symlink() || !md.is_dir()
+        ) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        std::fs::create_dir_all(staging_base)
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        let base_fd = open_pinned_non_symlink_dir(staging_base)
+            .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+        let base_sparse = {
+            #[cfg(target_os = "macos")]
+            {
+                if macos_dir_fd_is_known_non_sparse(base_fd.0.as_raw_fd()) {
+                    Some(false)
+                } else {
+                    unix_probe_dir_fd_supports_sparse(base_fd.0.as_raw_fd())
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                unix_probe_dir_fd_supports_sparse(base_fd.0.as_raw_fd())
+            }
+        };
+        if base_sparse != Some(true) {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let output_key_fd =
+            mkdirat_and_open_child_non_symlink_dir(base_fd.0.as_raw_fd(), output_key_name)?;
+        let recovery_fd = mkdirat_and_open_child_non_symlink_dir(
+            output_key_fd.0.as_raw_fd(),
+            std::ffi::OsStr::new(".nisar-subset-v2-recovery"),
+        )?;
+        let c_item = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::CString::new(item_hash_name.as_bytes())
+                .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?
+        };
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `recovery_fd` is live, `c_item` is NUL-terminated, `AT_SYMLINK_NOFOLLOW` never follows symlinks.
+        let rc = unsafe {
+            libc::fstatat(
+                recovery_fd.0.as_raw_fd(),
+                c_item.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let mut existing_ws_fd = None;
+        if rc == 0 {
+            // SAFETY: `fstatat` returned 0.
+            let mode = unsafe { st.assume_init().st_mode };
+            if (mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            let ws_fd =
+                open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)
+                    .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            existing_ws_fd = Some(ws_fd);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+        }
+        let guard = PinnedStagingParentGuard {
+            _base_fd: base_fd,
+            _output_key_fd: output_key_fd,
+            recovery_fd,
+            item_hash_name: item_hash_name.to_os_string(),
+            workspace_fd: existing_ws_fd,
+        };
+        Ok((candidate, guard))
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(staging_base).is_ok()
+            && !verify_non_symlink_dir_metadata(staging_base)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        std::fs::create_dir_all(staging_base)
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        if !verify_non_symlink_dir_metadata(staging_base)
+            || directory_supports_sparse_files_strict(staging_base) != Some(true)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        for dir in [output_key_dir, recovery_parent] {
+            if std::fs::symlink_metadata(dir).is_ok() {
+                if !verify_non_symlink_dir_metadata(dir) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            } else {
+                std::fs::create_dir(dir).map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+                if !verify_non_symlink_dir_metadata(dir) {
+                    return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+                }
+            }
+        }
+        if std::fs::symlink_metadata(&candidate).is_ok()
+            && !verify_non_symlink_dir_metadata(&candidate)
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        let _ = (output_key_name, item_hash_name);
+        Ok((candidate, PinnedStagingParentGuard))
+    }
+}
+
+fn cleanup_off_volume_sparse_staging_if_unlocked(
+    workspace_root: &std::path::Path,
+    output_root: &std::path::Path,
+    staging_base: &std::path::Path,
+) -> Result<bool, Hdf5RangeTransferError> {
+    if workspace_root.starts_with(output_root) || !workspace_root.starts_with(staging_base) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let Some((
+            base_fd,
+            output_key_cname,
+            output_key_fd,
+            recovery_fd,
+            item_hash_cname,
+            workspace_fd,
+        )) = pin_staging_workspace_chain(staging_base, workspace_root)
+        else {
+            return Ok(false);
+        };
+        // Hold an exclusive non-blocking flock on the pinned workspace directory fd
+        // AND on the required lock file fd across all child unlinks AND AT_REMOVEDIR.
+        // If either lock cannot be acquired, skip cleanup safely without deleting anything.
+        // SAFETY: `workspace_fd` is a valid pinned directory descriptor.
+        if unsafe { libc::flock(workspace_fd.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Ok(false);
+        }
+        let lock_file = match try_acquire_lock_at_dirfd(workspace_fd.0.as_raw_fd()) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        };
+        // Delete all children except `range-workspace-v1.lock`, keeping the lock file
+        // linked while contents are removed and while the workspace dir flock is held.
+        remove_dir_contents_at(workspace_fd.0.as_raw_fd(), Some(c"range-workspace-v1.lock"))?;
+        // Unlink the lock file immediately before AT_REMOVEDIR while holding both
+        // `lock_file` and the exclusive `flock` on `workspace_fd`.
+        // SAFETY: `workspace_fd` is pinned and exclusively flocked.
+        if unsafe {
+            libc::unlinkat(
+                workspace_fd.0.as_raw_fd(),
+                c"range-workspace-v1.lock".as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
+        // SAFETY: `recovery_fd`, `output_key_fd`, and `base_fd` are pinned non-symlink FDs;
+        // `AT_REMOVEDIR` removes only empty child directories. Keep `workspace_fd` (flocked)
+        // and `lock_file` alive strictly through `AT_REMOVEDIR`.
+        unsafe {
+            if libc::unlinkat(
+                recovery_fd.0.as_raw_fd(),
+                item_hash_cname.as_ptr(),
+                libc::AT_REMOVEDIR,
+            ) != 0
+            {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
+            drop(lock_file);
+            drop(workspace_fd);
+            drop(recovery_fd);
+            libc::unlinkat(
+                output_key_fd.0.as_raw_fd(),
+                c".nisar-subset-v2-recovery".as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+            drop(output_key_fd);
+            libc::unlinkat(
+                base_fd.0.as_raw_fd(),
+                output_key_cname.as_ptr(),
+                libc::AT_REMOVEDIR,
+            );
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        if !verify_staging_workspace_chain(staging_base, workspace_root) {
+            return Ok(false);
+        }
+        let (Ok(canon_base), Ok(canon_ws)) = (
+            std::fs::canonicalize(staging_base),
+            std::fs::canonicalize(workspace_root),
+        ) else {
+            return Ok(false);
+        };
+        if !canon_ws.starts_with(&canon_base) {
+            return Ok(false);
+        }
+        // Match the Unix contract: require an existing regular, non-symlink
+        // lock file before attempting cleanup (never let `cleanup_if_unlocked`
+        // create one via `create(true)`), and skip safely when locked/busy.
+        let lock_path = workspace_root.join("range-workspace-v1.lock");
+        if !is_regular_non_symlink_file(&lock_path) {
+            return Ok(false);
+        }
+        let removed = match Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root) {
+            Ok(removed) => removed,
+            Err(Hdf5RangeTransferError::WorkspaceBusy) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        if removed {
+            if let Some(output_key_dir) = workspace_root.parent().and_then(|p| p.parent()) {
+                if verify_non_symlink_dir_metadata(output_key_dir)
+                    && std::fs::read_dir(output_key_dir)
+                        .ok()
+                        .is_some_and(|mut entries| entries.next().is_none())
+                {
+                    let _ = std::fs::remove_dir(output_key_dir);
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    // Always honor an existing legacy workspace so preserved/resumed tasks are never orphaned.
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
+        return Ok((legacy_root, None));
+    }
+    // Always honor an existing off-volume staged workspace BEFORE consulting
+    // output_supports_sparse so temporarily disconnecting an external ExFAT drive
+    // never orphans an in-progress recovery workspace.
+    if let Some(base) = staging_base {
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
+        {
+            return Ok((existing_staged, Some(guard)));
+        }
+    }
+    if output_supports_sparse {
+        return Ok((legacy_root, None));
+    }
+    if let Some(base) = staging_base {
+        let (path, guard) =
+            ensure_and_pin_staging_workspace_path(base, output_root, task_id, item_id)?;
+        return Ok((path, Some(guard)));
+    }
+    Ok((legacy_root, None))
+}
+
+#[cfg(test)]
+fn try_select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> Result<PathBuf, Hdf5RangeTransferError> {
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base,
+    )
+    .map(|(path, _)| path)
+}
+
+#[cfg(test)]
+fn select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> PathBuf {
+    try_select_nisar_subset_v2_recovery_workspace_root_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base,
+    )
+    .unwrap_or_else(|_| {
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id)
+    })
+}
+
+fn try_nisar_subset_v2_recovery_workspace_root_pinned_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
+        return Ok((legacy_root, None));
+    }
+    let staging_base = default_sparse_recovery_staging_base();
+    if let Some(base) = staging_base.as_deref() {
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
+        {
+            return Ok((existing_staged, Some(guard)));
+        }
+    }
+    let output_supports_sparse = directory_supports_sparse_files(output_root);
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base.as_deref(),
+    )
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn try_nisar_subset_v2_recovery_workspace_root_pinned(
+    work: &DownloadWork,
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        &work.task.output_root,
+        &work.task.task_id,
+        &work.item.item_id,
+    )
+}
+
+pub fn nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(output_root, task_id, item_id)
+        .map(|(path, _)| path)
+        .unwrap_or_else(|_| {
+            legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id)
+        })
+}
+
+pub(crate) fn nisar_subset_v2_off_volume_staging_dir(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    let workspace_root = nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if workspace_root.starts_with(output_root) {
+        None
+    } else {
+        Some(workspace_root)
+    }
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -5153,6 +6433,81 @@ fn nisar_v2_stopped_result(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+struct BhoonidhiBearerAuthHookV2(Arc<crate::BhoonidhiSession>);
+
+#[cfg(feature = "nisar-subset-production")]
+fn classify_bhoonidhi_bearer_error(
+    error: crate::BhoonidhiAuthError,
+) -> crate::nisar_planning_v2::NisarBearerAuthErrorV2 {
+    use crate::nisar_planning_v2::NisarBearerAuthErrorV2 as HookErr;
+    use crate::BhoonidhiAuthError as Auth;
+    match error {
+        Auth::Timeout | Auth::Transport => HookErr::Transient(error.code()),
+        _ => HookErr::Terminal(error.code()),
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+impl crate::nisar_planning_v2::NisarBearerAuthHookV2 for BhoonidhiBearerAuthHookV2 {
+    fn current_bearer(
+        &self,
+        control: &WorkerControl,
+    ) -> Result<
+        Option<(crate::http_transfer::SecretString, u64)>,
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
+        }
+        let token = match self.0.access_token() {
+            Ok(token) => token,
+            Err(crate::BhoonidhiAuthError::Timeout) => {
+                self.0
+                    .refresh_if_expired()
+                    .map_err(classify_bhoonidhi_bearer_error)?;
+                self.0
+                    .access_token()
+                    .map_err(classify_bhoonidhi_bearer_error)?
+            }
+            Err(error) => return Err(classify_bhoonidhi_bearer_error(error)),
+        };
+        Ok(Some((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        )))
+    }
+
+    fn refresh_after_rejection(
+        &self,
+        failed_generation: u64,
+        control: &WorkerControl,
+    ) -> Result<
+        (crate::http_transfer::SecretString, u64),
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
+        }
+        let _outcome = self
+            .0
+            .refresh_after_rejection(failed_generation)
+            .map_err(classify_bhoonidhi_bearer_error)?;
+        let token = self
+            .0
+            .access_token()
+            .map_err(classify_bhoonidhi_bearer_error)?;
+        Ok((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        ))
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn nisar_v2_planning_failure(
     work: &DownloadWork,
     destination: PathBuf,
@@ -5227,6 +6582,8 @@ pub(crate) fn nisar_v2_planning_failure_after(
         }
         crate::NisarSubsetPlanningErrorV2::RecoveryInvalid => "NISAR_SUBSET_V2_RECOVERY_INVALID",
         crate::NisarSubsetPlanningErrorV2::BootstrapFailed => "NISAR_SUBSET_V2_BOOTSTRAP_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected => "NISAR_SUBSET_V2_AUTH_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapForbidden => "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
         crate::NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable => {
             "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE"
         }
@@ -5282,6 +6639,9 @@ pub(crate) fn nisar_v2_planning_failure_after(
         }
         crate::NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient { .. } => {
             "NISAR_SUBSET_V2_WRITER_DISK_SPACE_INSUFFICIENT"
+        }
+        crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient { .. } => {
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT"
         }
         crate::NisarSubsetPlanningErrorV2::ExecutionStopped => unreachable!(),
     };
@@ -5365,6 +6725,33 @@ pub(crate) fn nisar_v2_planning_failure_after(
             reason.push_str(" source=tls_certificate");
         }
         reason.push(']');
+    } else if let Some(observation) = observation.filter(|observation| {
+        observation.failure_code == code
+            && observation.http_status.is_some()
+            && matches!(
+                observation.stage.as_str(),
+                "preflight"
+                    | "metadata_prefix"
+                    | "metadata_discovery"
+                    | "additional_geolocation"
+                    | "planning_revalidation"
+            )
+    }) {
+        let http_status = observation
+            .http_status
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        let response_body_bytes = observation
+            .response_body_bytes
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        reason.push_str(&format!(
+            " [stage={} http_status={} request_count={} response_body_bytes={} range_start={} range_end_exclusive={}]",
+            observation.stage,
+            http_status,
+            observation.request_count,
+            response_body_bytes,
+            observation.start,
+            observation.end_exclusive,
+        ));
     }
     // Fallback disclosure for the owner: when remote Range planning genuinely
     // fails, the structured error names the full-scene archive size that was
@@ -5609,6 +6996,7 @@ fn nisar_v2_science_execution_failure(
             error,
             ScienceError::AuthRefreshFailed | ScienceError::AuthRefreshTransient
         );
+    let auth_cause = auth_cause.or(diagnostic.transport_cause);
     let local_limit = auth && is_local_refresh_limit(auth_cause);
     let tail = if auth {
         format!(
@@ -9002,5 +10390,634 @@ mod tests {
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
         assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 4);
+    }
+
+    #[test]
+    fn non_sparse_output_uses_sparse_staging_root_and_preserves_legacy_workspace() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-non-sparse-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            true,
+            Some(&staging_base),
+        );
+        assert!(sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        let non_sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert!(non_sparse_choice.starts_with(&staging_base));
+        assert!(!non_sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            non_sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        // Existing legacy workspace must always be preserved, even on non-sparse volumes.
+        std::fs::create_dir_all(&sparse_choice).unwrap();
+        let preserved = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert_eq!(preserved, sparse_choice);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[ignore = "requires INSAR_EXFAT_TEST_DIR pointing at a real non-sparse ExFAT volume"]
+    fn real_exfat_output_routes_sparse_staging_and_avoids_zero_fill() {
+        use std::io::{Seek, SeekFrom, Write};
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let exfat_dir = PathBuf::from(
+            std::env::var("INSAR_EXFAT_TEST_DIR").expect("INSAR_EXFAT_TEST_DIR must be set"),
+        );
+        std::fs::create_dir_all(&exfat_dir).unwrap();
+        assert!(
+            !super::directory_supports_sparse_files(&exfat_dir),
+            "ExFAT test dir must be detected as non-sparse"
+        );
+        let ws = super::nisar_subset_v2_recovery_workspace_root_for(
+            &exfat_dir,
+            "item105-sparse-proof-task",
+            "item105-sparse-proof-scene",
+        );
+        assert!(
+            !ws.starts_with(&exfat_dir),
+            "sparse workspace for ExFAT output must stage off-volume: {}",
+            ws.display()
+        );
+        std::fs::create_dir_all(&ws).unwrap();
+        let part = ws.join("ranges.part");
+        let eof_size = 37_404_603_735_u64;
+        let eof_heap_start = 37_403_317_047_u64;
+        let heap_len = (eof_size - eof_heap_start) as usize;
+        let t0 = std::time::Instant::now();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&part)
+                .unwrap();
+            file.set_len(eof_size).unwrap();
+            file.seek(SeekFrom::Start(eof_heap_start)).unwrap();
+            file.write_all(&vec![0x42_u8; heap_len]).unwrap();
+            file.flush().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let md = std::fs::metadata(&part).unwrap();
+        assert_eq!(md.len(), eof_size);
+        #[cfg(unix)]
+        {
+            let physical_bytes = md.blocks().saturating_mul(512);
+            eprintln!(
+                "EXFAT_SPARSE_PROOF ws={} elapsed_ms={} logical={} physical={}",
+                ws.display(),
+                elapsed.as_millis(),
+                md.len(),
+                physical_bytes
+            );
+            assert!(
+                physical_bytes < 16 * 1024 * 1024,
+                "expected < 16 MiB physical bytes, got {physical_bytes}"
+            );
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "EOF HEAP write into sparse staging must be instant, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        if let Some(parent) = ws.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = std::fs::remove_dir(grandparent);
+            }
+        }
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_planning_failure_surfaces_http_status_stage_and_range_without_transport_diagnostic()
+    {
+        let item = burst_worker_item(AssetRole::Primary);
+        let task = burst_worker_task(std::slice::from_ref(&item), std::path::Path::new("output"));
+        let work = DownloadWork { task, item };
+        let obs = crate::nisar_planning_v2::NisarSubsetRangeFailureObservationV2 {
+            stage: "metadata_discovery".to_owned(),
+            start: 37_403_317_047,
+            end_exclusive: 37_404_603_735,
+            source_size_bytes: 37_404_603_735,
+            disposition: "sent_response_rejected",
+            request_count: 1,
+            http_status: Some(401),
+            response_body_bytes: None,
+            transport_diagnostic: None,
+            validator_sha256: None,
+            failure_code: "NISAR_SUBSET_V2_AUTH_FAILED",
+            redirect_occurred: false,
+            redirect_hop_index: None,
+            redirect_source_host_class: None,
+            redirect_destination_host_class: None,
+            redirect_source_path_class: None,
+            redirect_destination_path_class: None,
+            redirect_same_origin: None,
+            redirect_scheme_transition: None,
+            redirect_policy_result: None,
+            redirect_rejection_reason: None,
+        };
+        let result = super::nisar_v2_planning_failure_after(
+            &work,
+            std::path::PathBuf::from("/tmp/out"),
+            crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+            &[obs],
+            &WorkerControl::default(),
+        );
+        let failure = result.failure.expect("failure");
+        assert_eq!(failure.code, "NISAR_SUBSET_V2_AUTH_FAILED");
+        assert!(!failure.retryable);
+        assert!(failure.reason_zh.contains("stage=metadata_discovery"));
+        assert!(failure.reason_zh.contains("http_status=401"));
+        assert!(failure.reason_zh.contains("range_start=37403317047"));
+        assert!(failure
+            .reason_zh
+            .contains("range_end_exclusive=37404603735"));
+    }
+
+    #[test]
+    fn existing_off_volume_staged_recovery_is_preserved_even_when_output_reports_sparse() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staged-preserve-{}-{nanos}",
+            std::process::id()
+        ));
+        let disconnected_output = temp_root.join("disconnected-exfat-drive").join("out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+        );
+        std::fs::create_dir_all(&staged_ws).unwrap();
+
+        // Simulate temporarily disconnected external drive whose existing ancestor
+        // (/Volumes on macOS APFS) reports sparse=true.
+        let resolved_while_disconnected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_while_disconnected, staged_ws);
+
+        // Once reconnected, the same staged recovery workspace must still be returned.
+        std::fs::create_dir_all(&disconnected_output).unwrap();
+        let resolved_after_reconnect = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_after_reconnect, staged_ws);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_probe_rejects_symlinked_directory_and_leaves_no_probe_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-sparse-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = temp_root.join("real");
+        let symlink_dir = temp_root.join("symlink");
+        let output_dir = temp_root.join("non-sparse-out");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        assert_eq!(
+            super::unix_probe_directory_supports_sparse(&symlink_dir),
+            None
+        );
+        assert_eq!(
+            super::directory_supports_sparse_files_strict(&symlink_dir),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 0);
+
+        let selected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_dir,
+            "task-sym",
+            "item-sym",
+            false,
+            Some(&symlink_dir),
+        );
+        assert!(
+            selected.starts_with(&output_dir),
+            "symlinked staging_base must be refused, got {}",
+            selected.display()
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn cleanup_off_volume_sparse_staging_removes_only_dedicated_staging_tree() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staging-cleanup-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_a = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let legacy_a = super::legacy_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let ws_a = crate::Hdf5RangeWorkspaceV1::new(staged_a.clone()).unwrap();
+        std::fs::write(ws_a.part_path(), b"partial").unwrap();
+        // Missing lock file must safely skip cleanup without deleting anything.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
+        // Create the workspace lock file (as production transfer does) and hold it: must skip.
+        let lock_a = ws_a.acquire_lock().unwrap();
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
+        drop(lock_a);
+        drop(ws_a);
+        let ws_legacy = crate::Hdf5RangeWorkspaceV1::new(legacy_a.clone()).unwrap();
+        std::fs::write(ws_legacy.part_path(), b"keep-on-volume").unwrap();
+        drop(ws_legacy);
+
+        // On-volume legacy workspace must never be deleted by off-volume staging cleanup.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &legacy_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(legacy_a.exists());
+
+        // Off-volume staged workspace and its now-empty output_key parent are reclaimed.
+        assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(!staged_a.exists());
+        assert!(!staged_a.parent().unwrap().exists());
+        assert!(!staged_a.parent().unwrap().parent().unwrap().exists());
+        assert!(legacy_a.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn sparse_resume_remaining_bytes_ignores_logical_len_and_caps_at_physical() {
+        let planned = 100 * 1024 * 1024_u64;
+        // Fresh sparse file: logical len may be 37.4 GiB while physical is 0 and verified is 0.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(planned, 0, Some(0)),
+            planned
+        );
+        // Non-Unix (Windows NTFS sparse) returns None for physical bytes: must trust only verified.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(planned, 20 * 1024 * 1024, None),
+            80 * 1024 * 1024
+        );
+        // Verified > physical (e.g. truncated part file) caps credited bytes at physical.
+        assert_eq!(
+            super::remaining_staging_transfer_bytes(
+                planned,
+                40 * 1024 * 1024,
+                Some(10 * 1024 * 1024)
+            ),
+            90 * 1024 * 1024
+        );
+        // Real sparse file whose logical length exceeds planned bytes must still report full remaining.
+        #[cfg(unix)]
+        {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "eostage-sparse-remaining-{}-{nanos}.part",
+                std::process::id()
+            ));
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.set_len(2 * 1024 * 1024 * 1024).unwrap();
+            drop(file);
+            assert!(std::fs::metadata(&path).unwrap().len() > planned);
+            let remaining = super::remaining_staging_transfer_bytes(
+                planned,
+                0,
+                super::part_file_physical_bytes(&path),
+            );
+            assert_eq!(remaining, planned);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_output_key_dir_is_refused_by_probe_discovery_and_cleanup() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-symlink-output-key-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let outside_target = temp_root.join("outside-target");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        let expected_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-sym-key",
+            "item-sym-key",
+        );
+        let item_hash = expected_ws.file_name().unwrap();
+        let output_key_dir = expected_ws.parent().unwrap().parent().unwrap();
+        let target_ws = outside_target
+            .join(".nisar-subset-v2-recovery")
+            .join(item_hash);
+        let ws = crate::Hdf5RangeWorkspaceV1::new(target_ws.clone()).unwrap();
+        std::fs::write(ws.part_path(), b"do-not-delete").unwrap();
+        drop(ws);
+        // Replace `output_key_dir` with a symlink pointing outside `staging_base`.
+        std::os::unix::fs::symlink(&outside_target, output_key_dir).unwrap();
+
+        assert_eq!(
+            super::find_existing_off_volume_sparse_staging_workspace(
+                &staging_base,
+                &output_root,
+                "task-sym-key",
+                "item-sym-key",
+            ),
+            None
+        );
+        assert_eq!(
+            super::directory_supports_sparse_files_strict_under_base(&staging_base, &expected_ws),
+            None
+        );
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &expected_ws,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(target_ws.join("ranges.part").exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn windows_verbatim_and_raw_drive_paths_normalize_to_identical_offline_key() {
+        let base = std::path::Path::new("/tmp/cache");
+        let a = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"\\?\D:\Out\"),
+            "task-win",
+            "item-win",
+        );
+        let b = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new("d:/Out"),
+            "task-win",
+            "item-win",
+        );
+        let c = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"D:\Out"),
+            "task-win",
+            "item-win",
+        );
+        let d = super::sparse_staging_workspace_root_for_path(
+            base,
+            std::path::Path::new(r"\\?\d:/Out//"),
+            "task-win",
+            "item-win",
+        );
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(c, d);
+        assert_eq!(
+            super::normalize_sparse_output_root_key_input(std::path::Path::new(
+                r"\\?\UNC\Server\Share\Out\"
+            )),
+            super::normalize_sparse_output_root_key_input(std::path::Path::new(
+                "//Server/Share/Out"
+            ))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn production_cache_selection_rejects_symlinked_output_key_and_cleanup_is_descriptor_relative()
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-prod-chain-pin-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let outside_target = temp_root.join("outside-target");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        std::fs::create_dir_all(&outside_target).unwrap();
+
+        let expected_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-r3",
+            "item-r3",
+        );
+        let output_key_dir = expected_ws.parent().unwrap().parent().unwrap();
+        std::os::unix::fs::symlink(&outside_target, output_key_dir).unwrap();
+
+        // Production cache selector must fail closed (Err(WorkspaceInvalid)) on symlinked output_key.
+        assert_eq!(
+            super::try_select_nisar_subset_v2_recovery_workspace_root_for(
+                &output_root,
+                "task-r3",
+                "item-r3",
+                false,
+                Some(&staging_base),
+            ),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        );
+
+        // Replace symlink with real dir + nested subdir + internal symlink pointing outside;
+        // descriptor-relative cleanup must delete the workspace & symlink itself without touching outside_target.
+        std::fs::remove_file(output_key_dir).unwrap();
+        let outside_secret = outside_target.join("must-survive.txt");
+        std::fs::write(&outside_secret, b"keep").unwrap();
+        let ws = crate::Hdf5RangeWorkspaceV1::new(expected_ws.clone()).unwrap();
+        let lock = ws.acquire_lock().unwrap();
+        std::fs::create_dir_all(expected_ws.join("nested")).unwrap();
+        std::fs::write(expected_ws.join("nested").join("chunk.bin"), b"data").unwrap();
+        std::os::unix::fs::symlink(&outside_secret, expected_ws.join("escape-link")).unwrap();
+        drop(lock);
+        drop(ws);
+
+        assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &expected_ws,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(!expected_ws.exists());
+        assert!(!output_key_dir.exists());
+        assert!(outside_secret.exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_staging_handoff_rejects_intermediate_swap_before_workspace_open() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-handoff-swap-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let moved_dir = temp_root.join("moved-original");
+        let replacement_dir = temp_root.join("replacement");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        std::fs::create_dir_all(&replacement_dir).unwrap();
+
+        let (ws_path, guard) =
+            super::try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+                &output_root,
+                "task-swap",
+                "item-swap",
+                false,
+                Some(&staging_base),
+            )
+            .unwrap();
+        let guard = guard.expect("staging guard must be retained");
+        let initial_ws = super::open_and_verify_pinned_staging_workspace(&guard, &ws_path, false)
+            .expect("matching pinned handoff must succeed");
+        drop(initial_ws);
+
+        // Re-pin the existing staged workspace as resume does.
+        let (resumed_path, resumed_guard) =
+            super::find_existing_off_volume_sparse_staging_workspace_pinned(
+                &staging_base,
+                &output_root,
+                "task-swap",
+                "item-swap",
+            )
+            .expect("existing staged workspace must return pinned guard");
+        assert_eq!(resumed_path, ws_path);
+        assert!(resumed_guard.workspace_fd.is_some());
+
+        // Simulate an intermediate swap: move real directory aside and substitute a symlink.
+        std::fs::rename(&ws_path, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&replacement_dir, &ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, false),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+
+        // Even replacing with a real directory having a different (dev, ino) must fail closed.
+        std::fs::remove_file(&ws_path).unwrap();
+        std::fs::create_dir(&ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

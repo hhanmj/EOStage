@@ -167,7 +167,7 @@ impl fmt::Debug for SecretString {
 }
 
 impl SecretString {
-    fn new(value: String) -> Self {
+    pub(crate) fn new(value: String) -> Self {
         Self(Zeroizing::new(value))
     }
 
@@ -2133,6 +2133,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             Some(if_range),
+            None,
             cancelled,
             self.options.max_attempts,
             true,
@@ -2157,6 +2158,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             Some(if_range),
+            None,
             cancelled,
             1,
             true,
@@ -2182,6 +2184,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             Some(if_range),
+            None,
             cancelled,
             1,
             true,
@@ -2194,13 +2197,15 @@ impl HttpTransfer {
 
     #[cfg(feature = "nisar-subset-production")]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked(
+    pub(crate) fn send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
         &self,
         asset: &ResolvedAsset,
         start: u64,
         end_exclusive: u64,
         if_range: &str,
+        runtime_bearer: Option<&SecretString>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
         rate_limit_wait_budget: std::time::Duration,
         rate_limit_waited: &mut std::time::Duration,
     ) -> ExactRangeSendOutcome {
@@ -2209,10 +2214,11 @@ impl HttpTransfer {
             start,
             end_exclusive,
             Some(if_range),
+            runtime_bearer,
             cancelled,
             1,
             true,
-            None,
+            Some(reserve_request),
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),
@@ -2230,11 +2236,35 @@ impl HttpTransfer {
         cancelled: &(dyn Fn() -> bool + Sync),
         reserve_request: &dyn Fn() -> bool,
     ) -> ExactRangeSendOutcome {
+        self.send_resolved_exact_range_once_with_request_gate_and_bearer(
+            asset,
+            start,
+            end_exclusive,
+            if_range,
+            None,
+            cancelled,
+            reserve_request,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_resolved_exact_range_once_with_request_gate_and_bearer(
+        &self,
+        asset: &ResolvedAsset,
+        start: u64,
+        end_exclusive: u64,
+        if_range: &str,
+        runtime_bearer: Option<&SecretString>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
+    ) -> ExactRangeSendOutcome {
         self.send_resolved_exact_range_inner(
             asset,
             start,
             end_exclusive,
             Some(if_range),
+            runtime_bearer,
             cancelled,
             1,
             true,
@@ -2258,6 +2288,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             None,
+            None,
             cancelled,
             1,
             true,
@@ -2269,12 +2300,15 @@ impl HttpTransfer {
     }
 
     #[cfg(feature = "nisar-subset-production")]
-    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
         &self,
         asset: &ResolvedAsset,
         start: u64,
         end_exclusive: u64,
+        runtime_bearer: Option<&SecretString>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
         rate_limit_wait_budget: std::time::Duration,
         rate_limit_waited: &mut std::time::Duration,
     ) -> ExactRangeSendOutcome {
@@ -2283,10 +2317,11 @@ impl HttpTransfer {
             start,
             end_exclusive,
             None,
+            runtime_bearer,
             cancelled,
             1,
             true,
-            None,
+            Some(reserve_request),
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),
@@ -2305,6 +2340,7 @@ impl HttpTransfer {
             asset,
             start,
             end_exclusive,
+            None,
             None,
             cancelled,
             self.options.max_attempts,
@@ -2331,6 +2367,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             Some(if_range),
+            None,
             cancelled,
             self.options.max_attempts,
             true,
@@ -2355,6 +2392,7 @@ impl HttpTransfer {
             start,
             end_exclusive,
             None,
+            None,
             cancelled,
             self.options.max_attempts,
             true,
@@ -2372,6 +2410,7 @@ impl HttpTransfer {
         start: u64,
         end_exclusive: u64,
         if_range: Option<&str>,
+        runtime_bearer: Option<&SecretString>,
         cancelled: &(dyn Fn() -> bool + Sync),
         maximum_attempts: u32,
         allow_redirects: bool,
@@ -2462,7 +2501,12 @@ impl HttpTransfer {
                     builder = builder.header(IF_RANGE, if_range);
                 }
                 if carries_asset_access {
-                    builder = asset.apply_request_access(builder);
+                    builder = match runtime_bearer {
+                        Some(token) => {
+                            asset.apply_request_access_with_bearer(builder, token.expose())
+                        }
+                        None => asset.apply_request_access(builder),
+                    };
                 }
                 let Some(next_request_count) = request_count.checked_add(1) else {
                     return ExactRangeSendOutcome::ProtocolRejected { request_count };
