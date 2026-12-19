@@ -1497,3 +1497,46 @@ test("3D zoom buttons respect prefers-reduced-motion by setting duration to 0", 
     window.matchMedia = originalMatchMedia;
   }
 });
+
+test("Round-2 Finding 5: WorkbenchGlobeMap normalizes antimeridian and split dateline focusBoundsRequest", async () => {
+  const { resolveGlobeFocusBbox } = await import("./WorkbenchGlobeMap.tsx");
+  const wrapped = resolveGlobeFocusBbox({
+    west: 179.0,
+    south: -17.0,
+    east: -179.0,
+    north: -15.0,
+    crs: "EPSG:4326",
+  });
+  assert.ok(wrapped !== null);
+  assert.equal(wrapped.west, 179.0);
+  assert.equal(wrapped.east, 181.0);
+
+  const splitWithGeo = resolveGlobeFocusBbox(
+    { west: -180.0, south: 10.0, east: 180.0, north: 15.0, crs: "EPSG:4326" },
+    {
+      type: "Polygon",
+      coordinates: [[[179.0, 10.0], [-179.0, 10.0], [-179.0, 15.0], [179.0, 15.0], [179.0, 10.0]]],
+    },
+  );
+  assert.ok(splitWithGeo !== null);
+  assert.equal(splitWithGeo.west, 179.0);
+  assert.equal(splitWithGeo.east, 181.0);
+
+  // Degenerate zero-width box with no GeoJSON stays rejected.
+  assert.equal(
+    resolveGlobeFocusBbox({ west: 180.0, south: 10.0, east: 180.0, north: 15.0, crs: "EPSG:4326" }),
+    null,
+  );
+
+  // Round-3 Finding 2: polygon with strictly -180 and 180 longitudes stays valid [-180, 180].
+  const antimeridianOnly = resolveGlobeFocusBbox(
+    { west: -180.0, south: 10.0, east: 180.0, north: 15.0, crs: "EPSG:4326" },
+    {
+      type: "Polygon",
+      coordinates: [[[-180.0, 10.0], [180.0, 10.0], [180.0, 15.0], [-180.0, 15.0], [-180.0, 10.0]]],
+    },
+  );
+  assert.ok(antimeridianOnly !== null);
+  assert.equal(antimeridianOnly.west, -180.0);
+  assert.equal(antimeridianOnly.east, 180.0);
+});

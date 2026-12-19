@@ -1885,6 +1885,14 @@ impl ApplicationService {
             .iter()
             .map(|item| item.item_id.clone())
             .collect::<Vec<_>>();
+        let effective_concurrency = if task_items
+            .iter()
+            .any(|item| item.provider_id == BHOONIDHI_PROVIDER_ID)
+        {
+            1
+        } else {
+            request.concurrency
+        };
         let task_request = StoreCreateTaskRequest {
             task_id: request.task_id.clone(),
             batch_id: request.source_batch_id.clone(),
@@ -1895,7 +1903,7 @@ impl ApplicationService {
                 .ok_or(ApplicationServiceError::NisarSubsetV2RequestInvalid)?,
             output_root: request.output_root.clone(),
             layout: request.layout.clone(),
-            concurrency: request.concurrency,
+            concurrency: effective_concurrency,
             created_at: request.created_at.clone(),
         };
         self.with_business_runtime(|runtime| {

@@ -37,7 +37,11 @@ import type {
   AgentPlanResourceSummary,
 } from "./agentTypes.ts";
 import { defaultUnifiedClient } from "./unifiedClient.ts";
-import { projectSnapshotItemToSceneRow, formatBytes } from "./rowProjection.ts";
+import {
+  projectSnapshotItemToSceneRow,
+  sanitizeDownloadUrlForPersistence,
+  formatBytes,
+} from "./rowProjection.ts";
 import { projectFrozenItemToScene } from "../../lib/applicationServiceProjection.ts";
 import { isTauriDesktopHost, getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
 import { humanTaskLabel, isDemTaskSummary } from "./taskCardNaming.ts";
@@ -78,6 +82,15 @@ export async function retireSourceView(
     return false;
   }
   return defaultUnifiedClient.retireSourceView(resourceId, options);
+}
+
+export async function recordSourceViewBatch(
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+): Promise<import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome | null> {
+  if (!isTauriDesktopHost()) {
+    return null;
+  }
+  return defaultUnifiedClient.recordSourceViewBatch(request);
 }
 
 export async function searchStart(
@@ -202,6 +215,10 @@ export async function getBatchPage(
     const scene = projectSnapshotItemToSceneRow(item);
     const frozenProduct = projectFrozenItemToScene(item)?.sar_product;
     if (!frozenProduct) return scene;
+    const downloadUrl =
+      sanitizeDownloadUrlForPersistence(scene.download_url) ??
+      sanitizeDownloadUrlForPersistence(frozenProduct.download_url) ??
+      null;
     return {
       ...scene,
       platform: scene.platform || frozenProduct.platform || "",
@@ -217,6 +234,8 @@ export async function getBatchPage(
       absolute_orbit: scene.absolute_orbit ?? frozenProduct.absolute_orbit ?? null,
       file_size_remote: scene.file_size_remote ?? frozenProduct.file_size_remote ?? null,
       footprint_bbox: scene.footprint_bbox ?? frozenProduct.footprint_bbox ?? null,
+      ...(downloadUrl ? { download_url: downloadUrl } : {}),
+      has_url: Boolean(downloadUrl) || scene.has_url,
       dataset: scene.dataset || frozenProduct.dataset,
       sar_product: frozenProduct,
     };

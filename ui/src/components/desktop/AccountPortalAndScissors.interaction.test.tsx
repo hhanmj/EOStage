@@ -166,106 +166,135 @@ test("SubsetCornerBadge and DownloadTaskRow subset scissors indicator use icon-o
   assert.ok(taskBadge.querySelector("svg") !== null);
 });
 
-test("DownloadTaskRow renders icon-only cross-frame stitch badge alongside scissors when cropped, solo when uncropped, and keeps titles clean", () => {
-  const croppedMosaicTask: ApplicationTask = {
-    task_id: "task-nisar-mosaic-cropped",
-    revision: 1,
-    category: "scene_download",
-    task_type: "nisar_subset",
-    dataset: "NISAR",
-    name: "NISAR",
-    status: "completed",
-    done_bytes: 2048,
-    total_bytes: 2048,
-    scene_items: [
-      {
-        item_id: "item-1",
-        scene_id: "NISAR_L2_PR_GSLC_037_163_D_F073-074_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001_MOSAIC_SUBSET.h5",
-        status: "completed",
-        done_bytes: 2048,
-        total_bytes: 2048,
-        metadata: {
-          mosaic_adjacent_frames: true,
+test("DownloadTaskRow renders icon-only cross-frame stitch badge alongside scissors when cropped, solo when uncropped, and keeps titles clean", async () => {
+  const fixture = createAccountSettingsFixture();
+  registerTestDesktopShellBridge({
+    ...fixture.bridge,
+    kind: "tauri",
+    application: {
+      ...fixture.bridge.application,
+      taskEventPage: async (req: { task_id: string; expected_revision: number; page_size: number }) => ({
+        ok: true,
+        page: {
+          task_id: req.task_id,
+          revision: req.expected_revision,
+          page_size: req.page_size,
+          has_more: false,
+          next_before_sequence: null,
+          items: [],
         },
-      },
-    ],
-  };
-  const uncroppedConcatTask: ApplicationTask = {
-    task_id: "task-nisar-concat-full",
-    revision: 1,
-    category: "scene_download",
-    task_type: "nisar_full_scene",
-    dataset: "NISAR",
-    name: "NISAR",
-    status: "completed",
-    done_bytes: 4096,
-    total_bytes: 4096,
-    scene_items: [
-      {
-        item_id: "item-2",
-        scene_id: "NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT.h5",
-        status: "completed",
-        done_bytes: 4096,
-        total_bytes: 4096,
-        metadata: {
-          concat_adjacent_rslc_frames: true,
+      }),
+    } as never,
+  });
+  try {
+    const croppedMosaicTask: ApplicationTask = {
+      task_id: "task-nisar-mosaic-cropped",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_subset",
+      dataset: "NISAR",
+      name: "NISAR",
+      status: "completed",
+      done_bytes: 2048,
+      total_bytes: 2048,
+      scene_items: [
+        {
+          item_id: "item-1",
+          scene_id: "NISAR_L2_PR_GSLC_037_163_D_F073-074_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001_MOSAIC_SUBSET.h5",
+          status: "completed",
+          done_bytes: 2048,
+          total_bytes: 2048,
+          metadata: {
+            mosaic_adjacent_frames: true,
+          },
         },
-      },
-    ],
-  };
-  const plainFullTask: ApplicationTask = {
-    task_id: "task-nisar-plain-full",
-    revision: 1,
-    category: "scene_download",
-    task_type: "nisar_full_scene",
-    dataset: "NISAR",
-    name: "NISAR",
-    status: "completed",
-    done_bytes: 4096,
-    total_bytes: 4096,
-    scene_items: [
-      {
-        item_id: "item-3",
-        scene_id: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001.h5",
-        status: "completed",
-        done_bytes: 4096,
-        total_bytes: 4096,
-      },
-    ],
-  };
+      ],
+    };
+    const uncroppedConcatTask: ApplicationTask = {
+      task_id: "task-nisar-concat-full",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_full_scene",
+      dataset: "NISAR",
+      name: "NISAR",
+      status: "completed",
+      done_bytes: 4096,
+      total_bytes: 4096,
+      scene_items: [
+        {
+          item_id: "item-2",
+          scene_id: "NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT.h5",
+          status: "completed",
+          done_bytes: 4096,
+          total_bytes: 4096,
+          metadata: {
+            concat_adjacent_rslc_frames: true,
+          },
+        },
+      ],
+    };
+    const plainFullTask: ApplicationTask = {
+      task_id: "task-nisar-plain-full",
+      revision: 1,
+      category: "scene_download",
+      task_type: "nisar_full_scene",
+      dataset: "NISAR",
+      name: "NISAR",
+      status: "completed",
+      done_bytes: 4096,
+      total_bytes: 4096,
+      scene_items: [
+        {
+          item_id: "item-3",
+          scene_id: "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001.h5",
+          status: "completed",
+          done_bytes: 4096,
+          total_bytes: 4096,
+        },
+      ],
+    };
 
-  const view = render(
-    <div>
-      <DownloadTaskRow task={croppedMosaicTask} />
-      <DownloadTaskRow task={uncroppedConcatTask} />
-      <DownloadTaskRow task={plainFullTask} />
-    </div>,
-  );
+    const view = render(
+      <div>
+        <DownloadTaskRow task={croppedMosaicTask} />
+        <DownloadTaskRow task={uncroppedConcatTask} />
+        <DownloadTaskRow task={plainFullTask} />
+      </div>,
+    );
 
-  const mosaicRow = view.container.querySelector('[data-task-id="task-nisar-mosaic-cropped"]') as HTMLElement;
-  assert.ok(mosaicRow.querySelector('[data-testid="subset-scissors-badge"]') !== null);
-  const mosaicStitch = mosaicRow.querySelector('[data-testid="stitch-badge"]') as HTMLElement;
-  assert.ok(mosaicStitch !== null);
-  assert.equal(mosaicStitch.textContent, "");
-  assert.equal(mosaicStitch.getAttribute("data-stitch-mode"), "l2_mosaic");
-  assert.equal(mosaicStitch.getAttribute("aria-label"), "跨帧无缝拼接");
-  assert.equal(mosaicStitch.getAttribute("title"), "跨帧无缝拼接");
-  assert.ok(mosaicStitch.className.includes("border-0") && mosaicStitch.className.includes("bg-transparent") && mosaicStitch.className.includes("p-0"));
-  assert.ok(mosaicStitch.querySelector("svg") !== null);
-  assert.equal(mosaicRow.textContent?.includes("拼接"), false);
-  assert.equal(mosaicRow.textContent?.includes("镶嵌"), false);
+    const mosaicRow = view.container.querySelector('[data-task-id="task-nisar-mosaic-cropped"]') as HTMLElement;
+    assert.ok(mosaicRow.querySelector('[data-testid="subset-scissors-badge"]') !== null);
+    const mosaicStitch = await waitFor(() => {
+      const el = mosaicRow.querySelector('[data-testid="stitch-badge"]') as HTMLElement | null;
+      assert.ok(el !== null);
+      return el;
+    });
+    assert.equal(mosaicStitch.textContent, "");
+    assert.equal(mosaicStitch.getAttribute("data-stitch-mode"), "l2_mosaic");
+    assert.equal(mosaicStitch.getAttribute("aria-label"), "跨帧无缝拼接");
+    assert.equal(mosaicStitch.getAttribute("title"), "跨帧无缝拼接");
+    assert.ok(mosaicStitch.className.includes("border-0") && mosaicStitch.className.includes("bg-transparent") && mosaicStitch.className.includes("p-0"));
+    assert.ok(mosaicStitch.querySelector("svg") !== null);
+    assert.equal(mosaicRow.textContent?.includes("拼接"), false);
+    assert.equal(mosaicRow.textContent?.includes("镶嵌"), false);
 
-  const concatRow = view.container.querySelector('[data-task-id="task-nisar-concat-full"]') as HTMLElement;
-  assert.equal(concatRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
-  const concatStitch = concatRow.querySelector('[data-testid="stitch-badge"]') as HTMLElement;
-  assert.ok(concatStitch !== null);
-  assert.equal(concatStitch.textContent, "");
-  assert.equal(concatStitch.getAttribute("data-stitch-mode"), "rslc_concat");
-  assert.equal(concatStitch.getAttribute("aria-label"), "同轨跨帧拼接");
-  assert.equal(concatStitch.getAttribute("title"), "同轨跨帧拼接");
-  assert.equal(concatRow.textContent?.includes("拼接"), false);
-  assert.equal(concatRow.textContent?.includes("镶嵌"), false);
+    const concatRow = view.container.querySelector('[data-task-id="task-nisar-concat-full"]') as HTMLElement;
+    assert.equal(concatRow.querySelector('[data-testid="subset-scissors-badge"]'), null);
+    const concatStitch = await waitFor(() => {
+      const el = concatRow.querySelector('[data-testid="stitch-badge"]') as HTMLElement | null;
+      assert.ok(el !== null);
+      return el;
+    });
+    assert.equal(concatStitch.textContent, "");
+    assert.equal(concatStitch.getAttribute("data-stitch-mode"), "rslc_concat");
+    assert.equal(concatStitch.getAttribute("aria-label"), "同轨跨帧拼接");
+    assert.equal(concatStitch.getAttribute("title"), "同轨跨帧拼接");
+    assert.equal(concatRow.textContent?.includes("拼接"), false);
+    assert.equal(concatRow.textContent?.includes("镶嵌"), false);
 
-  const plainRow = view.container.querySelector('[data-task-id="task-nisar-plain-full"]') as HTMLElement;
-  assert.equal(plainRow.querySelector('[data-testid="stitch-badge"]'), null);
+    const plainRow = view.container.querySelector('[data-task-id="task-nisar-plain-full"]') as HTMLElement;
+    assert.equal(plainRow.querySelector('[data-testid="stitch-badge"]'), null);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
 });

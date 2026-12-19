@@ -3787,6 +3787,14 @@ fn commit_local_scan_report(
     released
 }
 
+fn effective_base_concurrency(is_bhoonidhi_task: bool, raw_ceiling: u64) -> u64 {
+    if is_bhoonidhi_task {
+        raw_ceiling.min(1)
+    } else {
+        raw_ceiling
+    }
+}
+
 /// Downloader D3-2: records the scan progress after a report. The first
 /// phase reports k/N; the digest job keeps the recorded counts. The scan is
 /// done only when neither phase has work left for the task.
@@ -3872,12 +3880,21 @@ fn schedule_stored_task(
         );
     }
     let engine_prefs = active_transfer_engine_prefs();
-    let base_ceiling: u64 = match active_transfer_engine_prefs_override() {
+    let is_bhoonidhi_task = task.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        || task
+            .candidates
+            .iter()
+            .any(|item| item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID);
+    let raw_ceiling: u64 = match active_transfer_engine_prefs_override() {
         Some(prefs) => runtime
             .concurrency
             .min(u64::from(prefs.max_concurrent_tasks.max(1))),
         None => runtime.concurrency,
     };
+    // Bhoonidhi APISIX strictly rate-limits concurrent HDF5 Range discovery
+    // requests; serialize Bhoonidhi tasks to 1 active scene at a time (including
+    // already-persisted tasks created with higher concurrency).
+    let base_ceiling: u64 = effective_base_concurrency(is_bhoonidhi_task, raw_ceiling);
     let effective_concurrency: u64 = if !engine_prefs.smart_concurrency || base_ceiling <= 1 {
         base_ceiling
     } else {
@@ -5301,5 +5318,15 @@ mod tests {
         assert!(gate.should_forward(&post_plan, t0));
         // Duplicate unchanged total_bytes inside interval stays throttled cleanly.
         assert!(!gate.should_forward(&post_plan, t0));
+    }
+
+    #[test]
+    fn bhoonidhi_tasks_cap_effective_base_concurrency_to_one() {
+        assert_eq!(effective_base_concurrency(true, 4), 1);
+        assert_eq!(effective_base_concurrency(true, 2), 1);
+        assert_eq!(effective_base_concurrency(true, 1), 1);
+        assert_eq!(effective_base_concurrency(true, 0), 0);
+        assert_eq!(effective_base_concurrency(false, 4), 4);
+        assert_eq!(effective_base_concurrency(false, 2), 2);
     }
 }

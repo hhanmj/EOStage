@@ -15,6 +15,7 @@ export type DesktopHostEventName =
   | "workbench:search-updated"
   | "workbench:file-drop"
   | "app-update:download-progress"
+  | "download:rate-limit-cooldown"
   | "nisar:subset-mosaic-done";
 
 export type WorkbenchFileDropEvent = {

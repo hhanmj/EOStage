@@ -296,6 +296,230 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+const MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES: usize = 2000;
+const MAX_SOURCE_VIEW_AOI_JSON_BYTES: usize = 1024 * 1024;
+const MAX_SOURCE_VIEW_AOI_NAME_CHARS: usize = 256;
+
+/// Request to persist a dedicated non-unified search result batch (for example
+/// NISAR L-Band `nisar_products` or S-Band `bhoonidhi_sband_products`) as a
+/// view-eligible `search_batches` entry and update `source_views`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecordSourceViewBatchRequest {
+    pub resource_id: String,
+    #[serde(default)]
+    pub aoi_name: Option<String>,
+    #[serde(default)]
+    pub aoi_geojson: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub query: serde_json::Map<String, serde_json::Value>,
+    pub candidates: Vec<insar_core::SnapshotItem>,
+    #[serde(default)]
+    pub remote_total: Option<u64>,
+    #[serde(default)]
+    pub expected_batch_id: Option<String>,
+    #[serde(default)]
+    pub cutoff_at: Option<String>,
+}
+
+/// Explicit result of `record_source_view_batch`. `persisted` is `true` only
+/// when this call actually wrote the new batch and updated `source_views`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecordSourceViewBatchOutcome {
+    pub view: insar_core::SourceView,
+    pub persisted: bool,
+}
+
+struct CanonicalRouteKeys {
+    provider_id: String,
+    logical_dataset: Option<String>,
+    native_collection_id: Option<String>,
+    dataset: Option<String>,
+}
+
+fn canonical_route_for_resource(resource_id: &str) -> Option<CanonicalRouteKeys> {
+    let registry = ResourceRegistry::embedded_ref().ok()?;
+    let resource = registry.resource(resource_id)?;
+    let common = resource.common();
+    if let ResourceDescriptor::ScienceDataset { science, .. } = resource {
+        if let Some(sar) = science.sar_search.as_ref() {
+            if let Some(logical_dataset) = sar.logical_dataset.as_deref() {
+                if let Some(route) = common
+                    .provider_routes
+                    .iter()
+                    .find(|route| {
+                        route.route_id == sar.provider_route_id && active(&route.lifecycle)
+                    })
+                    .or_else(|| {
+                        common
+                            .provider_routes
+                            .iter()
+                            .find(|route| active(&route.lifecycle))
+                    })
+                {
+                    let native = route.native_collection_id.as_deref();
+                    if source_for_route(&route.provider_id, Some(logical_dataset), native, None)
+                        .as_deref()
+                        == Some(resource_id)
+                    {
+                        return Some(CanonicalRouteKeys {
+                            provider_id: route.provider_id.clone(),
+                            logical_dataset: Some(logical_dataset.to_owned()),
+                            native_collection_id: native.map(ToOwned::to_owned),
+                            dataset: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    common
+        .provider_routes
+        .iter()
+        .find(|route| active(&route.lifecycle))
+        .map(|route| CanonicalRouteKeys {
+            provider_id: route.provider_id.clone(),
+            logical_dataset: None,
+            native_collection_id: route.native_collection_id.clone(),
+            dataset: Some(resource_id.to_owned()),
+        })
+}
+
+fn is_sensitive_url_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth_token"
+            | "security_token"
+            | "session_token"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "auth"
+            | "cookie"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "access_key_id"
+            | "private_key"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "signature"
+            | "sig"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "jwt"
+            | "key"
+            | "session"
+            | "sessionid"
+            | "session_id"
+            | "sas"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("signature")
+        || lower.contains("credential")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("api_key")
+        || lower.contains("access_key")
+        || lower.contains("private_key")
+}
+
+fn sanitize_persisted_url_value(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let lower_key = key.to_ascii_lowercase();
+    if !lower_key.ends_with("url") {
+        return sanitize_persisted_json_value(value);
+    }
+    let Some(raw) = value.as_str() else {
+        return sanitize_persisted_json_value(value);
+    };
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return value.clone();
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return value.clone();
+    }
+    let mut modified = false;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        modified = true;
+    }
+    if parsed.query().is_some() {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_sensitive_url_query_key(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let orig_count = parsed.query_pairs().count();
+        if kept.len() != orig_count {
+            if kept.is_empty() {
+                parsed.set_query(None);
+            } else {
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in kept {
+                    serializer.append_pair(&k, &v);
+                }
+                parsed.set_query(Some(&serializer.finish()));
+            }
+            modified = true;
+        }
+    }
+    if modified {
+        serde_json::Value::String(parsed.to_string())
+    } else {
+        serde_json::Value::String(trimmed.to_owned())
+    }
+}
+
+fn sanitize_persisted_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(obj) => {
+            serde_json::Value::Object(sanitize_persisted_json_map(obj))
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_persisted_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_persisted_json_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("authorization")
+            || lower.contains("cookie")
+            || lower.contains("api_key")
+            || lower == "access_key"
+            || lower == "private_key"
+            || lower == "bearer"
+            || lower == "credential"
+            || lower == "credentials"
+        {
+            continue;
+        }
+        out.insert(key.clone(), sanitize_persisted_url_value(key, value));
+    }
+    out
+}
+
 impl ApplicationService {
     /// Read-only Registry + schema projection. No Store, network or credentials are opened.
     pub fn list_sources(&self) -> Result<Vec<SourceDescriptor>, ApplicationServiceError> {
@@ -495,6 +719,219 @@ impl ApplicationService {
             effective_cutoff,
             &now,
         )?)
+    }
+
+    /// Persist a dedicated non-unified search result batch into `search_batches`
+    /// and advance `source_views` for `resource_id` so switching sources or
+    /// restarting restores the latest results immediately. When `candidates` is
+    /// empty, retires any matching stale batch instead of storing an empty row.
+    pub fn record_source_view_batch(
+        &self,
+        request: RecordSourceViewBatchRequest,
+    ) -> Result<RecordSourceViewBatchOutcome, ApplicationServiceError> {
+        let resource_id = request.resource_id.trim().to_owned();
+        if resource_id.is_empty()
+            || resource_id.len() > 128
+            || resource_id.chars().any(char::is_control)
+        {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid source view resource ID".to_owned(),
+            });
+        }
+        if request.candidates.len() > MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: format!(
+                    "source view batch exceeds maximum candidate count ({MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES})"
+                ),
+            });
+        }
+        if request.expected_batch_id.as_deref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control)
+        }) {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid expected source view batch ID".to_owned(),
+            });
+        }
+        if let Some(ref cutoff) = request.cutoff_at {
+            if chrono::DateTime::parse_from_rfc3339(cutoff).is_err() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "invalid source view batch cutoff timestamp".to_owned(),
+                });
+            }
+        }
+        let sanitized_aoi_geojson = match request.aoi_geojson.as_ref() {
+            Some(raw_aoi) => {
+                let raw_bytes = serde_json::to_vec(raw_aoi).map_err(|err| {
+                    ApplicationServiceError::InvalidRequest {
+                        reason: format!("invalid source view AOI GeoJSON: {err}"),
+                    }
+                })?;
+                if raw_bytes.len() > MAX_SOURCE_VIEW_AOI_JSON_BYTES {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: format!(
+                            "source view AOI GeoJSON exceeds maximum size ({MAX_SOURCE_VIEW_AOI_JSON_BYTES} bytes)"
+                        ),
+                    });
+                }
+                let cleaned = sanitize_persisted_json_map(raw_aoi);
+                (!cleaned.is_empty()).then_some(cleaned)
+            }
+            None => None,
+        };
+        let Some(CanonicalRouteKeys {
+            provider_id,
+            logical_dataset,
+            native_collection_id,
+            dataset,
+        }) = canonical_route_for_resource(&resource_id)
+        else {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: format!("unknown or inactive source resource ID: {resource_id}"),
+            });
+        };
+        if request.candidates.is_empty() {
+            let _ = self.retire_source_view(
+                &resource_id,
+                request.expected_batch_id.as_deref(),
+                request.cutoff_at.as_deref(),
+            )?;
+            let view = self
+                .source_views()?
+                .into_iter()
+                .find(|v| v.resource_id == resource_id)
+                .unwrap_or(insar_core::SourceView {
+                    resource_id,
+                    batch_id: None,
+                    revision: None,
+                    item_count: 0,
+                    searched_at: None,
+                    pending_request_id: None,
+                    last_error: None,
+                });
+            return Ok(RecordSourceViewBatchOutcome {
+                view,
+                persisted: false,
+            });
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::with_capacity(request.candidates.len());
+        for mut item in request.candidates {
+            let trimmed_id = item.item_id.trim().to_owned();
+            if trimmed_id.is_empty() || !seen.insert(trimmed_id.clone()) {
+                continue;
+            }
+            item.item_id = trimmed_id;
+            let raw_provider = item.provider_id.trim();
+            if !raw_provider.is_empty() && raw_provider != provider_id {
+                item.metadata
+                    .entry("source_provider_label".to_owned())
+                    .or_insert_with(|| serde_json::Value::String(raw_provider.to_owned()));
+            }
+            item.provider_id = provider_id.clone();
+            item.metadata = sanitize_persisted_json_map(&item.metadata);
+            item.payload = sanitize_persisted_json_map(&item.payload);
+            item.asset_access = None;
+            item.execution_policy = None;
+            deduped.push(item);
+        }
+        if deduped.is_empty() {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "source view batch contained no valid candidate IDs".to_owned(),
+            });
+        }
+
+        let mut query = sanitize_persisted_json_map(&request.query);
+        query.remove("derived_from_batch_id");
+        query.insert(
+            "resource_id".to_owned(),
+            serde_json::Value::String(resource_id.clone()),
+        );
+        if let Some(logical) = logical_dataset {
+            query.insert(
+                "logical_dataset".to_owned(),
+                serde_json::Value::String(logical),
+            );
+        }
+        if let Some(native) = native_collection_id {
+            query.insert(
+                "native_collection_id".to_owned(),
+                serde_json::Value::String(native),
+            );
+        }
+        if let Some(ds) = dataset {
+            query.insert("dataset".to_owned(), serde_json::Value::String(ds));
+        }
+
+        let now = now_rfc3339();
+        let aoi_name: String = request
+            .aoi_name
+            .as_deref()
+            .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| {
+                s.trim()
+                    .chars()
+                    .take(MAX_SOURCE_VIEW_AOI_NAME_CHARS)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AOI".to_owned());
+        let batch_id = format!("batch-view-{}", uuid::Uuid::new_v4());
+        let stats_source =
+            if query.get("source_kind").and_then(|v| v.as_str()) == Some("nisar_products") {
+                "ASF_CMR".to_owned()
+            } else {
+                "TYPED_CATALOG".to_owned()
+            };
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id,
+            provider_id,
+            created_at: now.clone(),
+            aoi_name,
+            aoi_geojson: sanitized_aoi_geojson,
+            query,
+            search_stats: request.remote_total.map(|remote_total| {
+                let count = deduped.len() as u64;
+                insar_core::FrozenSearchStats {
+                    matched_count: Some(remote_total.max(count)),
+                    fetched_record_count: Some(count),
+                    mapped_record_count: Some(count),
+                    provider_returned_count: count,
+                    frozen_candidate_count: count,
+                    truncated: remote_total > count,
+                    source: stats_source,
+                    source_attempts: Vec::new(),
+                }
+            }),
+            candidates: deduped,
+        };
+        batch
+            .validate()
+            .map_err(|reason| ApplicationServiceError::InvalidRequest { reason })?;
+        let store = self.store_handle()?;
+        let mut store = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let saved = store.save_source_view_batch(
+            &resource_id,
+            &batch,
+            &now,
+            request.expected_batch_id.as_deref(),
+            request.cutoff_at.as_deref(),
+        )?;
+        Ok(RecordSourceViewBatchOutcome {
+            view: insar_core::SourceView {
+                resource_id: saved.view.resource_id,
+                batch_id: saved.view.batch_id.clone(),
+                revision: saved.view.batch_id.as_ref().map(|_| 0),
+                item_count: saved.view.item_count,
+                searched_at: saved.view.searched_at,
+                pending_request_id: saved.view.pending_request_id,
+                last_error: saved.view.last_error,
+            },
+            persisted: saved.persisted,
+        })
     }
 
     /// Persist a source-view transition from the search worker. Failure to

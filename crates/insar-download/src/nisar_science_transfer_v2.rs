@@ -1729,6 +1729,7 @@ pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
     work: &DownloadWork,
     physical_plan: &NisarSubsetPhysicalExecutionPlanV2,
     remote_source: &NisarSubsetScienceRemoteSourceV2,
+    stop: MaterialDigestStopV2<'_>,
 ) -> u64 {
     let Ok(Some(raw)) = workspace.load_science_checkpoint_v2() else {
         return 0;
@@ -1837,7 +1838,7 @@ pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
         };
         completed_bytes = next_total;
     }
-    if verify_completed_material_with_observer(&mut part, &checkpoint, |_| {}, &|| None).is_err() {
+    if verify_completed_material_with_observer(&mut part, &checkpoint, |_| {}, stop).is_err() {
         return 0;
     }
     completed_bytes
@@ -2305,6 +2306,9 @@ impl NisarSubsetScienceFetchFailureV2 {
 pub(crate) enum NisarScienceTransferProgressV2 {
     /// Response-body bytes of the current attempt arrived.
     Bytes(u64),
+    /// Exact total science response-body bytes durably committed to
+    /// `science-checkpoint-v2.json` after fsync and digest validation.
+    Committed(u64),
     /// No bytes arrived on active connections for the stall reset interval;
     /// callers should zero out any displayed transfer rate.
     Stalled,
@@ -3165,6 +3169,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         &part_identity_sha256,
                         &budget,
                     )?;
+                    transfer_progress(NisarScienceTransferProgressV2::Committed(
+                        checkpoint.committed_science_response_body_bytes,
+                    ));
                     continue;
                 }
             }
@@ -3552,6 +3559,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
             if let Some(hook) = &self.after_commit_hook {
                 hook(index);
             }
+            transfer_progress(NisarScienceTransferProgressV2::Committed(
+                checkpoint.committed_science_response_body_bytes,
+            ));
         }
         if checkpoint.state != NisarSubsetScienceCheckpointStateV2::Complete {
             return Err(NisarSubsetScienceTransferErrorV2::ScienceTransferIncomplete);

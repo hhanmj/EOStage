@@ -4020,6 +4020,16 @@ impl ApplicationServiceState {
             .retire_source_view(resource_id, expected_batch_id, cutoff_at)
     }
 
+    pub fn record_source_view_batch(
+        &self,
+        request: insar_application_service::RecordSourceViewBatchRequest,
+    ) -> Result<
+        insar_application_service::RecordSourceViewBatchOutcome,
+        insar_application_service::ApplicationServiceError,
+    > {
+        self.service.record_source_view_batch(request)
+    }
+
     pub fn provider_capabilities(
         &self,
     ) -> Result<ProviderCapabilitiesResponse, insar_application_service::ApplicationServiceError>
