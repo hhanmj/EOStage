@@ -1883,6 +1883,7 @@ export type DesktopApplicationBridge = {
     sha256: string;
     size_bytes: number;
     launched: boolean;
+    should_exit?: boolean;
     install_strategy: string;
     message_zh: string;
   }>;

@@ -97,6 +97,7 @@ export type CoreTaskOperationProjection = {
   input_path?: string | null;
   source_vertical_datum?: string | null;
   convert?: boolean | null;
+  bbox?: [number, number, number, number] | null;
 };
 
 export type CoreTaskActiveItemProjection = {
@@ -397,6 +398,24 @@ function enumValue<T extends readonly string[]>(value: unknown, values: T): T[nu
     : null;
 }
 
+function parseTaskOperationBbox(value: unknown): [number, number, number, number] | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) || value.length !== 4) return undefined;
+  const numbers = value.map((item) => (typeof item === "number" && Number.isFinite(item) ? item : null));
+  if (numbers.some((item) => item === null)) return undefined;
+  const [west, south, east, north] = numbers as [number, number, number, number];
+  if (
+    west < -180 || west > 180 ||
+    east < -180 || east > 180 ||
+    south < -90 || south > 90 ||
+    north < -90 || north > 90 ||
+    west >= east || south >= north
+  ) {
+    return undefined;
+  }
+  return [west, south, east, north];
+}
+
 function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null | undefined {
   if (value === null) return null;
   const source = record(value);
@@ -404,7 +423,7 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
     !source ||
     !exactKeys(source, [
       "operation_id", "kind", "phase", "region_id", "approved_worker_operation", "source_provider",
-      "input_path", "source_vertical_datum", "convert",
+      "input_path", "source_vertical_datum", "convert", "bbox",
     ])
   ) return undefined;
   const operationId = string(source.operation_id);
@@ -424,11 +443,13 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
   const convert = source.convert === undefined || source.convert === null
     ? null
     : boolean(source.convert);
+  const bbox = parseTaskOperationBbox(source.bbox);
   if (!operationId || !kind || !phase || !regionId || !approvedWorkerOperation
       || (source.source_provider !== undefined && source.source_provider !== null && !sourceProvider)
       || (source.input_path !== undefined && source.input_path !== null && !inputPath)
       || (source.source_vertical_datum !== undefined && source.source_vertical_datum !== null && !sourceVerticalDatum)
-      || (source.convert !== undefined && source.convert !== null && convert === null)) return undefined;
+      || (source.convert !== undefined && source.convert !== null && convert === null)
+      || bbox === undefined) return undefined;
   return {
     operation_id: operationId,
     kind,
@@ -439,6 +460,7 @@ function parseTaskOperation(value: unknown): CoreTaskOperationProjection | null 
     ...(inputPath ? { input_path: inputPath } : {}),
     ...(sourceVerticalDatum ? { source_vertical_datum: sourceVerticalDatum } : {}),
     ...(convert !== null ? { convert } : {}),
+    ...(bbox !== null ? { bbox } : {}),
   };
 }
 

@@ -257,16 +257,24 @@ import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/li
 import {
   type AppUpdateCheckResultView,
   type CoordinatedUpdateCheckOutcome,
+  UPDATE_CHECK_STARTUP_DELAY_MS,
   canInstallInApp,
+  computeNextUpdateCheckDelayMs,
   isVersionSkipped,
   normalizeVersionTag,
+  readAutoCheckEnabled,
   readAutoUpdateEnabled,
   readLastAutoTriggeredVersion,
   readLastUpdateCheckAt,
+  readSeenUpdateNotificationVersion,
   readSkippedUpdateVersion,
+  resolveInstallSuccessMessage,
+  shouldRecordUpdateCheckCooldown,
+  shouldRunPeriodicUpdateCheck,
   subscribeAutoUpdatePreferenceChanged,
   writeLastAutoTriggeredVersion,
   writeLastUpdateCheckAt,
+  writeSeenUpdateNotificationVersion,
   writeSkippedUpdateVersion,
 } from "@/shell/api/appUpdateUi";
 import {
@@ -562,6 +570,13 @@ import {
 } from "@/lib/nisarSubsetWorkspace";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { nisarSubsetSceneSourceFromScene } from "@/lib/nisarSubsetScenes";
+import {
+  abandonUnstartedNisarSubmission,
+  reconcileConfirmedNisarSubmissionBeforeStart,
+  verifyNisarSubsetTaskEnteredQueue,
+  type NisarSubsetSubmissionOutcome,
+  type UnstartedNisarSubmission,
+} from "@/lib/nisarSubsetSubmission";
 import type {
   DesktopEffectiveCapabilityStatus,
   DesktopJsonObject,
@@ -1074,16 +1089,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [skippedUpdateVersion, setSkippedUpdateVersion] = useState<string | null>(() =>
     readSkippedUpdateVersion()
   );
-  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(() =>
-    readAutoUpdateEnabled()
+  const [seenUpdateNotificationVersion, setSeenUpdateNotificationVersion] = useState<
+    string | null
+  >(() => readSeenUpdateNotificationVersion());
+  const [autoCheckEnabled, setAutoCheckEnabled] = useState<boolean>(() =>
+    readAutoCheckEnabled()
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
+  const [updateExitingForInstall, setUpdateExitingForInstall] = useState(false);
   const [updateInstallStatuses, setUpdateInstallStatuses] = useState<
     Record<string, AppUpdateDialogStatusMessage>
   >({});
-  const startupUpdateCheckedRef = useRef(false);
-  const updateCheckGenRef = useRef(0);
+  const inFlightUpdateCheckPromiseRef =
+    useRef<Promise<CoordinatedUpdateCheckOutcome> | null>(null);
+  const consecutiveUpdateFailuresRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1104,13 +1124,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     updateSectionMountedRef.current = true;
     return () => {
       updateSectionMountedRef.current = false;
-      updateCheckGenRef.current += 1;
+      inFlightUpdateCheckPromiseRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     return subscribeAutoUpdatePreferenceChanged(() => {
-      setAutoUpdateEnabled(readAutoUpdateEnabled());
+      setAutoCheckEnabled(readAutoCheckEnabled());
     });
   }, []);
 
@@ -1148,6 +1168,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         delete next[targetVersion];
         return next;
       });
+      let keepLockedForExit = false;
       try {
         const res = await downloadAndApplyAppUpdate({
           version: snapshot.latest_version!,
@@ -1179,9 +1200,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (snapshot.latest_version) {
           writeLastAutoTriggeredVersion(snapshot.latest_version);
         }
-        const okMsg = res.launched
-          ? translate("shell.appUpdate.launchedSuccess")
-          : translate("shell.appUpdate.downloadedFallback");
+        if (res.should_exit) {
+          keepLockedForExit = true;
+          setUpdateExitingForInstall(true);
+        }
+        const okMsg = resolveInstallSuccessMessage(res, translate);
         if (targetVersion) {
           setUpdateInstallStatuses((prev) => ({
             ...prev,
@@ -1215,7 +1238,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       } finally {
         autoTriggeredInFlightVersionRef.current = null;
-        updateInstallInFlightRef.current = false;
+        if (!keepLockedForExit) {
+          updateInstallInFlightRef.current = false;
+        }
         if (updateSectionMountedRef.current) {
           setUpdateInstallBusyVersion(null);
         }
@@ -1225,46 +1250,66 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
 
   const runCoordinatedUpdateCheck =
-    useCallback(async (): Promise<CoordinatedUpdateCheckOutcome> => {
-      const gen = ++updateCheckGenRef.current;
-      const res = await checkAppUpdate();
-      if (!updateSectionMountedRef.current || updateCheckGenRef.current !== gen) {
-        return { stale: true };
+    useCallback((): Promise<CoordinatedUpdateCheckOutcome> => {
+      if (inFlightUpdateCheckPromiseRef.current) {
+        return inFlightUpdateCheckPromiseRef.current;
       }
-      if (!res) {
-        return { stale: false, result: null };
-      }
-      writeLastUpdateCheckAt(Date.now());
-      if (res.status === "update_available" || res.status === "up_to_date") {
-        latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
-        setLatestUpdateResult(res);
-      }
-      const normVersion = normalizeVersionTag(res.latest_version);
-      if (!updateDialogOpenRef.current) {
-        setUpdateInstallStatuses((prev) => {
-          if (!res.has_update || !normVersion) {
-            return Object.keys(prev).length === 0 ? prev : {};
+      let pending: Promise<CoordinatedUpdateCheckOutcome> | null = null;
+      pending = (async (): Promise<CoordinatedUpdateCheckOutcome> => {
+        try {
+          const res = await checkAppUpdate();
+          if (!updateSectionMountedRef.current) {
+            return { stale: true };
           }
-          const kept = prev[normVersion];
-          return kept ? { [normVersion]: kept } : {};
-        });
-      }
-      if (
-        res.has_update &&
-        res.latest_version &&
-        normVersion &&
-        !updateInstallInFlightRef.current &&
-        !updateDialogOpenRef.current &&
-        readAutoUpdateEnabled() &&
-        !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
-        canInstallInApp(res) &&
-        readLastAutoTriggeredVersion() !== normVersion &&
-        autoTriggeredInFlightVersionRef.current !== normVersion
-      ) {
-        autoTriggeredInFlightVersionRef.current = normVersion;
-        void startAppUpdateInstall(res, { isAuto: true });
-      }
-      return { stale: false, result: res };
+          if (!res) {
+            return { stale: false, result: null };
+          }
+          // Only record the 6-hour cooldown after a definitive release status; never silence checks after offline/transient errors.
+          if (shouldRecordUpdateCheckCooldown(res.status)) {
+            consecutiveUpdateFailuresRef.current = 0;
+            writeLastUpdateCheckAt(Date.now());
+            latestUpdateVersionRef.current = normalizeVersionTag(res.latest_version);
+            setLatestUpdateResult(res);
+          } else {
+            consecutiveUpdateFailuresRef.current += 1;
+          }
+          const normVersion = normalizeVersionTag(res.latest_version);
+          if (!updateDialogOpenRef.current) {
+            setUpdateInstallStatuses((prev) => {
+              if (!res.has_update || !normVersion) {
+                return Object.keys(prev).length === 0 ? prev : {};
+              }
+              const kept = prev[normVersion];
+              return kept ? { [normVersion]: kept } : {};
+            });
+          }
+          if (
+            res.has_update &&
+            res.latest_version &&
+            normVersion &&
+            !updateInstallInFlightRef.current &&
+            !updateDialogOpenRef.current &&
+            readAutoUpdateEnabled() &&
+            !isVersionSkipped(res.latest_version, readSkippedUpdateVersion()) &&
+            canInstallInApp(res) &&
+            readLastAutoTriggeredVersion() !== normVersion &&
+            autoTriggeredInFlightVersionRef.current !== normVersion
+          ) {
+            autoTriggeredInFlightVersionRef.current = normVersion;
+            void startAppUpdateInstall(res, { isAuto: true });
+          }
+          return { stale: false, result: res };
+        } catch (err) {
+          consecutiveUpdateFailuresRef.current += 1;
+          throw err;
+        } finally {
+          if (inFlightUpdateCheckPromiseRef.current === pending) {
+            inFlightUpdateCheckPromiseRef.current = null;
+          }
+        }
+      })();
+      inFlightUpdateCheckPromiseRef.current = pending;
+      return pending;
     }, [startAppUpdateInstall]);
 
   const availableTitlebarUpdate = useMemo(() => {
@@ -1277,32 +1322,99 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     return latestUpdateResult;
   }, [latestUpdateResult, skippedUpdateVersion]);
 
+  const hasUnreadUpdateNotice = useMemo(() => {
+    if (!availableTitlebarUpdate?.has_update || !availableTitlebarUpdate.latest_version) {
+      return false;
+    }
+    return (
+      normalizeVersionTag(availableTitlebarUpdate.latest_version) !==
+      normalizeVersionTag(seenUpdateNotificationVersion)
+    );
+  }, [availableTitlebarUpdate, seenUpdateNotificationVersion]);
+
+  const markUpdateNotificationRead = useCallback((version?: string | null) => {
+    const norm = normalizeVersionTag(version ?? latestUpdateVersionRef.current);
+    if (!norm) return;
+    setSeenUpdateNotificationVersion(norm);
+    writeSeenUpdateNotificationVersion(norm);
+  }, []);
+
   useEffect(() => {
-    // Privacy (PRIV-REG-001 / PRODUCT.md): Never send startup update checks unless the user explicitly opts in.
+    // Auto-check (notify only) is enabled by default; silent auto-download remains opt-in via autoDownloadInstall.
     if (
       isFixtureBackend() ||
       typeof window === "undefined" ||
-      !autoUpdateEnabled ||
-      startupUpdateCheckedRef.current
+      !autoCheckEnabled
     ) {
       return;
     }
-    const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-    const lastCheckAt = readLastUpdateCheckAt();
-    if (lastCheckAt > 0 && Date.now() - lastCheckAt < SIX_HOURS_MS) {
-      return;
-    }
     let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled || startupUpdateCheckedRef.current) return;
-      startupUpdateCheckedRef.current = true;
-      void runCoordinatedUpdateCheck().catch(() => {});
-    }, 2500);
+    let nextTimer: number | null = null;
+
+    const clearScheduledTimer = () => {
+      if (nextTimer !== null) {
+        window.clearTimeout(nextTimer);
+        nextTimer = null;
+      }
+    };
+
+    const scheduleNextTimer = (minDelayMs: number) => {
+      if (cancelled) return;
+      clearScheduledTimer();
+      const delayMs = computeNextUpdateCheckDelayMs(
+        Date.now(),
+        readLastUpdateCheckAt(),
+        consecutiveUpdateFailuresRef.current,
+        minDelayMs
+      );
+      nextTimer = window.setTimeout(() => {
+        nextTimer = null;
+        void runBackgroundCheck();
+      }, delayMs);
+    };
+
+    const runBackgroundCheck = async () => {
+      if (cancelled) return;
+      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+        scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+        return;
+      }
+      try {
+        await runCoordinatedUpdateCheck();
+      } catch {
+        // Error counter already incremented in runCoordinatedUpdateCheck
+      } finally {
+        if (!cancelled) {
+          scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+        }
+      }
+    };
+
+    const triggerIfDue = () => {
+      if (cancelled || inFlightUpdateCheckPromiseRef.current) return;
+      if (!shouldRunPeriodicUpdateCheck(Date.now(), readLastUpdateCheckAt())) {
+        return;
+      }
+      clearScheduledTimer();
+      void runBackgroundCheck();
+    };
+
+    const onOnline = () => {
+      consecutiveUpdateFailuresRef.current = 0;
+      triggerIfDue();
+    };
+
+    // Dynamically schedule next check from `lastCheckAt + 6h - now` instead of a blind 6h interval.
+    scheduleNextTimer(UPDATE_CHECK_STARTUP_DELAY_MS);
+    window.addEventListener("focus", triggerIfDue);
+    window.addEventListener("online", onOnline);
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      clearScheduledTimer();
+      window.removeEventListener("focus", triggerIfDue);
+      window.removeEventListener("online", onOnline);
     };
-  }, [autoUpdateEnabled, runCoordinatedUpdateCheck]);
+  }, [autoCheckEnabled, runCoordinatedUpdateCheck]);
 
   const { sync: syncOfficialModels, reset: resetOfficialModelSync } = useOfficialCatalogAutoSync();
   const refreshingAccountRef = useRef(false);
@@ -2356,6 +2468,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     rslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
     commonRslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
   } | null>(null);
+  const nisarMultiLevelSubmittedTaskRef = useRef<UnstartedNisarSubmission | null>(null);
 
   useEffect(() => {
     if (!isTauriDesktopHost()) return;
@@ -2420,6 +2533,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     navigate(item.route);
   }, [navigate]);
 
+  const effectiveBellUnreadCount =
+    notificationState.unreadIds.length + (hasUnreadUpdateNotice ? 1 : 0);
+
   const handleMarkAllNotificationsRead = useCallback(() => {
     setNotificationState((prev) => {
       const next = markAllRead(prev);
@@ -2428,7 +2544,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return next;
     });
-  }, []);
+    if (availableTitlebarUpdate?.latest_version) {
+      markUpdateNotificationRead(availableTitlebarUpdate.latest_version);
+    }
+  }, [availableTitlebarUpdate?.latest_version, markUpdateNotificationRead]);
 
   const handleClearReadNotifications = useCallback(() => {
     setNotificationState((prev) => {
@@ -8410,6 +8529,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
         nonTemporaryOutputDir(storageRootPath) ||
         "";
+      nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: activeNisarLevel,
         band: isNisarSBandResourceId(resId) ? "S" : "L",
@@ -8475,6 +8595,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
         nonTemporaryOutputDir(storageRootPath) ||
         "";
+      nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: "RSLC",
         band: isNisarSBandResourceId(resId) ? "S" : "L",
@@ -8635,28 +8756,73 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [nisarSubsetWorkspaceSession, nisarSubsetPrepareBusy, sarDownloadPolicy, storageRootPath]);
 
-  const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
-    const confirmed = await confirmNisarSubsetBatchTaskV2(request);
-    if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
-    const started = await startNewlyConfirmedTask(request.task_id);
-    if (!started.ok) throw new Error(formatBridgeError(started));
-    const projected = projectApplicationCoreSnapshot(started);
-    const readyTask = projected.ok
-      ? projected.core.tasks.find((task) => task.task_id === request.task_id)
-      : null;
-    if (
-      !readyTask
-      || readyTask.output_root !== request.output_root
-      || readyTask.selected_count !== request.items.length
-      || (readyTask.status !== "queued" && readyTask.status !== "running")
-    ) {
-      throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+  const abandonPendingNisarMultiLevelSubmission = useCallback(
+    async (pending: UnstartedNisarSubmission | null) =>
+      abandonUnstartedNisarSubmission({
+        submission: pending,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+        cancelTask: (taskId, revision) => taskAction(taskId, revision, "cancel"),
+        refreshOverview: () => taskOverviewSource.refreshNow(),
+        onError: formatBridgeError,
+      }),
+    [taskOverviewSource],
+  );
+
+  const handleCloseNisarMultiLevelModal = useCallback(() => {
+    const pending = nisarMultiLevelSubmittedTaskRef.current;
+    nisarMultiLevelSubmittedTaskRef.current = null;
+    setNisarMultiLevelModalSession(null);
+    if (pending?.confirmedRequest || pending?.mayHavePersistedTask) {
+      void abandonPendingNisarMultiLevelSubmission(pending).then((result) => {
+        if (result.outcome === "cancelled" || result.outcome === "already_active") {
+          setTaskOutcomeNotice({ tone: "neutral", text: result.noticeText });
+        } else if (result.outcome === "cancel_failed") {
+          setTaskOutcomeNotice({ tone: "danger", text: result.errorText });
+        }
+      });
     }
+  }, [abandonPendingNisarMultiLevelSubmission]);
+
+  const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
+    const alreadyConfirmed =
+      nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
+    let outcome: NisarSubsetSubmissionOutcome | null = null;
+    if (!alreadyConfirmed) {
+      const confirmed = await confirmNisarSubsetBatchTaskV2(request);
+      if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
+      if (nisarMultiLevelSubmittedTaskRef.current?.taskId === request.task_id) {
+        nisarMultiLevelSubmittedTaskRef.current.confirmedRequest = request;
+      }
+    } else {
+      outcome = await reconcileConfirmedNisarSubmissionBeforeStart({
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
+    }
+    if (!outcome?.ready) {
+      const started = await startNewlyConfirmedTask(request.task_id);
+      if (!started.ok) throw new Error(formatBridgeError(started));
+      outcome = await verifyNisarSubsetTaskEnteredQueue({
+        snapshot: started,
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
+      if (!outcome.ready) {
+        throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+      }
+    }
+    nisarMultiLevelSubmittedTaskRef.current = null;
     setNisarSubsetConfirmation(null);
     setNisarSubsetWorkspaceSession(null);
     setNisarSubsetPrepareError(null);
     setDownloadDrawerOpen(true);
-    setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
+    setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
     await taskOverviewSource.refreshNow();
   }, [taskOverviewSource]);
 
@@ -12938,7 +13104,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             </span>
           ) : null
         }
-        unreadCount={notificationState.unreadIds.length}
+        unreadCount={effectiveBellUnreadCount}
         notifications={notificationState.items}
         unreadIds={notificationState.unreadIds}
         onNotificationClick={handleNotificationClick}
@@ -12974,6 +13140,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setDownloadDrawerOpen(true);
         }}
         availableUpdate={availableTitlebarUpdate}
+        updateNotificationUnread={hasUnreadUpdateNotice}
         updateInstallBusy={Boolean(
           updateInstallBusyVersion &&
             availableTitlebarUpdate?.latest_version &&
@@ -12985,7 +13152,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               null)
             : null
         }
-        onOpenUpdateDialog={() => {
+        onOpenUpdateDialog={(upd) => {
+          markUpdateNotificationRead(upd.latest_version);
           setUpdateDialogOpen(true);
         }}
         newChat={
@@ -13039,13 +13207,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           sessionsRefreshKey={`${agentOpenSessionId ?? ""}|${activeSessionTitle ?? ""}`}
           fontSize={shellFontSize}
           onFontSizeChange={changeShellFontSize}
-          unreadCount={notificationState.unreadIds.length}
+          unreadCount={effectiveBellUnreadCount}
           notifications={notificationState.items}
           unreadIds={notificationState.unreadIds}
           onNotificationClick={handleNotificationClick}
           onMarkAllRead={handleMarkAllNotificationsRead}
           onClearRead={handleClearReadNotifications}
           onInboxOpenChange={setInboxDrawerOpen}
+          availableUpdate={availableTitlebarUpdate}
+          updateNotificationUnread={hasUnreadUpdateNotice}
+          onOpenUpdateDialog={(upd) => {
+            markUpdateNotificationRead(upd.latest_version);
+            setUpdateDialogOpen(true);
+          }}
           accountStatus={eostageAccount}
           onOpenLogin={() => setEostageLoginOpen(true)}
           onOpenBilling={(tab) => setEostageBillingState({ open: true, tab: tab ?? "balance" })}
@@ -13078,13 +13252,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onReplayWelcome={() => setWelcomeOnboardingOpen(true)}
           onCheckAppUpdate={runCoordinatedUpdateCheck}
           onUpdateChecked={(res) => {
-            setLatestUpdateResult(res);
-            writeLastUpdateCheckAt(Date.now());
+            if (shouldRecordUpdateCheckCooldown(res.status)) {
+              setLatestUpdateResult(res);
+              writeLastUpdateCheckAt(Date.now());
+            }
           }}
           onStartAppUpdate={(res) => {
             setLatestUpdateResult(res);
             setSkippedUpdateVersion(null);
             writeSkippedUpdateVersion(null);
+            markUpdateNotificationRead(res.latest_version);
             setUpdateDialogOpen(true);
             if (canInstallInApp(res)) {
               void startAppUpdateInstall(res);
@@ -13747,6 +13924,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             update={availableTitlebarUpdate}
             downloading={Boolean(updateInstallBusyVersion)}
             downloadingVersion={updateInstallBusyVersion}
+            exiting={updateExitingForInstall}
             statusByVersion={updateInstallStatuses}
             onStartDownload={startAppUpdateInstall}
             onClose={() => setUpdateDialogOpen(false)}
@@ -14840,7 +15018,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const confirmSearchToken = searchRunTokenRef.current;
             const confirmSourceGen = sourceSwitchGenerationRef.current;
             const confirmModeGen = modeSwitchGenerationRef.current;
-            const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+            const submitKey = JSON.stringify({
+              batchId: session.batchId ?? null,
+              batchRevision: session.batchRevision ?? null,
+              targetSceneIds,
+              frequencies: subFreqs ?? ["A"],
+              polarizations: [...subPols],
+              outputRoot: cleanOut,
+              aoiGeometry,
+            });
+            let submission = nisarMultiLevelSubmittedTaskRef.current;
+            if (!submission || submission.sessionKey !== submitKey) {
+              if (submission?.confirmedRequest || submission?.mayHavePersistedTask) {
+                const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
+                if (abandoned.outcome === "cancel_failed") {
+                  setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
+                  throw new Error(abandoned.errorText);
+                }
+                if (abandoned.outcome === "already_active") {
+                  nisarMultiLevelSubmittedTaskRef.current = null;
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                  throw new Error(abandoned.noticeText);
+                }
+                if (abandoned.outcome === "cancelled") {
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                }
+              }
+              submission = {
+                sessionKey: submitKey,
+                taskId: `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+                createdAt: new Date().toISOString(),
+                confirmedRequest: null,
+              };
+              nisarMultiLevelSubmittedTaskRef.current = submission;
+            }
+            const { taskId, createdAt } = submission;
             if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
               recordSubsetSizeEstimate({
                 taskId,
@@ -14848,31 +15060,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
             }
             if (session.batchId && typeof session.batchRevision === "number") {
-              const preparedResult = await prepareNisarSubsetBatchV2({
-                source_batch_id: session.batchId,
-                source_item_ids: targetSceneIds,
-                expected_workbench_revision: session.batchRevision,
-                subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                selected_frequency: subFreqs?.[0] ?? "A",
-                selected_frequencies: subFreqs ?? ["A"],
-                selected_polarizations: [...subPols],
-                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
-              });
-              if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
-              await handleConfirmNisarSubsetBatch({
-                source_batch_id: preparedResult.prepared.source_batch_id,
-                expected_workbench_revision: preparedResult.prepared.workbench_revision,
-                items: preparedResult.prepared.intents.map((item) => ({
-                  source_item_id: item.source_item_id,
-                  prepared_intent: structuredClone(item.intent),
-                })),
-                task_id: taskId,
-                output_root: cleanOut,
-                layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
-                concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                created_at: new Date().toISOString(),
-                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
-              });
+              if (submission.confirmedRequest) {
+                await handleConfirmNisarSubsetBatch(submission.confirmedRequest);
+              } else {
+                const preparedResult = await prepareNisarSubsetBatchV2({
+                  source_batch_id: session.batchId,
+                  source_item_ids: targetSceneIds,
+                  expected_workbench_revision: session.batchRevision,
+                  subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
+                  selected_frequency: subFreqs?.[0] ?? "A",
+                  selected_frequencies: subFreqs ?? ["A"],
+                  selected_polarizations: [...subPols],
+                  concat_adjacent_rslc_frames: concatAdjacentFrames === true,
+                });
+                if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+                await handleConfirmNisarSubsetBatch({
+                  source_batch_id: preparedResult.prepared.source_batch_id,
+                  expected_workbench_revision: preparedResult.prepared.workbench_revision,
+                  items: preparedResult.prepared.intents.map((item) => ({
+                    source_item_id: item.source_item_id,
+                    prepared_intent: structuredClone(item.intent),
+                  })),
+                  task_id: taskId,
+                  output_root: cleanOut,
+                  layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+                  concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
+                  created_at: createdAt,
+                  concat_adjacent_rslc_frames: concatAdjacentFrames === true,
+                });
+              }
             } else {
               const items = session.scenes
                 .map(nisarSubsetSceneSourceFromScene)
@@ -14880,6 +15096,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (items.length !== targetSceneIds.length) {
                 throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
               }
+              submission.mayHavePersistedTask = true;
               const snapshot = await createNisarSubsetTaskFromScenesV2({
                 task_id: taskId,
                 resource_id: session.resourceId ?? activeResourceIdRef.current,
@@ -14888,7 +15105,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 output_root: cleanOut,
                 layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
                 concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                created_at: new Date().toISOString(),
+                created_at: createdAt,
                 subset_draft_geometry: aoiGeometry as Record<string, unknown>,
                 selected_frequency: subFreqs?.[0] ?? "A",
                 selected_frequencies: subFreqs ?? ["A"],
@@ -14897,20 +15114,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 concat_adjacent_rslc_frames: concatAdjacentFrames === true,
               });
               if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
-              const projected = projectApplicationCoreSnapshot(snapshot);
-              const readyTask = projected.ok
-                ? projected.core.tasks.find((task) => task.task_id === taskId)
-                : null;
-              if (
-                !readyTask
-                || readyTask.output_root !== cleanOut
-                || readyTask.selected_count < 1
-                || readyTask.selected_count > targetSceneIds.length
-                || !["queued", "running", "completed"].includes(readyTask.status)
-              ) {
+              const outcome = await verifyNisarSubsetTaskEnteredQueue({
+                snapshot,
+                taskId,
+                expectedOutputRoot: cleanOut,
+                minSelectedCount: 1,
+                maxSelectedCount: targetSceneIds.length,
+                readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+              });
+              if (!outcome.ready) {
                 throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
               }
-              setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
+              nisarMultiLevelSubmittedTaskRef.current = null;
+              setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
               await taskOverviewSource.refreshNow();
             }
             if (
@@ -14965,7 +15181,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             return { ok: true, queued: true };
           }}
-          onClose={() => setNisarMultiLevelModalSession(null)}
+          onClose={handleCloseNisarMultiLevelModal}
           onSubmitted={async () => {
             setDownloadDrawerOpen(true);
             await taskOverviewSource.refreshNow();

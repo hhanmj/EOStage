@@ -275,7 +275,7 @@ pub(crate) fn validate_plan_matches_prepared_intent(
     Ok(())
 }
 
-pub(crate) fn validate_nisar_subset_plan_v2_metadata(
+pub fn validate_nisar_subset_plan_v2_metadata(
     metadata: &Map<String, Value>,
 ) -> Result<(), StoreError> {
     let intent = parse_nisar_subset_prepared_intent_v2_envelope(metadata)?;

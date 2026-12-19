@@ -86,9 +86,9 @@ pub use nisar_output_wait::{StoreNisarOutputWaitEventV2Request, StoreNisarOutput
 pub use nisar_subset_plan::{
     embed_nisar_subset_plan_v2_envelope, embed_nisar_subset_prepared_intent_v2_envelope,
     parse_nisar_subset_plan_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
-    NisarSubsetExecutionPlanEnvelopeV2, NisarSubsetPreparedIntentEnvelopeV2,
-    NISAR_SUBSET_PLAN_V2_ENVELOPE_CONTRACT, NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY,
-    NISAR_SUBSET_PLAN_V2_ENVELOPE_SCHEMA_VERSION,
+    validate_nisar_subset_plan_v2_metadata, NisarSubsetExecutionPlanEnvelopeV2,
+    NisarSubsetPreparedIntentEnvelopeV2, NISAR_SUBSET_PLAN_V2_ENVELOPE_CONTRACT,
+    NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY, NISAR_SUBSET_PLAN_V2_ENVELOPE_SCHEMA_VERSION,
     NISAR_SUBSET_PREPARED_INTENT_V2_ENVELOPE_CONTRACT,
     NISAR_SUBSET_PREPARED_INTENT_V2_ENVELOPE_METADATA_KEY,
     NISAR_SUBSET_PREPARED_INTENT_V2_ENVELOPE_SCHEMA_VERSION,
