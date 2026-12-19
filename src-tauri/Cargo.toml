@@ -70,7 +70,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 # Tests never pause on a nearly full development drive (W2d test isolation).
-insar-download = { path = "../crates/insar-download", features = ["test-plenty-disk-space"] }
+insar-download = { path = "../crates/insar-download", features = ["test-plenty-disk-space", "offline-nisar-subset-test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tao = "=0.35.3"

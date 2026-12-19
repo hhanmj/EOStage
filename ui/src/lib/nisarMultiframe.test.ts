@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  canonicalNisarConcatFilename,
   canonicalNisarMosaicFilename,
   groupSamePassAdjacentFrames,
   parseNisarGranuleTokens,
@@ -55,7 +56,7 @@ test("canonicalNisarMosaicFilename preserves official NISAR tokens", () => {
   );
 });
 
-test("groupSamePassAdjacentFrames marks L1 groups as non-seamless manifest-only", () => {
+test("groupSamePassAdjacentFrames enables along-track concat for L1 RSLC and manifest-only for RIFG", () => {
   const f16 =
     "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001";
   const f17 =
@@ -64,4 +65,19 @@ test("groupSamePassAdjacentFrames marks L1 groups as non-seamless manifest-only"
   assert.equal(groups.length, 1);
   assert.equal(groups[0].productClass, "L1");
   assert.equal(groups[0].canSeamlessMosaic, false);
+  assert.equal(groups[0].canAlongTrackConcat, true);
+  assert.equal(
+    groups[0].canonicalConcatFilename,
+    canonicalNisarConcatFilename(f16, [16, 17]),
+  );
+  assert.match(groups[0].canonicalConcatFilename, /_F016-017_.*_CONCAT_SUBSET\.h5$/);
+
+  const r1 =
+    "NISAR_L1_PR_RIFG_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001";
+  const r2 =
+    "NISAR_L1_PR_RIFG_037_163_D_074_038_2005_SH_A_20261206T225818_20261206T225853_20261218T225818_20261218T225853_P05036_N_F_J_001";
+  const rgroups = groupSamePassAdjacentFrames([r1, r2]);
+  assert.equal(rgroups.length, 1);
+  assert.equal(rgroups[0].canSeamlessMosaic, false);
+  assert.equal(rgroups[0].canAlongTrackConcat, false);
 });

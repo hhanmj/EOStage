@@ -401,6 +401,7 @@ import {
   createApplicationAsfFullSceneTask,
   createNisarSubsetTaskFromScenesV2,
   submitNisarSubsetDownloadBatch,
+  writeNisarMultiframeManifest,
   isTauriDesktopHost,
   getNisarRemoteSubsetCapability,
   getApplicationEffectiveCapability,
@@ -542,6 +543,7 @@ import { thumbnailUrlFor } from "@/shell/api/thumbnailLogic";
 import { NisarSubsetWorkspace } from "@/components/NisarSubsetWorkspace";
 import { NisarSubsetConfirmation } from "@/components/NisarSubsetConfirmation";
 import { NisarMultiLevelSubsetModal } from "@/components/desktop/NisarMultiLevelSubsetModal";
+import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
 import { OpticalAoiClipModal } from "@/components/desktop/OpticalAoiClipModal";
 import {
   precheckOpticalAoiCoverage,
@@ -15010,7 +15012,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               : undefined
           }
-          onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
+          onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds, concatAdjacentFrames }) => {
             const session = nisarMultiLevelModalSession;
             if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
             const confirmSearchToken = searchRunTokenRef.current;
@@ -15069,6 +15071,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   selected_frequency: subFreqs?.[0] ?? "A",
                   selected_frequencies: subFreqs ?? ["A"],
                   selected_polarizations: [...subPols],
+                  concat_adjacent_rslc_frames: concatAdjacentFrames === true,
                 });
                 if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
                 await handleConfirmNisarSubsetBatch({
@@ -15083,6 +15086,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
                   concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
                   created_at: createdAt,
+                  concat_adjacent_rslc_frames: concatAdjacentFrames === true,
                 });
               }
             } else {
@@ -15107,6 +15111,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 selected_frequencies: subFreqs ?? ["A"],
                 selected_polarizations: [...subPols],
                 items,
+                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
               });
               if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
               const outcome = await verifyNisarSubsetTaskEnteredQueue({
@@ -15123,6 +15128,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               nisarMultiLevelSubmittedTaskRef.current = null;
               setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
               await taskOverviewSource.refreshNow();
+            }
+            if (
+              concatAdjacentFrames !== true
+              && groupSamePassAdjacentFrames(targetSceneIds).length > 0
+            ) {
+              void writeNisarMultiframeManifest({
+                output_dir: cleanOut,
+                product_level: session.productLevel,
+                band: session.band,
+                bbox_wgs84: [
+                  (aoiGeometry as any)?.bbox?.[0] ?? workingAoi?.west ?? 0,
+                  (aoiGeometry as any)?.bbox?.[1] ?? workingAoi?.south ?? 0,
+                  (aoiGeometry as any)?.bbox?.[2] ?? workingAoi?.east ?? 0,
+                  (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
+                ],
+                granule_ids: targetSceneIds,
+              }).catch(() => undefined);
             }
             if (
               searchRunTokenRef.current === confirmSearchToken &&
@@ -15149,7 +15171,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
                 datasets: req.datasets,
               })),
-              { mosaic_adjacent_frames: mosaicAdjacentFrames === true },
+              {
+                mosaic_adjacent_frames: mosaicAdjacentFrames === true,
+                concat_adjacent_rslc_frames: false,
+              },
             )) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {
               return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };

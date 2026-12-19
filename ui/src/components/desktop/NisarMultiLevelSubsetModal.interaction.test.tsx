@@ -1023,7 +1023,7 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
   });
 });
 
-test("Item 95: L1 adjacent same-pass frames show pass-grouped banner without L2 mosaic toggle", () => {
+test("Item 102: L1 RSLC adjacent same-pass frames show along-track concat toggle defaulting ON and forward choice on submit", async () => {
   const f16 = makeNisarScene(1);
   f16.scene_id =
     "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001";
@@ -1033,6 +1033,7 @@ test("Item 95: L1 adjacent same-pass frames show pass-grouped banner without L2 
     "NISAR_L1_PR_RSLC_037_112_A_017_4005_DHDH_A_20261206T225818_P05036_N_P_J_001";
   f17.product_id = f17.scene_id;
 
+  let capturedConcatFlag: boolean | undefined;
   const view = render(
     <NisarMultiLevelSubsetModal
       productLevel="RSLC"
@@ -1041,13 +1042,79 @@ test("Item 95: L1 adjacent same-pass frames show pass-grouped banner without L2 
       aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
       aoiLabel="Nyingchi"
       initialOutputRoot="/data/eostage-test-output"
-      onSubmitRslcBatch={async () => {}}
+      onSubmitRslcBatch={async ({ concatAdjacentFrames }) => {
+        capturedConcatFlag = concatAdjacentFrames;
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.ok(view.getByTestId("nisar-multiframe-rslc-card") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
+  assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
+  assert.ok(view.getByText(/F016\+F017/) !== null);
+  const toggle = view.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
+  assert.equal(toggle.checked, true);
+
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    assert.equal(capturedConcatFlag, true);
+  });
+  view.unmount();
+
+  let capturedOffFlag: boolean | undefined;
+  const viewOff = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[f16, f17]}
+      aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
+      aoiLabel="Nyingchi"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitRslcBatch={async ({ concatAdjacentFrames }) => {
+        capturedOffFlag = concatAdjacentFrames;
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  const toggleOff = viewOff.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
+  assert.equal(toggleOff.checked, true);
+  fireEvent.click(toggleOff);
+  assert.equal(toggleOff.checked, false);
+  fireEvent.click(viewOff.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    assert.equal(capturedOffFlag, false);
+  });
+});
+
+test("Item 102: non-RSLC L1 adjacent same-pass frames (RIFG) keep pass-grouped banner without concat/mosaic toggle", () => {
+  const r73 = makeNisarScene(1);
+  r73.scene_id =
+    "NISAR_L1_PR_RIFG_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001";
+  r73.product_id = r73.scene_id;
+  const r74 = makeNisarScene(2);
+  r74.scene_id =
+    "NISAR_L1_PR_RIFG_037_163_D_074_038_2005_SH_A_20261206T225818_20261206T225853_20261218T225818_20261218T225853_P05036_N_F_J_001";
+  r74.product_id = r74.scene_id;
+
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RIFG"
+      band="L"
+      scenes={[r73, r74]}
+      aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
+      aoiLabel="Nyingchi"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async () => ({ ok: true, queued: true })}
       onClose={() => {}}
       onSubmitted={() => {}}
     />,
   );
 
   assert.ok(view.getByTestId("nisar-multiframe-l1-banner") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-rslc-card") === null);
   assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
-  assert.ok(view.getByText(/F016\+F017/) !== null);
+  assert.ok(view.getByText(/F073\+F074/) !== null);
 });

@@ -740,6 +740,10 @@ pub struct NisarPrepareSubsetBatchV2Request {
     #[serde(default)]
     pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
+    /// Whether same-pass adjacent L1 RSLC frames should be concatenated along-track
+    /// after all constituent frame subsets complete.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -784,6 +788,10 @@ pub struct NisarConfirmSubsetBatchTaskV2Request {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    /// When true, trigger post-download same-pass L1 RSLC along-track concatenation
+    /// once all constituent frame subsets succeed.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 /// Append exact source scenes to an active AOI subset task. The service
@@ -1635,7 +1643,12 @@ impl ApplicationService {
                 selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
             };
-            let context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            let mut context = self.prepare_nisar_subset_context_v2(&single, false)?;
+            context.prepared.intent = context
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
             intents.push(context.prepared);
         }
         if intents.is_empty() {
@@ -1813,9 +1826,16 @@ impl ApplicationService {
                     .collect(),
                 selected_polarizations: item.prepared_intent.selected_polarizations.clone(),
             };
-            let prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
-            if prepared.prepared.intent.canonical_intent_sha256
-                != item.prepared_intent.canonical_intent_sha256
+            let mut prepared = self.prepare_nisar_subset_context_v2(&prepare_request, false)?;
+            prepared.prepared.intent = prepared
+                .prepared
+                .intent
+                .with_rslc_concat_mode(request.concat_adjacent_rslc_frames)
+                .map_err(map_v2_core_error)?;
+            if item.prepared_intent.concat_adjacent_rslc_frames
+                != request.concat_adjacent_rslc_frames
+                || prepared.prepared.intent.canonical_intent_sha256
+                    != item.prepared_intent.canonical_intent_sha256
                 || prepared.prepared.intent != item.prepared_intent
             {
                 return Err(ApplicationServiceError::NisarSubsetV2PreparedIntentIdentityMismatch);
@@ -1846,6 +1866,12 @@ impl ApplicationService {
                 "nisar_subset_transfer_mode".to_owned(),
                 Value::String("remote_range".to_owned()),
             );
+            if request.concat_adjacent_rslc_frames {
+                task_item.metadata.insert(
+                    "nisar_rslc_concat_adjacent_frames".to_owned(),
+                    Value::Bool(true),
+                );
+            }
             embed_nisar_subset_prepared_intent_v2_envelope(
                 &mut task_item.metadata,
                 &item.prepared_intent,

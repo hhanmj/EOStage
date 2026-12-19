@@ -267,7 +267,7 @@ struct MergedGridPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarKind {
+pub(crate) enum ScalarKind {
     Complex32,
     Complex64,
     Complex128,
@@ -284,7 +284,7 @@ enum ScalarKind {
 }
 
 impl ScalarKind {
-    fn elem_size(self) -> usize {
+    pub(crate) fn elem_size(self) -> usize {
         match self {
             Self::U8 | Self::I8 => 1,
             Self::U16 | Self::I16 => 2,
@@ -294,7 +294,7 @@ impl ScalarKind {
         }
     }
 
-    fn is_integer(self) -> bool {
+    pub(crate) fn is_integer(self) -> bool {
         matches!(
             self,
             Self::U8
@@ -308,22 +308,22 @@ impl ScalarKind {
         )
     }
 
-    fn is_complex(self) -> bool {
+    pub(crate) fn is_complex(self) -> bool {
         matches!(self, Self::Complex32 | Self::Complex64 | Self::Complex128)
     }
 }
 
-struct PartGuard {
+pub(crate) struct PartGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl PartGuard {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -336,7 +336,7 @@ impl Drop for PartGuard {
     }
 }
 
-fn validate_safe_filename(name: &str) -> Result<(), String> {
+pub(crate) fn validate_safe_filename(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("empty or NUL-containing filename".to_owned());
@@ -349,7 +349,7 @@ fn validate_safe_filename(name: &str) -> Result<(), String> {
     }
 }
 
-fn validate_safe_output_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn validate_safe_output_dir(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("output_dir is empty".to_owned());
     }
@@ -373,7 +373,7 @@ fn validate_safe_output_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_real_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn ensure_real_dir(dir: &Path) -> Result<(), String> {
     validate_safe_output_dir(dir)?;
     if !dir.exists() {
         fs::create_dir_all(dir)
@@ -390,7 +390,7 @@ fn ensure_real_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unique_nonce_hex(label: &str, seq: u64) -> String {
+pub(crate) fn unique_nonce_hex(label: &str, seq: u64) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -434,7 +434,7 @@ fn create_exclusive_temp_file(dir: &Path, label: &str) -> Result<(PathBuf, File)
     Err("exhausted unique temporary file names".to_owned())
 }
 
-fn verify_regular_non_symlink(path: &Path) -> Result<fs::Metadata, String> {
+pub(crate) fn verify_regular_non_symlink(path: &Path) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| format!("stat '{}' failed: {err}", path.display()))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -500,7 +500,7 @@ fn order_placements_bfs(
     Ok(ordered)
 }
 
-fn check_target_not_symlink(target: &Path) -> Result<(), String> {
+pub(crate) fn check_target_not_symlink(target: &Path) -> Result<(), String> {
     match fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -530,7 +530,7 @@ fn is_l2_geocoded_level(level: &str) -> bool {
 }
 
 /// Decodes IEEE-754 binary16 (half float) to `f32` strictly for validity and overlap diagnostics.
-fn f16_bits_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
     let exp = (bits >> 10) & 0x1f;
     let frac = bits & 0x03ff;
@@ -559,7 +559,7 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(out_bits)
 }
 
-fn classify_dataset_scalar_kind(ds: &hdf5::Dataset) -> Option<ScalarKind> {
+pub(crate) fn classify_dataset_scalar_kind(ds: &hdf5::Dataset) -> Option<ScalarKind> {
     let _h5_lock = hdf5_sys::LOCK.lock();
     unsafe {
         let tid = H5Dget_type(ds.id());
@@ -637,7 +637,9 @@ fn classify_dataset_scalar_kind(ds: &hdf5::Dataset) -> Option<ScalarKind> {
     }
 }
 
-fn read_dataset_raw_bytes(ds: &hdf5::Dataset) -> Result<(Vec<usize>, Vec<u8>, ScalarKind), String> {
+pub(crate) fn read_dataset_raw_bytes(
+    ds: &hdf5::Dataset,
+) -> Result<(Vec<usize>, Vec<u8>, ScalarKind), String> {
     let shape = ds.shape();
     let kind = classify_dataset_scalar_kind(ds)
         .ok_or_else(|| format!("NISAR_MOSAIC_UNSUPPORTED_DTYPE: {}", ds.name()))?;
@@ -710,7 +712,10 @@ fn encode_integer_fill_checked(value: i128, kind: ScalarKind) -> Option<Vec<u8>>
 /// scalar attributes of any compatible width (e.g. NASA `GUNW` `connectedComponents` `uint16`
 /// carrying an `int64` `_FillValue = 65535`) with strict range checks preventing truncation
 /// or wraparound.
-fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<Vec<u8>> {
+pub(crate) fn read_explicit_fill_bytes(
+    src_ds: &hdf5::Dataset,
+    kind: ScalarKind,
+) -> Option<Vec<u8>> {
     let elem_size = kind.elem_size();
     let cname = CString::new("_FillValue").ok()?;
     let _h5_lock = hdf5_sys::LOCK.lock();
@@ -845,7 +850,7 @@ fn read_explicit_fill_bytes(src_ds: &hdf5::Dataset, kind: ScalarKind) -> Option<
     }
 }
 
-fn default_buffer_init_bytes(kind: ScalarKind, explicit_fill: Option<&[u8]>) -> Vec<u8> {
+pub(crate) fn default_buffer_init_bytes(kind: ScalarKind, explicit_fill: Option<&[u8]>) -> Vec<u8> {
     if let Some(fill) = explicit_fill {
         if fill.len() == kind.elem_size() {
             return fill.to_vec();
@@ -881,7 +886,7 @@ fn default_buffer_init_bytes(kind: ScalarKind, explicit_fill: Option<&[u8]>) -> 
     }
 }
 
-fn write_dataset_raw_bytes(
+pub(crate) fn write_dataset_raw_bytes(
     src_ds: &hdf5::Dataset,
     dst_parent: &H5Group,
     name: &str,
@@ -978,7 +983,7 @@ fn write_dataset_raw_bytes(
     Ok(())
 }
 
-fn read_f64_1d(group: &H5Group, name: &str) -> Result<Vec<f64>, String> {
+pub(crate) fn read_f64_1d(group: &H5Group, name: &str) -> Result<Vec<f64>, String> {
     let ds = group
         .dataset(name)
         .map_err(|err| format!("NISAR_MOSAIC_AXIS_MISSING ({name}): {err}"))?;
@@ -990,7 +995,7 @@ fn read_f64_1d(group: &H5Group, name: &str) -> Result<Vec<f64>, String> {
         .map_err(|err| format!("NISAR_MOSAIC_AXIS_READ_FAILED ({name}): {err}"))
 }
 
-fn write_f64_1d_with_source(
+pub(crate) fn write_f64_1d_with_source(
     src_ds: &hdf5::Dataset,
     dst_group: &H5Group,
     name: &str,
@@ -1020,7 +1025,7 @@ fn write_u32_1d(dst_group: &H5Group, name: &str, values: &[u32]) -> Result<(), S
     Ok(())
 }
 
-fn write_str_attr(obj_id: hid_t, name: &str, value: &str) -> Result<(), String> {
+pub(crate) fn write_str_attr(obj_id: hid_t, name: &str, value: &str) -> Result<(), String> {
     let cname = CString::new(name).map_err(|_| "INVALID_ATTR_NAME".to_owned())?;
     let cval = CString::new(value.replace('\0', " ")).unwrap_or_default();
     let _h5_lock = hdf5_sys::LOCK.lock();
@@ -1298,7 +1303,7 @@ fn promote_mosaic_no_clobber(
     ))
 }
 
-fn write_u8_attr(obj_id: hid_t, name: &str, value: u8) -> Result<(), String> {
+pub(crate) fn write_u8_attr(obj_id: hid_t, name: &str, value: u8) -> Result<(), String> {
     let cname = CString::new(name).map_err(|_| "INVALID_ATTR_NAME".to_owned())?;
     let _h5_lock = hdf5_sys::LOCK.lock();
     unsafe {
@@ -1327,7 +1332,7 @@ fn write_u8_attr(obj_id: hid_t, name: &str, value: u8) -> Result<(), String> {
     Ok(())
 }
 
-fn write_u32_attr(obj_id: hid_t, name: &str, value: u32) -> Result<(), String> {
+pub(crate) fn write_u32_attr(obj_id: hid_t, name: &str, value: u32) -> Result<(), String> {
     let cname = CString::new(name).map_err(|_| "INVALID_ATTR_NAME".to_owned())?;
     let _h5_lock = hdf5_sys::LOCK.lock();
     unsafe {
@@ -1568,12 +1573,12 @@ fn build_merged_axis(
     Ok((merged, offsets, primary_step))
 }
 
-fn read_f32_elem(buf: &[u8], idx: usize) -> f32 {
+pub(crate) fn read_f32_elem(buf: &[u8], idx: usize) -> f32 {
     let start = idx * 4;
     f32::from_ne_bytes([buf[start], buf[start + 1], buf[start + 2], buf[start + 3]])
 }
 
-fn read_f64_elem(buf: &[u8], idx: usize) -> f64 {
+pub(crate) fn read_f64_elem(buf: &[u8], idx: usize) -> f64 {
     let start = idx * 8;
     f64::from_ne_bytes([
         buf[start],
@@ -1587,12 +1592,12 @@ fn read_f64_elem(buf: &[u8], idx: usize) -> f64 {
     ])
 }
 
-fn write_f32_elem(buf: &mut [u8], idx: usize, val: f32) {
+pub(crate) fn write_f32_elem(buf: &mut [u8], idx: usize, val: f32) {
     let start = idx * 4;
     buf[start..start + 4].copy_from_slice(&val.to_ne_bytes());
 }
 
-fn write_f64_elem(buf: &mut [u8], idx: usize, val: f64) {
+pub(crate) fn write_f64_elem(buf: &mut [u8], idx: usize, val: f64) {
     let start = idx * 8;
     buf[start..start + 8].copy_from_slice(&val.to_ne_bytes());
 }
@@ -1923,7 +1928,7 @@ fn compute_gunw_phase_offset(
     })
 }
 
-fn read_frame_identification_frame_number(file: &H5File, band_dir: &str) -> Option<u32> {
+pub(crate) fn read_frame_identification_frame_number(file: &H5File, band_dir: &str) -> Option<u32> {
     let path = format!("/science/{band_dir}/identification/frameNumber");
     let ds = file.dataset(&path).ok()?;
     if let Ok(v) = ds.read_scalar::<u32>() {
@@ -1944,7 +1949,10 @@ fn read_frame_identification_frame_number(file: &H5File, band_dir: &str) -> Opti
     None
 }
 
-fn read_frame_identification_granule_id(file: &H5File, band_dir: &str) -> Option<String> {
+pub(crate) fn read_frame_identification_granule_id(
+    file: &H5File,
+    band_dir: &str,
+) -> Option<String> {
     let path = format!("/science/{band_dir}/identification/granuleId");
     let ds = file.dataset(&path).ok()?;
     read_scalar_string(&ds)
@@ -1953,7 +1961,7 @@ fn read_frame_identification_granule_id(file: &H5File, band_dir: &str) -> Option
         .filter(|s| !s.is_empty())
 }
 
-fn detect_product_level_in_file(file: &H5File, band_dir: &str, hint: &str) -> String {
+pub(crate) fn detect_product_level_in_file(file: &H5File, band_dir: &str, hint: &str) -> String {
     let hint_up = hint.trim().to_ascii_uppercase();
     if is_l2_geocoded_level(&hint_up)
         && file

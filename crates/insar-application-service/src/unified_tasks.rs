@@ -1450,11 +1450,16 @@ impl ApplicationService {
                 })
                 .map(|_| ())
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
-                self.mutate_business_store(|store| {
-                    store.retry_archived_task_items(&request)?;
-                    Ok(())
-                })
-                .map(|_| ())
+                let res = self
+                    .mutate_business_store(|store| {
+                        store.retry_archived_task_items(&request)?;
+                        Ok(())
+                    })
+                    .map(|_| ());
+                if res.is_ok() {
+                    self.maybe_rearm_nisar_rslc_concat(&task_id);
+                }
+                res
             } else {
                 self.update_download_task_with_free_space_probe(&request, probe)
                     .map(|_| ())

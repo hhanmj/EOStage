@@ -57,6 +57,7 @@ mod nisar_output_diagnostics_v2;
 mod nisar_plan_authority;
 #[cfg(feature = "nisar-subset-production")]
 mod nisar_planning_v2;
+pub mod nisar_rslc_concat;
 mod nisar_science_root;
 mod nisar_ssar_hdf5_validation;
 mod redirect_policy;

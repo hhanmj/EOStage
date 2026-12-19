@@ -509,6 +509,7 @@ fn prepare_request(
         selected_frequency: "A".to_owned(),
         selected_frequencies: Vec::new(),
         selected_polarizations: vec!["HH".to_owned()],
+        concat_adjacent_rslc_frames: false,
     }
 }
 
@@ -548,6 +549,7 @@ fn create_paused_subset_task(service: &ApplicationService, task_id: &str) {
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-05T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
 }
@@ -594,6 +596,7 @@ fn direct_validated_rslc_scenes_create_one_store_backed_dual_frequency_task() {
             selected_frequencies: vec!["A".to_owned(), "B".to_owned()],
             selected_polarizations: vec!["HH".to_owned()],
             items: vec![source(first, Some("HH")), source(second, None)],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("direct Validated scenes use the standard V2 lifecycle");
     assert_eq!(snapshot.core.tasks.len(), 1);
@@ -727,6 +730,7 @@ fn direct_sband_bhoonidhi_rslc_scenes_create_store_backed_task_without_lband_ass
                 checksum_algorithm: None,
                 checksum_value: None,
             }],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("direct ISRO Bhoonidhi S-Band RSLC scene must succeed");
     assert_eq!(snapshot.core.tasks.len(), 1);
@@ -819,6 +823,7 @@ fn direct_future_crid_lband_rslc_scenes_succeed_without_whitelist() {
                 checksum_algorithm: None,
                 checksum_value: None,
             }],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("future Validated L-band CRID P05099 / 1.7.0 succeeds");
     assert_eq!(snapshot.core.tasks.len(), 1);
@@ -906,6 +911,7 @@ fn bhoonidhi_sband_batch_confirm_and_append_preserve_ssar_authority() {
             selected_frequency: "A".to_owned(),
             selected_frequencies: Vec::new(),
             selected_polarizations: vec!["RH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("reviewed Bhoonidhi S-band batch prepares");
     assert_eq!(prepared.intents.len(), 1);
@@ -943,6 +949,7 @@ fn bhoonidhi_sband_batch_confirm_and_append_preserve_ssar_authority() {
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-21T10:00:01Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .expect("reviewed Bhoonidhi S-band subset confirms");
 
@@ -1333,6 +1340,7 @@ fn batch_confirm_creates_one_paused_task_with_one_explicit_item_per_intent() {
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-04T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
 
@@ -1395,6 +1403,7 @@ fn newly_confirmed_subset_start_resolves_the_latest_store_revision_and_returns_r
         layout: DownloadLayout::Direct,
         concurrency: 2,
         created_at: "2026-09-04T00:00:00Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     service
         .confirm_nisar_subset_batch_task_v2(&request)
@@ -1571,6 +1580,7 @@ fn append_preflight_reports_frequency_and_polarization_exclusions() {
             selected_frequency: "A".to_owned(),
             selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HV".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
     service
@@ -1590,6 +1600,7 @@ fn append_preflight_reports_frequency_and_polarization_exclusions() {
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-05T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
 
@@ -1797,6 +1808,7 @@ fn terminal_two_scene_task_can_recreate_all_original_scenes_without_inheriting_o
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-05T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
     let active = TaskStore::open(&database.0)
@@ -1938,6 +1950,7 @@ fn batch_confirm_rejects_a_mismatched_later_intent_without_creating_any_task() {
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-04T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap_err();
 
@@ -1978,6 +1991,7 @@ fn subset_append_rebuilds_one_prepared_intent_per_new_source_scene() {
             layout: DownloadLayout::Direct,
             concurrency: 2,
             created_at: "2026-09-05T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap();
     let before = TaskStore::open(&database.0)
@@ -2076,6 +2090,7 @@ fn paused_subset_task_resume_clears_task_and_item_pause_before_scheduler_reclaim
         layout: DownloadLayout::Direct,
         concurrency: 2,
         created_at: "2026-09-05T00:00:00Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     service
         .confirm_nisar_subset_batch_task_v2(&request)
@@ -2673,6 +2688,7 @@ fn bhoonidhi_sband_batch_accepts_explicit_frequency_a_and_rejects_frequency_b() 
             selected_frequency: "A".to_owned(),
             selected_frequencies: vec!["A".to_owned()],
             selected_polarizations: vec!["RH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("ISRO Bhoonidhi S-band RSLC prepares cleanly when selected_frequencies is [\"A\"]");
     assert_eq!(prepared.intents.len(), 1);
@@ -2691,6 +2707,7 @@ fn bhoonidhi_sband_batch_accepts_explicit_frequency_a_and_rejects_frequency_b() 
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-21T10:00:01Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .expect("ISRO Bhoonidhi S-band RSLC confirms after explicit frequencyA prepare");
 
@@ -2703,6 +2720,7 @@ fn bhoonidhi_sband_batch_accepts_explicit_frequency_a_and_rejects_frequency_b() 
             selected_frequency: "A".to_owned(),
             selected_frequencies: vec!["A".to_owned(), "B".to_owned()],
             selected_polarizations: vec!["RH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect_err("ISRO Bhoonidhi S-band must reject frequencyB in selected_frequencies");
     assert!(
@@ -2741,6 +2759,7 @@ fn deleting_cancelled_or_failed_v2_task_reclaims_recovery_workspace_safely() {
             selected_frequency: "A".to_owned(),
             selected_frequencies: vec!["A".to_owned()],
             selected_polarizations: vec!["HH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("prepare two-item V2 batch");
     let task_id = "v2-delete-reclaim-task";
@@ -2761,6 +2780,7 @@ fn deleting_cancelled_or_failed_v2_task_reclaims_recovery_workspace_safely() {
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-21T10:00:01Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .expect("confirm V2 batch");
 
@@ -2883,6 +2903,7 @@ fn cancelling_idle_paused_v2_task_reclaims_recovery_workspace_preserving_sibling
             selected_frequency: "A".to_owned(),
             selected_frequencies: vec!["A".to_owned()],
             selected_polarizations: vec!["HH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("prepare two-item V2 batch");
     let task_id = "v2-idle-cancel-task";
@@ -2903,6 +2924,7 @@ fn cancelling_idle_paused_v2_task_reclaims_recovery_workspace_preserving_sibling
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-21T10:00:01Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .expect("confirm V2 batch");
 
@@ -2990,6 +3012,7 @@ fn deleting_v2_task_skips_locked_workspace_and_cleans_idle_workspace() {
             selected_frequency: "A".to_owned(),
             selected_frequencies: vec!["A".to_owned()],
             selected_polarizations: vec!["HH".to_owned()],
+            concat_adjacent_rslc_frames: false,
         })
         .expect("prepare two-item V2 batch");
     let task_id = "v2-delete-locked-task";
@@ -3010,6 +3033,7 @@ fn deleting_v2_task_skips_locked_workspace_and_cleans_idle_workspace() {
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-21T10:00:01Z".to_owned(),
+            concat_adjacent_rslc_frames: false,
         })
         .expect("confirm V2 batch");
 
@@ -3166,6 +3190,73 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
 }
 
 #[test]
+fn v2_batch_prepare_and_confirm_bind_rslc_concat_mode_into_intent_identity() {
+    let dir = std::env::temp_dir().join(format!(
+        "eostage_v2_batch_concat_identity_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("store.sqlite");
+    freeze_source(&db);
+    let service = fixture_service(&db);
+    let items = source_items();
+    let source_ids = vec![items[0].item_id.clone(), items[1].item_id.clone()];
+    let geometry = rectangle(2.0, 2.0, 28.0, 28.0);
+
+    let mut req_off = prepare_request(source_ids.clone(), geometry.clone());
+    req_off.concat_adjacent_rslc_frames = false;
+    let prepared_off = service.prepare_nisar_subset_batch_v2(&req_off).unwrap();
+
+    let mut req_on = prepare_request(source_ids, geometry);
+    req_on.concat_adjacent_rslc_frames = true;
+    let prepared_on = service.prepare_nisar_subset_batch_v2(&req_on).unwrap();
+
+    assert_eq!(prepared_off.intents.len(), prepared_on.intents.len());
+    for (off_it, on_it) in prepared_off.intents.iter().zip(prepared_on.intents.iter()) {
+        assert!(!off_it.intent.concat_adjacent_rslc_frames);
+        assert!(on_it.intent.concat_adjacent_rslc_frames);
+        assert_ne!(
+            off_it.intent.canonical_intent_sha256, on_it.intent.canonical_intent_sha256,
+            "toggling concat_adjacent_rslc_frames MUST change V2 prepared intent digest"
+        );
+    }
+
+    // Confirming a concat=false prepared intent with concat=true MUST fail closed.
+    let err = service
+        .confirm_nisar_subset_batch_task_v2(&NisarConfirmSubsetBatchTaskV2Request {
+            source_batch_id: BATCH_ID.to_owned(),
+            expected_workbench_revision: prepared_off.workbench_revision,
+            items: prepared_off
+                .intents
+                .into_iter()
+                .map(|entry| NisarConfirmSubsetBatchItemV2 {
+                    source_item_id: entry.source_item_id,
+                    prepared_intent: entry.intent,
+                })
+                .collect(),
+            task_id: "task-concat-mismatch".to_owned(),
+            output_root: dir.join("out"),
+            layout: DownloadLayout::Direct,
+            concurrency: 2,
+            created_at: "2026-12-18T00:00:00Z".to_owned(),
+            concat_adjacent_rslc_frames: true,
+        })
+        .expect_err("confirming with mismatched concat mode must fail closed");
+    assert_eq!(
+        err.code(),
+        "NISAR_SUBSET_V2_PREPARED_INTENT_IDENTITY_MISMATCH"
+    );
+
+    let _ = service.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_closed_otherwise() {
     let database = TempStore::new("start-idempotent-and-fail-closed");
     freeze_source(&database.0);
@@ -3199,6 +3290,7 @@ fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_clo
         layout: DownloadLayout::Direct,
         concurrency: 2,
         created_at: "2026-09-05T00:00:00Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     service
         .confirm_nisar_subset_batch_task_v2(&queued_req)
@@ -3275,6 +3367,7 @@ fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_clo
         layout: DownloadLayout::Direct,
         concurrency: 1,
         created_at: "2026-09-05T00:00:30Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     service
         .confirm_nisar_subset_batch_task_v2(&cancel_req)
@@ -3389,6 +3482,7 @@ fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_clo
         layout: DownloadLayout::Direct,
         concurrency: 1,
         created_at: "2026-09-05T00:01:00Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     running_service
         .confirm_nisar_subset_batch_task_v2(&running_req)
@@ -3585,6 +3679,7 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
         layout: DownloadLayout::Direct,
         concurrency: 1,
         created_at: "2026-09-05T00:05:00Z".to_owned(),
+        concat_adjacent_rslc_frames: false,
     };
     service.confirm_nisar_subset_batch_task_v2(&req).unwrap();
     service.start_newly_confirmed_task(&task_id).unwrap();

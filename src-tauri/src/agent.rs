@@ -2920,6 +2920,7 @@ impl DesktopGeeAgentService {
                         })
                         .unwrap_or_else(|| vec![freq.clone()]),
                     selected_polarizations: pols.clone(),
+                    concat_adjacent_rslc_frames: false,
                 })
                 .map(|p| p.intents.len())
                 .unwrap_or(0),
@@ -3201,6 +3202,7 @@ impl DesktopGeeAgentService {
                     selected_frequency: selected_frequency.clone(),
                     selected_frequencies: advertised_frequencies,
                     selected_polarizations: selected_polarizations.clone(),
+                    concat_adjacent_rslc_frames: false,
                 }) {
                 Ok(p) => p,
                 Err(err) => {
@@ -3288,6 +3290,7 @@ impl DesktopGeeAgentService {
                     layout: DownloadLayout::Direct,
                     concurrency,
                     created_at,
+                    concat_adjacent_rslc_frames: false,
                 })
         {
             return json!({

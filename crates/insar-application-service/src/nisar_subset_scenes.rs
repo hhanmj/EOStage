@@ -70,6 +70,10 @@ pub struct NisarCreateSubsetTaskFromScenesV2Request {
     pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
     pub items: Vec<NisarSubsetSceneSourceV2>,
+    /// When true, trigger post-download same-pass L1 RSLC along-track concatenation
+    /// once all constituent frame subsets succeed.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 fn invalid(reason: impl Into<String>) -> ApplicationServiceError {
@@ -634,6 +638,10 @@ impl ApplicationService {
                     "delivery_kind".to_owned(),
                     Value::String("nisar_direct_rslc_subset_v2".to_owned()),
                 ),
+                (
+                    "concat_adjacent_rslc_frames".to_owned(),
+                    Value::Bool(request.concat_adjacent_rslc_frames),
+                ),
             ]),
             search_stats: None,
             candidates: candidates.clone(),
@@ -661,8 +669,15 @@ impl ApplicationService {
                 .load_search_batch(&batch_id)
                 .map_err(ApplicationServiceError::from)?
             {
-                if existing.candidates != candidates {
-                    return Err(invalid("NISAR 裁剪任务编号已用于不同来源"));
+                if existing.candidates != candidates
+                    || existing
+                        .query
+                        .get("concat_adjacent_rslc_frames")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        != request.concat_adjacent_rslc_frames
+                {
+                    return Err(invalid("NISAR 裁剪任务编号已用于不同来源或拼接模式"));
                 }
             } else {
                 store
@@ -681,6 +696,7 @@ impl ApplicationService {
                 selected_frequency: request.selected_frequency.clone(),
                 selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
+                concat_adjacent_rslc_frames: request.concat_adjacent_rslc_frames,
             })?;
         self.confirm_nisar_subset_batch_task_v2(&super::NisarConfirmSubsetBatchTaskV2Request {
             source_batch_id: batch_id,
@@ -698,6 +714,7 @@ impl ApplicationService {
             layout: request.layout.clone(),
             concurrency: request.concurrency,
             created_at: request.created_at.clone(),
+            concat_adjacent_rslc_frames: request.concat_adjacent_rslc_frames,
         })?;
         self.start_newly_confirmed_task(&request.task_id)
     }

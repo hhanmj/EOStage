@@ -11856,7 +11856,7 @@ export async function submitNisarSubsetDownload(request: {
 
 export async function submitNisarSubsetDownloadBatch(
   requests: Parameters<typeof submitNisarSubsetDownload>[0][],
-  options?: { mosaic_adjacent_frames?: boolean },
+  options?: { mosaic_adjacent_frames?: boolean; concat_adjacent_rslc_frames?: boolean },
 ): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
@@ -11864,6 +11864,7 @@ export async function submitNisarSubsetDownloadBatch(
       return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({
         requests,
         mosaic_adjacent_frames: options?.mosaic_adjacent_frames === true,
+        concat_adjacent_rslc_frames: options?.concat_adjacent_rslc_frames === true,
       });
     }
   }
@@ -11883,6 +11884,24 @@ export async function writeNisarMultiframeManifest(request: {
     const bridge = getDesktopShellBridge();
     if (typeof (bridge?.application as any)?.nisarWriteMultiframeManifest === "function") {
       return await (bridge.application as any).nisarWriteMultiframeManifest(request);
+    }
+  }
+  return null;
+}
+
+export async function concatNisarRslcSubsets(request: {
+  input_paths: string[];
+  band: string;
+  frame_numbers?: number[];
+  source_granule_ids?: string[];
+  aoi_bbox_wgs84?: [number, number, number, number];
+  output_dir: string;
+  output_filename?: string;
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarConcatRslcSubsets === "function") {
+      return await (bridge.application as any).nisarConcatRslcSubsets(request);
     }
   }
   return null;

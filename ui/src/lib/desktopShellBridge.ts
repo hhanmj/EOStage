@@ -1315,6 +1315,7 @@ export type DesktopNisarPrepareSubsetBatchV2Request = {
   selected_frequency: "A" | "B";
   selected_frequencies?: ("A" | "B")[];
   selected_polarizations: string[];
+  concat_adjacent_rslc_frames?: boolean;
 };
 
 export type DesktopNisarSubsetBatchExcludedItemV2 = {
@@ -1347,6 +1348,7 @@ export type DesktopNisarConfirmSubsetBatchTaskV2Request = {
   layout: DesktopDownloadLayout;
   concurrency: number;
   created_at: string;
+  concat_adjacent_rslc_frames?: boolean;
 };
 
 export type DesktopNisarAppendSubsetBatchTaskV2Request = {
@@ -1479,6 +1481,7 @@ export type DesktopCreateNisarSubsetTaskFromScenesV2Request = {
   selected_frequencies: ("A" | "B")[];
   selected_polarizations: string[];
   items: DesktopNisarSubsetSceneSourceV2[];
+  concat_adjacent_rslc_frames?: boolean;
 };
 
 export type DesktopCreateDownloadTaskRequest = {
@@ -1818,6 +1821,7 @@ export type DesktopApplicationBridge = {
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;
+  nisarConcatRslcSubsets?(request: any): Promise<any>;
   fetchGeodataPreviewDataUrl?(url: string): Promise<{ ok: boolean; data_url?: string; error?: string }>;
   inspectLocalPmTiles?(path: string): Promise<LocalPmTilesInfo>;
   readLocalPmTilesTile?(

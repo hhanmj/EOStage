@@ -1827,3 +1827,41 @@ fn diagnostic_code_returns_static_labels_without_leaking_untrusted_node_names() 
         "identity_mismatch"
     );
 }
+
+#[test]
+fn rslc_concat_mode_changes_core_v2_intent_digest_and_validates() {
+    let base = prepared_intent(
+        rectangle(0.0, 0.0, 10.0, 10.0),
+        rectangle(2.0, 2.0, 8.0, 8.0),
+    );
+    assert!(!base.concat_adjacent_rslc_frames);
+    let base_json = serde_json::to_string(&base).unwrap();
+    assert!(
+        !base_json.contains("concat_adjacent_rslc_frames"),
+        "false concat mode must remain omitted for backwards compatibility"
+    );
+
+    let concat_on = base.clone().with_rslc_concat_mode(true).unwrap();
+    assert!(concat_on.concat_adjacent_rslc_frames);
+    assert_ne!(
+        base.canonical_intent_sha256, concat_on.canonical_intent_sha256,
+        "toggling concat_adjacent_rslc_frames MUST change core V2 intent digest"
+    );
+    let concat_json = serde_json::to_string(&concat_on).unwrap();
+    assert!(concat_json.contains("\"concat_adjacent_rslc_frames\":true"));
+    let roundtrip: NisarSubsetPreparedIntentV2 = serde_json::from_str(&concat_json).unwrap();
+    roundtrip.validate().unwrap();
+    assert_eq!(roundtrip, concat_on);
+
+    // Tampering with concat flag without recomputing digest must fail validation
+    let mut tampered = base.clone();
+    tampered.concat_adjacent_rslc_frames = true;
+    assert!(tampered.validate().is_err());
+
+    // Toggling back to false restores exact original digest
+    let back_off = concat_on.with_rslc_concat_mode(false).unwrap();
+    assert_eq!(
+        back_off.canonical_intent_sha256,
+        base.canonical_intent_sha256
+    );
+}

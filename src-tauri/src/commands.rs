@@ -2593,9 +2593,33 @@ pub fn application_confirm_nisar_subset_batch_task_v2(
     request: NisarConfirmSubsetBatchTaskV2Request,
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
-    state
+    let snapshot = state
         .confirm_nisar_subset_batch_task_v2(&request)
-        .map_err(application_error)
+        .map_err(application_error)?;
+    if request.concat_adjacent_rslc_frames {
+        let aoi_bbox_wgs84 = request.items.first().and_then(|item| {
+            crate::geodata_tools::extract_geojson_bbox_wgs84(
+                &item.prepared_intent.requested_geometry.canonical_geojson,
+            )
+        });
+        let band_hint = request
+            .items
+            .first()
+            .and_then(|item| item.source_item_id.contains("NISAR_S1_").then_some("S"))
+            .unwrap_or("L")
+            .to_owned();
+        let app = window.app_handle().clone();
+        let service = state.agent_application().0;
+        crate::geodata_tools::spawn_nisar_rslc_concat_after_v2_task(
+            app,
+            service,
+            request.task_id,
+            request.output_root,
+            aoi_bbox_wgs84,
+            band_hint,
+        );
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -2605,10 +2629,39 @@ pub async fn application_create_nisar_subset_task_from_scenes_v2(
 ) -> Result<CoreServiceSnapshot, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    let concat_after = request.concat_adjacent_rslc_frames;
+    let task_id = request.task_id.clone();
+    let output_root = request.output_root.clone();
+    let aoi_bbox_wgs84 =
+        crate::geodata_tools::extract_geojson_bbox_wgs84(&request.subset_draft_geometry);
+    let band_hint = if request
+        .items
+        .first()
+        .is_some_and(|item| item.file_name.starts_with("NISAR_S1_"))
+    {
+        "S"
+    } else {
+        "L"
+    }
+    .to_owned();
+    let app_for_watcher = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<ApplicationServiceState>()
+        let state = app.state::<ApplicationServiceState>();
+        let snapshot = state
             .create_nisar_subset_task_from_scenes_v2(&request)
-            .map_err(application_error)
+            .map_err(application_error)?;
+        if concat_after {
+            let service = state.agent_application().0;
+            crate::geodata_tools::spawn_nisar_rslc_concat_after_v2_task(
+                app_for_watcher,
+                service,
+                task_id,
+                output_root,
+                aoi_bbox_wgs84,
+                band_hint,
+            );
+        }
+        Ok(snapshot)
     })
     .await
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
@@ -6141,6 +6194,8 @@ pub struct NisarSubsetBackgroundBatchRequest {
     pub requests: Vec<insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest>,
     #[serde(default)]
     pub mosaic_adjacent_frames: bool,
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -6154,6 +6209,21 @@ pub struct NisarWriteMultiframeManifestRequest {
     pub task_id: Option<String>,
     #[serde(default)]
     pub completed_outputs: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarConcatRslcSubsetsRequest {
+    pub input_paths: Vec<std::path::PathBuf>,
+    pub band: String,
+    #[serde(default)]
+    pub frame_numbers: Vec<u32>,
+    #[serde(default)]
+    pub source_granule_ids: Vec<String>,
+    #[serde(default)]
+    pub aoi_bbox_wgs84: Option<[f64; 4]>,
+    pub output_dir: std::path::PathBuf,
+    #[serde(default)]
+    pub output_filename: Option<String>,
 }
 
 #[tauri::command]
@@ -6203,6 +6273,30 @@ pub async fn application_nisar_write_multiframe_manifest(
 }
 
 #[tauri::command]
+pub async fn application_nisar_concat_rslc_subsets(
+    window: tauri::WebviewWindow,
+    request: NisarConcatRslcSubsetsRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::concat_nisar_rslc_subsets(
+            request.input_paths,
+            request.band,
+            request.frame_numbers,
+            request.source_granule_ids,
+            request.aoi_bbox_wgs84,
+            request.output_dir,
+            request.output_filename,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_RSLC_CONCAT_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_nisar_subset_submit_background_batch(
     window: tauri::WebviewWindow,
     request: NisarSubsetBackgroundBatchRequest,
@@ -6220,6 +6314,7 @@ pub async fn application_nisar_subset_submit_background_batch(
             &service,
             &request.requests,
             request.mosaic_adjacent_frames,
+            request.concat_adjacent_rslc_frames,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_NISAR_SUBSET_BATCH_SUBMIT_FAILED", err)

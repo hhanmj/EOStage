@@ -475,6 +475,11 @@ pub struct NisarSubsetPreparedIntentV2 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
+    /// When true, same-pass adjacent L1 RSLC frames are concatenated along-track
+    /// after constituent frame subsets complete. Included in `canonical_intent_sha256`
+    /// only when true so legacy `false` intents remain hash-identical.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub concat_adjacent_rslc_frames: bool,
     pub transfer_mode: NisarSubsetTransferModeV2,
     pub quality_status: NisarSubsetQualityStatusV2,
     pub derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2,
@@ -526,6 +531,8 @@ pub struct NisarSubsetPlanV2 {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_frequencies: Vec<NisarSubsetFrequency>,
     pub selected_polarizations: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub concat_adjacent_rslc_frames: bool,
     pub source_dependency_graph: NisarSubsetSourceDependencyGraphV2,
     pub required_dependencies: NisarSubsetDependencyClosureV2,
     pub transfer_mode: NisarSubsetTransferModeV2,
@@ -631,6 +638,7 @@ impl NisarSubsetPreparedIntentV2 {
             selected_frequency: input.selected_frequency,
             selected_frequencies,
             selected_polarizations,
+            concat_adjacent_rslc_frames: false,
             transfer_mode: NisarSubsetTransferModeV2::RemoteRange,
             quality_status,
             derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2::ClientDerived,
@@ -644,6 +652,20 @@ impl NisarSubsetPreparedIntentV2 {
         intent.provenance = intent.expected_provenance()?;
         intent.validate()?;
         Ok(intent)
+    }
+
+    /// Return a copy of this prepared intent bound to the requested L1 RSLC
+    /// along-track concatenation mode, recomputing `canonical_intent_sha256`
+    /// and provenance so toggling concat always produces a distinct V2 identity.
+    pub fn with_rslc_concat_mode(
+        mut self,
+        concat_adjacent_rslc_frames: bool,
+    ) -> Result<Self, NisarSubsetPlanV2Error> {
+        self.concat_adjacent_rslc_frames = concat_adjacent_rslc_frames;
+        self.canonical_intent_sha256 = self.intent_digest()?;
+        self.provenance = self.expected_provenance()?;
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), NisarSubsetPlanV2Error> {
@@ -751,6 +773,8 @@ impl NisarSubsetPreparedIntentV2 {
             #[serde(skip_serializing_if = "Option::is_none")]
             selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            concat_adjacent_rslc_frames: bool,
             transfer_mode: NisarSubsetTransferModeV2,
             quality_status: NisarSubsetQualityStatusV2,
             derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2,
@@ -771,6 +795,7 @@ impl NisarSubsetPreparedIntentV2 {
             selected_frequencies: (!self.selected_frequencies.is_empty())
                 .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
+            concat_adjacent_rslc_frames: self.concat_adjacent_rslc_frames,
             transfer_mode: self.transfer_mode,
             quality_status: self.quality_status,
             derived_identity_authority: self.derived_identity_authority,
@@ -867,6 +892,7 @@ impl NisarSubsetPlanV2 {
             selected_frequency: prepared_intent.selected_frequency,
             selected_frequencies: prepared_intent.selected_frequencies,
             selected_polarizations: prepared_intent.selected_polarizations,
+            concat_adjacent_rslc_frames: prepared_intent.concat_adjacent_rslc_frames,
             source_dependency_graph: dependency.source_dependency_graph,
             required_dependencies: dependency.required_dependencies,
             transfer_mode: prepared_intent.transfer_mode,
@@ -1036,6 +1062,7 @@ impl NisarSubsetPlanV2 {
             selected_frequency: self.selected_frequency.clone(),
             selected_frequencies: self.selected_frequencies.clone(),
             selected_polarizations: self.selected_polarizations.clone(),
+            concat_adjacent_rslc_frames: self.concat_adjacent_rslc_frames,
             transfer_mode: self.transfer_mode,
             quality_status: self.source_product_identity.quality_status,
             derived_identity_authority: NisarSubsetDerivedIdentityAuthorityV2::ClientDerived,
@@ -1091,6 +1118,8 @@ impl NisarSubsetPlanV2 {
             #[serde(skip_serializing_if = "Option::is_none")]
             selected_frequencies: Option<&'a [NisarSubsetFrequency]>,
             selected_polarizations: &'a [String],
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            concat_adjacent_rslc_frames: bool,
             required_dependencies: &'a NisarSubsetDependencyClosureV2,
             transfer_mode: NisarSubsetTransferModeV2,
             scientific_admission_requirements: &'a [NisarSubsetScientificAdmissionRequirementV2],
@@ -1109,6 +1138,7 @@ impl NisarSubsetPlanV2 {
             selected_frequencies: (!self.selected_frequencies.is_empty())
                 .then_some(self.selected_frequencies.as_slice()),
             selected_polarizations: &self.selected_polarizations,
+            concat_adjacent_rslc_frames: self.concat_adjacent_rslc_frames,
             required_dependencies: &self.required_dependencies,
             transfer_mode: self.transfer_mode,
             scientific_admission_requirements: &self.scientific_admission_requirements,
