@@ -80,18 +80,15 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
         category: "improvements",
         items: [
           "自动更新检测默认开启并每 6 小时静默检查一次，失败不会锁定后续检测；消息中心与顶部栏同步展示新版本提示。",
-          "全数据源统一采用外接矩形远端检索并在本地执行精确多边形相交筛选，兼顾复杂边界稳定性与结果准确性。",
-          "升级双平台并行发布流程，同步产出 Windows 与 macOS 安装包及统一校验摘要。",
+          "优化复杂或高顶点研究区在各数据源下的检索稳定性与空间覆盖精度。",
         ],
         itemsEn: [
           "Enabled automatic update checks by default on a 6-hour interval without locking cooldown after failures, surfacing new releases in both the Notification Center and top bar.",
-          "Unified bounding-box remote queries with exact local polygon filtering across providers for reliable complex-boundary matching.",
-          "Upgraded the release workflow to build Windows and macOS installers in parallel with unified checksum verification.",
+          "Improved search reliability and spatial matching accuracy for complex or high-vertex study areas across all providers.",
         ],
         itemsJa: [
           "自動更新チェックを既定で有効化し、6 時間ごとにバックグラウンド確認（失敗時に待機ロックなし）して、通知センターと上部バーの両方に新バージョンを表示します。",
-          "全データソースで外接矩形によるリモート検索とローカルでの厳密なポリゴン交差フィルタリングを統一し、複雑な境界の検索安定性と精度を向上しました。",
-          "Windows と macOS インストーラーの並列ビルドと統合チェックサム検証に対応したリリースワークフローへ刷新しました。",
+          "複雑または頂点数の多い対象領域における各データソースの検索安定性と空間一致精度を向上しました。",
         ],
       },
     ],
