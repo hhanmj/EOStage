@@ -133,3 +133,131 @@ fn cached_geometry_is_revalidated_when_loaded() {
         .load_administrative_boundary("nominatim", "relation:7")
         .is_err());
 }
+
+#[test]
+fn cache_capacity_constants_and_large_canonical_polygon_roundtrip_without_union() {
+    use insar_store::{
+        ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS, ADMIN_BOUNDARY_CACHE_MAX_BYTES,
+        ADMIN_BOUNDARY_CACHE_MAX_ENTRIES,
+    };
+
+    assert_eq!(ADMIN_BOUNDARY_CACHE_MAX_ENTRIES, 1_024);
+    assert_eq!(ADMIN_BOUNDARY_CACHE_MAX_BYTES, 128 * 1024 * 1024);
+    assert_eq!(ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS, 90 * 24 * 60 * 60);
+
+    // Construct a canonical ring with > 4,096 vertices so cache load exercises
+    // the structural fast path (validated_already_canonical_polygonal_geojson).
+    let steps = 4_500usize;
+    let mut ring = Vec::with_capacity(steps + 1);
+    for i in 0..steps {
+        let angle = (i as f64) * std::f64::consts::TAU / (steps as f64);
+        ring.push(json!([
+            114.3 + 0.25 * angle.cos(),
+            30.5 + 0.25 * angle.sin()
+        ]));
+    }
+    ring.push(ring[0].clone());
+    let large_geometry = json!({
+        "type": "Polygon",
+        "coordinates": [ring]
+    })
+    .as_object()
+    .expect("large polygon object")
+    .clone();
+    let parsed = insar_core::validated_already_canonical_polygonal_geojson(&large_geometry)
+        .expect("large canonical polygon validates");
+
+    let mut large_entry = entry("datav", "420100");
+    large_entry.geometry = large_geometry;
+    large_entry.bbox = parsed.bbox;
+
+    let database = TempDatabase::new("large-canonical");
+    {
+        let mut store = TaskStore::open(database.path()).expect("open store");
+        store
+            .upsert_administrative_boundary(&large_entry)
+            .expect("persist large canonical boundary");
+    }
+    let reopened = TaskStore::open_existing(database.path()).expect("reopen store");
+    let loaded = reopened
+        .load_administrative_boundary("datav", "420100")
+        .expect("load large canonical boundary")
+        .expect("large boundary present");
+    assert_eq!(loaded.provider_object_id, "420100");
+}
+
+#[test]
+fn cached_densified_asymmetric_bowtie_is_rejected_on_load() {
+    let database = TempDatabase::new("bowtie-load-rejection");
+    let valid_rect = json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [110.0, 30.0],
+            [120.0, 30.0],
+            [120.0, 40.0],
+            [110.0, 40.0],
+            [110.0, 30.0]
+        ]]
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let mut valid_entry = entry("nominatim", "relation:999");
+    valid_entry.geometry = valid_rect;
+    valid_entry.bbox = [110.0, 30.0, 120.0, 40.0];
+
+    {
+        let mut store = TaskStore::open(database.path()).expect("open store");
+        store
+            .upsert_administrative_boundary(&valid_entry)
+            .expect("persist valid boundary");
+    }
+
+    // Build a >2,048-vertex asymmetric bow-tie with strictly positive area and
+    // the exact same bbox [110.0, 30.0, 120.0, 40.0].
+    let corners = [
+        [110.0, 30.0],
+        [120.0, 40.0],
+        [120.0, 30.0],
+        [110.0, 35.0],
+        [110.0, 30.0],
+    ];
+    let subdivisions = 550usize; // 4 * 550 + 1 = 2,201 vertices (> 2,048)
+    let mut ring = Vec::with_capacity((corners.len() - 1) * subdivisions + 1);
+    for pair in corners.windows(2) {
+        for step in 0..subdivisions {
+            let t = step as f64 / subdivisions as f64;
+            ring.push(json!([
+                pair[0][0] + (pair[1][0] - pair[0][0]) * t,
+                pair[0][1] + (pair[1][1] - pair[0][1]) * t
+            ]));
+        }
+    }
+    ring.push(json!(corners[0]));
+    assert!(ring.len() > 2_048);
+
+    let bowtie_json = json!({
+        "type": "Polygon",
+        "coordinates": [ring]
+    })
+    .to_string();
+
+    let connection = Connection::open(database.path()).expect("open raw database");
+    connection
+        .execute(
+            "UPDATE administrative_boundary_cache SET geometry_json = ?1 \
+             WHERE provider = 'nominatim' AND provider_object_id = 'relation:999'",
+            [bowtie_json],
+        )
+        .expect("tamper cache row with densified bowtie");
+    drop(connection);
+
+    let reopened = TaskStore::open_existing(database.path()).expect("reopen store");
+    assert!(
+        reopened
+            .load_administrative_boundary("nominatim", "relation:999")
+            .is_err(),
+        "corrupted >2,048-vertex asymmetric bow-tie row must be rejected on cache load"
+    );
+}

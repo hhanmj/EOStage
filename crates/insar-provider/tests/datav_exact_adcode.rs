@@ -2,9 +2,12 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
+use insar_core::ProxyPolicy;
 use insar_provider::boundary::{
-    normalize_polygonal_geometry, ChinaBoundaryProvider, DataVBoundaryProvider,
+    validate_authoritative_polygonal_geometry, ChinaBoundaryProvider, DataVBoundaryProvider,
+    NominatimBoundaryProvider,
 };
+use insar_provider::geoboundaries::GeoBoundariesProvider;
 use serde_json::json;
 
 fn serve_one(body: serde_json::Value) -> (String, thread::JoinHandle<String>) {
@@ -124,7 +127,7 @@ fn exact_adcode_resolver_uses_only_the_single_geometry_endpoint() {
     assert_eq!(result.provider_object_id, "422823");
     assert_eq!(result.geometry_kind, "polygon");
     assert_eq!(
-        normalize_polygonal_geometry(result.geometry.clone())
+        validate_authoritative_polygonal_geometry(result.geometry.clone())
             .expect("result remains authoritative")
             .bbox,
         result.bbox
@@ -225,7 +228,7 @@ fn full_batch_transport_indexes_features_only_by_strict_source_adcode() {
     for (adcode, feature) in batch.features {
         assert_eq!(feature.provider_object_id, adcode);
         assert_eq!(
-            normalize_polygonal_geometry(feature.geometry)
+            validate_authoritative_polygonal_geometry(feature.geometry)
                 .expect("batch geometry remains authoritative")
                 .bbox,
             feature.bbox
@@ -304,4 +307,82 @@ fn full_batch_transport_rejects_a_noncanonical_transport_adcode_before_network()
         .unwrap_err();
 
     assert_eq!(error.code, "BOUNDARY_PROVIDER_REQUEST_INVALID");
+}
+
+#[test]
+fn production_provider_proxy_policies_keep_datav_direct_and_overseas_system() {
+    let datav = DataVBoundaryProvider::production().expect("DataV production client");
+    assert_eq!(datav.proxy_policy(), ProxyPolicy::Direct);
+
+    let nominatim = NominatimBoundaryProvider::production().expect("Nominatim production client");
+    assert_eq!(nominatim.proxy_policy(), ProxyPolicy::System);
+
+    let geo_default =
+        GeoBoundariesProvider::production_with_route(ProxyPolicy::System).expect("Geo client");
+    assert_eq!(geo_default.proxy_policy(), ProxyPolicy::System);
+}
+
+#[test]
+fn resolve_adcode_with_fallback_recovers_404_via_parent_full_and_stops_on_403() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+    let address = listener.local_addr().expect("loopback address");
+    let body = json!({
+        "type": "FeatureCollection",
+        "features": [
+            batch_feature(json!("540422"), "米林市", square(93.5, 29.1))
+        ]
+    });
+    let server = thread::spawn(move || {
+        let mut paths = Vec::new();
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().expect("DataV request");
+            let mut buffer = [0_u8; 2048];
+            let read = stream.read(&mut buffer).expect("request read");
+            let req = String::from_utf8_lossy(&buffer[..read]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .expect("request path")
+                .to_owned();
+            paths.push(path);
+            let response = if idx == 0 {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                let encoded = serde_json::to_string(&body).expect("encode body");
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    encoded.len(),
+                    encoded
+                )
+            };
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        }
+        paths
+    });
+
+    let root = format!("http://{address}/");
+    let provider = DataVBoundaryProvider::with_test_root(&root).expect("loopback DataV provider");
+    let feature = provider
+        .resolve_adcode_with_fallback("540422", Some("540400"))
+        .expect("404 falls back cleanly to parent _full.json");
+    assert_eq!(feature.provider_object_id, "540422");
+    assert_eq!(feature.name, "米林市");
+    assert_eq!(
+        server.join().expect("server joins"),
+        vec!["/540422.json", "/540400_full.json"]
+    );
+
+    // 403 rate limit must fail immediately without touching _full.json.
+    let (rate_root, rate_server) = serve_rate_limited();
+    let rate_provider =
+        DataVBoundaryProvider::with_test_root(&rate_root).expect("rate-limited DataV provider");
+    let err = rate_provider
+        .resolve_adcode_with_fallback("540422", Some("540400"))
+        .unwrap_err();
+    rate_server.join().expect("rate-limited server joins");
+    assert_eq!(err.code, "BOUNDARY_PROVIDER_RATE_LIMITED");
 }

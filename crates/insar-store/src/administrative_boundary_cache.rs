@@ -1,16 +1,18 @@
-use insar_core::validated_authoritative_polygonal_geojson;
+use insar_core::{
+    validated_already_canonical_polygonal_geojson, validated_authoritative_polygonal_geojson,
+};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{canonical_utc_identity_timestamp, StoreError, TaskStore};
 
-/// Default TTL (30 days) for cached administrative boundary polygons.
-pub const ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// Default TTL (90 days) for cached administrative boundary polygons.
+pub const ADMIN_BOUNDARY_CACHE_DEFAULT_TTL_SECONDS: u64 = 90 * 24 * 60 * 60;
 /// Maximum number of cached administrative boundaries retained in SQLite.
-pub const ADMIN_BOUNDARY_CACHE_MAX_ENTRIES: usize = 256;
-/// Maximum total geometry payload budget (64 MiB) for administrative boundary cache.
-pub const ADMIN_BOUNDARY_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub const ADMIN_BOUNDARY_CACHE_MAX_ENTRIES: usize = 1_024;
+/// Maximum total geometry payload budget (128 MiB) for administrative boundary cache.
+pub const ADMIN_BOUNDARY_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredAdministrativeBoundary {
@@ -158,7 +160,7 @@ impl TaskStore {
             return Ok(None);
         };
         let geometry = serde_json::from_str(&geometry_json).map_err(StoreError::Corrupt)?;
-        validated_boundary(StoredAdministrativeBoundary {
+        validated_cached_boundary_on_load(StoredAdministrativeBoundary {
             provider: provider.to_owned(),
             provider_object_id: provider_object_id.to_owned(),
             name,
@@ -242,7 +244,20 @@ fn prune_admin_boundary_cache_in_tx(
 }
 
 fn validated_boundary(
+    boundary: StoredAdministrativeBoundary,
+) -> Result<StoredAdministrativeBoundary, StoreError> {
+    validated_boundary_with_mode(boundary, true)
+}
+
+fn validated_cached_boundary_on_load(
+    boundary: StoredAdministrativeBoundary,
+) -> Result<StoredAdministrativeBoundary, StoreError> {
+    validated_boundary_with_mode(boundary, false)
+}
+
+fn validated_boundary_with_mode(
     mut boundary: StoredAdministrativeBoundary,
+    require_full_union_check: bool,
 ) -> Result<StoredAdministrativeBoundary, StoreError> {
     validate_provider_identity(&boundary.provider, &boundary.provider_object_id)?;
     validate_required_text("boundary name", &boundary.name, 2_048)?;
@@ -264,8 +279,15 @@ fn validated_boundary(
     {
         return Err(StoreError::invalid("boundary cache timestamp is invalid"));
     }
-    let authoritative = validated_authoritative_polygonal_geojson(&boundary.geometry)
-        .ok_or_else(|| StoreError::invalid("cached administrative boundary geometry is invalid"))?;
+    let authoritative = if require_full_union_check {
+        validated_authoritative_polygonal_geojson(&boundary.geometry)
+    } else {
+        // Rows persisted through `upsert_administrative_boundary` are already
+        // canonicalized; validate structural integrity, finite bounds, area,
+        // and geometry-derived bbox fail-closed without repeating Boolean union.
+        validated_already_canonical_polygonal_geojson(&boundary.geometry)
+    }
+    .ok_or_else(|| StoreError::invalid("cached administrative boundary geometry is invalid"))?;
     if boundary
         .bbox
         .iter()

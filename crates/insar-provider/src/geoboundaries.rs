@@ -521,11 +521,16 @@ pub struct GeoBoundariesProvider {
     api_root: Url,
     data_root: Url,
     release: GeoBoundariesRelease,
+    route: ProxyPolicy,
 }
 
 impl GeoBoundariesProvider {
     pub fn production_with_route(route: ProxyPolicy) -> ProviderResult<Self> {
         Self::production_with_release(route, GeoBoundariesRelease::pinned())
+    }
+
+    pub fn proxy_policy(&self) -> ProxyPolicy {
+        self.route
     }
 
     pub fn production_with_release(
@@ -594,6 +599,7 @@ impl GeoBoundariesProvider {
             api_root,
             data_root,
             release,
+            route,
         })
     }
 
