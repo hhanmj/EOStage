@@ -12,6 +12,7 @@ import {
   taskDataTypeLabel,
   taskProductBadgeMeta,
   taskScienceParamSummary,
+  taskStitchMeta,
 } from "../../components/desktop/downloadFilterLogic.ts";
 
 test("taskDataTypeKey 纯逻辑单元测试", async (t) => {
@@ -1133,4 +1134,97 @@ test("taskScienceParamSummary extracts real scientific parameters across all cat
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("taskStitchMeta detects L2 mosaic & RSLC concat for both cropped and uncropped tasks while excluding ALOS_PALSAR_MOSAIC", () => {
+  // 1. L2 mosaic cropped with canonical collision-safe filename
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      items: [
+        {
+          destination:
+            "/tmp/NISAR_L2_PR_GSLC_037_163_D_F073-074_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001_MOSAIC_SUBSET-a1b2c3d4.h5",
+          metadata: {
+            mosaic_adjacent_frames: true,
+            eostage_mosaic_frames: ["073", "074"],
+          },
+        },
+      ],
+    }),
+    {
+      mode: "l2_mosaic",
+      constituentFrames: ["073", "074"],
+      frameSpan: "F073-074",
+      frameCount: 2,
+    },
+  );
+
+  // 2. RSLC concat via V2 envelope flag (even before output filename exists)
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      items: [
+        {
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+          },
+        },
+      ],
+    }),
+    {
+      mode: "rslc_concat",
+      constituentFrames: [],
+      frameSpan: null,
+      frameCount: null,
+    },
+  );
+
+  // 3. Future uncropped stitched filenames (*_MOSAIC.h5 / *_CONCAT.h5)
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_full_scene",
+      scene_ids: [
+        "NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT.h5",
+      ],
+    }),
+    {
+      mode: "rslc_concat",
+      constituentFrames: [],
+      frameSpan: "F016-017",
+      frameCount: null,
+    },
+  );
+
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_full_scene",
+      scene_ids: [
+        "NISAR_L2_PR_GCOV_037_163_D_F073-074_2005_DHDH_A_20261206T225743_MOSAIC.h5",
+      ],
+    }),
+    {
+      mode: "l2_mosaic",
+      constituentFrames: [],
+      frameSpan: "F073-074",
+      frameCount: null,
+    },
+  );
+
+  // 4. Negative: dataset name ALOS_PALSAR_MOSAIC must NOT be classified as cross-frame stitching
+  assert.equal(
+    taskStitchMeta({
+      dataset: "ALOS_PALSAR_MOSAIC",
+      task_type: "scene_download",
+      name: "ALOS_PALSAR_MOSAIC_2020",
+      scene_ids: ["ALOS_PALSAR_MOSAIC_N30E120"],
+    }),
+    null,
+  );
 });

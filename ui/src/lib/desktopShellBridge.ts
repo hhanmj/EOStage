@@ -1887,6 +1887,12 @@ export type DesktopApplicationBridge = {
     install_strategy: string;
     message_zh: string;
   }>;
+  cancelAppUpdateDownload?(request?: {
+    version?: string;
+  }): Promise<{
+    cancelled: boolean;
+    version: string | null;
+  }>;
   getReadiness(): Promise<DesktopApplicationReadiness>;
   coreRestore(includeTerminal?: boolean): Promise<DesktopCoreRestoreSnapshot>;
   workbenchPage(request: DesktopWorkbenchPageRequest): Promise<DesktopWorkbenchPageSnapshot>;

@@ -12160,6 +12160,17 @@ export async function downloadAndApplyAppUpdate(request: {
   return null;
 }
 
+export async function cancelAppUpdateDownload(request?: { version?: string }) {
+  const bridge = getDesktopShellBridge();
+  if (
+    bridge?.application &&
+    typeof bridge.application.cancelAppUpdateDownload === "function"
+  ) {
+    return await bridge.application.cancelAppUpdateDownload(request);
+  }
+  return { cancelled: false, version: null };
+}
+
 function _noopEndMarker() {
   return {
     custom_skills_count: 0,

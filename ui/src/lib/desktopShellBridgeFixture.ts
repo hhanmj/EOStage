@@ -496,6 +496,10 @@ export function createBrowserFixtureDesktopShellBridge(
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
       },
+      cancelAppUpdateDownload: async () => ({
+        cancelled: false,
+        version: null,
+      }),
     },
     compatibility: {
       capabilities: async () => ({

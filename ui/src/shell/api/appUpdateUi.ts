@@ -50,6 +50,144 @@ export interface AppUpdateInstallResult {
   message_zh: string;
 }
 
+export type AppUpdateDownloadPhase = "connecting" | "downloading" | "verifying" | "installing";
+
+export interface AppUpdateDownloadProgress {
+  version: string;
+  phase: AppUpdateDownloadPhase;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  bytes_per_second?: number | null;
+}
+
+export interface AppUpdateCancelResult {
+  cancelled: boolean;
+  version: string | null;
+}
+
+export function formatUpdateBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe >= 1024 * 1024) {
+    return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (safe >= 1024) {
+    return `${(safe / 1024).toFixed(0)} KB`;
+  }
+  return `${Math.round(safe)} B`;
+}
+
+export function computeUpdateDownloadPercent(
+  progress: AppUpdateDownloadProgress | null | undefined
+): number | null {
+  if (!progress || progress.phase !== "downloading") return null;
+  const total = progress.total_bytes;
+  if (typeof total !== "number" || !Number.isFinite(total) || total <= 0) return null;
+  const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
+  return Math.min(100, Math.round((done / total) * 100));
+}
+
+export type AppUpdateProgressMessageKey =
+  | "shell.appUpdate.phaseConnecting"
+  | "shell.appUpdate.phaseDownloading"
+  | "shell.appUpdate.phaseDownloadingSize"
+  | "shell.appUpdate.phaseDownloadingPct"
+  | "shell.appUpdate.phaseVerifying"
+  | "shell.appUpdate.phaseInstalling"
+  | "shell.appUpdate.downloadingBtn"
+  | "shell.appUpdate.pillLabel"
+  | "shell.appUpdate.pillDownloadingPct"
+  | "shell.appUpdate.pillVerifying"
+  | "shell.appUpdate.pillConnecting"
+  | "shell.appUpdate.pillInstalling";
+
+export function formatUpdateProgressReadout(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!progress) {
+    return translateFn("shell.appUpdate.downloadingBtn");
+  }
+  if (progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.phaseConnecting");
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.phaseVerifying");
+  }
+  if (progress.phase === "installing") {
+    return translateFn("shell.appUpdate.phaseInstalling");
+  }
+  const done = Number.isFinite(progress.downloaded_bytes) ? Math.max(0, progress.downloaded_bytes) : 0;
+  const total =
+    typeof progress.total_bytes === "number" && Number.isFinite(progress.total_bytes) && progress.total_bytes > 0
+      ? progress.total_bytes
+      : null;
+  const base =
+    total !== null
+      ? translateFn("shell.appUpdate.phaseDownloadingPct", {
+          downloaded: formatUpdateBytes(done),
+          total: formatUpdateBytes(total),
+          percent: Math.min(100, Math.round((done / total) * 100)),
+        })
+      : done > 0
+        ? translateFn("shell.appUpdate.phaseDownloadingSize", {
+            downloaded: formatUpdateBytes(done),
+          })
+        : translateFn("shell.appUpdate.phaseDownloading");
+  const bps = progress.bytes_per_second;
+  if (typeof bps === "number" && Number.isFinite(bps) && bps > 0) {
+    return `${base} · ${formatUpdateBytes(bps)}/s`;
+  }
+  return base;
+}
+
+export function formatUpdatePillLabel(
+  busy: boolean,
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string {
+  if (!busy) {
+    return translateFn("shell.appUpdate.pillLabel");
+  }
+  if (!progress) {
+    return translateFn("shell.appUpdate.pillLabel");
+  }
+  if (progress.phase === "connecting") {
+    return translateFn("shell.appUpdate.pillConnecting");
+  }
+  if (progress.phase === "verifying") {
+    return translateFn("shell.appUpdate.pillVerifying");
+  }
+  if (progress.phase === "installing") {
+    return translateFn("shell.appUpdate.pillInstalling");
+  }
+  const pct = computeUpdateDownloadPercent(progress);
+  if (pct !== null) {
+    return translateFn("shell.appUpdate.pillDownloadingPct", { percent: pct });
+  }
+  return translateFn("shell.appUpdate.pillLabel");
+}
+
+function extractErrorText(err: unknown): string {
+  if (!err) return "";
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  if (typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    return [rec.code, rec.message, rec.context, rec.detail]
+      .filter((v): v is string => typeof v === "string")
+      .join(" ");
+  }
+  return String(err);
+}
+
+export function isUpdateCancelledError(err: unknown): boolean {
+  return extractErrorText(err).includes("UPDATE_DOWNLOAD_CANCELLED");
+}
+
+export function isUpdateStalledError(err: unknown): boolean {
+  return extractErrorText(err).includes("UPDATE_DOWNLOAD_STALLED");
+}
+
 export interface ParsedChangelogSection {
   title: string;
   items: string[];

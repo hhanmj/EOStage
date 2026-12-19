@@ -3257,3 +3257,114 @@ test("Item 89 multi-page: 1000-page safety cap fails closed without copying or e
     clearTestDesktopShellBridge();
   }
 });
+
+test("TaskDetailView displays synthesis mode and constituent frame span for L2 mosaic and L1 RSLC concat tasks", async () => {
+  const base = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      taskPage: async (req) => ({
+        ok: true as const,
+        page: {
+          task_id: req.task_id,
+          revision: req.expected_revision ?? 1,
+          page_index: 0,
+          page_size: req.page_size,
+          total_count: 1,
+          source_total_bytes: null,
+          network_bytes_received: null,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 2048,
+              total_bytes: 2048,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination:
+                req.task_id === "task-detail-rslc-concat"
+                  ? "/tmp/NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT_SUBSET.h5"
+                  : "/tmp/NISAR_L2_PR_GSLC_037_163_D_F073-074_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001_MOSAIC_SUBSET.h5",
+              failure: null,
+              started_at: "2026-12-18T01:00:00Z",
+              finished_at: "2026-12-18T01:01:00Z",
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "stitch-item-1",
+                provider_id: "nisar_hdf5_subset",
+                display_name: "stitched.h5",
+                acquisition_datetime: "2026-12-06T22:57:43Z",
+                footprint_geojson: null,
+                metadata:
+                  req.task_id === "task-detail-rslc-concat"
+                    ? { concat_adjacent_rslc_frames: true }
+                    : { mosaic_adjacent_frames: true, eostage_mosaic_frames: ["073", "074"] },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    },
+  });
+
+  try {
+    const l2Task = makeParentSarTask({
+      task_id: "task-detail-l2-mosaic",
+      revision: 1,
+      name: "NISAR",
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 1,
+      completed_items_count: 1,
+      scene_ids: [],
+    });
+    const l2View = render(
+      <I18nProvider>
+        <TaskDetailView task={l2Task} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.equal(l2View.getByTestId("detail-stitch-badge").textContent, "L2 跨帧无缝镶嵌");
+      const modeField = l2View.getByTestId("detail-stitch-mode-field").textContent ?? "";
+      assert.ok(modeField.includes("L2 跨帧无缝镶嵌"));
+      assert.ok(modeField.includes("F073-074"));
+      assert.ok(modeField.includes("073, 074"));
+    });
+    l2View.unmount();
+
+    const rslcTask = makeParentSarTask({
+      task_id: "task-detail-rslc-concat",
+      revision: 1,
+      name: "NISAR",
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 1,
+      completed_items_count: 1,
+      scene_ids: [],
+    });
+    const rslcView = render(
+      <I18nProvider>
+        <TaskDetailView task={rslcTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.equal(rslcView.getByTestId("detail-stitch-badge").textContent, "L1 RSLC 沿轨无缝拼接");
+      const modeField = rslcView.getByTestId("detail-stitch-mode-field").textContent ?? "";
+      assert.ok(modeField.includes("L1 RSLC 沿轨无缝拼接"));
+      assert.ok(modeField.includes("F016-017"));
+    });
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

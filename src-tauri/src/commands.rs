@@ -5489,23 +5489,46 @@ pub async fn shell_check_app_update(
 }
 
 #[tauri::command]
+pub async fn shell_cancel_app_update_download(
+    window: tauri::WebviewWindow,
+    request: Option<crate::app_update::AppUpdateCancelRequest>,
+) -> Result<crate::app_update::AppUpdateCancelResult, ShellError> {
+    validate_application_window(&window)?;
+    let version = request.and_then(|r| r.version);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::app_update::cancel_app_update_download(
+            version.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_download_and_apply_app_update(
     window: tauri::WebviewWindow,
     request: crate::app_update::AppUpdateInstallRequest,
 ) -> Result<crate::app_update::AppUpdateInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    let emit_app = app.clone();
     let exit_app = app.clone();
     let current_version = app.package_info().version.to_string();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let application = app.state::<AgentHostState>().application().clone();
-        crate::app_update::download_and_apply_app_update(
+        let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
+            move |progress: crate::app_update::AppUpdateDownloadProgress| {
+                let _ = emit_app.emit("app-update:download-progress", &progress);
+            },
+        );
+        crate::app_update::download_and_apply_app_update_with_progress(
             &application,
             &app_data,
             &current_version,
             &request,
+            Some(on_progress),
         )
         .map_err(|msg| {
             ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
@@ -10874,6 +10897,25 @@ pub fn dispatch_macos_cdp_command(
         }
         "shell_check_app_update" => {
             match tauri::async_runtime::block_on(shell_check_app_update(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_cancel_app_update_download" => {
+            let parsed_req: Option<crate::app_update::AppUpdateCancelRequest> = args
+                .get("request")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| serde_json::json!({"code": "BAD_ARGS", "message": e.to_string()}))?;
+            match tauri::async_runtime::block_on(shell_cancel_app_update_download(
+                window.clone(),
+                parsed_req,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

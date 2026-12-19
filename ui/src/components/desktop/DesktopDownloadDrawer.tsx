@@ -22,6 +22,7 @@ import {
   Maximize2,
   Search,
   Scissors,
+  Combine,
 } from "lucide-react";
 import { useI18n, type MessageKey } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -135,6 +136,7 @@ import {
   taskDataTypeLabel,
   taskMatchesStatusFilter,
   taskScienceParamSummary,
+  taskStitchMeta,
   type DownloadStatusFilter,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
@@ -2287,6 +2289,23 @@ export function TaskDetailView({
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
+  const detailStitchMeta = taskStitchMeta(task, allPageHierarchyItems);
+  const detailStitchModeLabel = detailStitchMeta
+    ? detailStitchMeta.mode === "rslc_concat"
+      ? t("downloads.detail.stitchRslcConcatMode")
+      : t("downloads.detail.stitchL2MosaicMode")
+    : null;
+  const detailStitchFrameSummary = detailStitchMeta
+    ? detailStitchMeta.frameSpan
+      ? detailStitchMeta.constituentFrames.length > 0
+        ? `${detailStitchMeta.frameSpan} (${detailStitchMeta.constituentFrames.join(", ")})`
+        : detailStitchMeta.frameSpan
+      : detailStitchMeta.constituentFrames.length > 0
+        ? detailStitchMeta.constituentFrames.join(", ")
+        : detailStitchMeta.frameCount !== null
+          ? t("downloads.detail.stitchFrameCount", { count: detailStitchMeta.frameCount })
+          : null
+    : null;
   const firstPageMetadata = pageItems[0]?.item.metadata ?? null;
   const detailSubsetPlanSummary = taskScienceParamSummary(task, {
     items: allPageHierarchyItems,
@@ -2719,6 +2738,16 @@ export function TaskDetailView({
                 <span>{t("downloads.row.rangeSubsetBadge")}</span>
               </span>
             )}
+            {detailStitchMeta && detailStitchModeLabel && (
+              <span
+                data-testid="detail-stitch-badge"
+                data-stitch-mode={detailStitchMeta.mode}
+                className="inline-flex items-center gap-1 shrink-0 rounded-sp-sm border border-sp-line bg-transparent px-2 py-1 text-xs text-sp-text-secondary"
+              >
+                <Combine className="h-3 w-3 shrink-0" />
+                <span>{detailStitchModeLabel}</span>
+              </span>
+            )}
           </div>
           {detailSubsetPlanSummary && (
             <div
@@ -2749,6 +2778,16 @@ export function TaskDetailView({
               {resolvedProviderLabel}
             </div>
           </div>
+          {detailStitchMeta && detailStitchModeLabel && (
+            <div data-testid="detail-stitch-mode-field">
+              <div className="text-xs text-sp-text-muted">{t("downloads.detail.stitchModeLabel")}</div>
+              <div className="text-xs font-semibold text-sp-text mt-1">
+                {detailStitchFrameSummary
+                  ? `${detailStitchModeLabel} · ${detailStitchFrameSummary}`
+                  : detailStitchModeLabel}
+              </div>
+            </div>
+          )}
           <div>
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.itemCounts")}</div>
             <div className="text-xs font-semibold text-sp-text mt-1 tabular-nums">

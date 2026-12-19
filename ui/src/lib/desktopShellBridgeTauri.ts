@@ -4401,6 +4401,14 @@ export function createTauriDesktopShellBridge(
           message_zh: string;
         };
       },
+      cancelAppUpdateDownload: async (request) => {
+        return (await dependencies.invoke("shell_cancel_app_update_download", {
+          request: request ?? {},
+        })) as {
+          cancelled: boolean;
+          version: string | null;
+        };
+      },
     getReadiness: async (): Promise<DesktopApplicationReadiness> => {
         try {
           const value = (await dependencies.invoke("application_service_readiness")) as Record<
