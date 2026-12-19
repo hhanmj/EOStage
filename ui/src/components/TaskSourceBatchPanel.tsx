@@ -300,7 +300,7 @@ export function TaskSourceBatchPanel({
       return onChooseNewTaskOutput();
     }
     try {
-      const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"));
+      const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"), outputDir ?? undefined);
       if (!picked.ok) return null;
       return picked.path?.trim() || null;
     } catch {

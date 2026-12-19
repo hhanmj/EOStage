@@ -2675,6 +2675,8 @@ fn run_desktop_with_application_service(
             commands::desktop_onboarding_state_set,
             commands::desktop_active_resource_get,
             commands::desktop_active_resource_set,
+            commands::desktop_last_download_dir_get,
+            commands::desktop_last_download_dir_set,
             commands::shell_diagnostics_get_state,
             commands::shell_diagnostics_set_enabled,
             commands::shell_diagnostics_record,

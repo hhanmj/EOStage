@@ -8,12 +8,15 @@ import type {
 } from "@/lib/desktopShellBridge";
 import { SubsetScissorsIcon } from "./desktop/SubsetScissorsIcon";
 import { isSbandSubsetIntent, NisarSbandSourceNotice } from "./NisarSbandSourceNotice";
+import { useI18n } from "@/i18n";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 
 export type NisarSubsetConfirmationProps = {
   prepared: DesktopNisarPreparedSubsetBatchV2;
   outputRoot: string;
+  defaultOutputRoot?: string | null;
   taskRequest: DesktopNisarConfirmSubsetBatchTaskV2Request;
-  onChooseDirectory: () => Promise<string | null>;
+  onChooseDirectory: (currentDir?: string) => Promise<string | null>;
   onCancel: () => void;
   onConfirm: (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => Promise<void> | void;
 };
@@ -53,11 +56,13 @@ function errorMessage(value: unknown): string {
 export function NisarSubsetConfirmation({
   prepared,
   outputRoot: initialOutputRoot,
+  defaultOutputRoot,
   taskRequest,
   onChooseDirectory,
   onCancel,
   onConfirm,
 }: NisarSubsetConfirmationProps) {
+  const { t } = useI18n();
   const [outputRoot, setOutputRoot] = useState(initialOutputRoot);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null as string | null);
@@ -69,7 +74,7 @@ export function NisarSubsetConfirmation({
 
   async function chooseDirectory() {
     try {
-      const chosen = await onChooseDirectory();
+      const chosen = await onChooseDirectory(outputRoot);
       if (chosen) setOutputRoot(chosen);
     } catch (caught) {
       setError(errorMessage(caught));
@@ -160,15 +165,29 @@ export function NisarSubsetConfirmation({
                 <dt className="text-[11px] text-sp-text-secondary">输出目录</dt>
                 <dd className="mt-0.5 break-all font-mono font-medium text-sp-text">{outputRoot}</dd>
               </div>
-              <button
-                type="button"
-                onClick={() => void chooseDirectory()}
-                disabled={busy}
-                className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
-              >
-                <FolderOpen className="h-3.5 w-3.5 text-sp-text-secondary" />
-                选择目录
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {shouldShowResetToDefaultDir(outputRoot, defaultOutputRoot) && defaultOutputRoot && (
+                  <button
+                    type="button"
+                    data-testid="nisar-confirm-reset-default-download-dir"
+                    disabled={busy}
+                    title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                    onClick={() => setOutputRoot(defaultOutputRoot.trim())}
+                    className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("panels.downloadDestination.resetToDefault")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void chooseDirectory()}
+                  disabled={busy}
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 text-xs font-medium text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-sp-text-secondary" />
+                  选择目录
+                </button>
+              </div>
             </div>
           </dl>
 

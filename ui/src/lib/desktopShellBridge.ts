@@ -1838,6 +1838,8 @@ export type DesktopApplicationBridge = {
   desktopOnboardingStateSet?(completed: boolean): Promise<{ completed: boolean }>;
   desktopActiveResourceGet?(): Promise<string | null>;
   desktopActiveResourceSet?(resourceId: string): Promise<string | null>;
+  desktopLastDownloadDirGet?(): Promise<string | null>;
+  desktopLastDownloadDirSet?(path: string): Promise<string | null>;
   getCacheSummary?(): Promise<{ ok?: boolean; cache_dir?: string } | null>;
   diagnosticsGetState?(): Promise<{ enabled: boolean; total_count: number; pending_count: number }>;
   diagnosticsSetEnabled?(enabled: boolean): Promise<{ enabled: boolean; total_count: number; pending_count: number }>;
@@ -2254,7 +2256,7 @@ export interface DesktopShellBridge {
   readonly dialog: {
     pickOpenFile(title?: string, filters?: string[]): Promise<DesktopPickResult>;
     pickOpenFiles(title?: string, filters?: string[]): Promise<DesktopPickResult>;
-    pickDirectory(title?: string): Promise<DesktopPickResult>;
+    pickDirectory(title?: string, defaultPath?: string): Promise<DesktopPickResult>;
   };
 }
 

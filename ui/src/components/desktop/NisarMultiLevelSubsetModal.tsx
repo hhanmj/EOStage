@@ -33,6 +33,7 @@ import {
   isTemporarySystemDownloadPath,
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
 import type { SceneRow } from "@/shell/api/types";
 
@@ -55,6 +56,7 @@ export interface NisarMultiLevelSubsetModalProps {
   aoiBbox: Bbox | null;
   aoiLabel: string;
   initialOutputRoot: string;
+  defaultOutputRoot?: string | null;
   batchId?: string | null;
   batchRevision?: number;
   rslcSelections?: ReadonlyArray<{ frequency: "A" | "B"; polarizations: string[] }>;
@@ -381,6 +383,7 @@ export function NisarMultiLevelSubsetModal({
   aoiBbox,
   aoiLabel,
   initialOutputRoot,
+  defaultOutputRoot,
   rslcSelections,
   commonRslcSelections,
   onPreflightRslcBatch,
@@ -1381,7 +1384,23 @@ export function NisarMultiLevelSubsetModal({
 
             {/* Output folder */}
             <div className="rounded-xl border border-sp-line bg-sp-card p-3.5 flex flex-col gap-1.5">
-              <span className="text-xs font-semibold text-sp-text">成果保存目录 (_SUBSET.h5)</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-sp-text">成果保存目录 (_SUBSET.h5)</span>
+                {shouldShowResetToDefaultDir(outputDir, defaultOutputRoot) && defaultOutputRoot && (
+                  <button
+                    type="button"
+                    data-testid="nisar-reset-default-download-dir"
+                    title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                    onClick={() => {
+                      setErrorMsg(null);
+                      setOutputDir(defaultOutputRoot.trim());
+                    }}
+                    className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline cursor-pointer"
+                  >
+                    {t("panels.downloadDestination.resetToDefault")}
+                  </button>
+                )}
+              </div>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
@@ -1397,7 +1416,7 @@ export function NisarMultiLevelSubsetModal({
                 <button
                   type="button"
                   onClick={async () => {
-                    const picked = await pickDirectory("选择 NISAR 裁剪成果保存目录").catch(() => null);
+                    const picked = await pickDirectory("选择 NISAR 裁剪成果保存目录", outputDir).catch(() => null);
                     if (picked && picked.ok && picked.path) {
                       if (isTemporarySystemDownloadPath(picked.path)) {
                         setErrorMsg(TEMPORARY_DOWNLOAD_PATH_ERROR_ZH);

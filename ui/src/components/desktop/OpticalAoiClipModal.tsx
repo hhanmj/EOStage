@@ -24,6 +24,7 @@ import {
   isTemporarySystemDownloadPath,
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 import type { Bbox, Json } from "@/lib/bridge";
 import type {
   DesktopOpticalCloudMaskPolicy,
@@ -48,13 +49,14 @@ export type OpticalAoiClipModalProps = {
   expectedWorkbenchRevision: number;
   scenes: readonly OpticalAoiSceneLike[];
   initialOutputRoot: string;
+  defaultOutputRoot?: string | null;
   initialConcurrency: number;
   aoiGeometry?: Json | Record<string, unknown> | null;
   aoiBbox?: Bbox | readonly [number, number, number, number] | null;
   aoiLabel?: string | null;
   onClose: () => void;
   onPrecheck: (request: DesktopOpticalDerivedPrecheckBatchRequest) => Promise<DesktopOpticalPrecheckResult>;
-  onPickDirectory?: () => Promise<string | null>;
+  onPickDirectory?: (currentDir?: string) => Promise<string | null>;
   onSubmit: (request: DesktopOpticalDerivedCreateTaskRequest) => Promise<void>;
 };
 
@@ -116,6 +118,7 @@ export function OpticalAoiClipModal({
   expectedWorkbenchRevision,
   scenes,
   initialOutputRoot,
+  defaultOutputRoot,
   initialConcurrency,
   aoiGeometry,
   aoiBbox,
@@ -429,7 +432,7 @@ export function OpticalAoiClipModal({
 
   const handleBrowseDir = async () => {
     if (!onPickDirectory) return;
-    const picked = await onPickDirectory();
+    const picked = await onPickDirectory(outputRoot);
     if (picked && picked.trim()) {
       const clean = picked.trim();
       if (isTemporarySystemDownloadPath(clean)) {
@@ -1080,9 +1083,25 @@ export function OpticalAoiClipModal({
 
             {/* Dual-Mode Output Directory Card */}
             <div className="rounded-xl border border-sp-line bg-sp-card p-3.5 space-y-2">
-              <label className="block font-semibold text-sp-text">
-                {t("panels.opticalAoiClip.outputDirLabel")}
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block font-semibold text-sp-text">
+                  {t("panels.opticalAoiClip.outputDirLabel")}
+                </label>
+                {shouldShowResetToDefaultDir(outputRoot, defaultOutputRoot) && defaultOutputRoot && (
+                  <button
+                    type="button"
+                    data-testid="optical-reset-default-download-dir"
+                    title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                    onClick={() => {
+                      setSubmitError(null);
+                      setOutputRoot(defaultOutputRoot.trim());
+                    }}
+                    className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline cursor-pointer"
+                  >
+                    {t("panels.downloadDestination.resetToDefault")}
+                  </button>
+                )}
+              </div>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"

@@ -137,6 +137,12 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import {
+  hydrateLastDownloadDirFromDesktop,
+  readLastDownloadDir,
+  rememberLastDownloadDir,
+  resolvePreferredDownloadDir,
+} from "@/lib/lastDownloadDir";
+import {
   buildDetachedWorkbenchHandoffPatch,
   filterBatchCollectionByAoi,
   findAgentSceneBatchOwner,
@@ -3723,6 +3729,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   useEffect(() => {
     void loadTransferEnginePrefsFromDesktop().catch(() => {});
+    void hydrateLastDownloadDirFromDesktop().catch(() => {});
     return startupEffect();
   }, [startupEffect]);
 
@@ -4653,9 +4660,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
 
     const resolveConfiguredNonTmpDir = (toolSpecificDir?: string | null): string =>
-      nonTemporaryOutputDir(toolSpecificDir) ||
-      nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-      nonTemporaryOutputDir(storageRootPath);
+      resolvePreferredDownloadDir({
+        explicitDir: toolSpecificDir,
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
 
     const resolveVerifiedDownloadOutputDir = async (
       toolSpecificDir: string,
@@ -4664,10 +4674,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const existing = resolveConfiguredNonTmpDir(toolSpecificDir);
       if (existing) return existing;
       if (isTauriDesktopHost() && !isFixtureBackend()) {
-        const picked = await pickDirectory("选择数据下载保存目录");
+        const picked = await pickDirectory("选择数据下载保存目录", readLastDownloadDir() || undefined);
         if (picked && picked.ok && picked.path && nonTemporaryOutputDir(picked.path)) {
           const cleanPicked = picked.path.trim();
           updateWorkbenchToolOptions({ [optionKey]: cleanPicked });
+          rememberLastDownloadDir(cleanPicked);
           return cleanPicked;
         }
       }
@@ -4983,11 +4994,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           if (!explicitOverrideOutputDir) {
-            const prefillOrbitDir =
-              nonTemporaryOutputDir(toolOpts.orbitOutputDir) ||
-              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-              nonTemporaryOutputDir(storageRootPath) ||
-              "";
+            const prefillOrbitDir = resolvePreferredDownloadDir({
+              defaultRoot:
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath),
+            });
             if (!prefillOrbitDir) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -5268,7 +5279,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
 
           if (!explicitOverrideOutputDir) {
-            const prefillOut = resolveConfiguredNonTmpDir(toolOpts.xyzTileOutputDir) || "";
+            const prefillOut = resolvePreferredDownloadDir({
+              defaultRoot:
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath),
+            });
             if (!prefillOut) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -6777,7 +6792,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           const toolOpts = getWorkbenchToolOptions();
           if (!explicitOverrideOutputDir) {
-            const prefillDemDir = resolveConfiguredNonTmpDir(toolOpts.demOutputDir) || "";
+            const prefillDemDir = resolvePreferredDownloadDir({
+              defaultRoot:
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath),
+            });
             if (!prefillDemDir) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -6906,7 +6925,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
 
         const toolOpts = getWorkbenchToolOptions();
-        let targetDemDir = explicitOverrideOutputDir || resolveConfiguredNonTmpDir(toolOpts.demOutputDir);
+        let targetDemDir = explicitOverrideOutputDir || resolvePreferredDownloadDir({
+          defaultRoot:
+            nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+            nonTemporaryOutputDir(storageRootPath),
+        });
         if (!explicitOverrideOutputDir && !targetDemDir) {
           pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
           setStorageRequiredPrompt(true);
@@ -7280,11 +7303,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             return;
           }
           if (!explicitOverrideOutputDir) {
-            const prefillOrbitDir =
-              nonTemporaryOutputDir(getWorkbenchToolOptions().orbitOutputDir) ||
-              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-              nonTemporaryOutputDir(storageRootPath) ||
-              "";
+            const prefillOrbitDir = resolvePreferredDownloadDir({
+              defaultRoot:
+                nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+                nonTemporaryOutputDir(storageRootPath),
+            });
             if (!prefillOrbitDir) {
               pendingStorageResumeRef.current = { type: "dem_plan", execOpts };
               setStorageRequiredPrompt(true);
@@ -8638,11 +8661,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         directRslcSelections = availableNisarSubsetSelectionsForSceneRows(cap, targetScenes);
         directCommonRslcSelections = commonNisarSubsetSelectionsForSceneRows(cap, targetScenes);
       }
-      const initialOut =
-        nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
-        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-        nonTemporaryOutputDir(storageRootPath) ||
-        "";
+      const initialOut = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: activeNisarLevel,
@@ -8704,11 +8727,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         cap,
         targetNisarScenes.map((scene) => scene.sar_product),
       );
-      const initialOut =
-        nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
-        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-        nonTemporaryOutputDir(storageRootPath) ||
-        "";
+      const initialOut = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: "RSLC",
@@ -8770,11 +8793,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
         return;
       }
-      const outputRoot =
-        nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir)
-        || nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root)
-        || nonTemporaryOutputDir(storageRootPath)
-        || "";
+      const outputRoot = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       const nextSession = {
         sourceGeneration: startGeneration,
         batchId: currentView.batch_id,
@@ -8820,7 +8843,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleReviewNisarSubsetDraft = useCallback(async (draft: NisarSubsetWorkspaceDraft, checkedRows: NisarSubsetWorkspaceRow[]) => {
     const session = nisarSubsetWorkspaceSession;
     if (!session || nisarSubsetPrepareBusy) return;
-    const outputRoot = nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) || nonTemporaryOutputDir(storageRootPath);
+    const outputRoot = resolvePreferredDownloadDir({
+      defaultRoot:
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath),
+    });
     if (!outputRoot) {
       setStorageRequiredPrompt(true);
       return;
@@ -8932,6 +8959,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     }
     nisarMultiLevelSubmittedTaskRef.current = null;
+    rememberLastDownloadDir(request.output_root);
     setNisarSubsetConfirmation(null);
     setNisarSubsetWorkspaceSession(null);
     setNisarSubsetPrepareError(null);
@@ -9343,10 +9371,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setTaskOutcomeNotice({ tone: "danger", text: "请先划定研究区 AOI 再执行 GEE 下载。" });
       return true;
     }
-    const outDir =
-      nonTemporaryOutputDir(getWorkbenchToolOptions().openGeodataOutputDir) ||
-      nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-      nonTemporaryOutputDir(storageRootPath);
+    const outDir = resolvePreferredDownloadDir({
+      defaultRoot:
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath),
+    });
     const safeStem = targetAssetId.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 72);
     const explicitOutPath = outDir
       ? `${outDir.replace(/[\\/]+$/, "")}/gee_${safeStem}_${Date.now()}.tif`
@@ -9581,10 +9610,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const toolOpts = getWorkbenchToolOptions();
-      const directOut =
-        nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
-        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-        nonTemporaryOutputDir(storageRootPath);
+      const directOut = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       if (!directOut) {
         pendingStorageResumeRef.current = { type: "row", itemId };
         setStorageRequiredPrompt(true);
@@ -9649,10 +9679,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return;
         }
         const toolOpts = getWorkbenchToolOptions();
-        const directOut =
-          nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
-          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-          nonTemporaryOutputDir(storageRootPath);
+        const directOut = resolvePreferredDownloadDir({
+          defaultRoot:
+            nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+            nonTemporaryOutputDir(storageRootPath),
+        });
         if (!directOut) {
           pendingStorageResumeRef.current = { type: "row", itemId };
           setStorageRequiredPrompt(true);
@@ -9820,7 +9851,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (action === "download") {
       const outputRoot = isAgentIsolatedCall
         ? resolveAgentSessionDefaultOutputRoot(activeAgentSessionIdRef.current)
-        : (nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) || nonTemporaryOutputDir(storageRootPath));
+        : resolvePreferredDownloadDir({
+            defaultRoot:
+              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+              nonTemporaryOutputDir(storageRootPath),
+          });
       if (!outputRoot) {
         pendingStorageResumeRef.current = { type: "row", itemId };
         setStorageRequiredPrompt(true);
@@ -10287,10 +10322,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const toolOpts = getWorkbenchToolOptions();
-      const fallbackOut =
-        nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
-        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-        nonTemporaryOutputDir(storageRootPath);
+      const fallbackOut = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       if (!fallbackOut) {
         pendingStorageResumeRef.current = { type: "checked" };
         setStorageRequiredPrompt(true);
@@ -10433,10 +10469,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         });
       }
       const toolOpts = getWorkbenchToolOptions();
-      const fallbackOut =
-        nonTemporaryOutputDir(toolOpts.openGeodataOutputDir) ||
-        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-        nonTemporaryOutputDir(storageRootPath);
+      const fallbackOut = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       if (!fallbackOut) {
         pendingStorageResumeRef.current = { type: "checked" };
         setStorageRequiredPrompt(true);
@@ -10539,7 +10576,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (!currentView?.batch_id || displayedBatchRef.current !== currentView.batch_id
       || activeResourceIdRef.current !== activeResourceId || (!allMatchingSelected && checkedSceneIds.size === 0)) return;
     if (allMatchingSelected) {
-      const outputRoot = nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) || nonTemporaryOutputDir(storageRootPath);
+      const outputRoot = resolvePreferredDownloadDir({
+        defaultRoot:
+          nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+          nonTemporaryOutputDir(storageRootPath),
+      });
       if (!outputRoot) {
         pendingStorageResumeRef.current = { type: "checked" };
         setStorageRequiredPrompt(true);
@@ -10732,7 +10773,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
 
-    const outputRoot = nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) || nonTemporaryOutputDir(storageRootPath);
+    const outputRoot = resolvePreferredDownloadDir({
+      defaultRoot:
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath),
+    });
     if (!outputRoot) {
       pendingStorageResumeRef.current = { type: "checked" };
       setStorageRequiredPrompt(true);
@@ -13009,15 +13054,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const wantGacos = curCompanion.gacos;
     if (!wantOrbit && !wantDem && !wantGacos) return;
 
-    let targetOutput =
-      nonTemporaryOutputDir(downloadTargetOutputDir) ||
-      nonTemporaryOutputDir(confirmedDownloadSettings?.outputRoot) ||
-      nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
-      nonTemporaryOutputDir(storageRootPath);
+    let targetOutput = resolvePreferredDownloadDir({
+      explicitDir:
+        nonTemporaryOutputDir(downloadTargetOutputDir) ||
+        nonTemporaryOutputDir(confirmedDownloadSettings?.outputRoot),
+      defaultRoot:
+        nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+        nonTemporaryOutputDir(storageRootPath),
+    });
     if (!targetOutput) {
-      const picked = await pickDirectory(translate("mapWorkbench.desktop.chooseTaskOutput"));
+      const picked = await pickDirectory(
+        translate("mapWorkbench.desktop.chooseTaskOutput"),
+        readLastDownloadDir() || undefined,
+      );
       if (!picked.ok || !picked.path?.trim()) return;
       targetOutput = picked.path.trim();
+      rememberLastDownloadDir(targetOutput);
     }
 
     const allKnownScenes = [
@@ -14303,11 +14355,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   )
                   .filter((s): s is SceneRow => Boolean(s))
           }
-          chooseDirectory={async () => {
-            const picked = await pickDirectory(translate("mapWorkbench.desktop.chooseTaskOutput"));
+          chooseDirectory={async (currentDir) => {
+            const picked = await pickDirectory(
+              translate("mapWorkbench.desktop.chooseTaskOutput"),
+              currentDir || readLastDownloadDir() || undefined,
+            );
             if (!picked.ok) throw new Error(translate("mapWorkbench.desktop.chooseDirectoryFailed"));
             return picked.path?.trim() || null;
           }}
+          defaultOutputRoot={
+            nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+            nonTemporaryOutputDir(storageRootPath)
+          }
           duplicateMatches={downloadDuplicateMatches}
           precheckResult={downloadPrecheckResult}
           precheckLoading={downloadPrecheckLoading}
@@ -14485,6 +14544,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       lastTriggerErrorRef.current || translate("mapWorkbench.desktop.actionFailed"),
                     );
                   }
+                  rememberLastDownloadDir(cleanOut);
                   setDownloadConfirmationDraft(null);
                   if (anySucceeded) {
                     setDownloadDrawerOpen(true);
@@ -14503,7 +14563,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setDownloadDrawerOpen(true);
                 setDownloadBusy(true);
                 try {
-                  await handleTriggerSearch({
+                  const dedicatedOk = Boolean(await handleTriggerSearch({
                     forceDownload: true,
                     overrideOutputDir: cleanOut,
                     overrideAutoConvertEllipsoid:
@@ -14522,7 +14582,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       dedicatedAction === "orbit_download"
                         ? ((frozen?.frozen_orbit_snapshot ?? undefined) as FrozenOrbitSnapshot | undefined)
                         : undefined,
-                  });
+                  }));
+                  if (dedicatedOk) {
+                    rememberLastDownloadDir(cleanOut);
+                  }
                   void taskOverviewSource.refreshNow().catch(() => {});
                 } finally {
                   setDownloadBusy(false);
@@ -14578,6 +14641,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   setDownloadBusy(true);
                   try {
                     const taskRef = await createApplicationAsfFullSceneTask(request);
+                    rememberLastDownloadDir(cleanOut);
                     await taskOverviewSource.refreshNow().catch(() => {});
                     setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                     const notice = createTaskOutcomeNotice(taskRef);
@@ -14671,6 +14735,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                         failureReasons.push(concreteErr);
                       }
                     }
+                  }
+                  if (succeededIds.length > 0) {
+                    rememberLastDownloadDir(cleanOut);
                   }
                   await taskOverviewSource.refreshNow().catch(() => {});
                   if (
@@ -14886,6 +14953,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             if (!execResult.ok) {
               throw new Error(execResult.errorMessage);
             }
+            if (!agentConfirmBatchMatch) {
+              rememberLastDownloadDir(confirmed.outputRoot);
+            }
             opticalDraftRequestSeqRef.current += 1;
             setConfirmedDownloadSettings(nextConfirmedSettings);
             setDownloadConfirmationDraft(null);
@@ -14921,6 +14991,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             duplicatePolicy={downloadDuplicatePolicy}
             onDuplicatePolicyChange={setDownloadDuplicatePolicy}
             onOutputRootChange={setDownloadTargetOutputDir}
+            defaultOutputRoot={
+              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+              nonTemporaryOutputDir(storageRootPath)
+            }
             resolveDuplicateIds={resolveDownloadIdsAfterDuplicatePolicy}
             onAllExistingSkipped={() => {
               setTaskOutcomeNotice({
@@ -14968,6 +15042,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               void (async () => {
                 try {
                   await execute();
+                  if (!req.isAgentSessionBatch) {
+                    rememberLastDownloadDir(confirmed.outputRoot);
+                  }
                   await taskOverviewSource.refreshNow().catch(() => {});
                   setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                 } catch (cause) {
@@ -15041,14 +15118,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             expectedWorkbenchRevision={session.revision}
             scenes={session.scenes}
             initialOutputRoot={session.outputRoot}
+            defaultOutputRoot={
+              nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+              nonTemporaryOutputDir(storageRootPath)
+            }
             initialConcurrency={session.concurrency}
             aoiGeometry={session.aoiGeometry}
             aoiBbox={session.aoiBbox}
             aoiLabel={session.aoiLabel}
             onClose={() => setOpticalAoiClipSession((current) => current === session ? null : current)}
             onPrecheck={precheckOpticalAoiCoverage}
-            onPickDirectory={async () => {
-              const picked = await pickDirectory(translate("panels.opticalAoiClip.outputDirLabel"));
+            onPickDirectory={async (currentDir) => {
+              const picked = await pickDirectory(
+                translate("panels.opticalAoiClip.outputDirLabel"),
+                currentDir || readLastDownloadDir() || undefined,
+              );
               return picked && picked.ok && picked.path ? picked.path : null;
             }}
             onSubmit={async (request) => {
@@ -15087,6 +15171,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
                 throw new Error(res.error || translate("mapWorkbench.landsat.createFailed"));
               }
+              rememberLastDownloadDir(request.output_root);
               setOpticalAoiClipSession((current) => current === session ? null : current);
               setDownloadDrawerOpen(true);
               void taskOverviewSource.refreshNow().catch(() => {});
@@ -15199,9 +15284,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         <NisarSubsetConfirmation
           prepared={nisarSubsetConfirmation.prepared}
           outputRoot={nisarSubsetConfirmation.taskRequest.output_root}
+          defaultOutputRoot={
+            nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+            nonTemporaryOutputDir(storageRootPath)
+          }
           taskRequest={nisarSubsetConfirmation.taskRequest}
-          onChooseDirectory={async () => {
-            const picked = await pickDirectory("选择 NISAR 裁剪任务输出目录");
+          onChooseDirectory={async (currentDir) => {
+            const picked = await pickDirectory(
+              "选择 NISAR 裁剪任务输出目录",
+              currentDir || readLastDownloadDir() || undefined,
+            );
             if (!picked.ok) throw new Error(formatBridgeError(picked));
             return picked.path?.trim() || null;
           }}
@@ -15217,6 +15309,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           aoiBbox={workingAoi}
           aoiLabel={aoiLabel || "当前研究区"}
           initialOutputRoot={nisarMultiLevelModalSession.outputRoot}
+          defaultOutputRoot={
+            nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
+            nonTemporaryOutputDir(storageRootPath)
+          }
           batchId={nisarMultiLevelModalSession.batchId}
           batchRevision={nisarMultiLevelModalSession.batchRevision}
           rslcSelections={nisarMultiLevelModalSession.rslcSelections}
@@ -15360,6 +15456,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
               }
               nisarMultiLevelSubmittedTaskRef.current = null;
+              rememberLastDownloadDir(cleanOut);
               setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
               await taskOverviewSource.refreshNow();
             }
@@ -15413,6 +15510,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             if (!res || res.ok !== true || res.queued !== true) {
               return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };
             }
+            rememberLastDownloadDir(requests[0]?.outputDir);
             return { ok: true, queued: true };
           }}
           onClose={handleCloseNisarMultiLevelModal}

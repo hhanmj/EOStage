@@ -10,6 +10,7 @@ import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
 import {
   landsatContentSelectionLabel,
@@ -217,7 +218,8 @@ function acquisitionSummary(
 
 export interface DownloadDestinationConfirmationProps {
   draft: DownloadAcquisitionDraft;
-  chooseDirectory: () => Promise<string | null>;
+  chooseDirectory: (currentDir?: string) => Promise<string | null>;
+  defaultOutputRoot?: string | null;
   onCancel: () => void;
   onCancelPreparation?: () => Promise<void>;
   preparationRequestId?: string;
@@ -267,6 +269,7 @@ const RADIO_INPUT_CLASS =
 export function DownloadDestinationConfirmation({
   draft,
   chooseDirectory,
+  defaultOutputRoot,
   onCancel,
   onCancelPreparation,
   preparationRequestId,
@@ -514,10 +517,11 @@ export function DownloadDestinationConfirmation({
   const useUnifiedOpticalSheet = false;
 
   async function handleChooseDirectory() {
-    if (busy) return;
+    if (busy || state.status === "idle") return;
+    const currentOutputRoot = state.outputRoot;
     dispatch({ type: "begin_directory_selection" });
     try {
-      const outputRoot = await chooseDirectory();
+      const outputRoot = await chooseDirectory(currentOutputRoot);
       if (outputRoot && isTemporarySystemDownloadPath(outputRoot)) {
         dispatch({ type: "directory_selection_cancelled" });
         dispatch({ type: "output_root_changed", outputRoot });
@@ -741,7 +745,25 @@ export function DownloadDestinationConfirmation({
         </div>
 
         <div className="mt-4 space-y-1.5">
-          <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+            {shouldShowResetToDefaultDir(state.outputRoot, defaultOutputRoot) && defaultOutputRoot && (
+              <button
+                type="button"
+                data-testid="reset-default-download-dir"
+                disabled={busy}
+                title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                onClick={() => {
+                  const next = defaultOutputRoot.trim();
+                  dispatch({ type: "output_root_changed", outputRoot: next });
+                  onOutputRootChange?.(next);
+                }}
+                className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                {t("panels.downloadDestination.resetToDefault")}
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
             <Input
               id="download-destination-output"

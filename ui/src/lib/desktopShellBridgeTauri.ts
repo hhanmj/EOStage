@@ -4322,6 +4322,18 @@ export function createTauriDesktopShellBridge(
           })) as string | null) ?? null
         );
       },
+      desktopLastDownloadDirGet: async (): Promise<string | null> => {
+        return (
+          ((await dependencies.invoke("desktop_last_download_dir_get")) as string | null) ?? null
+        );
+      },
+      desktopLastDownloadDirSet: async (path: string): Promise<string | null> => {
+        return (
+          ((await dependencies.invoke("desktop_last_download_dir_set", {
+            path,
+          })) as string | null) ?? null
+        );
+      },
       getCacheSummary: async (): Promise<{ ok?: boolean; cache_dir?: string } | null> => {
         return ((await dependencies.invoke("get_cache_summary")) as {
           ok?: boolean;
@@ -5368,7 +5380,15 @@ export function createTauriDesktopShellBridge(
           ...(translatedFilters ? { filters: translatedFilters } : {}),
         });
       },
-      pickDirectory: (title) => pick({ title, multiple: false, directory: true }),
+      pickDirectory: (title, defaultPath) => {
+        const trimmedDefault = typeof defaultPath === "string" ? defaultPath.trim() : "";
+        return pick({
+          title,
+          multiple: false,
+          directory: true,
+          ...(trimmedDefault ? { defaultPath: trimmedDefault } : {}),
+        });
+      },
     },
   };
 }
