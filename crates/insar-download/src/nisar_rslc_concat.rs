@@ -2451,12 +2451,16 @@ fn collect_group_dataset_paths(
             collect_group_dataset_paths(&sub, &full, out)?;
         } else if group.dataset(&name).is_ok() {
             out.push(full);
+        } else {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "metadata member {full} cannot be opened as a group or dataset"
+            )));
         }
     }
     Ok(())
 }
 
-unsafe fn h5_type_is_fixed_non_vlen(tid: hdf5_sys::h5i::hid_t) -> bool {
+unsafe fn h5_type_is_fixed_non_vlen(tid: hdf5_sys::h5i::hid_t) -> Result<bool, String> {
     use hdf5_sys::h5t::{
         H5T_class_t, H5Tclose, H5Tget_class, H5Tget_member_type, H5Tget_nmembers, H5Tget_super,
         H5Tis_variable_str,
@@ -2467,39 +2471,71 @@ unsafe fn h5_type_is_fixed_non_vlen(tid: hdf5_sys::h5i::hid_t) -> bool {
         | H5T_class_t::H5T_FLOAT
         | H5T_class_t::H5T_BITFIELD
         | H5T_class_t::H5T_OPAQUE
-        | H5T_class_t::H5T_TIME => true,
-        H5T_class_t::H5T_STRING => H5Tis_variable_str(tid) <= 0,
+        | H5T_class_t::H5T_TIME => Ok(true),
+        H5T_class_t::H5T_STRING => {
+            let is_var = H5Tis_variable_str(tid);
+            if is_var < 0 {
+                return Err("H5Tis_variable_str failed".to_owned());
+            }
+            Ok(is_var == 0)
+        }
         H5T_class_t::H5T_ENUM | H5T_class_t::H5T_ARRAY => {
             let super_tid = H5Tget_super(tid);
             if super_tid < 0 {
-                return false;
+                return Err("H5Tget_super failed".to_owned());
             }
-            let ok = h5_type_is_fixed_non_vlen(super_tid);
+            let res = h5_type_is_fixed_non_vlen(super_tid);
             H5Tclose(super_tid);
-            ok
+            res
         }
         H5T_class_t::H5T_COMPOUND => {
             let n = H5Tget_nmembers(tid);
             if n < 0 {
-                return false;
+                return Err("H5Tget_nmembers failed".to_owned());
             }
-            let Ok(n_u32) = u32::try_from(n) else {
-                return false;
-            };
+            let n_u32 =
+                u32::try_from(n).map_err(|_| "compound member count overflow".to_owned())?;
             for i in 0..n_u32 {
                 let mtid = H5Tget_member_type(tid, i);
                 if mtid < 0 {
-                    return false;
+                    return Err(format!("H5Tget_member_type({i}) failed"));
                 }
                 let ok = h5_type_is_fixed_non_vlen(mtid);
                 H5Tclose(mtid);
-                if !ok {
-                    return false;
+                if !ok? {
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
+    }
+}
+
+fn dataset_is_vlen_string(ds: &hdf5::Dataset, path: &str) -> Result<bool, NisarRslcConcatError> {
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        let tid = H5Dget_type(ds.id());
+        if tid < 0 {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "H5Dget_type failed on metadata dataset {path}"
+            )));
+        }
+        let cls = hdf5_sys::h5t::H5Tget_class(tid);
+        let res = if cls == hdf5_sys::h5t::H5T_class_t::H5T_STRING {
+            let is_var = hdf5_sys::h5t::H5Tis_variable_str(tid);
+            if is_var < 0 {
+                Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "H5Tis_variable_str failed on metadata dataset {path}"
+                )))
+            } else {
+                Ok(is_var > 0)
+            }
+        } else {
+            Ok(false)
+        };
+        H5Tclose(tid);
+        res
     }
 }
 
@@ -2525,7 +2561,16 @@ fn read_fixed_metadata_raw_bytes(
             )));
         }
         let cls = hdf5_sys::h5t::H5Tget_class(tid);
-        if !h5_type_is_fixed_non_vlen(tid) {
+        let is_fixed = match h5_type_is_fixed_non_vlen(tid) {
+            Ok(v) => v,
+            Err(err) => {
+                H5Tclose(tid);
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "type check failed on metadata dataset {path}: {err}"
+                )));
+            }
+        };
+        if !is_fixed {
             H5Tclose(tid);
             return Err(NisarRslcConcatError::VerificationFailed(format!(
                 "unsupported variable-length or non-fixed metadata dataset {path} (class={cls:?})"
@@ -2590,17 +2635,32 @@ fn hash_metadata_dataset(
         }
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
-    } else if let Ok(items) = read_string_list(&ds) {
-        hasher.update(b"strlist:");
-        hasher.update((items.len() as u64).to_le_bytes());
-        for it in items {
-            hasher.update((it.len() as u64).to_le_bytes());
-            hasher.update(it.as_bytes());
+    } else if dataset_is_vlen_string(&ds, path)? {
+        let sh = ds.shape();
+        if let Ok(items) = read_string_list(&ds) {
+            hasher.update(b"vlenstrlist:");
+            hasher.update((sh.len() as u64).to_le_bytes());
+            for d in sh {
+                hasher.update((d as u64).to_le_bytes());
+            }
+            hasher.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                hasher.update((it.len() as u64).to_le_bytes());
+                hasher.update(it.as_bytes());
+            }
+        } else if let Ok(s) = read_scalar_string(&ds) {
+            hasher.update(b"vlenstr:");
+            hasher.update((sh.len() as u64).to_le_bytes());
+            for d in sh {
+                hasher.update((d as u64).to_le_bytes());
+            }
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        } else {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "failed to read variable-length string metadata dataset {path}"
+            )));
         }
-    } else if let Ok(s) = read_scalar_string(&ds) {
-        hasher.update(b"str:");
-        hasher.update((s.len() as u64).to_le_bytes());
-        hasher.update(s.as_bytes());
     } else {
         let (cls_id, elem_size, sh, bytes) = read_fixed_metadata_raw_bytes(&ds, path)?;
         hasher.update(b"fixed:");
@@ -7575,10 +7635,14 @@ mod tests {
         let dir = test_temp_dir("reuse_enum_hash");
         let (f73, f74) = write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
 
-        // Attach a fixed-size H5T_ENUM metadata dataset to both inputs under metadata/.
+        // Attach a fixed-size H5T_ENUM metadata dataset under processingInformation/algorithms
+        // (a subtree copied verbatim into the concatenated output!).
+        let enum_rel = "science/LSAR/RSLC/metadata/processingInformation/algorithms";
+        let enum_full = format!("/{enum_rel}/qaModeEnum");
         let write_enum_ds = |path: &Path, val: u8| {
             let h5 = H5File::open_rw(path).unwrap();
-            let grp = h5.group("/science/LSAR/RSLC/metadata").unwrap();
+            let root = h5.group(".").unwrap();
+            let grp = ensure_group_path(&root, enum_rel).unwrap();
             let _ = grp.unlink("qaModeEnum");
             let _guard = hdf5_sys::LOCK.lock();
             unsafe {
@@ -7627,6 +7691,36 @@ mod tests {
             }
             h5.flush().unwrap();
         };
+        let read_enum_bytes = |path: &Path| -> [u8; 2] {
+            let h5 = H5File::open(path).unwrap();
+            let ds = h5
+                .dataset(&enum_full)
+                .expect("qaModeEnum must exist in output");
+            let (_, _, _, bytes) = read_fixed_metadata_raw_bytes(&ds, &enum_full).unwrap();
+            [bytes[0], bytes[1]]
+        };
+        let overwrite_enum_in_place = |path: &Path, val: u8| {
+            let h5 = H5File::open_rw(path).unwrap();
+            let ds = h5.dataset(&enum_full).unwrap();
+            let _guard = hdf5_sys::LOCK.lock();
+            unsafe {
+                let tid = H5Dget_type(ds.id());
+                assert!(tid >= 0);
+                let buf = [val, 0u8];
+                assert!(
+                    H5Dwrite(
+                        ds.id(),
+                        tid,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        buf.as_ptr().cast(),
+                    ) >= 0
+                );
+                H5Tclose(tid);
+            }
+            h5.flush().unwrap();
+        };
         write_enum_ds(&f73, 0);
         write_enum_ds(&f74, 0);
 
@@ -7644,9 +7738,11 @@ mod tests {
         })
         .expect("initial concat with H5T_ENUM metadata should succeed");
         assert!(!first.collision_renamed);
+        assert_eq!(read_enum_bytes(&first.output_path), [0, 0]);
 
-        // Mutate the enum value in the existing output (same shape, same enum dtype!).
-        write_enum_ds(&first.output_path, 1);
+        // Mutate the enum value IN PLACE in the first output (same path, dataset count, shape, dtype!).
+        overwrite_enum_in_place(&first.output_path, 1);
+        assert_eq!(read_enum_bytes(&first.output_path), [1, 0]);
         let modified_bytes = fs::read(&first.output_path).unwrap();
         assert!(existing_file_matches_identity(
             &first.output_path,
@@ -7666,6 +7762,7 @@ mod tests {
         .expect("modified H5T_ENUM metadata must reject reuse via suffixed no-clobber file");
         assert!(second.collision_renamed);
         assert_ne!(second.output_path, first.output_path);
+        assert_eq!(read_enum_bytes(&second.output_path), [0, 0]);
         assert_eq!(fs::read(&first.output_path).unwrap(), modified_bytes);
 
         let _ = fs::remove_dir_all(&dir);
