@@ -45,6 +45,66 @@ function outcomeForStatus(status: string): NisarSubsetSubmissionOutcome {
   };
 }
 
+function matchesExpectedOverviewTask(
+  task: ApplicationTask,
+  expectedOutputRoot: string,
+  minSelectedCount: number,
+  maxSelectedCount: number,
+): boolean {
+  return (
+    (task.output_dir === undefined ||
+      sameNisarOutputRoot(task.output_dir, expectedOutputRoot)) &&
+    task.items_count !== undefined &&
+    task.items_count >= minSelectedCount &&
+    task.items_count <= maxSelectedCount
+  );
+}
+
+/**
+ * Before retrying `startNewlyConfirmedTask` on a previously confirmed
+ * submission, reconcile its current backend state via a fresh overview query.
+ * Returns a ready outcome when the task already exists in an accepted active
+ * or terminal state (`queued`, `running`, `completed`, `failed`) so callers
+ * finish cleanly without issuing a failing start command.
+ */
+export async function reconcileConfirmedNisarSubmissionBeforeStart(params: {
+  taskId: string;
+  expectedOutputRoot: string;
+  minSelectedCount: number;
+  maxSelectedCount: number;
+  readFreshOverviewTasks: () => Promise<ApplicationTask[]>;
+}): Promise<NisarSubsetSubmissionOutcome | null> {
+  const {
+    taskId,
+    expectedOutputRoot,
+    minSelectedCount,
+    maxSelectedCount,
+    readFreshOverviewTasks,
+  } = params;
+  let freshTasks: ApplicationTask[];
+  try {
+    freshTasks = await readFreshOverviewTasks();
+  } catch {
+    return null;
+  }
+  const overviewTask = freshTasks.find((task) => task.task_id === taskId) ?? null;
+  if (
+    !overviewTask ||
+    !matchesExpectedOverviewTask(overviewTask, expectedOutputRoot, minSelectedCount, maxSelectedCount)
+  ) {
+    return null;
+  }
+  if (
+    overviewTask.status === "queued" ||
+    overviewTask.status === "running" ||
+    overviewTask.status === "completed" ||
+    overviewTask.status === "failed"
+  ) {
+    return outcomeForStatus(overviewTask.status);
+  }
+  return null;
+}
+
 /**
  * Confirm that a newly created/started NISAR subset task is present in the
  * returned CoreRestore snapshot (or a genuinely fresh Download Center overview
@@ -91,11 +151,7 @@ export async function verifyNisarSubsetTaskEnteredQueue(params: {
     const overviewTask = freshTasks.find((task) => task.task_id === taskId) ?? null;
     if (
       overviewTask &&
-      (overviewTask.output_dir === undefined ||
-        sameNisarOutputRoot(overviewTask.output_dir, expectedOutputRoot)) &&
-      overviewTask.items_count !== undefined &&
-      overviewTask.items_count >= minSelectedCount &&
-      overviewTask.items_count <= maxSelectedCount
+      matchesExpectedOverviewTask(overviewTask, expectedOutputRoot, minSelectedCount, maxSelectedCount)
     ) {
       return outcomeForStatus(overviewTask.status);
     }

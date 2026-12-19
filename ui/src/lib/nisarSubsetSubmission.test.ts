@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   abandonUnstartedNisarSubmission,
+  reconcileConfirmedNisarSubmissionBeforeStart,
   sameNisarOutputRoot,
   verifyNisarSubsetTaskEnteredQueue,
   type UnstartedNisarSubmission,
@@ -360,4 +361,121 @@ test("abandonUnstartedNisarSubmission skips unconfirmed submissions and cancels 
   });
   assert.equal(cancelFailed.outcome, "cancel_failed");
   assert.ok(cancelFailed.outcome === "cancel_failed" && cancelFailed.errorText.includes("revision locked"));
+});
+
+test("reconcileConfirmedNisarSubmissionBeforeStart finishes accepted active/terminal tasks and defers paused/cancelled/mismatched/error", async () => {
+  for (const status of ["queued", "running", "completed"] as const) {
+    const result = await reconcileConfirmedNisarSubmissionBeforeStart({
+      taskId: "nisar-subset-retry-1",
+      expectedOutputRoot: "e:/downloads/nisar/",
+      minSelectedCount: 1,
+      maxSelectedCount: 1,
+      readFreshOverviewTasks: async () => [
+        {
+          task_id: "nisar-subset-retry-1",
+          revision: 3,
+          category: "scene_download",
+          name: "NISAR",
+          provider: "ASF",
+          dataset: "NISAR",
+          status,
+          done_bytes: 100,
+          total_bytes: 100,
+          output_dir: "E:\\downloads\\nisar",
+          items_count: 1,
+        },
+      ],
+    });
+    assert.deepEqual(result, {
+      ready: true,
+      noticeTone: "neutral",
+      noticeText: "NISAR AOI 裁剪任务已创建并进入下载队列。",
+    });
+  }
+
+  const failed = await reconcileConfirmedNisarSubmissionBeforeStart({
+    taskId: "nisar-subset-retry-1",
+    expectedOutputRoot: "/data/nisar",
+    minSelectedCount: 1,
+    maxSelectedCount: 1,
+    readFreshOverviewTasks: async () => [
+      {
+        task_id: "nisar-subset-retry-1",
+        revision: 3,
+        category: "scene_download",
+        name: "NISAR",
+        provider: "ASF",
+        dataset: "NISAR",
+        status: "failed",
+        done_bytes: 10,
+        total_bytes: 100,
+        output_dir: "/data/nisar/",
+        items_count: 1,
+      },
+    ],
+  });
+  assert.deepEqual(failed, {
+    ready: true,
+    noticeTone: "neutral",
+    noticeText: "NISAR AOI 裁剪任务已创建，请在下载中心查看当前状态。",
+  });
+
+  for (const status of ["paused", "cancelled"] as const) {
+    const result = await reconcileConfirmedNisarSubmissionBeforeStart({
+      taskId: "nisar-subset-retry-1",
+      expectedOutputRoot: "/data/nisar",
+      minSelectedCount: 1,
+      maxSelectedCount: 1,
+      readFreshOverviewTasks: async () => [
+        {
+          task_id: "nisar-subset-retry-1",
+          revision: 2,
+          category: "scene_download",
+          name: "NISAR",
+          provider: "ASF",
+          dataset: "NISAR",
+          status,
+          done_bytes: 0,
+          total_bytes: 100,
+          output_dir: "/data/nisar",
+          items_count: 1,
+        },
+      ],
+    });
+    assert.equal(result, null, `expected null for status=${status}`);
+  }
+
+  const mismatched = await reconcileConfirmedNisarSubmissionBeforeStart({
+    taskId: "nisar-subset-retry-1",
+    expectedOutputRoot: "/data/nisar",
+    minSelectedCount: 1,
+    maxSelectedCount: 1,
+    readFreshOverviewTasks: async () => [
+      {
+        task_id: "nisar-subset-retry-1",
+        revision: 3,
+        category: "scene_download",
+        name: "NISAR",
+        provider: "ASF",
+        dataset: "NISAR",
+        status: "completed",
+        done_bytes: 100,
+        total_bytes: 100,
+        output_dir: "/other/dir",
+        items_count: 1,
+      },
+    ],
+  });
+  assert.equal(mismatched, null);
+
+  const overviewError = await reconcileConfirmedNisarSubmissionBeforeStart({
+    taskId: "nisar-subset-retry-1",
+    expectedOutputRoot: "/data/nisar",
+    minSelectedCount: 1,
+    maxSelectedCount: 1,
+    readFreshOverviewTasks: async () => {
+      throw new Error("overview down");
+    },
+  });
+  assert.equal(overviewError, null);
 });

@@ -561,7 +561,9 @@ import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeome
 import { nisarSubsetSceneSourceFromScene } from "@/lib/nisarSubsetScenes";
 import {
   abandonUnstartedNisarSubmission,
+  reconcileConfirmedNisarSubmissionBeforeStart,
   verifyNisarSubsetTaskEnteredQueue,
+  type NisarSubsetSubmissionOutcome,
   type UnstartedNisarSubmission,
 } from "@/lib/nisarSubsetSubmission";
 import type {
@@ -8448,25 +8450,36 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
     const alreadyConfirmed =
       nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
+    let outcome: NisarSubsetSubmissionOutcome | null = null;
     if (!alreadyConfirmed) {
       const confirmed = await confirmNisarSubsetBatchTaskV2(request);
       if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
       if (nisarMultiLevelSubmittedTaskRef.current?.taskId === request.task_id) {
         nisarMultiLevelSubmittedTaskRef.current.confirmedRequest = request;
       }
+    } else {
+      outcome = await reconcileConfirmedNisarSubmissionBeforeStart({
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
     }
-    const started = await startNewlyConfirmedTask(request.task_id);
-    if (!started.ok) throw new Error(formatBridgeError(started));
-    const outcome = await verifyNisarSubsetTaskEnteredQueue({
-      snapshot: started,
-      taskId: request.task_id,
-      expectedOutputRoot: request.output_root,
-      minSelectedCount: request.items.length,
-      maxSelectedCount: request.items.length,
-      readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
-    });
-    if (!outcome.ready) {
-      throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+    if (!outcome?.ready) {
+      const started = await startNewlyConfirmedTask(request.task_id);
+      if (!started.ok) throw new Error(formatBridgeError(started));
+      outcome = await verifyNisarSubsetTaskEnteredQueue({
+        snapshot: started,
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
+      if (!outcome.ready) {
+        throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+      }
     }
     nisarMultiLevelSubmittedTaskRef.current = null;
     setNisarSubsetConfirmation(null);

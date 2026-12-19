@@ -36,9 +36,11 @@ use insar_provider::catalog::{
 };
 use insar_store::{
     embed_nisar_subset_prepared_intent_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
-    NisarAppendReceiptStatus, NisarArchivedRecoveryReceiptStatus, NisarSuccessorReceiptStatus,
+    validate_nisar_subset_plan_v2_metadata, NisarAppendReceiptStatus,
+    NisarArchivedRecoveryReceiptStatus, NisarSuccessorReceiptStatus,
     StoreAppendExplicitTaskItemsRequest, StoreCreateHistoricalExplicitTaskRequest, StoreError,
     StoreNisarAppendIdentity, StoreNisarSuccessorIdentity, StoredTask, StoredWorkbench, TaskStore,
+    NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1893,7 +1895,10 @@ impl ApplicationService {
                         && existing.snapshot.layout == task_request.layout
                         && existing.runtime.concurrency == task_request.concurrency
                         && existing.snapshot.created_at == task_request.created_at
-                        && existing.snapshot.candidates == task_items;
+                        && nisar_subset_candidates_match_replay(
+                            &existing.snapshot.candidates,
+                            &task_items,
+                        );
                     if !matches_replay {
                         return Err(ApplicationServiceError::NisarSubsetV2TaskConflict);
                     }
@@ -3139,6 +3144,46 @@ fn nisar_subset_non_paused_item_count(runtime: &TaskRuntimeSnapshot) -> usize {
         + runtime.failed_item_ids.len()
         + runtime.skipped_item_ids.len()
         + runtime.cancelled_item_ids.len()
+}
+
+fn nisar_subset_candidate_matches_replay(existing: &SnapshotItem, expected: &SnapshotItem) -> bool {
+    if existing
+        .metadata
+        .contains_key(NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY)
+        && validate_nisar_subset_plan_v2_metadata(&existing.metadata).is_err()
+    {
+        return false;
+    }
+    let mut existing_normalized = existing.clone();
+    existing_normalized
+        .metadata
+        .remove(NISAR_SUBSET_PLAN_V2_ENVELOPE_METADATA_KEY);
+    if let (Some(existing_access), Some(expected_access)) = (
+        existing_normalized.asset_access.as_mut(),
+        expected.asset_access.as_ref(),
+    ) {
+        if expected_access.expected_size_bytes.is_none()
+            && existing_access
+                .expected_size_bytes
+                .is_some_and(|size| size > 0)
+        {
+            existing_access.expected_size_bytes = None;
+        }
+    }
+    existing_normalized == *expected
+}
+
+fn nisar_subset_candidates_match_replay(
+    existing: &[SnapshotItem],
+    expected: &[SnapshotItem],
+) -> bool {
+    existing.len() == expected.len()
+        && existing
+            .iter()
+            .zip(expected.iter())
+            .all(|(existing_item, expected_item)| {
+                nisar_subset_candidate_matches_replay(existing_item, expected_item)
+            })
 }
 
 fn is_exact_nisar_v2_subset_task(stored: &StoredTask, task_id: &str) -> bool {

@@ -20,13 +20,13 @@ use insar_core::{
     AssetResolverParameters, AssetRole, CatalogSearchQuery, CatalogSearchResponse, ContractError,
     DownloadItemProgress, DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenAssetAccess,
     FrozenSearchBatch, NisarSubsetDependencyEvidenceAuthorityV2, NisarSubsetDependencyRelationV2,
-    NisarSubsetFrequency, NisarSubsetGeometryRoleV2, NisarSubsetQualityStatusV2,
-    NisarSubsetSourceDependencyEdgeV2, NisarSubsetSourceDependencyGraphV2,
-    NisarSubsetSourceDependencyNodeKindV2, NisarSubsetSourceDependencyNodeV2,
-    NisarSubsetTransferModeV2, ProviderResult, SearchWorkbenchState, SnapshotItem,
-    StableAssetReference, StoreArchiveTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
-    StoreUpdateTaskRequest, TaskLifecycleStatus, TaskStateCommandKind,
-    NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
+    NisarSubsetFrequency, NisarSubsetGeometryRoleV2, NisarSubsetPlanMetadataEvidenceV2,
+    NisarSubsetPlanV2, NisarSubsetQualityStatusV2, NisarSubsetSourceDependencyEdgeV2,
+    NisarSubsetSourceDependencyGraphV2, NisarSubsetSourceDependencyNodeKindV2,
+    NisarSubsetSourceDependencyNodeV2, NisarSubsetTransferModeV2, ProviderResult,
+    SearchWorkbenchState, SnapshotItem, StableAssetReference, StoreArchiveTaskRequest,
+    StoreSearchBatchRequest, StoreTaskCommand, StoreUpdateTaskRequest, TaskLifecycleStatus,
+    TaskStateCommandKind, NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT,
     NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_SCHEMA_VERSION,
 };
 use insar_download::{DownloadWork, DownloadWorker, WorkerControl};
@@ -35,7 +35,10 @@ use insar_provider::catalog::{
     BHOONIDHI_PROVIDER_ID, BHOONIDHI_RESOLVER_POLICY_ID,
 };
 use insar_service::{LiveAsfSearch, LiveCatalogSearch};
-use insar_store::{parse_nisar_subset_prepared_intent_v2_envelope, TaskStore};
+use insar_store::{
+    parse_nisar_subset_plan_v2_envelope, parse_nisar_subset_prepared_intent_v2_envelope,
+    StoreAttachNisarSubsetExecutionPlanV2Request, TaskStore,
+};
 use serde_json::{json, Map, Value};
 
 const BATCH_ID: &str = "nisar-source-batch";
@@ -3449,5 +3452,225 @@ fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_clo
     assert_eq!(completed_err.code(), "V3_APPLICATION_INVALID_REQUEST");
 
     running_service.shutdown().unwrap();
+    let _ = fs::remove_dir_all(&output_root);
+}
+
+#[test]
+fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_identity_mismatch() {
+    fn replay_fixture_graph() -> NisarSubsetSourceDependencyGraphV2 {
+        use NisarSubsetDependencyRelationV2 as Relation;
+        use NisarSubsetSourceDependencyNodeKindV2 as Kind;
+
+        let make_node = |kind: Kind, path: &str| NisarSubsetSourceDependencyNodeV2 {
+            source_path: path.to_owned(),
+            kind,
+            attribute_name: (kind == Kind::Attribute).then(|| "Conventions".to_owned()),
+        };
+        let make_edge =
+            |dep: &str, target: &str, relation: Relation| NisarSubsetSourceDependencyEdgeV2 {
+                dependent_path: dep.to_owned(),
+                dependency_path: target.to_owned(),
+                relation,
+            };
+
+        let identification = "/science/LSAR/identification/granuleId";
+        let provenance = "/science/LSAR/identification/productVersion";
+        let attribute = "/";
+        let other = "/science/LSAR/RSLC/metadata/orbit";
+        let mut nodes = vec![
+            make_node(Kind::IdentificationMetadata, identification),
+            make_node(Kind::ProvenanceMetadata, provenance),
+            make_node(Kind::Attribute, attribute),
+            make_node(Kind::OtherScientificDependency, other),
+        ];
+        let mut edges = Vec::new();
+        for (frequency, polarizations) in [("A", &["HH", "HV"][..]), ("B", &["HH"][..])] {
+            let coordinate = format!(
+                "/science/LSAR/RSLC/metadata/geolocationGrid/frequency{frequency}/coordinateX"
+            );
+            let dimension =
+                format!("/science/LSAR/RSLC/swaths/frequency{frequency}/zeroDopplerTime");
+            let mask =
+                format!("/science/LSAR/RSLC/swaths/frequency{frequency}/inputDataExceptionMask");
+            nodes.extend([
+                make_node(Kind::CoordinateDataset, &coordinate),
+                make_node(Kind::DimensionScale, &dimension),
+                make_node(Kind::ValidityMask, &mask),
+            ]);
+            for polarization in polarizations {
+                let science =
+                    format!("/science/LSAR/RSLC/swaths/frequency{frequency}/{polarization}");
+                nodes.push(make_node(Kind::ScienceDataset, &science));
+                edges.extend([
+                    make_edge(&science, &coordinate, Relation::Coordinate),
+                    make_edge(&science, &dimension, Relation::DimensionScale),
+                    make_edge(&science, &mask, Relation::ValidityMask),
+                    make_edge(&science, identification, Relation::RequiredMetadata),
+                    make_edge(&science, provenance, Relation::Provenance),
+                    make_edge(&science, attribute, Relation::RequiredAttribute),
+                    make_edge(&science, other, Relation::OtherScientificDependency),
+                ]);
+            }
+        }
+        NisarSubsetSourceDependencyGraphV2 {
+            graph_contract: NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_CONTRACT.to_owned(),
+            schema_version: NISAR_SUBSET_SOURCE_DEPENDENCY_GRAPH_V2_SCHEMA_VERSION,
+            evidence_authority: NisarSubsetDependencyEvidenceAuthorityV2::ReviewedSourceEvidenceV1,
+            evidence_sha256: "c".repeat(64),
+            nodes,
+            edges,
+        }
+    }
+
+    let database = TempStore::new("replay-after-plan-attach");
+    freeze_source(&database.0);
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-nisar-replay-plan-attach-{}",
+        std::process::id()
+    ));
+    let service = fixture_service(&database.0);
+
+    let prepared = service
+        .prepare_nisar_subset_batch_v2(&prepare_request(
+            vec![ITEM_1.to_owned()],
+            rectangle(1.0, 1.0, 5.0, 5.0),
+        ))
+        .unwrap();
+    let intent = prepared.intents[0].intent.clone();
+    let task_id = "nisar-v2-plan-attached-replay".to_owned();
+    let req = NisarConfirmSubsetBatchTaskV2Request {
+        source_batch_id: BATCH_ID.to_owned(),
+        expected_workbench_revision: prepared.workbench_revision,
+        items: prepared
+            .intents
+            .into_iter()
+            .map(|value| NisarConfirmSubsetBatchItemV2 {
+                source_item_id: value.source_item_id,
+                prepared_intent: value.intent,
+            })
+            .collect(),
+        task_id: task_id.clone(),
+        output_root: output_root.clone(),
+        layout: DownloadLayout::Direct,
+        concurrency: 1,
+        created_at: "2026-09-05T00:05:00Z".to_owned(),
+    };
+    service.confirm_nisar_subset_batch_task_v2(&req).unwrap();
+
+    // Advance task to Running with ITEM_1 active, then attach the worker's frozen execution plan.
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        for (expected_revision, kind, item_ids, event_suffix) in [
+            (0, TaskStateCommandKind::ResumeTask, vec![], "resume-task"),
+            (
+                1,
+                TaskStateCommandKind::ResumeItems,
+                vec![ITEM_1.to_owned()],
+                "resume-item",
+            ),
+            (
+                2,
+                TaskStateCommandKind::ActivateItems,
+                vec![ITEM_1.to_owned()],
+                "activate-item",
+            ),
+        ] {
+            store
+                .update_task(&StoreUpdateTaskRequest {
+                    task_id: task_id.clone(),
+                    expected_revision,
+                    command: StoreTaskCommand { kind, item_ids },
+                    event_id: format!("{task_id}:{event_suffix}"),
+                    occurred_at: "2026-09-05T00:05:01Z".to_owned(),
+                })
+                .unwrap();
+        }
+        let plan = NisarSubsetPlanV2::build_from_prepared_intent(
+            intent.clone(),
+            replay_fixture_graph(),
+            NisarSubsetPlanMetadataEvidenceV2 {
+                source_estimate: None,
+                transfer_estimate: None,
+                derived_estimate: None,
+                warnings: Vec::new(),
+            },
+        )
+        .unwrap();
+        store
+            .attach_nisar_subset_execution_plan_v2(&StoreAttachNisarSubsetExecutionPlanV2Request {
+                task_id: task_id.clone(),
+                item_id: ITEM_1.to_owned(),
+                prepared_intent_sha256: intent.canonical_intent_sha256.clone(),
+                expected_revision: 3,
+                occurred_at: "2026-09-05T00:05:02Z".to_owned(),
+                plan,
+            })
+            .unwrap();
+    }
+
+    // Identical replay after execution plan freeze must succeed idempotently.
+    let replayed = service
+        .confirm_nisar_subset_batch_task_v2(&req)
+        .expect("identical confirm replay after plan attach must succeed");
+    assert_eq!(
+        replayed
+            .core
+            .tasks
+            .iter()
+            .find(|task| task.task_id == task_id)
+            .unwrap()
+            .status,
+        TaskLifecycleStatus::Running
+    );
+    {
+        let store = TaskStore::open(&database.0).unwrap();
+        let stored = store.load_task_record(&task_id).unwrap().unwrap();
+        assert!(
+            parse_nisar_subset_plan_v2_envelope(&stored.snapshot.candidates[0].metadata)
+                .unwrap()
+                .is_some(),
+            "attached execution plan envelope must remain persisted after replay"
+        );
+    }
+
+    // Mismatched AOI, polarization, and frequency must still fail closed with TASK_CONFLICT.
+    let mut mismatch_aoi = prepare_request(vec![ITEM_1.to_owned()], rectangle(2.0, 2.0, 6.0, 6.0));
+    mismatch_aoi.expected_workbench_revision = req.expected_workbench_revision;
+    let mismatch_pol = NisarPrepareSubsetBatchV2Request {
+        selected_polarizations: vec!["HH".to_owned()],
+        ..prepare_request(vec![ITEM_1.to_owned()], rectangle(1.0, 1.0, 5.0, 5.0))
+    };
+    let mismatch_freq = NisarPrepareSubsetBatchV2Request {
+        selected_frequency: "B".to_owned(),
+        selected_frequencies: vec!["B".to_owned()],
+        selected_polarizations: vec!["HH".to_owned()],
+        ..prepare_request(vec![ITEM_1.to_owned()], rectangle(1.0, 1.0, 5.0, 5.0))
+    };
+    for (label, bad_prepare) in [
+        ("aoi", mismatch_aoi),
+        ("polarization", mismatch_pol),
+        ("frequency", mismatch_freq),
+    ] {
+        let bad_prepared = service.prepare_nisar_subset_batch_v2(&bad_prepare).unwrap();
+        let mut bad_req = req.clone();
+        bad_req.items = bad_prepared
+            .intents
+            .into_iter()
+            .map(|value| NisarConfirmSubsetBatchItemV2 {
+                source_item_id: value.source_item_id,
+                prepared_intent: value.intent,
+            })
+            .collect();
+        let err = service
+            .confirm_nisar_subset_batch_task_v2(&bad_req)
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            "NISAR_SUBSET_V2_TASK_CONFLICT",
+            "mismatched {label} must return NISAR_SUBSET_V2_TASK_CONFLICT"
+        );
+    }
+
+    service.shutdown().unwrap();
     let _ = fs::remove_dir_all(&output_root);
 }
