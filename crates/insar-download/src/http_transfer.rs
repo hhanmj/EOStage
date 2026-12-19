@@ -2205,6 +2205,7 @@ impl HttpTransfer {
         if_range: &str,
         runtime_bearer: Option<&SecretString>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
         rate_limit_wait_budget: std::time::Duration,
         rate_limit_waited: &mut std::time::Duration,
     ) -> ExactRangeSendOutcome {
@@ -2217,7 +2218,7 @@ impl HttpTransfer {
             cancelled,
             1,
             true,
-            None,
+            Some(reserve_request),
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),
@@ -2307,6 +2308,7 @@ impl HttpTransfer {
         end_exclusive: u64,
         runtime_bearer: Option<&SecretString>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        reserve_request: &dyn Fn() -> bool,
         rate_limit_wait_budget: std::time::Duration,
         rate_limit_waited: &mut std::time::Duration,
     ) -> ExactRangeSendOutcome {
@@ -2319,7 +2321,7 @@ impl HttpTransfer {
             cancelled,
             1,
             true,
-            None,
+            Some(reserve_request),
             true,
             Some(ExactRangeRateLimitWait::Budget(rate_limit_wait_budget)),
             Some(rate_limit_waited),

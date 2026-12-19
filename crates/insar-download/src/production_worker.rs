@@ -1361,7 +1361,7 @@ impl ProductionDownloadWorker {
             Ok((workspace_root, Some(pinned))) => {
                 let result =
                     open_and_verify_pinned_staging_workspace(&pinned, &workspace_root, anchored);
-                drop(pinned);
+                pinned.release();
                 result
             }
             Ok((workspace_root, None)) => {
@@ -5529,6 +5529,10 @@ struct PinnedStagingParentGuard {
 #[cfg(not(unix))]
 struct PinnedStagingParentGuard;
 
+impl PinnedStagingParentGuard {
+    fn release(self) {}
+}
+
 #[cfg(unix)]
 fn unix_dir_fd_identity_marker(fd: std::os::fd::RawFd) -> Result<String, Hdf5RangeTransferError> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -6380,21 +6384,42 @@ fn nisar_v2_stopped_result(
 struct BhoonidhiBearerAuthHookV2(Arc<crate::BhoonidhiSession>);
 
 #[cfg(feature = "nisar-subset-production")]
+fn classify_bhoonidhi_bearer_error(
+    error: crate::BhoonidhiAuthError,
+) -> crate::nisar_planning_v2::NisarBearerAuthErrorV2 {
+    use crate::nisar_planning_v2::NisarBearerAuthErrorV2 as HookErr;
+    use crate::BhoonidhiAuthError as Auth;
+    match error {
+        Auth::Timeout | Auth::Transport => HookErr::Transient(error.code()),
+        _ => HookErr::Terminal(error.code()),
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 impl crate::nisar_planning_v2::NisarBearerAuthHookV2 for BhoonidhiBearerAuthHookV2 {
     fn current_bearer(
         &self,
         control: &WorkerControl,
-    ) -> Result<Option<(crate::http_transfer::SecretString, u64)>, ()> {
+    ) -> Result<
+        Option<(crate::http_transfer::SecretString, u64)>,
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
         if control.is_cancelled() || control.is_paused() {
-            return Err(());
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
         }
         let token = match self.0.access_token() {
             Ok(token) => token,
             Err(crate::BhoonidhiAuthError::Timeout) => {
-                self.0.refresh_if_expired().map_err(|_| ())?;
-                self.0.access_token().map_err(|_| ())?
+                self.0
+                    .refresh_if_expired()
+                    .map_err(classify_bhoonidhi_bearer_error)?;
+                self.0
+                    .access_token()
+                    .map_err(classify_bhoonidhi_bearer_error)?
             }
-            Err(_) => return Err(()),
+            Err(error) => return Err(classify_bhoonidhi_bearer_error(error)),
         };
         Ok(Some((
             crate::http_transfer::SecretString::new(token.as_str().to_owned()),
@@ -6406,15 +6431,23 @@ impl crate::nisar_planning_v2::NisarBearerAuthHookV2 for BhoonidhiBearerAuthHook
         &self,
         failed_generation: u64,
         control: &WorkerControl,
-    ) -> Result<(crate::http_transfer::SecretString, u64), ()> {
+    ) -> Result<
+        (crate::http_transfer::SecretString, u64),
+        crate::nisar_planning_v2::NisarBearerAuthErrorV2,
+    > {
         if control.is_cancelled() || control.is_paused() {
-            return Err(());
+            return Err(crate::nisar_planning_v2::NisarBearerAuthErrorV2::Terminal(
+                "EXECUTION_STOPPED",
+            ));
         }
         let _outcome = self
             .0
             .refresh_after_rejection(failed_generation)
-            .map_err(|_| ())?;
-        let token = self.0.access_token().map_err(|_| ())?;
+            .map_err(classify_bhoonidhi_bearer_error)?;
+        let token = self
+            .0
+            .access_token()
+            .map_err(classify_bhoonidhi_bearer_error)?;
         Ok((
             crate::http_transfer::SecretString::new(token.as_str().to_owned()),
             token.generation(),
@@ -6911,6 +6944,7 @@ fn nisar_v2_science_execution_failure(
             error,
             ScienceError::AuthRefreshFailed | ScienceError::AuthRefreshTransient
         );
+    let auth_cause = auth_cause.or(diagnostic.transport_cause);
     let local_limit = auth && is_local_refresh_limit(auth_cause);
     let tail = if auth {
         format!(

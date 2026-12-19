@@ -3659,15 +3659,19 @@ impl NisarSubsetScienceRangeExecutorV2 {
         let proactive_bearer = if let Some(hook) = &self.bearer_auth_hook {
             match hook.current_bearer(control) {
                 Ok(bearer) => bearer,
-                Err(()) => {
-                    return failure(
+                Err(auth_err) => {
+                    return failure_with(
                         if control.is_cancelled() || control.is_paused() {
                             stop_error(control)
+                        } else if auth_err.is_transient() {
+                            NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
                         } else {
                             NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
                         },
                         0,
                         0,
+                        None,
+                        Some(auth_err.diagnostic()),
                     );
                 }
             }
@@ -3738,15 +3742,19 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 let (refreshed_token, _) =
                     match hook.refresh_after_rejection(*failed_generation, control) {
                         Ok(refreshed) => refreshed,
-                        Err(()) => {
-                            return failure(
+                        Err(auth_err) => {
+                            return failure_with(
                                 if control.is_cancelled() || control.is_paused() {
                                     stop_error(control)
+                                } else if auth_err.is_transient() {
+                                    NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
                                 } else {
                                     NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
                                 },
                                 request_count,
                                 0,
+                                Some(StatusCode::UNAUTHORIZED.as_u16()),
+                                Some(auth_err.diagnostic()),
                             );
                         }
                     };

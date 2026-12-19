@@ -828,19 +828,17 @@ fn candidate_guard_identity_compatible(
     current: &CandidateFileIdentity,
     _file: &fs::File,
 ) -> bool {
-    if current == recorded {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        if current.size == recorded.size
-            && macos_candidate_identity_compatible(recorded, current, _file.as_raw_fd())
-        {
-            return true;
-        }
+        current == recorded
+            || (current.size == recorded.size
+                && macos_candidate_identity_compatible(recorded, current, _file.as_raw_fd()))
     }
-    false
+    #[cfg(not(target_os = "macos"))]
+    {
+        current == recorded
+    }
 }
 
 #[cfg(feature = "nisar-subset-production")]
