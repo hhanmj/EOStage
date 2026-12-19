@@ -2122,16 +2122,21 @@ export function TaskDetailView({
     setCsvExportFeedback(null);
   }, [task.task_id]);
 
+  const prevDetailTaskIdRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     activeTaskEpochRef.current += 1;
+    const isSameTask = prevDetailTaskIdRef.current === task.task_id;
+    prevDetailTaskIdRef.current = task.task_id;
     setPathsCopying(false);
     setCsvExporting(false);
-    setTaskPage(null);
-    setEvents([]);
-    setSynthesisEvents([]);
-    setGacosStatus(null);
-    setPageLoading(true);
+    if (!isSameTask) {
+      setTaskPage(null);
+      setEvents([]);
+      setSynthesisEvents([]);
+      setGacosStatus(null);
+      setPageLoading(true);
+    }
 
     const loadDetails = async () => {
       try {
@@ -2143,7 +2148,7 @@ export function TaskDetailView({
             page_index: 0,
             page_size: MAX_UI_TASK_PAGE_SIZE,
           });
-          if (!cancelled && pageRes.ok) {
+          if (!cancelled && pageRes.ok && pageRes.page.task_id === task.task_id) {
             setTaskPage(pageRes.page);
           }
         }

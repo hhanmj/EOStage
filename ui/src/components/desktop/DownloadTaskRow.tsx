@@ -105,38 +105,6 @@ import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
-const SCENE_ITEM_STATUS_PRIORITY: Record<string, number> = {
-  running: 0,
-  transferring: 0,
-  subsetting: 0,
-  failed: 1,
-  error: 1,
-  paused: 2,
-  queued: 3,
-  pending: 3,
-  completed: 4,
-  succeeded: 4,
-  cancelled: 5,
-  interrupted: 5,
-  skipped: 5,
-};
-
-/**
- * 纯函数：按活跃优先级稳定排序分景下载项（进行中 -> 失败 -> 已暂停 -> 排队中 -> 已完成 -> 已取消）
- */
-export function sortTaskSceneItemsByPriority<T extends { status: string }>(
-  items: readonly T[]
-): T[] {
-  return items
-    .map((item, idx) => ({
-      item,
-      idx,
-      rank: SCENE_ITEM_STATUS_PRIORITY[(item.status || "").trim().toLowerCase()] ?? 6,
-    }))
-    .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
-    .map((entry) => entry.item);
-}
-
 interface OrbitTaskPage {
   taskId: string;
   revision: number;
@@ -154,7 +122,16 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   useEffect(() => {
     if (!expanded) return;
     let cancelled = false;
-    setPages({});
+    setPages((current) => {
+      const validIds = new Set(tasks.map((entry) => entry.task_id));
+      let changed = false;
+      const next: Record<string, OrbitTaskPage> = {};
+      for (const [id, page] of Object.entries(current)) {
+        if (validIds.has(id)) next[id] = page;
+        else changed = true;
+      }
+      return changed ? next : current;
+    });
     const requests = tasks.map(async (task) => {
       const failed = async () => {
         if (!cancelled) {
@@ -685,15 +662,15 @@ export function DownloadTaskRow({
     }
   }, [liveProgressKey, expanded, isActiveTaskForLiveRefresh, hasCachedSingleScene]);
 
-  const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
-    ? scenePage
-    : null;
+  const currentScenePage =
+    scenePage?.taskId === task.task_id &&
+    (scenePage.revision === task.revision ||
+      (expanded && scenePage.revision <= task.revision))
+      ? scenePage
+      : null;
   const rawSceneItems = currentScenePage?.items ?? task.scene_items;
   const sceneItems = useMemo(
-    () =>
-      rawSceneItems
-        ? sortTaskSceneItemsByPriority(groupBurstCompanionItems(rawSceneItems))
-        : rawSceneItems,
+    () => (rawSceneItems ? groupBurstCompanionItems(rawSceneItems) : rawSceneItems),
     [rawSceneItems]
   );
   const taskEstimatedBytes = lookupSubsetSizeEstimate(task.task_id, task.scene_ids);
@@ -740,7 +717,7 @@ export function DownloadTaskRow({
 
   const orbitRowsForScene = (sceneId: string) => orbitTasks.flatMap((companion) => {
     const page = orbitPages[companion.task_id];
-    if (!page || page.failed || page.taskId !== companion.task_id || page.revision !== companion.revision) return [];
+    if (!page || page.failed || page.taskId !== companion.task_id) return [];
     return page.items
       .filter((item) => item.scene_id === sceneId)
       .map((item) => {
@@ -763,7 +740,7 @@ export function DownloadTaskRow({
 
   const orbitPageMessages = () => orbitTasks.map((companion) => {
     const page = orbitPages[companion.task_id];
-    if (!page || page.revision !== companion.revision) {
+    if (!page) {
       return <OrbitPageMessage key={companion.task_id} failed={false} onRetry={() => retryOrbitPage(companion.task_id)} />;
     }
     if (page.failed) {
@@ -1784,13 +1761,17 @@ export function DownloadTaskRow({
                 const isFinalizingItem =
                   item.status === "running" && itemTotal !== null && item.done_bytes >= itemTotal;
 
+                const rowKey =
+                  item.is_burst_asset && item.burst_group_key
+                    ? `scene:burst:${item.burst_group_key}`
+                    : `scene:${item.item_id ?? item.scene_id}`;
                 return (
-                  <React.Fragment key={`scene:${item.item_id ?? item.scene_id}`}>
+                  <React.Fragment key={rowKey}>
                     <div
                       role="listitem"
                       className="sp-row-compact flex flex-col gap-0.5 rounded-sp-sm px-2 py-1 text-xs transition-colors duration-fast ease-sp hover:bg-sp-hover"
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex min-h-6 items-center gap-2.5 min-w-0">
                         <span
                           className={cn(
                             "h-1.5 w-1.5 rounded-full shrink-0",
