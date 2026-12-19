@@ -157,7 +157,7 @@ impl TaskStore {
     /// The batch header plus exactly the candidates named by `item_ids`, in
     /// the frozen order; ids that are not candidates of this batch are
     /// dropped. `None` when the batch does not exist. The selection is
-    /// bounded by the caller (admission paths cap it at 250 today).
+    /// bounded by the caller (admission paths cap it at [`crate::MAX_EXPLICIT_TASK_ITEMS`]).
     pub fn load_batch_selection(
         &self,
         batch_id: &str,
@@ -283,7 +283,7 @@ impl TaskStore {
     /// The frozen candidates whose `item_id`s appear in `item_ids`, in the
     /// batch's frozen order; ids that are not candidates of this batch are
     /// dropped. `None` when the batch does not exist. The selection stays
-    /// bounded by the caller (admission paths cap it at 250 today).
+    /// bounded by the caller (admission paths cap it at [`crate::MAX_EXPLICIT_TASK_ITEMS`]).
     pub fn load_batch_candidate_items(
         &self,
         batch_id: &str,

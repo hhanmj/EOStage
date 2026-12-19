@@ -76,7 +76,7 @@ pub use gacos_submission::{
 };
 pub use history::{canonical_utc_identity_timestamp, CompletedDownloadDestination, StoredHistory};
 pub use insar_core::{StoreBatchPage, StoreBatchPageRequest};
-pub use loading_admission::PROGRESSIVE_ADMISSION_DELIVERY_KIND;
+pub use loading_admission::{MAX_EXPLICIT_TASK_ITEMS, PROGRESSIVE_ADMISSION_DELIVERY_KIND};
 pub use local_reuse::{
     StoreFileIdentity, StoreLandedArtifact, StoreLandingEvidence, StoreLocalReuseBatch,
     StoreLocalReuseBatchItem, StoreLocalReuseDisposition, StoreLocalScanState,

@@ -120,11 +120,15 @@ impl ApplicationService {
             // when none of its assets yields an orbit scene.
             let mut covered_burst_parents = std::collections::BTreeSet::new();
             let mut skipped_burst_parents = std::collections::BTreeSet::new();
+            let candidates_by_id: std::collections::HashMap<&str, &SnapshotItem> = snapshot
+                .candidates
+                .iter()
+                .map(|item| (item.item_id.as_str(), item))
+                .collect();
             for item_id in &snapshot.initial_selected_item_ids {
-                let item = snapshot
-                    .candidates
-                    .iter()
-                    .find(|item| &item.item_id == item_id)
+                let item = candidates_by_id
+                    .get(item_id.as_str())
+                    .copied()
                     .ok_or_else(|| {
                         invalid_request("companion Orbit source selection is incomplete")
                     })?;
