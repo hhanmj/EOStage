@@ -617,6 +617,11 @@ fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServic
     let file = match insar_gis::open_regular_file_readonly_nofollow(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::InvalidInput => {
+            return Err(invalid(format!(
+                "AOI 伴随文件 {display_name} 不是普通文件或为不安全链接: {err}"
+            )))
+        }
         Err(err) => {
             return Err(invalid(format!(
                 "AOI 伴随文件 {display_name} 无法读取或为不安全链接: {err}"

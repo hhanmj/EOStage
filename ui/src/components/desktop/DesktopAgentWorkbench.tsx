@@ -2766,13 +2766,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [agentNativeDragOver, setAgentNativeDragOver] = useState(false);
 
   const loadGisToMapGenRef = useRef(0);
+  const agentDropContextGenRef = useRef(0);
   const activeGisDropContextRef = useRef(`${activeSessionId ?? ""}:${newChatNonce ?? 0}`);
   activeGisDropContextRef.current = `${activeSessionId ?? ""}:${newChatNonce ?? 0}`;
 
   useEffect(() => {
     loadGisToMapGenRef.current += 1;
+    agentDropContextGenRef.current += 1;
     return () => {
       loadGisToMapGenRef.current += 1;
+      agentDropContextGenRef.current += 1;
     };
   }, [activeSessionId, newChatNonce]);
 
@@ -2808,6 +2811,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const handleAgentNativeDroppedPaths = useCallback(
     async (paths: readonly string[]) => {
+      const myContextGen = agentDropContextGenRef.current;
+      const myContextKey = activeGisDropContextRef.current;
+      const isCurrentContext = () =>
+        agentDropContextGenRef.current === myContextGen &&
+        activeGisDropContextRef.current === myContextKey;
       const gisPaths = normalizeDroppedGisPaths(paths);
       const hasInspectBridge =
         typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
@@ -2831,12 +2839,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const added: ComposerAttachment[] = [];
         for (const targetPath of gisPaths.slice(0, remainingSlots)) {
           const inspected = await inspectLocalGisFile(targetPath, { renderPreview: false });
+          if (!isCurrentContext()) return;
           if (inspected.ok) {
             added.push(createComposerGisRefAttachment(inspected));
           } else if (!firstError) {
             firstError = inspected.error;
           }
         }
+        if (!isCurrentContext()) return;
         if (added.length > 0) {
           setComposerAttachments((prev) =>
             mergeUniqueComposerAttachments(prev, added, MAX_COMPOSER_ATTACHMENTS)

@@ -789,3 +789,83 @@ test("newer PMTiles-only drop error cannot be cleared by an earlier drop finishi
   await firstDone;
   assert.equal(currentError, "pmtiles broken archive");
 });
+
+test("DesktopAgentWorkbench ignores late Agent chat GIS drop after session switch", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  const { registerHooks } = await import("node:module");
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  let DesktopAgentWorkbench: typeof import("./DesktopAgentWorkbench").DesktopAgentWorkbench;
+  try {
+    ({ DesktopAgentWorkbench } = await import("./DesktopAgentWorkbench"));
+  } finally {
+    hooks.deregister();
+  }
+
+  let resolveDrop!: (val: DesktopLocalGisInspectResult) => void;
+  const deferredDrop = new Promise<DesktopLocalGisInspectResult>((resolve) => {
+    resolveDrop = resolve;
+  });
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      inspectLocalGisFile: async () => deferredDrop,
+    },
+    agent: {
+      ...base.agent!,
+      sessionsList: async () => [
+        { session_id: "session-a", title: "Session A", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+        { session_id: "session-b", title: "Session B", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+      ],
+      eventsList: async () => [],
+      runsList: async () => [],
+    },
+  });
+
+  const view = render(<DesktopAgentWorkbench openSessionId="session-a" />);
+  await waitFor(() =>
+    assert.ok(view.container.querySelector('[data-testid="eo-input-shell-inner"]')),
+  );
+
+  // Drop a GIS file in session-a while inspectLocalGisFile remains pending.
+  emitLocalDesktopHostEvent("workbench:file-drop", {
+    kind: "drop",
+    paths: ["D:/data/dem_hefei.tif"],
+  });
+
+  // Switch to session-b before inspection resolves.
+  view.rerender(<DesktopAgentWorkbench openSessionId="session-b" />);
+  await waitFor(() =>
+    assert.ok(view.container.querySelector('[data-testid="eo-input-shell-inner"]')),
+  );
+
+  resolveDrop({ ...SAMPLE_RASTER_RESULT, preview_data_url: null });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.ok(
+    view.container.querySelector('[data-attachment-kind="gis-ref"]') === null,
+    "stale Agent drop must not attach GIS reference card into the new session",
+  );
+  assert.ok(
+    view.container.querySelector('[data-testid="composer-attachment-error"]') === null,
+    "stale Agent drop must not mutate error banner in the new session",
+  );
+});

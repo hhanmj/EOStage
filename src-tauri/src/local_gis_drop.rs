@@ -378,6 +378,7 @@ pub fn inspect_local_gis_file(
     if VECTOR_EXTENSIONS.contains(&ext.as_str()) {
         return inspect_vector_file(
             service,
+            &mut opened,
             trimmed,
             &file_name,
             &ext,
@@ -549,8 +550,137 @@ fn inspect_raster_file(
     })
 }
 
-fn inspect_vector_file(
+const MAX_GEOJSON_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn is_valid_geojson_position(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.len() >= 2
+        && arr[0].as_f64().is_some_and(f64::is_finite)
+        && arr[1].as_f64().is_some_and(f64::is_finite)
+}
+
+fn is_valid_geojson_geometry(geom: &Value) -> bool {
+    let Some(obj) = geom.as_object() else {
+        return false;
+    };
+    let Some(gtype) = obj.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    match gtype {
+        "Point" => obj
+            .get("coordinates")
+            .is_some_and(is_valid_geojson_position),
+        "MultiPoint" | "LineString" => obj
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty() && arr.iter().all(is_valid_geojson_position)),
+        "MultiLineString" | "Polygon" => obj
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|rings| {
+                !rings.is_empty()
+                    && rings.iter().all(|r| {
+                        r.as_array().is_some_and(|pts| {
+                            !pts.is_empty() && pts.iter().all(is_valid_geojson_position)
+                        })
+                    })
+            }),
+        "MultiPolygon" => obj
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .is_some_and(|polys| {
+                !polys.is_empty()
+                    && polys.iter().all(|p| {
+                        p.as_array().is_some_and(|rings| {
+                            !rings.is_empty()
+                                && rings.iter().all(|r| {
+                                    r.as_array().is_some_and(|pts| {
+                                        !pts.is_empty() && pts.iter().all(is_valid_geojson_position)
+                                    })
+                                })
+                        })
+                    })
+            }),
+        "GeometryCollection" => obj
+            .get("geometries")
+            .and_then(Value::as_array)
+            .is_some_and(|geoms| !geoms.is_empty() && geoms.iter().all(is_valid_geojson_geometry)),
+        _ => false,
+    }
+}
+
+fn is_polygonal_geometry(geom: &Value) -> bool {
+    matches!(
+        geom.get("type").and_then(Value::as_str),
+        Some("Polygon" | "MultiPolygon")
+    )
+}
+
+fn union_geojson_bbox_including_degenerate(geojson: &Value) -> Option<[f64; 4]> {
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut found = false;
+    match geojson.get("type").and_then(Value::as_str) {
+        Some("FeatureCollection") => {
+            if let Some(features) = geojson.get("features").and_then(Value::as_array) {
+                for feature in features {
+                    if let Some(geom) = feature.get("geometry") {
+                        extend_bbox_from_geometry(geom, &mut bounds, &mut found);
+                    }
+                }
+            }
+        }
+        Some("Feature") => {
+            if let Some(geom) = geojson.get("geometry") {
+                extend_bbox_from_geometry(geom, &mut bounds, &mut found);
+            }
+        }
+        _ => extend_bbox_from_geometry(geojson, &mut bounds, &mut found),
+    }
+    if !found || !bounds.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    if bounds[0] < -180.0 || bounds[2] > 180.0 || bounds[1] < -90.0 || bounds[3] > 90.0 {
+        return None;
+    }
+    // Expand zero-width / zero-height bboxes (e.g., single Point or axis-aligned LineString)
+    // slightly so Leaflet fitBounds receives a valid non-degenerate WGS84 envelope.
+    const POINT_PAD_DEG: f64 = 0.002;
+    if bounds[0] == bounds[2] {
+        bounds[0] = (bounds[0] - POINT_PAD_DEG).max(-180.0);
+        bounds[2] = (bounds[2] + POINT_PAD_DEG).min(180.0);
+    }
+    if bounds[1] == bounds[3] {
+        bounds[1] = (bounds[1] - POINT_PAD_DEG).max(-90.0);
+        bounds[3] = (bounds[3] + POINT_PAD_DEG).min(90.0);
+    }
+    valid_wgs84_bbox(bounds).then_some(bounds)
+}
+
+fn extend_bbox_from_geometry(geom: &Value, bounds: &mut [f64; 4], found: &mut bool) {
+    if geom.get("type").and_then(Value::as_str) == Some("GeometryCollection") {
+        if let Some(geoms) = geom.get("geometries").and_then(Value::as_array) {
+            for child in geoms {
+                extend_bbox_from_geometry(child, bounds, found);
+            }
+        }
+        return;
+    }
+    if let Some(coords) = geom.get("coordinates") {
+        extend_bbox_from_coords(coords, bounds, found);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_geojson_file_handle(
     service: &ApplicationService,
+    opened_file: &mut std::fs::File,
     trimmed_path: &str,
     file_name: &str,
     ext: &str,
@@ -558,6 +688,241 @@ fn inspect_vector_file(
     size_bytes: u64,
     render_preview: bool,
 ) -> Value {
+    use std::io::{Read, Seek, SeekFrom};
+    if size_bytes > MAX_GEOJSON_INSPECT_BYTES {
+        return error_result(format!("该 .{ext} 文件超过 64 MB 预览上限"));
+    }
+    if opened_file.seek(SeekFrom::Start(0)).is_err() {
+        return error_result("文件不存在或无法读取");
+    }
+    let mut bytes = Vec::new();
+    if opened_file
+        .take(MAX_GEOJSON_INSPECT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return error_result("文件不存在或无法读取");
+    }
+    if (bytes.len() as u64) > MAX_GEOJSON_INSPECT_BYTES {
+        return error_result(format!("该 .{ext} 文件超过 64 MB 预览上限"));
+    }
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_result(format!("该 .{ext} 文件不是有效的矢量数据（{err}）"));
+        }
+    };
+    let declared_crs = declared_vector_crs(&raw);
+
+    let features: Vec<Value> = match raw.get("type").and_then(Value::as_str) {
+        Some("FeatureCollection") => {
+            let Some(arr) = raw.get("features").and_then(Value::as_array) else {
+                return error_result(format!(
+                    "该 .{ext} 文件不是有效的矢量数据（缺少 features 数组）"
+                ));
+            };
+            let mut valid = Vec::new();
+            for item in arr {
+                let Some(obj) = item.as_object() else {
+                    return error_result(format!(
+                        "该 .{ext} 文件不是有效的矢量数据（要素格式无效）"
+                    ));
+                };
+                if obj.get("type").and_then(Value::as_str) != Some("Feature") {
+                    return error_result(format!(
+                        "该 .{ext} 文件不是有效的矢量数据（要素缺少 type: Feature）"
+                    ));
+                }
+                match obj.get("geometry") {
+                    Some(Value::Null) | None => {}
+                    Some(geom) if is_valid_geojson_geometry(geom) => valid.push(item.clone()),
+                    Some(_) => {
+                        return error_result(format!(
+                            "该 .{ext} 文件不是有效的矢量数据（包含无效几何对象）"
+                        ));
+                    }
+                }
+            }
+            if valid.is_empty() {
+                return error_result(format!(
+                    "该 .{ext} 文件不是有效的矢量数据（不包含可用几何要素）"
+                ));
+            }
+            valid
+        }
+        Some("Feature") => {
+            let Some(geom) = raw.get("geometry") else {
+                return error_result(format!(
+                    "该 .{ext} 文件不是有效的矢量数据（Feature 缺少 geometry）"
+                ));
+            };
+            if !is_valid_geojson_geometry(geom) {
+                return error_result(format!(
+                    "该 .{ext} 文件不是有效的矢量数据（Feature 几何无效）"
+                ));
+            }
+            vec![raw.clone()]
+        }
+        Some(_) if is_valid_geojson_geometry(&raw) => {
+            vec![json!({
+                "type": "Feature",
+                "properties": {},
+                "geometry": raw,
+            })]
+        }
+        _ => {
+            return error_result(format!(
+                "该 .{ext} 文件不是有效的矢量数据（仅支持 GeoJSON 要素或几何对象）"
+            ));
+        }
+    };
+
+    let mut fields_set = std::collections::BTreeSet::new();
+    for feat in &features {
+        if let Some(props) = feat.get("properties").and_then(Value::as_object) {
+            fields_set.extend(props.keys().cloned());
+        }
+    }
+    let fields: Vec<String> = fields_set.into_iter().collect();
+    let display_field = ["name", "名称"]
+        .into_iter()
+        .find(|f| fields.iter().any(|k| k == f))
+        .map(ToOwned::to_owned)
+        .or_else(|| fields.first().cloned());
+
+    let feature_count = features.len() as u64;
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": features,
+    });
+
+    let explicit_non_wgs84 = declared_crs
+        .as_deref()
+        .is_some_and(|c| !is_wgs84_crs_label(c));
+    if explicit_non_wgs84 {
+        let crs_text = declared_crs.as_deref().unwrap_or_default();
+        return json!({
+            "ok": true,
+            "kind": "vector",
+            "path": trimmed_path,
+            "file_name": file_name,
+            "extension": ext_dot,
+            "size_bytes": size_bytes,
+            "can_map_preview": false,
+            "map_preview_reason": format!("该矢量使用非 WGS84 坐标系（{crs_text}），暂不支持直接叠加到地图（仍可拖入对话区交给 AI 处理）"),
+            "crs": declared_crs,
+            "wgs84_bbox": Value::Null,
+            "preview_data_url": Value::Null,
+            "vector_geojson": Value::Null,
+            "aoi_geometry": Value::Null,
+            "metadata": {
+                "driver": ext.to_ascii_uppercase(),
+                "width": Value::Null,
+                "height": Value::Null,
+                "band_count": Value::Null,
+                "dtype": Value::Null,
+                "feature_count": feature_count,
+                "fields": fields,
+                "display_field": display_field,
+                "bbox_truncated": false,
+            }
+        });
+    }
+
+    let wgs84_bbox = union_geojson_bbox_including_degenerate(&fc);
+    let resolved_crs = if wgs84_bbox.is_some() {
+        declared_crs.or_else(|| Some("EPSG:4326".to_owned()))
+    } else {
+        declared_crs
+    };
+
+    // Only normalize polygonal features for optional one-click "Set as AOI";
+    // Point/LineString layers remain directly previewable on the map.
+    let mut aoi_geometry = Value::Null;
+    if render_preview && wgs84_bbox.is_some() {
+        let polygonal_features: Vec<Value> = fc
+            .get("features")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("geometry").is_some_and(is_polygonal_geometry))
+            .cloned()
+            .collect();
+        if !polygonal_features.is_empty() {
+            let poly_fc = json!({
+                "type": "FeatureCollection",
+                "features": polygonal_features,
+            });
+            if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                geojson: poly_fc,
+                feature_ids: Vec::new(),
+                name_field: display_field.clone(),
+                download_mode: Some("merge".to_owned()),
+            }) {
+                if let Some(geom) = norm.get("geometry") {
+                    aoi_geometry = geom.clone();
+                }
+            }
+        }
+    }
+
+    let can_map_preview = wgs84_bbox.is_some();
+    let map_preview_reason = if can_map_preview {
+        None
+    } else {
+        Some("未能从该矢量文件中解析出有效的 WGS84 范围（仍可拖入对话区交给 AI 处理）".to_owned())
+    };
+    json!({
+        "ok": true,
+        "kind": "vector",
+        "path": trimmed_path,
+        "file_name": file_name,
+        "extension": ext_dot,
+        "size_bytes": size_bytes,
+        "can_map_preview": can_map_preview,
+        "map_preview_reason": map_preview_reason,
+        "crs": resolved_crs,
+        "wgs84_bbox": wgs84_bbox,
+        "preview_data_url": Value::Null,
+        "vector_geojson": if render_preview { fc } else { Value::Null },
+        "aoi_geometry": aoi_geometry,
+        "metadata": {
+            "driver": ext.to_ascii_uppercase(),
+            "width": Value::Null,
+            "height": Value::Null,
+            "band_count": Value::Null,
+            "dtype": Value::Null,
+            "feature_count": feature_count,
+            "fields": fields,
+            "display_field": display_field,
+            "bbox_truncated": false,
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_vector_file(
+    service: &ApplicationService,
+    opened_file: &mut std::fs::File,
+    trimmed_path: &str,
+    file_name: &str,
+    ext: &str,
+    ext_dot: &str,
+    size_bytes: u64,
+    render_preview: bool,
+) -> Value {
+    if ext == "geojson" || ext == "json" {
+        return inspect_geojson_file_handle(
+            service,
+            opened_file,
+            trimmed_path,
+            file_name,
+            ext,
+            ext_dot,
+            size_bytes,
+            render_preview,
+        );
+    }
     if ext == "gpkg" {
         return json!({
             "ok": true,
@@ -1205,6 +1570,168 @@ mod tests {
                 .is_some_and(|s| s.contains("study.dbf") && s.contains("不安全链接")),
             "expected sidecar symlink rejection reason, got: {res}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projected_epsg3857_geojson_with_small_coords_is_not_misclassified_as_wgs84() {
+        let dir = temp_dir("geojson-3857");
+        let path = dir.join("small_mercator.geojson");
+        let content = json!({
+            "type": "FeatureCollection",
+            "crs": { "type": "name", "properties": { "name": "EPSG:3857" } },
+            "features": [{
+                "type": "Feature",
+                "properties": { "name": "SmallMetres" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0], [0.0, 0.0]]]
+                }
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&content).unwrap()).unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+        let res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["can_map_preview"], false);
+        assert_eq!(res["crs"], "EPSG:3857");
+        assert!(res["wgs84_bbox"].is_null());
+        assert!(res["vector_geojson"].is_null());
+        assert!(res["aoi_geometry"].is_null());
+        assert!(res["map_preview_reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("EPSG:3857")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_point_linestring_and_mixed_geojson_while_rejecting_plain_json() {
+        let dir = temp_dir("geojson-general");
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+
+        // Point
+        let point_path = dir.join("station.geojson");
+        fs::write(
+            &point_path,
+            serde_json::to_vec(&json!({
+                "type": "Feature",
+                "properties": { "name": "Station A" },
+                "geometry": { "type": "Point", "coordinates": [117.2, 31.8] }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pt_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: point_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(pt_res["ok"], true);
+        assert_eq!(pt_res["can_map_preview"], true);
+        assert_eq!(pt_res["crs"], "EPSG:4326");
+        assert!(pt_res["wgs84_bbox"].is_array());
+        assert!(pt_res["vector_geojson"].is_object());
+        assert!(pt_res["aoi_geometry"].is_null());
+
+        // LineString
+        let line_path = dir.join("track.geojson");
+        fs::write(
+            &line_path,
+            serde_json::to_vec(&json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "properties": { "name": "Fault Line" },
+                    "geometry": { "type": "LineString", "coordinates": [[117.1, 31.7], [117.5, 31.9]] }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ln_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: line_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(ln_res["ok"], true);
+        assert_eq!(ln_res["can_map_preview"], true);
+        assert!(ln_res["vector_geojson"].is_object());
+        assert!(ln_res["aoi_geometry"].is_null());
+
+        // Mixed Point + Polygon
+        let mixed_path = dir.join("mixed.geojson");
+        fs::write(
+            &mixed_path,
+            serde_json::to_vec(&json!({
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": { "name": "Ref Point" },
+                        "geometry": { "type": "Point", "coordinates": [117.2, 31.8] }
+                    },
+                    {
+                        "type": "Feature",
+                        "properties": { "name": "AOI Poly" },
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[117.1, 31.7], [117.4, 31.7], [117.4, 32.0], [117.1, 32.0], [117.1, 31.7]]]
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mx_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: mixed_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(mx_res["ok"], true);
+        assert_eq!(mx_res["can_map_preview"], true);
+        assert_eq!(mx_res["metadata"]["feature_count"], 2);
+        assert!(mx_res["vector_geojson"].is_object());
+        assert!(mx_res["aoi_geometry"].is_object());
+
+        // Plain non-GeoJSON JSON must still be rejected
+        let hello_path = dir.join("plain_hello.json");
+        fs::write(&hello_path, br#"{"hello":"world"}"#).unwrap();
+        let hello_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: hello_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(hello_res["ok"], false);
 
         let _ = fs::remove_dir_all(&dir);
     }
