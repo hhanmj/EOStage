@@ -76,6 +76,9 @@ pub(crate) enum V2OutputAdmissionRefusal {
     OutputLimit { required: u64, limit: u64 },
     /// The output volume lacks free space for the derived artifact.
     DiskSpace { required: u64, available: u64 },
+    /// The off-volume sparse cache staging volume lacks free space for the
+    /// planned Range transfer bytes.
+    StagingDiskSpace { required: u64, available: u64 },
 }
 
 /// The band budget in effect (a test may lower it).
@@ -246,14 +249,68 @@ pub(crate) fn v2_largest_output_chunk_bytes(plan: &NisarSubsetPhysicalExecutionP
 /// request of a frozen plan: the derived output must fit the shared bound and
 /// the output volume must hold it together with `pending_transfer_bytes` of
 /// Ranges still to transfer. Returns the derived output bytes.
-pub(crate) fn v2_admit_planned_output(
+/// Admission of a planned output when the sparse recovery workspace may reside
+/// on a separate cache volume (for example APFS cache backing an ExFAT output
+/// directory). Checks free space on BOTH the final output volume (for the
+/// derived HDF5 artifact) and the staging volume (for the planned Range bytes).
+pub(crate) fn v2_admit_planned_output_with_staging(
     plan: &NisarSubsetPhysicalExecutionPlanV2,
     output_root: &Path,
+    staging_root: Option<&Path>,
     pending_transfer_bytes: u64,
 ) -> Result<u64, V2OutputAdmissionRefusal> {
+    v2_admit_planned_output_with_staging_and_query(
+        plan,
+        output_root,
+        staging_root,
+        pending_transfer_bytes,
+        available_disk_bytes,
+    )
+}
+
+pub(crate) fn v2_admit_planned_output_with_staging_and_query(
+    plan: &NisarSubsetPhysicalExecutionPlanV2,
+    output_root: &Path,
+    staging_root: Option<&Path>,
+    pending_transfer_bytes: u64,
+    query_free_bytes: impl Fn(&Path) -> Option<u64>,
+) -> Result<u64, V2OutputAdmissionRefusal> {
     let output = v2_check_output_limit(plan)?;
-    v2_check_disk_space(output_root, output.saturating_add(pending_transfer_bytes))?;
+    if let Some(staging_dir) = staging_root {
+        v2_check_disk_space_with_query(output_root, output, &query_free_bytes)?;
+        let staging_query_dir = existing_ancestor_for_disk_query(staging_dir);
+        if let Err(V2OutputAdmissionRefusal::DiskSpace {
+            required,
+            available,
+        }) = v2_check_disk_space_with_query(
+            staging_query_dir,
+            pending_transfer_bytes,
+            &query_free_bytes,
+        ) {
+            return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
+                required,
+                available,
+            });
+        }
+    } else {
+        v2_check_disk_space_with_query(
+            output_root,
+            output.saturating_add(pending_transfer_bytes),
+            &query_free_bytes,
+        )?;
+    }
     Ok(output)
+}
+
+fn existing_ancestor_for_disk_query(path: &Path) -> &Path {
+    let mut current = path;
+    while !current.exists() {
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    current
 }
 
 /// The admission refusal carried by a planning error, if any.
@@ -268,6 +325,13 @@ pub(crate) fn v2_output_refusal_of(
             required,
             available,
         } => Some(V2OutputAdmissionRefusal::DiskSpace {
+            required,
+            available,
+        }),
+        crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient {
+            required,
+            available,
+        } => Some(V2OutputAdmissionRefusal::StagingDiskSpace {
             required,
             available,
         }),
@@ -291,6 +355,13 @@ pub(crate) fn v2_planning_error_of(
             required,
             available,
         },
+        V2OutputAdmissionRefusal::StagingDiskSpace {
+            required,
+            available,
+        } => crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient {
+            required,
+            available,
+        },
     }
 }
 
@@ -301,8 +372,16 @@ pub(crate) fn v2_check_disk_space(
     directory: &Path,
     required: u64,
 ) -> Result<(), V2OutputAdmissionRefusal> {
+    v2_check_disk_space_with_query(directory, required, available_disk_bytes)
+}
+
+fn v2_check_disk_space_with_query(
+    directory: &Path,
+    required: u64,
+    query_free_bytes: impl Fn(&Path) -> Option<u64>,
+) -> Result<(), V2OutputAdmissionRefusal> {
     let required = required.saturating_add(V2_DISK_HEADROOM_BYTES);
-    match available_disk_bytes(directory) {
+    match query_free_bytes(directory) {
         Some(available) if available < required => Err(V2OutputAdmissionRefusal::DiskSpace {
             required,
             available,

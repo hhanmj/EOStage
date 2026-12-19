@@ -4291,6 +4291,10 @@ fn map_v2_output_refusal(refusal: V2OutputAdmissionRefusal) -> NisarSubsetWriteE
         V2OutputAdmissionRefusal::DiskSpace {
             required,
             available,
+        }
+        | V2OutputAdmissionRefusal::StagingDiskSpace {
+            required,
+            available,
         } => NisarSubsetWriteError::InsufficientDiskSpace {
             required,
             available,

@@ -3060,6 +3060,9 @@ fn planning_failure_code(error: NisarSubsetPlanningErrorV2) -> &'static str {
         NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient { .. } => {
             "NISAR_SUBSET_V2_WRITER_DISK_SPACE_INSUFFICIENT"
         }
+        NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient { .. } => {
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT"
+        }
     }
 }
 
@@ -3844,8 +3847,40 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         }
         if stage == "metadata_discovery" || stage == "additional_geolocation" {
             let durable = NisarPrefixDurableFailureObservationV2::from_runtime(&observation);
-            if let Ok(json) = serde_json::to_string(&durable) {
-                let _ = self.workspace.persist_planning_discovery_failure_v2(&json);
+            match serde_json::to_string(&durable) {
+                Ok(json) => {
+                    if let Err(error) = self.workspace.persist_planning_discovery_failure_v2(&json)
+                    {
+                        eprintln!(
+                            "warning: failed to persist NISAR V2 discovery failure observation \
+                             stage={stage} http_status={:?} range={}..{} error={error:?}",
+                            observation.http_status, observation.start, observation.end_exclusive
+                        );
+                        set_nisar_v2_planning_diagnostic(format!(
+                            "stage={stage} http_status={} range={}..{} discovery_persist_error={error:?}",
+                            observation
+                                .http_status
+                                .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+                            observation.start,
+                            observation.end_exclusive
+                        ));
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: failed to serialize NISAR V2 discovery failure observation \
+                         stage={stage} http_status={:?} range={}..{} error={error:?}",
+                        observation.http_status, observation.start, observation.end_exclusive
+                    );
+                    set_nisar_v2_planning_diagnostic(format!(
+                        "stage={stage} http_status={} range={}..{} discovery_serialize_error={error:?}",
+                        observation
+                            .http_status
+                            .map_or_else(|| "none".to_owned(), |s| s.to_string()),
+                        observation.start,
+                        observation.end_exclusive
+                    ));
+                }
             }
         }
         if let Ok(mut values) = self.range_failure_observations.lock() {
@@ -7715,6 +7750,10 @@ pub enum NisarSubsetPlanningErrorV2 {
     /// together with the Ranges still to transfer.
     #[error("NISAR V2 output volume lacks free space ({available} of {required} bytes)")]
     OutputDiskSpaceInsufficient { required: u64, available: u64 },
+    /// The off-volume sparse cache staging volume cannot hold the planned
+    /// Range transfer bytes.
+    #[error("NISAR V2 sparse staging volume lacks free space ({available} of {required} bytes)")]
+    StagingDiskSpaceInsufficient { required: u64, available: u64 },
 }
 
 pub fn plan_and_freeze_nisar_subset_v2(
@@ -8094,9 +8133,15 @@ fn admit_planned_output_v2(
     plan: &NisarSubsetPhysicalExecutionPlanV2,
 ) -> Result<(), NisarSubsetPlanningErrorV2> {
     let pending_transfer_bytes = plan.estimated_execution_transfer_response_bytes()?;
-    crate::nisar_subset_stream_v2::v2_admit_planned_output(
+    let staging_dir = crate::production_worker::nisar_subset_v2_off_volume_staging_dir(
+        &work.task.output_root,
+        &work.task.task_id,
+        &work.item.item_id,
+    );
+    crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging(
         plan,
         &work.task.output_root,
+        staging_dir.as_deref(),
         pending_transfer_bytes,
     )
     .map_err(crate::nisar_subset_stream_v2::v2_planning_error_of)?;

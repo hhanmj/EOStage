@@ -16410,3 +16410,177 @@ fn science_range_v2_bearer_hook_refreshes_on_401_and_succeeds() {
         Some("Bearer fixture-refreshed-bearer")
     );
 }
+
+#[test]
+fn science_range_v2_bearer_hook_persistent_401_sends_exactly_two_requests_and_skips_auth_refresh() {
+    let (case, intent, bootstrap, _source_path) = concrete_fixture(
+        "science-v2-bearer-hook-persistent-401",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let physical = completed.physical_execution_plan();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop_server);
+    let response_401 = science_response(
+        "401 Unauthorized",
+        &[("Content-Length", "0".to_owned())],
+        &[],
+    );
+    let server_handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_nodelay(true).unwrap();
+                    requests.push(read_science_request(&mut stream));
+                    let _ = stream.write_all(&response_401);
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("unexpected accept error: {err}"),
+            }
+        }
+        requests
+    });
+    let stable_url = format!("http://{address}");
+    let strong_etag = physical.source_validator().value.clone();
+    let initial_asset =
+        science_asset_with_bearer(&stable_url, physical, &strong_etag, "fixture-stale-bearer");
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let authority = science_authority(
+        bootstrap.as_ref(),
+        &initial_asset,
+        &work,
+        &completed,
+        &anchor,
+    );
+    let hook = Arc::new(TestBearerAuthHookV2::new("fixture-stale-bearer", 1));
+    let auth_refresh_calls = std::sync::atomic::AtomicUsize::new(0);
+    let mut auth_refresh = |_rejected: &ResolvedAsset, _control: &WorkerControl| {
+        auth_refresh_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(crate::nisar_science_transfer_v2::NisarSubsetScienceTransferErrorV2::AuthRefreshFailed)
+    };
+    let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        initial_asset,
+    )
+    .unwrap()
+    .with_bearer_auth_hook(hook.clone());
+    let result = executor.execute_with_progress_and_auth_refresh(
+        &work,
+        &completed,
+        &authority,
+        &WorkerControl::default(),
+        &mut |_| {},
+        &mut auth_refresh,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stop_server.store(true, std::sync::atomic::Ordering::SeqCst);
+    let requests = server_handle.join().unwrap();
+    assert!(result.is_err(), "persistent 401 must fail cleanly");
+    assert_eq!(hook.refreshes(), 1, "must refresh bearer at most once");
+    assert_eq!(
+        auth_refresh_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must not invoke fallback auth_refresh after bearer hook handled 401"
+    );
+    assert_eq!(
+        requests.len(),
+        2,
+        "persistent 401 must send exactly initial + 1 refreshed retry, never 3"
+    );
+    assert_eq!(
+        science_request_header(&requests[0], "Authorization"),
+        Some("Bearer fixture-stale-bearer")
+    );
+    assert_eq!(
+        science_request_header(&requests[1], "Authorization"),
+        Some("Bearer fixture-refreshed-bearer")
+    );
+}
+
+#[test]
+fn discovery_failure_persist_error_is_surfaced_in_planning_diagnostic() {
+    let (_case, _intent, orig_bootstrap, _source_path) = concrete_fixture(
+        "discovery-persist-err-plan",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp_root = std::env::temp_dir().join(format!(
+        "eostage-discovery-persist-error-{}-{nanos}",
+        std::process::id()
+    ));
+    let workspace_root = temp_root.join(".nisar-subset-v2-recovery").join("ws");
+    let workspace = Hdf5RangeWorkspaceV1::new(workspace_root.clone()).unwrap();
+    // Force `persist_planning_discovery_failure_v2` to fail by blocking its path with a directory.
+    std::fs::create_dir_all(workspace_root.join("planning-discovery-failure-v2.json")).unwrap();
+    let work = work(&_case, &_intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        orig_bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    let physical = completed.physical_execution_plan();
+    let asset = science_asset_with_bearer(
+        "http://127.0.0.1:1/test",
+        physical,
+        &physical.source_validator().value,
+        "tok",
+    );
+    let bootstrap =
+        NisarSubsetHttpMetadataBootstrapV2::new(Arc::new(science_http()), asset, workspace)
+            .unwrap();
+    super::clear_nisar_v2_planning_diagnostic();
+    let obs = NisarSubsetRangeFailureObservationV2 {
+        stage: "metadata_discovery".to_owned(),
+        start: 10,
+        end_exclusive: 20,
+        source_size_bytes: 100,
+        disposition: "sent_response_rejected",
+        request_count: 1,
+        http_status: Some(401),
+        response_body_bytes: None,
+        transport_diagnostic: None,
+        validator_sha256: None,
+        failure_code: "NISAR_SUBSET_V2_AUTH_FAILED",
+        redirect_occurred: false,
+        redirect_hop_index: None,
+        redirect_source_host_class: None,
+        redirect_destination_host_class: None,
+        redirect_source_path_class: None,
+        redirect_destination_path_class: None,
+        redirect_same_origin: None,
+        redirect_scheme_transition: None,
+        redirect_policy_result: None,
+        redirect_rejection_reason: None,
+    };
+    bootstrap.record_range_failure_observation("metadata_discovery", &obs);
+    let diag = super::take_last_nisar_v2_planning_diagnostic()
+        .expect("persistence error must be surfaced in planning diagnostic");
+    assert!(diag.contains("stage=metadata_discovery"), "{diag}");
+    assert!(diag.contains("http_status=401"), "{diag}");
+    assert!(diag.contains("range=10..20"), "{diag}");
+    assert!(diag.contains("discovery_persist_error="), "{diag}");
+    let _ = std::fs::remove_dir_all(&temp_root);
+}

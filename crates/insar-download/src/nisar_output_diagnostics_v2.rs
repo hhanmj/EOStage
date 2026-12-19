@@ -92,6 +92,21 @@ pub(crate) fn nisar_v2_output_refusal(
             Some((required, available)),
             true,
         ),
+        V2OutputAdmissionRefusal::StagingDiskSpace {
+            required,
+            available,
+        } => failure(
+            stage,
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT",
+            format!(
+                "本机稀疏缓存所在磁盘剩余空间不足：需要约 {} MiB，可用 {} MiB，未生成文件。{network}{KEPT}。\
+                 请释放本机缓存盘空间后重试，已下载的分段不会重新下载。",
+                mib(required),
+                mib(available)
+            ),
+            Some((required, available)),
+            true,
+        ),
     }
 }
 

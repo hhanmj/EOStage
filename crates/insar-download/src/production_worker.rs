@@ -1228,12 +1228,28 @@ impl ProductionDownloadWorker {
         progress: &mut dyn FnMut(DownloadItemProgress),
     ) -> DownloadItemResult {
         let workspace_root = nisar_subset_v2_recovery_workspace_root(&work);
+        let output_root = work.task.output_root.clone();
         let result = self.execute_nisar_subset_v2_body(work, control, authority, progress);
         if result.outcome == DownloadOutcome::Cancelled {
             // All Hdf5RangeWorkspaceV1, bootstrap, range_transfer, writer, and lock
             // handles inside execute_nisar_subset_v2_body have been dropped. Reclaim
             // only this item's temporary recovery workspace if unlocked.
             let _ = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(&workspace_root);
+        } else if result.outcome == DownloadOutcome::Completed && result.failure.is_none() {
+            // Once the final subset artifact and manifest are durably promoted on
+            // the destination volume, reclaim only dedicated off-volume sparse
+            // staging (never touching on-volume recovery or destination outputs).
+            if let Some(staging_base) = default_sparse_recovery_staging_base() {
+                if let Err(error) = cleanup_off_volume_sparse_staging_if_unlocked(
+                    &workspace_root,
+                    &output_root,
+                    &staging_base,
+                ) {
+                    eprintln!(
+                        "warning: failed to reclaim completed off-volume sparse staging error={error:?}"
+                    );
+                }
+            }
         }
         result
     }
@@ -1689,10 +1705,26 @@ impl ProductionDownloadWorker {
         }
         // Issue #8 slice 6: a frozen plan, including one frozen before output
         // admission existed, is admitted again before any science request.
-        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output(
+        let off_volume_staging_dir = nisar_subset_v2_off_volume_staging_dir(
+            &work.task.output_root,
+            &work.task.task_id,
+            &work.item.item_id,
+        );
+        let staging_pending_bytes = if off_volume_staging_dir.is_some() {
+            physical
+                .estimated_execution_transfer_response_bytes()
+                .unwrap_or(0)
+                .saturating_sub(part_file_allocated_bytes(
+                    &bootstrap.science_workspace_v2().part_path(),
+                ))
+        } else {
+            0
+        };
+        if let Err(refusal) = crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging(
             &physical,
             &work.task.output_root,
-            0,
+            off_volume_staging_dir.as_deref(),
+            staging_pending_bytes,
         ) {
             let failure = crate::nisar_output_diagnostics_v2::nisar_v2_output_refusal(
                 "pre_science_admission",
@@ -1813,8 +1845,8 @@ impl ProductionDownloadWorker {
             science_executor
         };
         let mut science_auth_cause = None;
-        let science_result = if work.item.provider_id
-            == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        let science_result = if bhoonidhi_bearer_hook.is_none()
+            && work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
         {
             let mut auth_refresh =
                 |rejected_asset: &ResolvedAsset, refresh_control: &WorkerControl| {
@@ -5054,28 +5086,66 @@ fn legacy_nisar_subset_v2_recovery_workspace_root_for(
 fn first_existing_ancestor(path: &std::path::Path) -> Option<PathBuf> {
     let mut current = Some(path);
     while let Some(candidate) = current {
-        if candidate.exists() {
-            return Some(candidate.to_path_buf());
+        match std::fs::symlink_metadata(candidate) {
+            Ok(md) if md.file_type().is_symlink() => return None,
+            Ok(_) => return Some(candidate.to_path_buf()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                current = candidate.parent();
+            }
+            Err(_) => return None,
         }
-        current = candidate.parent();
     }
     None
 }
 
-#[cfg(target_os = "macos")]
-fn macos_path_is_known_non_sparse(path: &std::path::Path) -> bool {
+#[cfg(unix)]
+struct ProbeDirFd(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+fn open_pinned_non_symlink_dir(dir: &std::path::Path) -> Option<ProbeDirFd> {
+    use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let md = std::fs::symlink_metadata(dir).ok()?;
+    if md.file_type().is_symlink() || !md.is_dir() {
+        return None;
+    }
+    let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `c_dir` is NUL-terminated; O_DIRECTORY | O_NOFOLLOW rejects symlinks and non-dirs.
+    let fd = unsafe { libc::open(c_dir.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor returned by `libc::open`.
+    Some(ProbeDirFd(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+struct ProbeFileUnlinkGuard<'a> {
+    dir_fd: std::os::fd::RawFd,
+    name: &'a std::ffi::CStr,
+}
+
+#[cfg(unix)]
+impl Drop for ProbeFileUnlinkGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `dir_fd` outlives this guard and `name` is a NUL-terminated filename.
+        unsafe {
+            libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_dir_fd_is_known_non_sparse(dir_fd: std::os::fd::RawFd) -> bool {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `c_path` is NUL-terminated and `stat` is writable storage for `statfs`.
-    if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+    // SAFETY: `dir_fd` is a live directory descriptor and `stat` is writable storage.
+    if unsafe { libc::fstatfs(dir_fd, stat.as_mut_ptr()) } != 0 {
         return false;
     }
-    // SAFETY: `statfs` returned 0 so `stat` is initialized.
+    // SAFETY: `fstatfs` returned 0 so `stat` is initialized.
     let stat = unsafe { stat.assume_init() };
-    // SAFETY: `f_fstypename` is a NUL-terminated ASCII C string populated by `statfs`.
+    // SAFETY: `f_fstypename` is a NUL-terminated ASCII C string populated by `fstatfs`.
     let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
     let name = fs_type.to_bytes();
     name.eq_ignore_ascii_case(b"exfat")
@@ -5084,8 +5154,9 @@ fn macos_path_is_known_non_sparse(path: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
-fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+fn unix_probe_dir_fd_supports_sparse(dir_fd: std::os::fd::RawFd) -> Option<bool> {
     use std::io::{Seek, SeekFrom, Write};
+    use std::os::fd::FromRawFd;
     use std::os::unix::fs::MetadataExt;
     const PROBE_OFFSET: u64 = 16 * 1024 * 1024;
     let pid = std::process::id();
@@ -5093,25 +5164,37 @@ fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let probe_path = dir.join(format!(".eostage-sparse-probe-{pid}-{nanos}"));
-    let mut file = match std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&probe_path)
-    {
-        Ok(file) => file,
-        Err(_) => return None,
+    let probe_name = std::ffi::CString::new(format!(".eostage-sparse-probe-{pid}-{nanos}")).ok()?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a pinned non-symlink directory descriptor and `probe_name`
+    // is a single NUL-terminated basename created with O_CREAT | O_EXCL | O_NOFOLLOW.
+    let fd = unsafe { libc::openat(dir_fd, probe_name.as_ptr(), flags, 0o600_u32) };
+    if fd < 0 {
+        return None;
+    }
+    let _unlink = ProbeFileUnlinkGuard {
+        dir_fd,
+        name: &probe_name,
     };
+    // SAFETY: `fd` is a newly created owned descriptor returned by `openat`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let result = file
         .seek(SeekFrom::Start(PROBE_OFFSET))
         .and_then(|_| file.write_all(&[1_u8]))
         .and_then(|_| file.metadata());
     drop(file);
-    let _ = std::fs::remove_file(&probe_path);
     match result {
         Ok(metadata) => Some(metadata.blocks().saturating_mul(512) < PROBE_OFFSET / 2),
         Err(_) => None,
     }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+#[cfg(unix)]
+fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let pinned = open_pinned_non_symlink_dir(dir)?;
+    unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
 }
 
 #[cfg(windows)]
@@ -5148,33 +5231,60 @@ fn windows_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
     (info_ok != 0).then_some(flags & FILE_SUPPORTS_SPARSE_FILES != 0)
 }
 
-/// Returns `false` when `dir` (or its closest existing ancestor) is on a
-/// non-sparse filesystem such as ExFAT/FAT32 where seeking near EOF zero-fills
-/// the entire multi-gigabyte gap synchronously.
-pub(crate) fn directory_supports_sparse_files(dir: &std::path::Path) -> bool {
-    let Some(existing) = first_existing_ancestor(dir) else {
-        return true;
-    };
+fn directory_supports_sparse_files_strict(dir: &std::path::Path) -> Option<bool> {
+    let existing = first_existing_ancestor(dir)?;
     #[cfg(target_os = "macos")]
     {
-        if macos_path_is_known_non_sparse(&existing) {
-            return false;
+        use std::os::fd::AsRawFd;
+        let pinned = open_pinned_non_symlink_dir(&existing)?;
+        if macos_dir_fd_is_known_non_sparse(pinned.0.as_raw_fd()) {
+            return Some(false);
         }
-        unix_probe_directory_supports_sparse(&existing).unwrap_or(true)
+        unix_probe_dir_fd_supports_sparse(pinned.0.as_raw_fd())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        unix_probe_directory_supports_sparse(&existing).unwrap_or(true)
+        unix_probe_directory_supports_sparse(&existing)
     }
     #[cfg(windows)]
     {
-        windows_directory_supports_sparse(&existing).unwrap_or(true)
+        let md = std::fs::symlink_metadata(&existing).ok()?;
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return None;
+        }
+        windows_directory_supports_sparse(&existing)
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = existing;
-        true
+        Some(true)
     }
+}
+
+/// Returns `false` when `dir` (or its closest existing ancestor) is on a
+/// non-sparse filesystem such as ExFAT/FAT32 where seeking near EOF zero-fills
+/// the entire multi-gigabyte gap synchronously.
+pub(crate) fn directory_supports_sparse_files(dir: &std::path::Path) -> bool {
+    directory_supports_sparse_files_strict(dir).unwrap_or(true)
+}
+
+#[cfg(unix)]
+fn part_file_allocated_bytes(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|md| md.blocks().saturating_mul(512))
+        .unwrap_or(0)
+}
+
+#[cfg(not(unix))]
+fn part_file_allocated_bytes(path: &std::path::Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|md| md.is_file())
+        .map(|md| md.len())
+        .unwrap_or(0)
 }
 
 pub(crate) fn default_sparse_recovery_staging_base() -> Option<PathBuf> {
@@ -5221,23 +5331,99 @@ pub(crate) fn default_sparse_recovery_staging_base() -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
+fn sparse_staging_workspace_root_for_path(
     staging_base: &std::path::Path,
-    output_root: &std::path::Path,
+    output_path: &std::path::Path,
     task_id: &str,
     item_id: &str,
 ) -> PathBuf {
     let mut output_digest = Sha256::new();
     output_digest.update(b"NisarSubsetV2SparseOutputRoot");
-    let canonical_output =
-        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
-    output_digest.update(canonical_output.to_string_lossy().as_bytes());
+    output_digest.update(output_path.to_string_lossy().as_bytes());
     let output_key = format!("{:x}", output_digest.finalize());
     legacy_nisar_subset_v2_recovery_workspace_root_for(
         &staging_base.join(output_key),
         task_id,
         item_id,
     )
+}
+
+pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let canonical_output =
+        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
+    sparse_staging_workspace_root_for_path(staging_base, &canonical_output, task_id, item_id)
+}
+
+fn is_real_non_symlink_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|md| !md.file_type().is_symlink() && md.is_dir())
+}
+
+fn find_existing_off_volume_sparse_staging_workspace(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    if !is_real_non_symlink_dir(staging_base) {
+        return None;
+    }
+    let canonical_candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    );
+    if is_real_non_symlink_dir(&canonical_candidate) {
+        return Some(canonical_candidate);
+    }
+    let raw_candidate =
+        sparse_staging_workspace_root_for_path(staging_base, output_root, task_id, item_id);
+    if raw_candidate != canonical_candidate && is_real_non_symlink_dir(&raw_candidate) {
+        return Some(raw_candidate);
+    }
+    None
+}
+
+fn cleanup_off_volume_sparse_staging_if_unlocked(
+    workspace_root: &std::path::Path,
+    output_root: &std::path::Path,
+    staging_base: &std::path::Path,
+) -> Result<bool, Hdf5RangeTransferError> {
+    if workspace_root.starts_with(output_root) || !workspace_root.starts_with(staging_base) {
+        return Ok(false);
+    }
+    if !is_real_non_symlink_dir(staging_base) {
+        return Ok(false);
+    }
+    let Some(recovery_parent) = workspace_root.parent() else {
+        return Ok(false);
+    };
+    if recovery_parent.file_name().and_then(|n| n.to_str()) != Some(".nisar-subset-v2-recovery") {
+        return Ok(false);
+    }
+    let Some(output_key_dir) = recovery_parent.parent() else {
+        return Ok(false);
+    };
+    if output_key_dir.parent() != Some(staging_base) {
+        return Ok(false);
+    }
+    let removed = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root)?;
+    if removed
+        && is_real_non_symlink_dir(output_key_dir)
+        && std::fs::read_dir(output_key_dir)
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_none())
+    {
+        let _ = std::fs::remove_dir(output_key_dir);
+    }
+    Ok(removed)
 }
 
 fn select_nisar_subset_v2_recovery_workspace_root_for(
@@ -5250,11 +5436,32 @@ fn select_nisar_subset_v2_recovery_workspace_root_for(
     let legacy_root =
         legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
     // Always honor an existing legacy workspace so preserved/resumed tasks are never orphaned.
-    if legacy_root.exists() || output_supports_sparse {
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
+        return legacy_root;
+    }
+    // Always honor an existing off-volume staged workspace BEFORE consulting
+    // output_supports_sparse so temporarily disconnecting an external ExFAT drive
+    // never orphans an in-progress recovery workspace.
+    if let Some(base) = staging_base {
+        if let Some(existing_staged) =
+            find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
+        {
+            return existing_staged;
+        }
+    }
+    if output_supports_sparse {
         return legacy_root;
     }
     if let Some(base) = staging_base {
-        if std::fs::create_dir_all(base).is_ok() && directory_supports_sparse_files(base) {
+        if matches!(
+            std::fs::symlink_metadata(base),
+            Ok(ref md) if md.file_type().is_symlink()
+        ) {
+            return legacy_root;
+        }
+        if std::fs::create_dir_all(base).is_ok()
+            && directory_supports_sparse_files_strict(base) == Some(true)
+        {
             return nisar_subset_v2_sparse_staging_workspace_root_for(
                 base,
                 output_root,
@@ -5273,17 +5480,38 @@ pub fn nisar_subset_v2_recovery_workspace_root_for(
 ) -> PathBuf {
     let legacy_root =
         legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
-    if legacy_root.exists() || directory_supports_sparse_files(output_root) {
+    if std::fs::symlink_metadata(&legacy_root).is_ok() {
         return legacy_root;
     }
     let staging_base = default_sparse_recovery_staging_base();
+    if let Some(base) = staging_base.as_deref() {
+        if let Some(existing_staged) =
+            find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
+        {
+            return existing_staged;
+        }
+    }
+    let output_supports_sparse = directory_supports_sparse_files(output_root);
     select_nisar_subset_v2_recovery_workspace_root_for(
         output_root,
         task_id,
         item_id,
-        false,
+        output_supports_sparse,
         staging_base.as_deref(),
     )
+}
+
+pub(crate) fn nisar_subset_v2_off_volume_staging_dir(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    let workspace_root = nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if workspace_root.starts_with(output_root) {
+        None
+    } else {
+        Some(workspace_root)
+    }
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -5543,6 +5771,9 @@ pub(crate) fn nisar_v2_planning_failure_after(
         }
         crate::NisarSubsetPlanningErrorV2::OutputDiskSpaceInsufficient { .. } => {
             "NISAR_SUBSET_V2_WRITER_DISK_SPACE_INSUFFICIENT"
+        }
+        crate::NisarSubsetPlanningErrorV2::StagingDiskSpaceInsufficient { .. } => {
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT"
         }
         crate::NisarSubsetPlanningErrorV2::ExecutionStopped => unreachable!(),
     };
@@ -9420,5 +9651,153 @@ mod tests {
         assert!(failure
             .reason_zh
             .contains("range_end_exclusive=37404603735"));
+    }
+
+    #[test]
+    fn existing_off_volume_staged_recovery_is_preserved_even_when_output_reports_sparse() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staged-preserve-{}-{nanos}",
+            std::process::id()
+        ));
+        let disconnected_output = temp_root.join("disconnected-exfat-drive").join("out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_ws = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+        );
+        std::fs::create_dir_all(&staged_ws).unwrap();
+
+        // Simulate temporarily disconnected external drive whose existing ancestor
+        // (/Volumes on macOS APFS) reports sparse=true.
+        let resolved_while_disconnected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_while_disconnected, staged_ws);
+
+        // Once reconnected, the same staged recovery workspace must still be returned.
+        std::fs::create_dir_all(&disconnected_output).unwrap();
+        let resolved_after_reconnect = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &disconnected_output,
+            "task-disconnected",
+            "item-disconnected",
+            true,
+            Some(&staging_base),
+        );
+        assert_eq!(resolved_after_reconnect, staged_ws);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sparse_probe_rejects_symlinked_directory_and_leaves_no_probe_file() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-sparse-symlink-{}-{nanos}",
+            std::process::id()
+        ));
+        let real_dir = temp_root.join("real");
+        let symlink_dir = temp_root.join("symlink");
+        let output_dir = temp_root.join("non-sparse-out");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&output_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+
+        assert_eq!(
+            super::unix_probe_directory_supports_sparse(&symlink_dir),
+            None
+        );
+        assert_eq!(
+            super::directory_supports_sparse_files_strict(&symlink_dir),
+            None
+        );
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 0);
+
+        let selected = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_dir,
+            "task-sym",
+            "item-sym",
+            false,
+            Some(&symlink_dir),
+        );
+        assert!(
+            selected.starts_with(&output_dir),
+            "symlinked staging_base must be refused, got {}",
+            selected.display()
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn cleanup_off_volume_sparse_staging_removes_only_dedicated_staging_tree() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-staging-cleanup-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let staged_a = super::nisar_subset_v2_sparse_staging_workspace_root_for(
+            &staging_base,
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let legacy_a = super::legacy_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-clean",
+            "item-a",
+        );
+        let ws_a = crate::Hdf5RangeWorkspaceV1::new(staged_a.clone()).unwrap();
+        std::fs::write(ws_a.part_path(), b"partial").unwrap();
+        drop(ws_a);
+        let ws_legacy = crate::Hdf5RangeWorkspaceV1::new(legacy_a.clone()).unwrap();
+        std::fs::write(ws_legacy.part_path(), b"keep-on-volume").unwrap();
+        drop(ws_legacy);
+
+        // On-volume legacy workspace must never be deleted by off-volume staging cleanup.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &legacy_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(legacy_a.exists());
+
+        // Off-volume staged workspace and its now-empty output_key parent are reclaimed.
+        assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(!staged_a.exists());
+        assert!(!staged_a.parent().unwrap().exists());
+        assert!(!staged_a.parent().unwrap().parent().unwrap().exists());
+        assert!(legacy_a.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
