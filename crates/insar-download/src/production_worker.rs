@@ -1358,14 +1358,15 @@ impl ProductionDownloadWorker {
         // (a removed old-path junction must not yield a fresh empty root).
         let anchored = stored_science_anchor.is_some();
         let opened = match try_nisar_subset_v2_recovery_workspace_root_pinned(&work) {
-            Ok((workspace_root, pinned_staging)) => {
+            Ok((workspace_root, Some(pinned))) => {
+                let result =
+                    open_and_verify_pinned_staging_workspace(&pinned, &workspace_root, anchored);
+                drop(pinned);
+                result
+            }
+            Ok((workspace_root, None)) => {
                 if anchored {
-                    drop(pinned_staging);
                     Hdf5RangeWorkspaceV1::open_existing(workspace_root)
-                } else if let Some(pinned) = pinned_staging {
-                    let result = create_and_open_pinned_staging_workspace(&pinned, &workspace_root);
-                    drop(pinned);
-                    result
                 } else {
                     Hdf5RangeWorkspaceV1::new(workspace_root)
                 }
@@ -5522,30 +5523,67 @@ struct PinnedStagingParentGuard {
     _output_key_fd: ProbeDirFd,
     recovery_fd: ProbeDirFd,
     item_hash_name: std::ffi::OsString,
+    workspace_fd: Option<ProbeDirFd>,
 }
 
 #[cfg(not(unix))]
 struct PinnedStagingParentGuard;
 
 #[cfg(unix)]
-fn create_and_open_pinned_staging_workspace(
+fn unix_dir_fd_identity_marker(fd: std::os::fd::RawFd) -> Result<String, Hdf5RangeTransferError> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live directory descriptor and `st` is writable storage.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    // SAFETY: `fstat` succeeded so `st` is initialized.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok(format!("unix:{}:{}", st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(unix)]
+fn open_and_verify_pinned_staging_workspace(
     pinned: &PinnedStagingParentGuard,
     workspace_root: &std::path::Path,
+    anchored: bool,
 ) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
     use std::os::fd::AsRawFd;
-    let _ws_fd = mkdirat_and_open_child_non_symlink_dir(
-        pinned.recovery_fd.0.as_raw_fd(),
-        &pinned.item_hash_name,
-    )?;
-    Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())
+    let created_ws_fd;
+    let expected_fd = if let Some(existing_fd) = pinned.workspace_fd.as_ref() {
+        existing_fd.0.as_raw_fd()
+    } else if anchored {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    } else {
+        created_ws_fd = mkdirat_and_open_child_non_symlink_dir(
+            pinned.recovery_fd.0.as_raw_fd(),
+            &pinned.item_hash_name,
+        )?;
+        created_ws_fd.0.as_raw_fd()
+    };
+    let expected_identity = unix_dir_fd_identity_marker(expected_fd)?;
+    let workspace = Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())?;
+    let (_, opened_identity) = workspace.planning_workspace_identity_v2()?;
+    if opened_identity != expected_identity {
+        return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+    }
+    Ok(workspace)
 }
 
 #[cfg(not(unix))]
-fn create_and_open_pinned_staging_workspace(
+fn open_and_verify_pinned_staging_workspace(
     _pinned: &PinnedStagingParentGuard,
     workspace_root: &std::path::Path,
+    anchored: bool,
 ) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
-    Hdf5RangeWorkspaceV1::new(workspace_root.to_path_buf())
+    if anchored {
+        Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())
+    } else {
+        Hdf5RangeWorkspaceV1::new(workspace_root.to_path_buf())
+    }
 }
 
 #[cfg(unix)]
@@ -5609,14 +5647,6 @@ fn verify_non_symlink_dir_metadata(path: &std::path::Path) -> bool {
         }
     }
     true
-}
-
-#[cfg(unix)]
-fn verify_staging_workspace_chain(
-    staging_base: &std::path::Path,
-    workspace_root: &std::path::Path,
-) -> bool {
-    pin_staging_workspace_chain(staging_base, workspace_root).is_some()
 }
 
 #[cfg(not(unix))]
@@ -5819,29 +5849,61 @@ pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
     sparse_staging_workspace_root_for_path(staging_base, &canonical_output, task_id, item_id)
 }
 
-fn find_existing_off_volume_sparse_staging_workspace(
+fn find_existing_off_volume_sparse_staging_workspace_pinned(
     staging_base: &std::path::Path,
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, PinnedStagingParentGuard)> {
     let canonical_candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
         staging_base,
         output_root,
         task_id,
         item_id,
     );
-    if verify_staging_workspace_chain(staging_base, &canonical_candidate) {
-        return Some(canonical_candidate);
-    }
     let raw_candidate =
         sparse_staging_workspace_root_for_path(staging_base, output_root, task_id, item_id);
-    if raw_candidate != canonical_candidate
-        && verify_staging_workspace_chain(staging_base, &raw_candidate)
-    {
-        return Some(raw_candidate);
+    for candidate in [canonical_candidate, raw_candidate] {
+        #[cfg(unix)]
+        if let Some((base_fd, _ok_c, output_key_fd, recovery_fd, _ih_c, workspace_fd)) =
+            pin_staging_workspace_chain(staging_base, &candidate)
+        {
+            let Some(item_hash_name) = candidate.file_name().map(|n| n.to_os_string()) else {
+                continue;
+            };
+            return Some((
+                candidate,
+                PinnedStagingParentGuard {
+                    _base_fd: base_fd,
+                    _output_key_fd: output_key_fd,
+                    recovery_fd,
+                    item_hash_name,
+                    workspace_fd: Some(workspace_fd),
+                },
+            ));
+        }
+        #[cfg(not(unix))]
+        if verify_staging_workspace_chain(staging_base, &candidate) {
+            return Some((candidate, PinnedStagingParentGuard));
+        }
     }
     None
+}
+
+#[cfg(test)]
+fn find_existing_off_volume_sparse_staging_workspace(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> Option<PathBuf> {
+    find_existing_off_volume_sparse_staging_workspace_pinned(
+        staging_base,
+        output_root,
+        task_id,
+        item_id,
+    )
+    .map(|(path, _)| path)
 }
 
 fn ensure_and_pin_staging_workspace_path(
@@ -5919,15 +5981,17 @@ fn ensure_and_pin_staging_workspace_path(
                 libc::AT_SYMLINK_NOFOLLOW,
             )
         };
+        let mut existing_ws_fd = None;
         if rc == 0 {
             // SAFETY: `fstatat` returned 0.
             let mode = unsafe { st.assume_init().st_mode };
             if (mode & libc::S_IFMT) != libc::S_IFDIR {
                 return Err(Hdf5RangeTransferError::WorkspaceInvalid);
             }
-            let _ws_fd =
+            let ws_fd =
                 open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)
                     .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+            existing_ws_fd = Some(ws_fd);
         } else {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::ENOENT) {
@@ -5939,6 +6003,7 @@ fn ensure_and_pin_staging_workspace_path(
             _output_key_fd: output_key_fd,
             recovery_fd,
             item_hash_name: item_hash_name.to_os_string(),
+            workspace_fd: existing_ws_fd,
         };
         Ok((candidate, guard))
     }
@@ -6103,10 +6168,15 @@ fn try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
     // output_supports_sparse so temporarily disconnecting an external ExFAT drive
     // never orphans an in-progress recovery workspace.
     if let Some(base) = staging_base {
-        if let Some(existing_staged) =
-            find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
         {
-            return Ok((existing_staged, None));
+            return Ok((existing_staged, Some(guard)));
         }
     }
     if output_supports_sparse {
@@ -6170,10 +6240,15 @@ fn try_nisar_subset_v2_recovery_workspace_root_pinned_for(
     }
     let staging_base = default_sparse_recovery_staging_base();
     if let Some(base) = staging_base.as_deref() {
-        if let Some(existing_staged) =
-            find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
+        if let Some((existing_staged, guard)) =
+            find_existing_off_volume_sparse_staging_workspace_pinned(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            )
         {
-            return Ok((existing_staged, None));
+            return Ok((existing_staged, Some(guard)));
         }
     }
     let output_supports_sparse = directory_supports_sparse_files(output_root);
@@ -10736,6 +10811,73 @@ mod tests {
         assert!(!expected_ws.exists());
         assert!(!output_key_dir.exists());
         assert!(outside_secret.exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_staging_handoff_rejects_intermediate_swap_before_workspace_open() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-handoff-swap-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        let moved_dir = temp_root.join("moved-original");
+        let replacement_dir = temp_root.join("replacement");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+        std::fs::create_dir_all(&replacement_dir).unwrap();
+
+        let (ws_path, guard) =
+            super::try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+                &output_root,
+                "task-swap",
+                "item-swap",
+                false,
+                Some(&staging_base),
+            )
+            .unwrap();
+        let guard = guard.expect("staging guard must be retained");
+        let initial_ws = super::open_and_verify_pinned_staging_workspace(&guard, &ws_path, false)
+            .expect("matching pinned handoff must succeed");
+        drop(initial_ws);
+
+        // Re-pin the existing staged workspace as resume does.
+        let (resumed_path, resumed_guard) =
+            super::find_existing_off_volume_sparse_staging_workspace_pinned(
+                &staging_base,
+                &output_root,
+                "task-swap",
+                "item-swap",
+            )
+            .expect("existing staged workspace must return pinned guard");
+        assert_eq!(resumed_path, ws_path);
+        assert!(resumed_guard.workspace_fd.is_some());
+
+        // Simulate an intermediate swap: move real directory aside and substitute a symlink.
+        std::fs::rename(&ws_path, &moved_dir).unwrap();
+        std::os::unix::fs::symlink(&replacement_dir, &ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, false),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
+
+        // Even replacing with a real directory having a different (dev, ino) must fail closed.
+        std::fs::remove_file(&ws_path).unwrap();
+        std::fs::create_dir(&ws_path).unwrap();
+        assert!(matches!(
+            super::open_and_verify_pinned_staging_workspace(&resumed_guard, &ws_path, true),
+            Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
+        ));
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 }
