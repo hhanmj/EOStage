@@ -1149,22 +1149,25 @@ fn canonicalize_bbox_for_identity(bbox: [f64; 4]) -> [String; 4] {
     ]
 }
 
-fn compute_mosaic_identity_digest(
-    product_level: &str,
-    band: &str,
-    sorted_frames: &[u32],
-    source_granule_ids: &[String],
+struct MosaicIdentityInput<'a> {
+    product_level: &'a str,
+    band: &'a str,
+    sorted_frames: &'a [u32],
+    source_granule_ids: &'a [String],
     aoi_bbox_wgs84: Option<[f64; 4]>,
     merged_epsg: Option<i64>,
-    datasets_mosaicked: &[String],
-    axis_checks: &[(String, usize, f64, f64)],
-) -> String {
-    let mut sorted_granules = source_granule_ids.to_vec();
+    datasets_mosaicked: &'a [String],
+    axis_checks: &'a [(String, usize, f64, f64)],
+}
+
+fn compute_mosaic_identity_digest(input: &MosaicIdentityInput<'_>) -> String {
+    let mut sorted_granules = input.source_granule_ids.to_vec();
     sorted_granules.sort();
-    let mut sorted_datasets = datasets_mosaicked.to_vec();
+    let mut sorted_datasets = input.datasets_mosaicked.to_vec();
     sorted_datasets.sort();
     sorted_datasets.dedup();
-    let mut sorted_axes: Vec<(String, usize, String, String)> = axis_checks
+    let mut sorted_axes: Vec<(String, usize, String, String)> = input
+        .axis_checks
         .iter()
         .map(|(path, len, first, last)| {
             let f = if *first == 0.0 { 0.0 } else { *first };
@@ -1175,12 +1178,12 @@ fn compute_mosaic_identity_digest(
     sorted_axes.sort();
     let payload = serde_json::json!({
         "schema_version": 1,
-        "product_level": product_level,
-        "band": band,
-        "frames": sorted_frames,
+        "product_level": input.product_level,
+        "band": input.band,
+        "frames": input.sorted_frames,
         "source_granules": sorted_granules,
-        "aoi_bbox_wgs84": aoi_bbox_wgs84.map(canonicalize_bbox_for_identity),
-        "merged_epsg": merged_epsg,
+        "aoi_bbox_wgs84": input.aoi_bbox_wgs84.map(canonicalize_bbox_for_identity),
+        "merged_epsg": input.merged_epsg,
         "datasets": sorted_datasets,
         "axes": sorted_axes,
     });
@@ -3460,16 +3463,16 @@ pub fn execute_nisar_l2_mosaic(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let mosaic_identity_digest = compute_mosaic_identity_digest(
-                &primary_level,
-                &primary_band,
-                &sorted_frames_for_name,
-                &source_granule_ids,
-                req.aoi_bbox_wgs84,
-                merged_epsg_opt,
-                &datasets_mosaicked,
-                &expected_axis_checks,
-            );
+            let mosaic_identity_digest = compute_mosaic_identity_digest(&MosaicIdentityInput {
+                product_level: &primary_level,
+                band: &primary_band,
+                sorted_frames: &sorted_frames_for_name,
+                source_granule_ids: &source_granule_ids,
+                aoi_bbox_wgs84: req.aoi_bbox_wgs84,
+                merged_epsg: merged_epsg_opt,
+                datasets_mosaicked: &datasets_mosaicked,
+                axis_checks: &expected_axis_checks,
+            });
             let gunw_json =
                 serde_json::to_string(&gunw_phase_offsets).unwrap_or_else(|_| "[]".to_owned());
             for obj_id in [dst.id(), dst_ident.id()] {
@@ -3621,16 +3624,16 @@ pub fn execute_nisar_l2_mosaic(
             "mosaic staging file is unexpectedly empty".to_owned(),
         ));
     }
-    let mosaic_identity_digest = compute_mosaic_identity_digest(
-        &primary_level,
-        &primary_band,
-        &sorted_frames_for_name,
-        &source_granule_ids,
-        req.aoi_bbox_wgs84,
-        merged_epsg_opt,
-        &datasets_mosaicked,
-        &expected_axis_checks,
-    );
+    let mosaic_identity_digest = compute_mosaic_identity_digest(&MosaicIdentityInput {
+        product_level: &primary_level,
+        band: &primary_band,
+        sorted_frames: &sorted_frames_for_name,
+        source_granule_ids: &source_granule_ids,
+        aoi_bbox_wgs84: req.aoi_bbox_wgs84,
+        merged_epsg: merged_epsg_opt,
+        datasets_mosaicked: &datasets_mosaicked,
+        axis_checks: &expected_axis_checks,
+    });
     let (final_path, final_filename, output_bytes, _promoted_new) = promote_mosaic_no_clobber(
         &part_path,
         &req.output_dir,
@@ -3660,12 +3663,15 @@ pub fn execute_nisar_l2_mosaic(
     })
 }
 
+type ManifestMemberDigestKey = (String, u32, Option<String>);
+type ManifestGroupDigestKey = (String, Option<String>, Vec<ManifestMemberDigestKey>);
+
 fn compute_multiframe_manifest_digest(manifest: &insar_core::NisarMultiframeManifest) -> String {
-    let mut groups: Vec<(String, Option<String>, Vec<(String, u32, Option<String>)>)> = manifest
+    let mut groups: Vec<ManifestGroupDigestKey> = manifest
         .groups
         .iter()
         .map(|g| {
-            let mut members: Vec<(String, u32, Option<String>)> = g
+            let mut members: Vec<ManifestMemberDigestKey> = g
                 .members
                 .iter()
                 .map(|m| (m.granule_id.clone(), m.frame, m.output_file.clone()))
