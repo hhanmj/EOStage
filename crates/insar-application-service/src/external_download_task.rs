@@ -115,6 +115,16 @@ fn build_pending_external_metadata(
         "mosaic_adjacent_frames".to_owned(),
         Value::Bool(request.mosaic_adjacent_frames),
     );
+    if request
+        .cache_key
+        .as_deref()
+        .is_some_and(|key| key.split('|').any(|part| part == "rslc_concat=1"))
+    {
+        metadata.insert(
+            "nisar_rslc_concat_adjacent_frames".to_owned(),
+            Value::Bool(true),
+        );
+    }
     if let Some(band) = request
         .band
         .as_deref()
@@ -211,6 +221,21 @@ fn canonical_external_item_id(raw: &str, fallback: &str) -> String {
         format!("{base}_{suffix}")
     }
 }
+
+/// Persisted routing metadata needed to re-arm post-download same-pass L1 RSLC
+/// along-track concatenation after a failed task or item is retried.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NisarRslcConcatTaskTarget {
+    pub task_id: String,
+    pub output_dir: PathBuf,
+    pub aoi_geojson: Option<Map<String, Value>>,
+    pub band_hint: String,
+}
+
+/// Host-installed callback invoked after a retry command succeeds on a
+/// concat-enabled V2 L1 RSLC task (`nisar_rslc_concat_adjacent_frames = true`).
+pub type NisarRslcConcatRearmHook =
+    std::sync::Arc<dyn Fn(&NisarRslcConcatTaskTarget) + Send + Sync>;
 
 impl ApplicationService {
     pub fn record_external_download_task(
@@ -874,6 +899,94 @@ impl ApplicationService {
                 }))
         })
         .unwrap_or(false)
+    }
+
+    /// Install (or replace) the host callback that re-arms the RSLC concat watcher
+    /// whenever a concat-enabled V2 RSLC task or item is retried.
+    pub fn set_nisar_rslc_concat_rearm_hook(&self, hook: NisarRslcConcatRearmHook) {
+        if let Ok(mut guard) = self.nisar_rslc_concat_rearm_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Inspect a persisted task and return its RSLC concat target metadata if any
+    /// candidate carries `nisar_rslc_concat_adjacent_frames: true`.
+    pub fn nisar_rslc_concat_task_target(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<NisarRslcConcatTaskTarget>, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let Some(task) = store.load_task_record(task_id)? else {
+                return Ok(None);
+            };
+            let concat_enabled = task.snapshot.candidates.iter().any(|candidate| {
+                candidate
+                    .metadata
+                    .get("nisar_rslc_concat_adjacent_frames")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
+            if !concat_enabled {
+                return Ok(None);
+            }
+            let band_hint = if task.snapshot.candidates.iter().any(|candidate| {
+                candidate.item_id.contains("NISAR_S1_")
+                    || candidate.display_name.contains("NISAR_S1_")
+                    || candidate
+                        .metadata
+                        .get("granule_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|g| g.contains("NISAR_S1_"))
+            }) {
+                "S"
+            } else {
+                "L"
+            }
+            .to_owned();
+            let aoi_geojson = task
+                .snapshot
+                .candidates
+                .iter()
+                .find_map(|candidate| {
+                    let envelope = insar_store::parse_nisar_subset_prepared_intent_v2_envelope(
+                        &candidate.metadata,
+                    )
+                    .ok()??;
+                    let canonical: Value =
+                        serde_json::from_str(&envelope.canonical_intent_json).ok()?;
+                    canonical
+                        .get("requested_geometry")
+                        .and_then(|g| g.get("canonical_geojson"))
+                        .and_then(Value::as_object)
+                        .cloned()
+                })
+                .or_else(|| task.snapshot.aoi_geojson.clone());
+            Ok(Some(NisarRslcConcatTaskTarget {
+                task_id: task.snapshot.task_id,
+                output_dir: task.snapshot.output_root,
+                aoi_geojson,
+                band_hint,
+            }))
+        })
+    }
+
+    pub(crate) fn maybe_rearm_nisar_rslc_concat(&self, task_id: &str) {
+        let hook = self
+            .nisar_rslc_concat_rearm_hook
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(hook) = hook else {
+            return;
+        };
+        if let Ok(Some(target)) = self.nisar_rslc_concat_task_target(task_id) {
+            hook(&target);
+        }
     }
 
     /// Return the persisted lifecycle status and runtime revision of one task if it still exists in Store.

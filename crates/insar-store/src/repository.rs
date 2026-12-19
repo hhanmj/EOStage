@@ -4605,7 +4605,14 @@ impl TaskStore {
                 kind,
                 item_ids: vec![result.item_id.clone()],
             },
-            event_id: format!("geodata:{task_id}:{}:item", result.item_id),
+            event_id: if result.attempt_count > 1 {
+                format!(
+                    "geodata:{task_id}:{}:item:attempt={}",
+                    result.item_id, result.attempt_count
+                )
+            } else {
+                format!("geodata:{task_id}:{}:item", result.item_id)
+            },
             occurred_at: now_sec.to_owned(),
         };
         crate::runtime::update_scheduler_runtime_in_transaction(&transaction, &mut request, None)?;
@@ -4760,7 +4767,14 @@ impl TaskStore {
                     kind,
                     item_ids: vec![result.item_id.clone()],
                 },
-                event_id: format!("geodata:{task_id}:{}:item", result.item_id),
+                event_id: if result.attempt_count > 1 {
+                    format!(
+                        "geodata:{task_id}:{}:item:attempt={}",
+                        result.item_id, result.attempt_count
+                    )
+                } else {
+                    format!("geodata:{task_id}:{}:item", result.item_id)
+                },
                 occurred_at: now_sec.to_owned(),
             };
             runtime = crate::runtime::update_scheduler_runtime_in_transaction(

@@ -59,7 +59,10 @@ use hdf5_sys::h5p::{
     H5Pclose, H5Pcreate, H5Pset_chunk, H5Pset_deflate, H5P_CLS_DATASET_CREATE, H5P_DEFAULT,
 };
 use hdf5_sys::h5s::{H5S_seloper_t, H5Sclose, H5Screate_simple, H5Sselect_hyperslab};
-use hdf5_sys::h5t::{H5Tclose, H5Tcopy};
+use hdf5_sys::h5t::{
+    H5T_class_t, H5T_order_t, H5T_sign_t, H5Tclose, H5Tcopy, H5Tget_class, H5Tget_order,
+    H5Tget_sign, H5Tget_size,
+};
 use insar_core::{
     canonical_nisar_concat_filename, canonical_nisar_concat_stem, collision_safe_nisar_filename,
     format_nisar_frame_span_token, order_nisar_mosaic_anchors, parse_nisar_granule_tokens,
@@ -2790,11 +2793,101 @@ fn read_ident_string_list_non_empty(file: &H5File, band: &str, name: &str) -> bo
     list.iter().any(|s| !s.trim().is_empty())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExceptionMaskDtype {
+    kind: ScalarKind,
+    elem_size: usize,
+    order: i32,
+}
+
+fn inspect_exception_mask_dtype(
+    ds: &hdf5::Dataset,
+    label: &str,
+) -> Result<ExceptionMaskDtype, String> {
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    let (cls, sign, elem_size, order) = unsafe {
+        let tid = H5Dget_type(ds.id());
+        if tid < 0 {
+            return Err(format!("H5Dget_type failed for {label}"));
+        }
+        let cls = H5Tget_class(tid);
+        let sign = H5Tget_sign(tid);
+        let elem_size = H5Tget_size(tid);
+        let order = H5Tget_order(tid);
+        H5Tclose(tid);
+        (cls, sign, elem_size, order)
+    };
+    if cls != H5T_class_t::H5T_INTEGER {
+        return Err(format!(
+            "unsupported inputDataExceptionMask class {cls:?} for {label} (expected unsigned integer)"
+        ));
+    }
+    if sign != H5T_sign_t::H5T_SGN_NONE {
+        return Err(format!(
+            "unsupported signed inputDataExceptionMask dtype ({sign:?}) for {label} (expected unsigned integer)"
+        ));
+    }
+    if order != H5T_order_t::H5T_ORDER_LE && order != H5T_order_t::H5T_ORDER_BE {
+        return Err(format!(
+            "unsupported inputDataExceptionMask byte order ({order:?}) for {label}"
+        ));
+    }
+    let kind = match elem_size {
+        1 => ScalarKind::U8,
+        2 => ScalarKind::U16,
+        4 => ScalarKind::U32,
+        8 => ScalarKind::U64,
+        _ => {
+            return Err(format!(
+                "unsupported inputDataExceptionMask element size {elem_size} bytes for {label} (supported: 1, 2, 4, 8)"
+            ));
+        }
+    };
+    Ok(ExceptionMaskDtype {
+        kind,
+        elem_size,
+        order: order as i32,
+    })
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<(u64, [u8; 32]), NisarRslcConcatError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        NisarRslcConcatError::Io(format!(
+            "open input file for digest {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| {
+            NisarRslcConcatError::Io(format!(
+                "read input file for digest {}: {e}",
+                path.display()
+            ))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.checked_add(n as u64).ok_or_else(|| {
+            NisarRslcConcatError::Io(format!(
+                "input file byte counter overflow: {}",
+                path.display()
+            ))
+        })?;
+        hasher.update(&buf[..n]);
+    }
+    Ok((total_bytes, hasher.finalize().into()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_concat_identity(
     band: &str,
     source_ids: &[String],
     frames: &[u32],
+    source_file_digests: &[(u64, [u8; 32])],
     aoi_bbox_wgs84: Option<[f64; 4]>,
     ref_epoch_units: &str,
     az_start: f64,
@@ -2804,11 +2897,16 @@ fn compute_concat_identity(
     freq_schemas: &BTreeMap<String, FreqIdentitySummary>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"eostage-nisar-rslc-concat-v2\0");
+    hasher.update(b"eostage-nisar-rslc-concat-v3\0");
     hasher.update(band.as_bytes());
     hasher.update(b"\0");
     for (id, f) in source_ids.iter().zip(frames.iter()) {
         hasher.update(format!("{f}:{id};").as_bytes());
+    }
+    for (file_len, file_sha256) in source_file_digests {
+        hasher.update(b"src:");
+        hasher.update(file_len.to_le_bytes());
+        hasher.update(file_sha256);
     }
     match aoi_bbox_wgs84 {
         Some(b) => hasher
@@ -2855,6 +2953,7 @@ struct FreqPlan {
     name: String,
     pols: Vec<String>,
     pol_kinds: BTreeMap<String, ScalarKind>,
+    exception_mask_dtype: Option<ExceptionMaskDtype>,
     merged_sr: Vec<f64>,
     frame_col_starts: Vec<usize>,
     frame_col_lens: Vec<usize>,
@@ -3537,6 +3636,52 @@ pub fn execute_nisar_rslc_concat(
             pol_kinds.insert(pol.clone(), ref_kind.unwrap());
         }
 
+        // Validate inputDataExceptionMask shape and exact HDF5 datatype parity BEFORE staging.
+        let mask_path =
+            format!("/science/{primary_band}/RSLC/swaths/{freq_name}/inputDataExceptionMask");
+        let exception_mask_dtype = if ordered_files.iter().all(|f| f.dataset(&mask_path).is_ok()) {
+            let mut ref_mask_dtype: Option<ExceptionMaskDtype> = None;
+            for (pos, f) in ordered_files.iter().enumerate() {
+                let ds = f.dataset(&mask_path).map_err(|e| {
+                    NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!("missing {mask_path} in {}: {e}", frames[pos].granule_id),
+                    }
+                })?;
+                let shape = ds.shape();
+                if shape.len() != 2
+                    || shape[0] != frames[pos].zt_aligned.len()
+                    || shape[1] != frame_col_lens[pos]
+                {
+                    return Err(NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!(
+                            "unexpected shape {shape:?} for {mask_path} in {} (expected [{}, {}])",
+                            frames[pos].granule_id,
+                            frames[pos].zt_aligned.len(),
+                            frame_col_lens[pos]
+                        ),
+                    });
+                }
+                let label = format!("{mask_path} in {}", frames[pos].granule_id);
+                let dtype = inspect_exception_mask_dtype(&ds, &label)
+                    .map_err(|reason| NisarRslcConcatError::IncompatibleSchema { reason })?;
+                if let Some(ref_dt) = ref_mask_dtype {
+                    if ref_dt != dtype {
+                        return Err(NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!(
+                                "inputDataExceptionMask dtype mismatch for {mask_path}: {ref_dt:?} vs {dtype:?} in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_mask_dtype = Some(dtype);
+                }
+            }
+            ref_mask_dtype
+        } else {
+            None
+        };
+
         let dtype_labels: Vec<String> =
             pols.iter().map(|p| format!("{:?}", pol_kinds[p])).collect();
         freq_schema_fp.insert(
@@ -3554,6 +3699,7 @@ pub fn execute_nisar_rslc_concat(
             name: freq_name.clone(),
             pols,
             pol_kinds,
+            exception_mask_dtype,
             merged_sr,
             frame_col_starts,
             frame_col_lens,
@@ -3812,10 +3958,15 @@ pub fn execute_nisar_rslc_concat(
         .iter()
         .map(|f| f.zt_end)
         .fold(f64::NEG_INFINITY, f64::max);
+    let source_file_digests: Vec<(u64, [u8; 32])> = entries
+        .iter()
+        .map(|(i, _, _)| sha256_file_streaming(&req.input_paths[*i]))
+        .collect::<Result<Vec<_>, _>>()?;
     let concat_fp = compute_concat_identity(
         &primary_band,
         &source_ids_sorted,
         &sorted_frames,
+        &source_file_digests,
         req.aoi_bbox_wgs84,
         &ref_epoch_units,
         t0,
@@ -3873,10 +4024,11 @@ pub fn execute_nisar_rslc_concat(
         require_calibration_information,
         expected_payload_sha256: None,
     };
-    // If any candidate already holds the exact same eostage_concat_identity AND passes
-    // strict source-derived metadata + payload SHA-256 verification, reuse it cleanly;
+    // If any candidate already holds the exact same eostage_concat_identity (binding
+    // ordered constituent input file SHA-256 digests, granule IDs, AOI bbox, and
+    // merged grid schema) AND passes verify_concat_output, reuse it cleanly;
     // otherwise skip it so we build a fresh verified staging file and promote via
-    // no-clobber to a suffixed filename (never reusing or overwriting a corrupt file).
+    // no-clobber to a suffixed filename (never reusing or overwriting a stale or corrupt file).
     for (cand_path, cand_name, is_alt) in &candidates {
         if cand_path.exists() || cand_path.symlink_metadata().is_ok() {
             check_target_not_symlink(cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
@@ -4132,14 +4284,16 @@ pub fn execute_nisar_rslc_concat(
             datasets_concatenated.push(format!("/{freq_rel}/{pol}"));
         }
 
-        // Stream inputDataExceptionMask (uint16) if present in all frames.
-        if ordered_files.iter().all(|f| {
-            f.dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
-                .is_ok()
-        }) {
+        // Stream inputDataExceptionMask using the validated native unsigned integer element size.
+        if let Some(mask_dtype) = fp.exception_mask_dtype {
+            let mask_elem_size = mask_dtype.elem_size;
             let src_anchor_m = anchor_fg
                 .dataset("inputDataExceptionMask")
                 .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+            let mask_fill_bytes = read_explicit_fill_bytes(&src_anchor_m, mask_dtype.kind)
+                .filter(|b| b.len() == mask_elem_size)
+                .unwrap_or_else(|| vec![0u8; mask_elem_size]);
+            let fill_is_zero = mask_fill_bytes.iter().all(|&b| b == 0);
             let dst_m_did = create_2d_dataset_matching(
                 &src_anchor_m,
                 &dst_fg,
@@ -4165,17 +4319,56 @@ pub fn execute_nisar_rslc_concat(
                 while cur < run_end {
                     let n_rows = (run_end - cur).min(STREAM_STRIP_ROWS);
                     let local_start = cur.saturating_sub(frames[owner].az_row_start);
-                    let strip_src = read_2d_rows_raw(&src_m, local_start, n_rows, 0, col_len, 2)
-                        .map_err(NisarRslcConcatError::Io)?;
+                    let strip_src =
+                        read_2d_rows_raw(&src_m, local_start, n_rows, 0, col_len, mask_elem_size)
+                            .map_err(NisarRslcConcatError::Io)?;
                     let out_buf = if col_start == 0 && col_len == out_cols {
                         strip_src
                     } else {
-                        let mut buf = vec![0u8; n_rows * out_cols * 2];
+                        let total_elems = n_rows.checked_mul(out_cols).ok_or_else(|| {
+                            NisarRslcConcatError::Io(
+                                "inputDataExceptionMask element count overflow".to_owned(),
+                            )
+                        })?;
+                        let total_bytes =
+                            total_elems.checked_mul(mask_elem_size).ok_or_else(|| {
+                                NisarRslcConcatError::Io(
+                                    "inputDataExceptionMask buffer byte size overflow".to_owned(),
+                                )
+                            })?;
+                        let row_copy_bytes =
+                            col_len.checked_mul(mask_elem_size).ok_or_else(|| {
+                                NisarRslcConcatError::Io(
+                                    "inputDataExceptionMask row copy size overflow".to_owned(),
+                                )
+                            })?;
+                        let mut buf = if fill_is_zero {
+                            vec![0u8; total_bytes]
+                        } else {
+                            let mut initialized = Vec::with_capacity(total_bytes);
+                            for _ in 0..total_elems {
+                                initialized.extend_from_slice(&mask_fill_bytes);
+                            }
+                            initialized
+                        };
                         for rr in 0..n_rows {
-                            let s_off = rr * col_len * 2;
-                            let d_off = (rr * out_cols + col_start) * 2;
-                            buf[d_off..d_off + col_len * 2]
-                                .copy_from_slice(&strip_src[s_off..s_off + col_len * 2]);
+                            let s_off = rr.checked_mul(row_copy_bytes).ok_or_else(|| {
+                                NisarRslcConcatError::Io(
+                                    "inputDataExceptionMask source offset overflow".to_owned(),
+                                )
+                            })?;
+                            let d_off = rr
+                                .checked_mul(out_cols)
+                                .and_then(|v| v.checked_add(col_start))
+                                .and_then(|v| v.checked_mul(mask_elem_size))
+                                .ok_or_else(|| {
+                                    NisarRslcConcatError::Io(
+                                        "inputDataExceptionMask destination offset overflow"
+                                            .to_owned(),
+                                    )
+                                })?;
+                            buf[d_off..d_off + row_copy_bytes]
+                                .copy_from_slice(&strip_src[s_off..s_off + row_copy_bytes]);
                         }
                         buf
                     };
@@ -7764,6 +7957,388 @@ mod tests {
         assert_ne!(second.output_path, first.output_path);
         assert_eq!(read_enum_bytes(&second.output_path), [0, 0]);
         assert_eq!(fs::read(&first.output_path).unwrap(), modified_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uint8_exception_mask_range_union_preserves_exact_values_and_fill() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("uint8_mask_range_union");
+        let f73 = dir.join(format!("{}_SUBSET.h5", gid_73()));
+        let f74 = dir.join(format!("{}_SUBSET.h5", gid_74()));
+        let epoch = "seconds since 2026-12-13T00:00:00";
+
+        // Frame 73 covers columns [0..12), frame 74 is shifted by +4 samples to cover [4..16).
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Ascending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 12,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 12],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-13T00:01:40.000000000",
+            ident_end_utc: "2026-12-13T00:01:40.950000000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Ascending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_025.0,
+            sr_len: 12,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 12],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-13T00:01:40.500000000",
+            ident_end_utc: "2026-12-13T00:01:41.450000000",
+        });
+
+        let mask_rel = "/science/LSAR/RSLC/swaths/frequencyA";
+        let replace_u8_mask = |path: &Path, base: u8| {
+            let h5 = H5File::open_rw(path).unwrap();
+            let fg = h5.group(mask_rel).unwrap();
+            let _ = fg.unlink("inputDataExceptionMask");
+            let mut vals = vec![0u8; 20 * 12];
+            for r in 0..20 {
+                for c in 0..12 {
+                    vals[r * 12 + c] = base.wrapping_add((r * 12 + c) as u8 % 50);
+                }
+            }
+            let ds = fg
+                .new_dataset::<u8>()
+                .shape([20, 12])
+                .create("inputDataExceptionMask")
+                .unwrap();
+            ds.write_raw(&vals).unwrap();
+            ds.new_attr::<u8>()
+                .create("_FillValue")
+                .unwrap()
+                .write_scalar(&255u8)
+                .unwrap();
+            h5.flush().unwrap();
+            vals
+        };
+        let mask73 = replace_u8_mask(&f73, 10);
+        let mask74 = replace_u8_mask(&f74, 100);
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([94.0, 29.1, 94.9, 29.9]),
+            output_dir: dir.join("out"),
+            output_filename: None,
+        })
+        .expect("uint8 exception mask range union must succeed without corruption");
+
+        let out = H5File::open(&res.output_path).unwrap();
+        let ds = out
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask")
+            .unwrap();
+        let dtype = inspect_exception_mask_dtype(&ds, "output mask").unwrap();
+        assert_eq!(dtype.elem_size, 1);
+        assert_eq!(dtype.kind, ScalarKind::U8);
+        assert_eq!(ds.shape(), vec![res.total_azimuth_lines, 16]);
+        let out_mask: Vec<u8> = ds.read_raw().unwrap();
+        let seam_cut = res.seam_stats[0].cut_row_global;
+        for r in 0..res.total_azimuth_lines {
+            for c in 0..16 {
+                let got = out_mask[r * 16 + c];
+                if r < seam_cut {
+                    if c < 12 {
+                        assert_eq!(
+                            got,
+                            mask73[r * 12 + c],
+                            "frame73 mask mismatch at ({r},{c})"
+                        );
+                    } else {
+                        assert_eq!(got, 255u8, "frame73 padded mask fill mismatch at ({r},{c})");
+                    }
+                } else {
+                    let local_r = r - 10;
+                    if c < 4 {
+                        assert_eq!(got, 255u8, "frame74 padded mask fill mismatch at ({r},{c})");
+                    } else {
+                        assert_eq!(
+                            got,
+                            mask74[local_r * 12 + (c - 4)],
+                            "frame74 mask mismatch at ({r},{c})"
+                        );
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mismatched_and_unsupported_exception_mask_dtypes_fail_before_staging() {
+        let _lock = lock_hdf5_test();
+        let mask_rel = "/science/LSAR/RSLC/swaths/frequencyA";
+
+        // Case 1: u8 vs u16 mismatch across frames
+        {
+            let dir = test_temp_dir("mask_mismatch_u8_u16");
+            let (f73, f74) =
+                write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+            let h5 = H5File::open_rw(&f73).unwrap();
+            let fg = h5.group(mask_rel).unwrap();
+            fg.unlink("inputDataExceptionMask").unwrap();
+            fg.new_dataset::<u8>()
+                .shape([20, 16])
+                .create("inputDataExceptionMask")
+                .unwrap()
+                .write_raw(&vec![1u8; 20 * 16])
+                .unwrap();
+            h5.flush().unwrap();
+            drop(h5);
+
+            let out_dir = dir.join("out");
+            let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+                input_paths: vec![f73, f74],
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                frame_numbers: vec![],
+                source_granule_ids: vec![],
+                aoi_bbox_wgs84: Some([94.0, 29.1, 94.9, 29.9]),
+                output_dir: out_dir.clone(),
+                output_filename: None,
+            })
+            .expect_err("u8 vs u16 exception mask must fail closed");
+            assert!(matches!(
+                err,
+                NisarRslcConcatError::IncompatibleSchema { .. }
+            ));
+            assert!(!out_dir.exists() || fs::read_dir(&out_dir).unwrap().next().is_none());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case 2: signed i16 mask rejected
+        {
+            let dir = test_temp_dir("mask_unsupported_i16");
+            let (f73, f74) =
+                write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+            for path in [&f73, &f74] {
+                let h5 = H5File::open_rw(path).unwrap();
+                let fg = h5.group(mask_rel).unwrap();
+                fg.unlink("inputDataExceptionMask").unwrap();
+                fg.new_dataset::<i16>()
+                    .shape([20, 16])
+                    .create("inputDataExceptionMask")
+                    .unwrap()
+                    .write_raw(&vec![0i16; 20 * 16])
+                    .unwrap();
+                h5.flush().unwrap();
+            }
+            let out_dir = dir.join("out");
+            let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+                input_paths: vec![f73, f74],
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                frame_numbers: vec![],
+                source_granule_ids: vec![],
+                aoi_bbox_wgs84: Some([94.0, 29.1, 94.9, 29.9]),
+                output_dir: out_dir.clone(),
+                output_filename: None,
+            })
+            .expect_err("signed i16 exception mask must fail closed");
+            assert!(matches!(
+                err,
+                NisarRslcConcatError::IncompatibleSchema { .. }
+            ));
+            assert!(!out_dir.exists() || fs::read_dir(&out_dir).unwrap().next().is_none());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Case 3: byte-order mismatch (LE vs BE uint16) rejected
+        {
+            let dir = test_temp_dir("mask_mismatch_endian");
+            let (f73, f74) =
+                write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+            let h5 = H5File::open_rw(&f74).unwrap();
+            let fg = h5.group(mask_rel).unwrap();
+            fg.unlink("inputDataExceptionMask").unwrap();
+            {
+                let _guard = hdf5_sys::LOCK.lock();
+                unsafe {
+                    let tid = *hdf5_sys::h5t::H5T_STD_U16BE;
+                    let dims: [u64; 2] = [20, 16];
+                    let sid = hdf5_sys::h5s::H5Screate_simple(2, dims.as_ptr(), std::ptr::null());
+                    let name = CString::new("inputDataExceptionMask").unwrap();
+                    let did = H5Dcreate2(
+                        fg.id(),
+                        name.as_ptr(),
+                        tid,
+                        sid,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                    );
+                    assert!(did >= 0);
+                    let zeros = vec![0u16; 20 * 16];
+                    assert!(
+                        H5Dwrite(
+                            did,
+                            tid,
+                            hdf5_sys::h5s::H5S_ALL,
+                            hdf5_sys::h5s::H5S_ALL,
+                            hdf5_sys::h5p::H5P_DEFAULT,
+                            zeros.as_ptr().cast(),
+                        ) >= 0
+                    );
+                    H5Dclose(did);
+                    hdf5_sys::h5s::H5Sclose(sid);
+                }
+            }
+            h5.flush().unwrap();
+            drop(h5);
+
+            let out_dir = dir.join("out");
+            let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+                input_paths: vec![f73, f74],
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                frame_numbers: vec![],
+                source_granule_ids: vec![],
+                aoi_bbox_wgs84: Some([94.0, 29.1, 94.9, 29.9]),
+                output_dir: out_dir.clone(),
+                output_filename: None,
+            })
+            .expect_err("LE vs BE uint16 exception mask must fail closed");
+            assert!(matches!(
+                err,
+                NisarRslcConcatError::IncompatibleSchema { .. }
+            ));
+            assert!(!out_dir.exists() || fs::read_dir(&out_dir).unwrap().next().is_none());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn reuse_rejects_modified_constituent_payload_with_same_granule_and_grid() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("reuse_modified_input_payload");
+        let (f73, f74) = write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+        let aoi = Some([94.0, 29.1, 94.9, 29.9]);
+        let out_dir = dir.join("out");
+
+        let first = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat should succeed");
+        assert!(!first.collision_renamed);
+        let first_bytes = fs::read(&first.output_path).unwrap();
+
+        // Read original complex64 sample at (0, 0) from frame 73, then overwrite it in place
+        // (same granule ID, same bbox, same shape/grid extents, different SLC payload!).
+        let hh_path = "/science/LSAR/RSLC/swaths/frequencyA/HH";
+        let orig_re: f32;
+        let modified_re: f32 = 42.5;
+        {
+            let h5 = H5File::open_rw(&f73).unwrap();
+            let ds = h5.dataset(hh_path).unwrap();
+            let mut raw = read_2d_rows_raw(&ds, 0, 20, 0, 16, 8).unwrap();
+            orig_re = f32::from_le_bytes(raw[0..4].try_into().unwrap());
+            assert!((orig_re - modified_re).abs() > 1.0);
+            raw[0..4].copy_from_slice(&modified_re.to_le_bytes());
+            let _guard = hdf5_sys::LOCK.lock();
+            unsafe {
+                let tid = H5Dget_type(ds.id());
+                assert!(tid >= 0);
+                assert!(
+                    H5Dwrite(
+                        ds.id(),
+                        tid,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        raw.as_ptr().cast(),
+                    ) >= 0
+                );
+                H5Tclose(tid);
+            }
+            h5.flush().unwrap();
+        }
+
+        let second = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("modified constituent SLC payload must produce a fresh suffixed artifact");
+        assert_ne!(
+            second.concat_fingerprint, first.concat_fingerprint,
+            "modified constituent file must produce a distinct concat_fingerprint"
+        );
+        assert!(
+            second.collision_renamed,
+            "second run must promote via no-clobber suffixed filename"
+        );
+        assert_ne!(second.output_path, first.output_path);
+        // Existing canonical file must remain untouched.
+        assert_eq!(fs::read(&first.output_path).unwrap(), first_bytes);
+
+        // Fresh output must contain the modified SLC sample (0, 0).
+        let fresh_h5 = H5File::open(&second.output_path).unwrap();
+        let fresh_ds = fresh_h5.dataset(hh_path).unwrap();
+        let fresh_raw = read_2d_rows_raw(&fresh_ds, 0, 1, 0, 1, 8).unwrap();
+        let fresh_re = f32::from_le_bytes(fresh_raw[0..4].try_into().unwrap());
+        assert!(
+            (fresh_re - modified_re).abs() < 1e-4,
+            "expected modified re={modified_re}, got {fresh_re}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

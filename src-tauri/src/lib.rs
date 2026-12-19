@@ -2135,6 +2135,10 @@ fn run_desktop_with_application_service(
                 eprintln!("DESKTOP_EVENT_TARGET_GUARD_MISSING no tao event target window found");
             }
             let startup_service_state = app.state::<application::ApplicationServiceState>();
+            crate::geodata_tools::install_nisar_rslc_concat_rearm_hook(
+                app.handle().clone(),
+                startup_service_state.agent_application().0,
+            );
             let startup_data_dir = application::resolve_app_data_dir(&startup_service_state);
             crate::diagnostics::install_panic_hook(
                 startup_data_dir.clone(),

@@ -30679,6 +30679,84 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
     Ok((events, manifest_outcome))
 }
 
+static ACTIVE_RSLC_CONCAT_WATCHERS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, String), bool>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Claim the active watcher slot for `(service_key, task_id)`.
+///
+/// Returns `true` when the caller owns a fresh slot and must start the watcher loop.
+/// Returns `false` when a watcher is already active for the same task on the same
+/// service, setting `rearm_requested = true` so the active watcher re-polls instead
+/// of exiting after finalizing a prior `Failed` state (zero duplicates, zero missed retries).
+fn try_claim_or_request_rslc_concat_watcher(service_key: usize, task_id: &str) -> bool {
+    let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (service_key, task_id.to_owned());
+    if let Some(rearm_requested) = map.get_mut(&key) {
+        *rearm_requested = true;
+        false
+    } else {
+        map.insert(key, false);
+        true
+    }
+}
+
+/// If a retry requested re-arming while this watcher was finalizing a terminal state,
+/// clear the flag and return `true` so the watcher continues polling. Otherwise release
+/// the slot and return `false`.
+fn consume_rslc_concat_rearm_or_release(service_key: usize, task_id: &str) -> bool {
+    let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let key = (service_key, task_id.to_owned());
+    if let Some(rearm_requested) = map.get_mut(&key) {
+        if *rearm_requested {
+            *rearm_requested = false;
+            return true;
+        }
+    }
+    map.remove(&key);
+    false
+}
+
+struct ActiveRslcConcatWatcherGuard {
+    service_key: usize,
+    task_id: String,
+    disarmed: bool,
+}
+
+impl ActiveRslcConcatWatcherGuard {
+    fn new(service_key: usize, task_id: String) -> Self {
+        Self {
+            service_key,
+            task_id,
+            disarmed: false,
+        }
+    }
+
+    fn consume_rearm_or_disarm(&mut self) -> bool {
+        if consume_rslc_concat_rearm_or_release(self.service_key, &self.task_id) {
+            true
+        } else {
+            self.disarmed = true;
+            false
+        }
+    }
+}
+
+impl Drop for ActiveRslcConcatWatcherGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut map = ACTIVE_RSLC_CONCAT_WATCHERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&(self.service_key, self.task_id.clone()));
+        }
+    }
+}
+
 /// Poll a V2 Store-backed L1 RSLC subset task until it reaches a terminal state
 /// (`Completed`, `Failed`, `Cancelled`, `Interrupted`, or removed), keeping the
 /// watcher alive across `Paused` intervals so resumed tasks still concatenate.
@@ -30690,6 +30768,31 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
     band_hint: &str,
     poll_interval: std::time::Duration,
     mut emit_event: F,
+) where
+    F: FnMut(serde_json::Value),
+{
+    watch_v2_rslc_concat_loop(
+        service,
+        task_id,
+        output_dir,
+        aoi_bbox_wgs84,
+        band_hint,
+        poll_interval,
+        None,
+        &mut emit_event,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watch_v2_rslc_concat_loop<F>(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+    poll_interval: std::time::Duration,
+    mut watcher_guard: Option<&mut ActiveRslcConcatWatcherGuard>,
+    emit_event: &mut F,
 ) where
     F: FnMut(serde_json::Value),
 {
@@ -30736,6 +30839,13 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
                         }));
                     }
                 }
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
                 break;
             }
             Ok(Some((insar_core::TaskLifecycleStatus::Cancelled, _))) => {
@@ -30747,6 +30857,13 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
                     "task_id": task_id,
                     "diagnostic": "task_cancelled_before_rslc_concat",
                 }));
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
                 break;
             }
             Ok(Some((insar_core::TaskLifecycleStatus::Interrupted, _))) => {
@@ -30757,6 +30874,13 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
                     "task_id": task_id,
                     "diagnostic": "task_interrupted_before_rslc_concat",
                 }));
+                if watcher_guard
+                    .as_deref_mut()
+                    .is_some_and(ActiveRslcConcatWatcherGuard::consume_rearm_or_disarm)
+                {
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
                 break;
             }
             Ok(None) => {
@@ -30788,8 +30912,43 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
     }
 }
 
-/// Spawn a non-blocking watcher that waits for a V2 Store-backed L1 RSLC subset task
-/// to settle, then runs `finalize_nisar_rslc_concat_for_v2_task` and emits events.
+/// Spawn a deduplicated non-blocking watcher with a custom event sink.
+/// Returns `true` if a new watcher thread was spawned, or `false` if an existing
+/// active watcher for the same `(service, task_id)` was flagged to re-poll.
+pub fn spawn_nisar_rslc_concat_watcher_with_emitter<F>(
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    output_dir: std::path::PathBuf,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: String,
+    poll_interval: std::time::Duration,
+    mut emit_event: F,
+) -> bool
+where
+    F: FnMut(serde_json::Value) + Send + 'static,
+{
+    let service_key = std::sync::Arc::as_ptr(&service) as usize;
+    if !try_claim_or_request_rslc_concat_watcher(service_key, &task_id) {
+        return false;
+    }
+    let mut guard = ActiveRslcConcatWatcherGuard::new(service_key, task_id.clone());
+    std::thread::spawn(move || {
+        watch_v2_rslc_concat_loop(
+            &service,
+            &task_id,
+            &output_dir,
+            aoi_bbox_wgs84,
+            &band_hint,
+            poll_interval,
+            Some(&mut guard),
+            &mut emit_event,
+        );
+    });
+    true
+}
+
+/// Spawn a non-blocking, deduplicated watcher that waits for a V2 Store-backed L1 RSLC
+/// subset task to settle, then runs `finalize_nisar_rslc_concat_for_v2_task` and emits events.
 pub fn spawn_nisar_rslc_concat_after_v2_task(
     app: tauri::AppHandle,
     service: std::sync::Arc<insar_application_service::ApplicationService>,
@@ -30799,19 +30958,53 @@ pub fn spawn_nisar_rslc_concat_after_v2_task(
     band_hint: String,
 ) {
     use tauri::Emitter;
+    let service_key = std::sync::Arc::as_ptr(&service) as usize;
+    if !try_claim_or_request_rslc_concat_watcher(service_key, &task_id) {
+        return;
+    }
+    let mut guard = ActiveRslcConcatWatcherGuard::new(service_key, task_id.clone());
     tauri::async_runtime::spawn_blocking(move || {
-        watch_v2_rslc_concat_until_terminal(
+        let mut emit = |event: serde_json::Value| {
+            let _ = app.emit("nisar:subset-mosaic-done", event);
+        };
+        watch_v2_rslc_concat_loop(
             &service,
             &task_id,
             &output_dir,
             aoi_bbox_wgs84,
             &band_hint,
             std::time::Duration::from_secs(1),
-            |event| {
-                let _ = app.emit("nisar:subset-mosaic-done", event);
-            },
+            Some(&mut guard),
+            &mut emit,
         );
     });
+}
+
+/// Install the host retry re-arm hook on `service` so retrying a failed concat-enabled
+/// V2 L1 RSLC task or item from Download Center (or any unified retry command)
+/// idempotently re-arms the RSLC concat watcher without spawning duplicates.
+pub fn install_nisar_rslc_concat_rearm_hook(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+) {
+    let weak_service = std::sync::Arc::downgrade(&service);
+    service.set_nisar_rslc_concat_rearm_hook(std::sync::Arc::new(move |target| {
+        let Some(svc) = weak_service.upgrade() else {
+            return;
+        };
+        let aoi_bbox_wgs84 = target
+            .aoi_geojson
+            .as_ref()
+            .and_then(extract_geojson_bbox_wgs84);
+        spawn_nisar_rslc_concat_after_v2_task(
+            app.clone(),
+            svc,
+            target.task_id.clone(),
+            target.output_dir.clone(),
+            aoi_bbox_wgs84,
+            target.band_hint.clone(),
+        );
+    }));
 }
 
 /// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.
@@ -49568,6 +49761,281 @@ mod raster_probe_source_tests {
             parsed2.groups[0].members[1].output_file.as_deref(),
             Some(format!("{f74}_SUBSET-12345678.h5").as_str())
         );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn v2_rslc_concat_rearms_on_item_retry_and_dedups_watchers() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_retry_rearm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = std::sync::Arc::new(insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        ));
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let (f1, f2) = insar_download::nisar_rslc_concat::write_synthetic_rslc_pair_for_test(
+            &out_dir, gid1, 165, gid2, 166, 38,
+        );
+        let sz1 = fs::metadata(&f1).unwrap().len();
+        let sz2 = fs::metadata(&f2).unwrap().len();
+
+        let mk_req = |gid: &str, key: &str, sz: u64| {
+            insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: sz,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+                mosaic_adjacent_frames: false,
+            }
+        };
+        let recorded = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "retry1|rslc_concat=1", sz1),
+                mk_req(gid2, "retry2|rslc_concat=1", sz2),
+            ])
+            .unwrap();
+        let task_id = recorded.task_id.clone();
+
+        // Fail frame-2 while frame-1 completes so task settles as Failed.
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let initial_results = vec![
+            insar_core::DownloadItemResult {
+                task_id: task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1,
+                bytes_written: sz1,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Failed,
+                destination: f2.clone(),
+                bytes_written: 0,
+                attempt_count: 1,
+                failure: Some(insar_core::DownloadFailure {
+                    code: "TIMEOUT".to_owned(),
+                    reason_zh: "simulated network timeout".to_owned(),
+                    retryable: true,
+                }),
+                finished_at: now_sec.clone(),
+            },
+        ];
+        service
+            .finalize_pending_external_download_batch(&task_id, &initial_results, 10)
+            .unwrap();
+
+        let (status, rev) = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, insar_core::TaskLifecycleStatus::Failed);
+
+        // Initial watcher observes Failed, writes fallback_separate manifest, and exits.
+        let service_key = std::sync::Arc::as_ptr(&service) as usize;
+        assert!(spawn_nisar_rslc_concat_watcher_with_emitter(
+            std::sync::Arc::clone(&service),
+            task_id.clone(),
+            out_dir.clone(),
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L".to_owned(),
+            std::time::Duration::from_millis(10),
+            |_| {},
+        ));
+        // Wait for the initial watcher to finish finalization and release the active slot.
+        let release_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let manifest_path = out_dir.join("multiframe_manifest.json");
+        while !manifest_path.exists()
+            || ACTIVE_RSLC_CONCAT_WATCHERS
+                .lock()
+                .unwrap()
+                .contains_key(&(service_key, task_id.clone()))
+        {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "initial watcher must finalize fallback_separate manifest and release active slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fallback_manifest: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(fallback_manifest.groups[0].status, "fallback_separate");
+        assert_eq!(
+            fallback_manifest.groups[0].diagnostic.as_deref(),
+            Some("incomplete_group_frames")
+        );
+
+        // Install re-arm hook wired through the exact deduplicated watcher launcher.
+        let hook_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawned_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rearm_tx, rearm_rx) = std::sync::mpsc::channel();
+        {
+            let weak_service = std::sync::Arc::downgrade(&service);
+            let hook_calls = std::sync::Arc::clone(&hook_calls);
+            let spawned_count = std::sync::Arc::clone(&spawned_count);
+            let rearm_tx = rearm_tx.clone();
+            service.set_nisar_rslc_concat_rearm_hook(std::sync::Arc::new(move |target| {
+                hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(svc) = weak_service.upgrade() else {
+                    return;
+                };
+                let aoi_bbox = target
+                    .aoi_geojson
+                    .as_ref()
+                    .and_then(extract_geojson_bbox_wgs84);
+                let tx = rearm_tx.clone();
+                if spawn_nisar_rslc_concat_watcher_with_emitter(
+                    svc,
+                    target.task_id.clone(),
+                    target.output_dir.clone(),
+                    aoi_bbox,
+                    target.band_hint.clone(),
+                    std::time::Duration::from_millis(10),
+                    move |ev| {
+                        let _ = tx.send(ev);
+                    },
+                ) {
+                    spawned_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+
+        // Resolve the persisted item_id for frame-2 and retry it via Download Center's unified item action.
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev,
+                page_index: 0,
+                page_size: 20,
+            })
+            .unwrap();
+        let item2_id = page
+            .items
+            .iter()
+            .find(|entry| resolve_nisar_granule_id_for_task_item(entry) == gid2)
+            .expect("frame-2 item must exist in task page")
+            .item
+            .item_id
+            .clone();
+
+        service
+            .task_item_action(
+                task_id.clone(),
+                Some(rev),
+                item2_id.clone(),
+                insar_application_service::UnifiedTaskItemAction::Retry,
+            )
+            .expect("retrying failed frame-2 item must succeed");
+        assert_eq!(
+            hook_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "retrying concat-enabled RSLC item must invoke re-arm hook"
+        );
+        assert_eq!(
+            spawned_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "first retry after watcher exit must spawn exactly one new watcher"
+        );
+
+        // Deduplication check: while the watcher is active (task is Queued), another spawn request MUST NOT spawn a duplicate.
+        assert!(
+            !spawn_nisar_rslc_concat_watcher_with_emitter(
+                std::sync::Arc::clone(&service),
+                task_id.clone(),
+                out_dir.clone(),
+                Some([94.0, 29.0, 95.0, 30.0]),
+                "L".to_owned(),
+                std::time::Duration::from_millis(10),
+                |_| {},
+            ),
+            "duplicate watcher spawn for an active (service, task_id) must be deduplicated"
+        );
+        // Clear the synthetic rearm flag we just set so the watcher exits cleanly after Completed.
+        {
+            let mut map = ACTIVE_RSLC_CONCAT_WATCHERS.lock().unwrap();
+            if let Some(flag) = map.get_mut(&(service_key, task_id.clone())) {
+                *flag = false;
+            }
+        }
+
+        // Now complete the retried frame-2 item; the task transitions to Completed.
+        service
+            .finalize_pending_external_download_batch_item(
+                "nisar_hdf5_subset",
+                &task_id,
+                &insar_core::DownloadItemResult {
+                    task_id: task_id.clone(),
+                    item_id: item2_id,
+                    outcome: insar_core::DownloadOutcome::Completed,
+                    destination: f2,
+                    bytes_written: sz2,
+                    attempt_count: 2,
+                    failure: None,
+                    finished_at: now_sec,
+                },
+            )
+            .expect("finalizing retried frame-2 item must succeed");
+
+        let concat_ev = rearm_rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("re-armed watcher must run concat finalizer once retried frame completes");
+        assert_eq!(
+            concat_ev["ok"], true,
+            "unexpected concat event: {concat_ev}"
+        );
+        assert_eq!(concat_ev["mode"], "rslc_along_track_concat");
+
+        let concat_path = std::path::PathBuf::from(
+            concat_ev["output_path"]
+                .as_str()
+                .expect("concat event must contain output_path"),
+        );
+        assert!(
+            concat_path.exists() && fs::metadata(&concat_path).unwrap().len() > 0,
+            "combined *_CONCAT_SUBSET.h5 must exist and be non-empty"
+        );
+        assert!(
+            concat_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains("_CONCAT_SUBSET")),
+            "unexpected concat output filename: {concat_path:?}"
+        );
+
+        let final_manifest: insar_core::NisarMultiframeManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(final_manifest.groups[0].status, "rslc_concat_completed");
+
+        // Both Store item destinations must now point to the concatenated output.
+        let completed_from_store = service
+            .completed_download_destinations_for_task(&task_id)
+            .unwrap();
+        assert_eq!(completed_from_store.len(), 2);
+        for dest in completed_from_store.values() {
+            assert_eq!(dest, &concat_path);
+        }
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);
