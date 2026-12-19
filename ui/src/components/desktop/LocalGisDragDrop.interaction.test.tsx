@@ -560,3 +560,184 @@ test("KML with consecutive duplicate vertices succeeds through both map-layer dr
     });
   }
 });
+
+test("mixed pmtiles + raster/vector drop aggregates errors across both halves in any completion order", async () => {
+  const { runMixedMapDrop } = await import("../../lib/localGisDrop");
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  // Case A: raster fails first, then pmtiles succeeds -> raster error MUST NOT be erased.
+  {
+    const pm = deferred<string | null>();
+    const gis = deferred<string[]>();
+    const errors: Array<string | null> = [];
+    const done = runMixedMapDrop({
+      pmtilesTask: pm.promise,
+      otherTask: gis.promise,
+      isCurrent: () => true,
+      onSettledError: (err) => errors.push(err),
+    });
+    gis.resolve(["raster failed"]);
+    await Promise.resolve();
+    pm.resolve(null);
+    const combined = await done;
+    assert.equal(combined, "raster failed");
+    assert.deepEqual(errors, ["raster failed"]);
+  }
+
+  // Case B: pmtiles fails first, then raster succeeds -> pmtiles error MUST NOT be erased.
+  {
+    const pm = deferred<string | null>();
+    const gis = deferred<string[]>();
+    const errors: Array<string | null> = [];
+    const done = runMixedMapDrop({
+      pmtilesTask: pm.promise,
+      otherTask: gis.promise,
+      isCurrent: () => true,
+      onSettledError: (err) => errors.push(err),
+    });
+    pm.resolve("pmtiles failed");
+    await Promise.resolve();
+    gis.resolve([]);
+    const combined = await done;
+    assert.equal(combined, "pmtiles failed");
+    assert.deepEqual(errors, ["pmtiles failed"]);
+  }
+
+  // Case C: both fail -> both errors preserved in aggregated message.
+  {
+    const pm = deferred<string | null>();
+    const gis = deferred<string[]>();
+    const errors: Array<string | null> = [];
+    const done = runMixedMapDrop({
+      pmtilesTask: pm.promise,
+      otherTask: gis.promise,
+      isCurrent: () => true,
+      onSettledError: (err) => errors.push(err),
+    });
+    pm.resolve("pmtiles failed");
+    gis.resolve(["raster failed"]);
+    const combined = await done;
+    assert.equal(combined, "pmtiles failed | raster failed");
+    assert.deepEqual(errors, ["pmtiles failed | raster failed"]);
+  }
+
+  // Case D: both succeed -> clears error to null.
+  {
+    const combined = await runMixedMapDrop({
+      pmtilesTask: Promise.resolve(null),
+      otherTask: Promise.resolve([]),
+      isCurrent: () => true,
+      onSettledError: () => {},
+    });
+    assert.equal(combined, null);
+  }
+});
+
+test("DesktopAgentWorkbench ignores late Load-to-Map completion after session switch", async () => {
+  Object.assign(window.HTMLElement.prototype, { scrollTo() {} });
+  const { registerHooks } = await import("node:module");
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { transformSync } = await import("esbuild");
+  const scopedSource = (url: string) =>
+    `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.endsWith("/DesktopAgentWorkbench.tsx")) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transformSync(scopedSource(url), { loader: "tsx", format: "esm" }).code,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+  let DesktopAgentWorkbench: typeof import("./DesktopAgentWorkbench").DesktopAgentWorkbench;
+  try {
+    ({ DesktopAgentWorkbench } = await import("./DesktopAgentWorkbench"));
+  } finally {
+    hooks.deregister();
+  }
+
+  let resolveDeferredPreview!: (val: DesktopLocalGisInspectResult) => void;
+  const deferredPreview = new Promise<DesktopLocalGisInspectResult>((resolve) => {
+    resolveDeferredPreview = resolve;
+  });
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      inspectLocalGisFile: async (req) => {
+        if (!req.render_preview) {
+          return { ...SAMPLE_RASTER_RESULT, preview_data_url: null };
+        }
+        return deferredPreview;
+      },
+    },
+    agent: {
+      ...base.agent!,
+      sessionsList: async () => [
+        { session_id: "session-1", title: "Session 1", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+        { session_id: "session-2", title: "Session 2", created_at: "2026-12-19T00:00:00Z", updated_at: "2026-12-19T00:00:00Z" },
+      ],
+      eventsList: async () => [],
+      runsList: async () => [],
+    },
+  });
+
+  const panelOpenCalls: boolean[] = [];
+  const view = render(
+    <DesktopAgentWorkbench
+      openSessionId="session-1"
+      onPanelOpenChange={(open) => panelOpenCalls.push(open)}
+    />,
+  );
+
+  // Drop raster onto composer to create a GIS reference card in session-1.
+  await waitFor(() =>
+    assert.ok(view.container.querySelector('[data-testid="agent-home-composer-shell"], [data-testid="eo-input-shell-inner"]')),
+  );
+  emitLocalDesktopHostEvent("workbench:file-drop", {
+    kind: "drop",
+    paths: ["D:/data/dem_hefei.tif"],
+  });
+  const loadBtn = await waitFor(() => {
+    const el = view.container.querySelector(
+      '[data-testid^="composer-attachment-load-map-"]',
+    ) as HTMLButtonElement | null;
+    assert.ok(el);
+    return el;
+  });
+
+  // Trigger Load to Map while preview inspection is still pending.
+  fireEvent.click(loadBtn);
+
+  // Switch conversation context before inspectLocalGisFile resolves.
+  view.rerender(
+    <DesktopAgentWorkbench
+      openSessionId="session-2"
+      onPanelOpenChange={(open) => panelOpenCalls.push(open)}
+    />,
+  );
+
+  // Now resolve the abandoned Load-to-Map request.
+  resolveDeferredPreview(SAMPLE_RASTER_RESULT);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(getGeeLayerStoreSnapshot().layers.length, 0, "stale Load-to-Map must not push layer");
+  assert.ok(!panelOpenCalls.includes(true), "stale Load-to-Map must not open map split pane");
+  assert.ok(
+    view.container.querySelector('[data-testid="composer-attachment-error"]') === null,
+    "stale Load-to-Map must not mutate error banner",
+  );
+});

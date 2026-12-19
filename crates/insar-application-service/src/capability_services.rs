@@ -593,11 +593,20 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, ApplicationServiceError> {
 }
 
 fn read_path(path: &str) -> Result<Vec<u8>, ApplicationServiceError> {
-    let metadata = std::fs::metadata(path).map_err(|_| invalid("AOI 文件不可读"))?;
-    if !metadata.is_file() || metadata.len() as usize > MAX_AOI_BYTES {
+    let file = insar_gis::open_regular_file_readonly_nofollow(Path::new(path))
+        .map_err(|_| invalid("AOI 文件不存在、为不安全链接或不可读"))?;
+    let metadata = file.metadata().map_err(|_| invalid("AOI 文件不可读"))?;
+    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
         return Err(invalid("AOI 文件不存在或超过应用边界"));
     }
-    std::fs::read(path).map_err(|_| invalid("AOI 文件读取失败"))
+    let mut bytes = Vec::new();
+    file.take(MAX_AOI_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid("AOI 文件读取失败"))?;
+    if bytes.len() > MAX_AOI_BYTES {
+        return Err(invalid("AOI 文件超过应用边界"));
+    }
+    Ok(bytes)
 }
 
 fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServiceError> {
@@ -605,23 +614,15 @@ fn read_vector_sidecar(path: &Path) -> Result<Option<Vec<u8>>, ApplicationServic
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("sidecar");
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    let file = match insar_gis::open_regular_file_readonly_nofollow(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(invalid(format!(
-                "AOI 伴随文件 {display_name} 无法读取属性: {err}"
+                "AOI 伴随文件 {display_name} 无法读取或为不安全链接: {err}"
             )))
         }
     };
-    if !metadata.is_file() || metadata.len() > MAX_AOI_BYTES as u64 {
-        return Err(invalid(format!(
-            "AOI 伴随文件 {display_name} 不是普通文件或超过 {} 字节上限",
-            MAX_AOI_BYTES
-        )));
-    }
-    let file = std::fs::File::open(path)
-        .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取: {err}")))?;
     let metadata = file
         .metadata()
         .map_err(|err| invalid(format!("AOI 伴随文件 {display_name} 无法读取属性: {err}")))?;

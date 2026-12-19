@@ -73,6 +73,7 @@ import {
   inspectLocalGisFile,
   partitionDroppedMapPaths,
   pushLocalGisResultToMapLayer,
+  runMixedMapDrop,
 } from "@/lib/localGisDrop";
 import {
   advanceWorkingAoiMutationEpoch,
@@ -3119,7 +3120,10 @@ function WorkbenchMapComponent({
     [],
   );
 
-  const inspectAndAttachLocalPmTilesRef = useRef<(filePath: string) => Promise<void>>(async () => {});
+  const inspectAndAttachLocalPmTilesRef = useRef<
+    (filePath: string, options?: { suppressErrorState?: boolean }) => Promise<string | null>
+  >(async () => null);
+  const mixedDropBatchGenRef = useRef(0);
 
   const applyDroppedVectorResult = useCallback(
     (res: Awaited<ReturnType<typeof importVectorPreview>>) => {
@@ -3232,58 +3236,93 @@ function WorkbenchMapComponent({
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
       const { pmtilesPath, remainingPaths, gisPaths } = partitionDroppedMapPaths(paths);
-      if (pmtilesPath) {
+      if (pmtilesPath && remainingPaths.length === 0) {
         void inspectAndAttachLocalPmTilesRef.current(pmtilesPath);
+        return;
       }
-      if (remainingPaths.length === 0) return;
 
       const hasInspectBridge =
         typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
+      const batchGen = (mixedDropBatchGenRef.current += 1);
+      const isCurrentBatch = () => mixedDropBatchGenRef.current === batchGen;
+      const pmtilesTask = pmtilesPath
+        ? inspectAndAttachLocalPmTilesRef.current(pmtilesPath, { suppressErrorState: true })
+        : null;
+
       if (gisPaths.length > 0 && hasInspectBridge) {
         setVectorImportBusy(true);
-        void (async () => {
+        const gisTask = (async (): Promise<string[]> => {
           const errors: string[] = [];
-          for (const targetPath of gisPaths) {
-            const inspected = await inspectLocalGisFile(targetPath, { renderPreview: true });
-            const pushed = pushLocalGisResultToMapLayer(inspected);
-            if (!pushed.ok) {
-              errors.push(pushed.error);
+          try {
+            for (const targetPath of gisPaths) {
+              const inspected = await inspectLocalGisFile(targetPath, { renderPreview: true });
+              const pushed = pushLocalGisResultToMapLayer(inspected);
+              if (!pushed.ok) {
+                errors.push(pushed.error);
+              }
             }
-          }
-          setVectorDropError(errors.length > 0 ? errors[0] : null);
-        })()
-          .catch((err) =>
-            setVectorDropError(
+          } catch (err) {
+            errors.push(
               vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
-            ),
-          )
-          .finally(() => setVectorImportBusy(false));
+            );
+          }
+          return errors;
+        })();
+        void runMixedMapDrop({
+          pmtilesTask,
+          otherTask: gisTask,
+          isCurrent: isCurrentBatch,
+          onSettledError: setVectorDropError,
+        }).finally(() => {
+          if (isCurrentBatch()) setVectorImportBusy(false);
+        });
         return;
       }
-      if (!onVectorAoiImported) return;
+
+      if (!onVectorAoiImported) {
+        if (pmtilesTask) {
+          setVectorImportBusy(true);
+          void runMixedMapDrop({
+            pmtilesTask,
+            otherTask: Promise.resolve([]),
+            isCurrent: isCurrentBatch,
+            onSettledError: setVectorDropError,
+          }).finally(() => {
+            if (isCurrentBatch()) setVectorImportBusy(false);
+          });
+        }
+        return;
+      }
+
       const version = ++vectorImportVersionRef.current;
       const epoch = advanceWorkingAoiMutationEpoch();
       const isCurrent = () =>
         version === vectorImportVersionRef.current &&
         epoch === captureWorkingAoiMutationEpoch();
       setVectorImportBusy(true);
-      void previewVectorFromNativePaths(remainingPaths)
-        .then((result) => {
-          if (!isCurrent()) return;
+      const vectorTask = previewVectorFromNativePaths(remainingPaths)
+        .then((result): string[] => {
+          if (!isCurrent()) return [];
           if (!result.ok) {
-            setVectorDropError(result.error);
-            return;
+            return [result.error];
           }
           beginVectorPreview(result.preview, result.primaryFile, { version, epoch });
+          return [];
         })
-        .catch((err) => {
-          if (isCurrent()) {
-            setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
-          }
-        })
-        .finally(() => {
-          if (version === vectorImportVersionRef.current) setVectorImportBusy(false);
+        .catch((err): string[] => {
+          if (!isCurrent()) return [];
+          return [vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))];
         });
+      void runMixedMapDrop({
+        pmtilesTask,
+        otherTask: vectorTask,
+        isCurrent: () => isCurrentBatch() && isCurrent(),
+        onSettledError: setVectorDropError,
+      }).finally(() => {
+        if (isCurrentBatch()) {
+          setVectorImportBusy(false);
+        }
+      });
     },
   });
   const [containerWidth, setContainerWidth] = useState<number>(1000);
@@ -4591,9 +4630,12 @@ function WorkbenchMapComponent({
   }, [previewTileLayer?.identity, previewTileLayerVisible]);
 
   const inspectAndAttachLocalPmTiles = useCallback(
-    async (filePath: string) => {
+    async (
+      filePath: string,
+      options?: { suppressErrorState?: boolean },
+    ): Promise<string | null> => {
       const trimmed = filePath.trim();
-      if (!trimmed) return;
+      if (!trimmed) return null;
       let bridge: DesktopShellBridge | null = null;
       try {
         bridge = getDesktopShellBridge();
@@ -4601,23 +4643,34 @@ function WorkbenchMapComponent({
         bridge = null;
       }
       const inspectFn = bridge?.application?.inspectLocalPmTiles;
-      if (typeof inspectFn !== "function") return;
+      if (typeof inspectFn !== "function") return null;
       const myGen = (pmTilesInspectGenRef.current += 1);
-      setVectorImportBusy(true);
+      const suppressErrorState = Boolean(options?.suppressErrorState);
+      if (!suppressErrorState) {
+        setVectorImportBusy(true);
+      }
       try {
         const info = await inspectFn(trimmed);
-        if (pmTilesInspectGenRef.current !== myGen) return;
+        if (pmTilesInspectGenRef.current !== myGen) return null;
         if (info && info.archive_id) {
-          setVectorDropError(null);
+          if (!suppressErrorState) {
+            setVectorDropError(null);
+          }
           updateActiveLocalPmTiles(info, false);
           flyToLocalPmTilesBounds(info, mapApi, providerCrs);
+          return null;
         }
+        return null;
       } catch (err) {
-        if (pmTilesInspectGenRef.current !== myGen) return;
+        if (pmTilesInspectGenRef.current !== myGen) return null;
         const msg = err instanceof Error ? err.message : String(err);
-        setVectorDropError(t("panels.map.localPmTilesLoadFailed", { error: msg }));
+        const formatted = t("panels.map.localPmTilesLoadFailed", { error: msg });
+        if (!suppressErrorState) {
+          setVectorDropError(formatted);
+        }
+        return formatted;
       } finally {
-        if (pmTilesInspectGenRef.current === myGen) {
+        if (!suppressErrorState && pmTilesInspectGenRef.current === myGen) {
           setVectorImportBusy(false);
         }
       }

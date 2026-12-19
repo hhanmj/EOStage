@@ -103,6 +103,40 @@ export function partitionDroppedMapPaths(paths: readonly string[]): {
   };
 }
 
+/**
+ * Aggregates error messages from both halves of a mixed map drop (`.pmtiles` +
+ * local raster/vector files) so a success in one half never erases an error
+ * reported by the other half.
+ */
+export function aggregateMixedDropErrors(
+  errors: readonly (string | null | undefined)[],
+): string | null {
+  const unique: string[] = [];
+  for (const raw of errors) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || unique.includes(trimmed)) continue;
+    unique.push(trimmed);
+  }
+  return unique.length > 0 ? unique.join(" | ") : null;
+}
+
+export async function runMixedMapDrop(options: {
+  pmtilesTask: Promise<string | null> | null;
+  otherTask: Promise<readonly string[]>;
+  isCurrent: () => boolean;
+  onSettledError: (error: string | null) => void;
+}): Promise<string | null> {
+  const [pmtilesError, otherErrors] = await Promise.all([
+    options.pmtilesTask ?? Promise.resolve(null),
+    options.otherTask,
+  ]);
+  const combined = aggregateMixedDropErrors([pmtilesError, ...otherErrors]);
+  if (options.isCurrent()) {
+    options.onSettledError(combined);
+  }
+  return combined;
+}
+
 export async function inspectLocalGisFile(
   path: string,
   options?: { renderPreview?: boolean; maxPreviewDim?: number },

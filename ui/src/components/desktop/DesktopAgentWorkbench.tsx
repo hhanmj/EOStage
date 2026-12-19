@@ -2765,12 +2765,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const agentDropContainerRef = useRef<HTMLDivElement | null>(null);
   const [agentNativeDragOver, setAgentNativeDragOver] = useState(false);
 
+  const loadGisToMapGenRef = useRef(0);
+  const activeGisDropContextRef = useRef(`${activeSessionId ?? ""}:${newChatNonce ?? 0}`);
+  activeGisDropContextRef.current = `${activeSessionId ?? ""}:${newChatNonce ?? 0}`;
+
+  useEffect(() => {
+    loadGisToMapGenRef.current += 1;
+    return () => {
+      loadGisToMapGenRef.current += 1;
+    };
+  }, [activeSessionId, newChatNonce]);
+
   const handleLoadGisAttachmentToMap = useCallback(
     async (att: ComposerAttachment) => {
       if (!att.localPath) return;
+      const myGen = (loadGisToMapGenRef.current += 1);
+      const myContextKey = activeGisDropContextRef.current;
+      const isCurrent = () =>
+        loadGisToMapGenRef.current === myGen &&
+        activeGisDropContextRef.current === myContextKey;
       setAttachmentError(null);
       try {
         const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
+        if (!isCurrent()) return;
         const pushed = pushLocalGisResultToMapLayer(inspected);
         if (!pushed.ok) {
           setAttachmentError(pushed.error);
@@ -2780,6 +2797,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const [west, south, east, north] = pushed.layer.bbox;
         triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
       } catch (err) {
+        if (!isCurrent()) return;
         setAttachmentError(
           vectorImportErrorMessage(err, t("errors.bridgeText.localGisReadFailed"))
         );

@@ -58,8 +58,41 @@ fn valid_wgs84_bbox(arr: [f64; 4]) -> bool {
 }
 
 fn is_wgs84_crs_label(crs: &str) -> bool {
-    let lc = crs.to_ascii_lowercase();
-    lc.contains("4326") || lc.contains("crs84") || lc.contains("wgs 84") || lc.contains("wgs_1984")
+    let trimmed = crs.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if let Some((head, _)) = lc.split_once('[') {
+        let top_keyword = head.trim();
+        // Projected, compound, vertical, local, engineering, and geocentric WKT
+        // definitions can embed `GEOGCS["WGS 84", ...]` as a datum/base CRS.
+        // Only a top-level geographic CRS can be treated as WGS84 lon/lat.
+        if !matches!(top_keyword, "geogcs" | "geogcrs") {
+            return false;
+        }
+        return lc.contains("4326")
+            || lc.contains("crs84")
+            || lc.contains("wgs 84")
+            || lc.contains("wgs_1984")
+            || lc.contains("wgs84");
+    }
+    // Reject non-geographic short labels even when they mention WGS 84 (e.g. "WGS 84 / UTM zone 50N").
+    if lc.contains("utm")
+        || lc.contains("mercator")
+        || lc.contains("zone")
+        || lc.contains("gauss")
+        || lc.contains("albers")
+        || lc.contains("lambert")
+        || lc.contains("pseudo")
+    {
+        return false;
+    }
+    lc.contains("4326")
+        || lc.contains("crs84")
+        || lc.contains("wgs 84")
+        || lc.contains("wgs_1984")
+        || lc.contains("wgs84")
 }
 
 fn declared_vector_crs(geojson: &Value) -> Option<String> {
@@ -287,14 +320,27 @@ pub fn inspect_local_gis_file(
         return error_result("文件路径无效");
     }
     let path = Path::new(trimmed);
-    let sym_meta = match std::fs::symlink_metadata(path) {
+    let opened = match insar_gis::open_regular_file_readonly_nofollow(path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return error_result("不支持直接读取符号链接文件，请拖入原始文件");
+            }
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("symbolic link") || msg.contains("symlink") || msg.contains("reparse") {
+                return error_result("不支持直接读取符号链接文件，请拖入原始文件");
+            }
+            if err.kind() == std::io::ErrorKind::InvalidInput {
+                return error_result("仅支持拖入本地普通文件（不支持目录或特殊设备文件）");
+            }
+            return error_result("文件不存在或无法读取");
+        }
+    };
+    let meta = match opened.metadata() {
         Ok(meta) => meta,
         Err(_) => return error_result("文件不存在或无法读取"),
     };
-    if sym_meta.file_type().is_symlink() {
-        return error_result("不支持直接读取符号链接文件，请拖入原始文件");
-    }
-    let meta = sym_meta;
     if !meta.is_file() {
         return error_result("仅支持拖入本地普通文件（不支持目录或特殊设备文件）");
     }
@@ -590,7 +636,12 @@ fn inspect_vector_file(
             })
         }
         Err(err) => {
-            let reason = err.to_string();
+            let reason = match &err {
+                insar_application_service::ApplicationServiceError::InvalidRequest { reason } => {
+                    reason.clone()
+                }
+                other => other.to_string(),
+            };
             if ext == "json" || ext == "zip" {
                 return error_result(format!("该 .{ext} 文件不是有效的矢量数据（{reason}）"));
             }
@@ -1033,6 +1084,102 @@ mod tests {
         assert_eq!(aoi_norm["bbox"]["south"], 31.7);
         assert_eq!(aoi_norm["bbox"]["east"], 117.4);
         assert_eq!(aoi_norm["bbox"]["north"], 32.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_level_wkt_crs_classification_rejects_projected_and_compound_wgs84() {
+        let proj_wkt = r#"PROJCS["WGS 84 / UTM zone 50N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],UNIT["metre",1]]"#;
+        let proj_wkt2 = r#"PROJCRS["WGS 84 / UTM zone 50N",BASEGEOGCRS["WGS 84"],UNIT["metre",1]]"#;
+        let compound_wkt = r#"COMPD_CS["WGS 84 + EGM96 height",GEOGCS["WGS 84"],VERT_CS["EGM96"]]"#;
+        let compound_wkt2 = r#"COMPOUNDCRS["WGS 84 + EGM96",GEOGCRS["WGS 84"],VERTCRS["EGM96"]]"#;
+        let local_wkt = r#"LOCAL_CS["WGS 84 local grid",UNIT["metre",1]]"#;
+        let eng_wkt = r#"ENGCRS["WGS 84 site grid"]"#;
+        let vert_wkt = r#"VERT_CS["WGS 84 ellipsoid height"]"#;
+        let vert_wkt2 = r#"VERTCRS["WGS 84 ellipsoid height"]"#;
+
+        for wkt in [
+            proj_wkt,
+            proj_wkt2,
+            compound_wkt,
+            compound_wkt2,
+            local_wkt,
+            eng_wkt,
+            vert_wkt,
+            vert_wkt2,
+            "WGS 84 / UTM zone 50N",
+        ] {
+            assert!(
+                !is_wgs84_crs_label(wkt),
+                "non-geographic CRS must not be classified as WGS84: {wkt}"
+            );
+        }
+
+        // Small metre bounds under PROJCS["WGS 84 / UTM zone 50N", GEOGCS["WGS 84", ...]]
+        // must NOT be accepted as a WGS84 bbox or fabricated as EPSG:4326.
+        let small_metre_fc = json!({
+            "type": "FeatureCollection",
+            "crs": { "type": "name", "properties": { "name": proj_wkt } },
+            "features": [{
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0], [0.0, 0.0]]]
+                }
+            }]
+        });
+        let small_metre_preview = json!({
+            "features": [{ "bbox": { "west": 0.0, "south": 0.0, "east": 100.0, "north": 50.0 } }],
+            "features_truncated": false,
+            "total_features": 1
+        });
+        let (bbox, crs, truncated) =
+            resolve_vector_bbox_and_crs(&small_metre_preview, &small_metre_fc);
+        assert_eq!(bbox, None);
+        assert_eq!(crs.as_deref(), Some(proj_wkt));
+        assert!(!truncated);
+
+        // Positive checks: genuine top-level geographic WGS84 definitions remain accepted.
+        assert!(is_wgs84_crs_label("EPSG:4326"));
+        assert!(is_wgs84_crs_label("OGC:CRS84"));
+        assert!(is_wgs84_crs_label(r#"GEOGCS["WGS 84",DATUM["WGS_1984"]]"#));
+        assert!(is_wgs84_crs_label(
+            r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984"]]"#
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_local_gis_file_rejects_symlinked_shapefile_sidecar() {
+        let dir = temp_dir("sidecar-symlink");
+        let shp = dir.join("study.shp");
+        let target_dbf = dir.join("target.dbf");
+        let link_dbf = dir.join("study.dbf");
+        fs::write(&shp, vec![0u8; 100]).unwrap();
+        fs::write(&target_dbf, vec![0u8; 32]).unwrap();
+        std::os::unix::fs::symlink(&target_dbf, &link_dbf).unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+        let res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: shp.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["can_map_preview"], false);
+        assert!(
+            res["map_preview_reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("study.dbf") && s.contains("不安全链接")),
+            "expected sidecar symlink rejection reason, got: {res}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
