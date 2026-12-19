@@ -5283,28 +5283,6 @@ fn directory_supports_sparse_files_strict_under_base(
     unix_probe_dir_fd_supports_sparse(current.0.as_raw_fd())
 }
 
-#[cfg(all(not(unix), test))]
-fn directory_supports_sparse_files_strict_under_base(
-    base: &std::path::Path,
-    target: &std::path::Path,
-) -> Option<bool> {
-    let rel = target.strip_prefix(base).ok()?;
-    if !verify_non_symlink_dir_metadata(base) {
-        return None;
-    }
-    let mut current = base.to_path_buf();
-    for component in rel.components() {
-        let std::path::Component::Normal(name) = component else {
-            return None;
-        };
-        current.push(name);
-        if !verify_non_symlink_dir_metadata(&current) {
-            return None;
-        }
-    }
-    directory_supports_sparse_files_strict(&current)
-}
-
 fn directory_supports_sparse_files_strict(dir: &std::path::Path) -> Option<bool> {
     let existing = first_existing_ancestor(dir)?;
     #[cfg(target_os = "macos")]
@@ -5894,7 +5872,7 @@ fn find_existing_off_volume_sparse_staging_workspace_pinned(
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn find_existing_off_volume_sparse_staging_workspace(
     staging_base: &std::path::Path,
     output_root: &std::path::Path,
