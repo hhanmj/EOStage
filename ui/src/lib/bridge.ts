@@ -11856,7 +11856,7 @@ export async function submitNisarSubsetDownload(request: {
 
 export async function submitNisarSubsetDownloadBatch(
   requests: Parameters<typeof submitNisarSubsetDownload>[0][],
-  options?: { mosaic_adjacent_frames?: boolean },
+  options?: { mosaic_adjacent_frames?: boolean; concat_adjacent_rslc_frames?: boolean },
 ): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
@@ -11864,6 +11864,7 @@ export async function submitNisarSubsetDownloadBatch(
       return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({
         requests,
         mosaic_adjacent_frames: options?.mosaic_adjacent_frames === true,
+        concat_adjacent_rslc_frames: options?.concat_adjacent_rslc_frames === true,
       });
     }
   }

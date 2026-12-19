@@ -1592,6 +1592,7 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
       "selected_frequency",
       ...(record.selected_frequencies === undefined ? [] : ["selected_frequencies"]),
       "selected_polarizations",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
     ])
     && typeof record.source_batch_id === "string"
     && record.source_batch_id.trim().length > 0
@@ -1612,6 +1613,7 @@ function validNisarPrepareBatchRequest(request: DesktopNisarPrepareSubsetBatchV2
     && Array.isArray(record.selected_polarizations)
     && record.selected_polarizations.length > 0
     && record.selected_polarizations.every((item) => typeof item === "string" && item.trim().length > 0)
+    && (record.concat_adjacent_rslc_frames === undefined || typeof record.concat_adjacent_rslc_frames === "boolean")
     && !hasForbiddenTransportField(record)
   );
 }
@@ -1640,6 +1642,7 @@ function validNisarConfirmBatchRequest(request: DesktopNisarConfirmSubsetBatchTa
       "layout",
       "concurrency",
       "created_at",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
     ])
     || typeof record.source_batch_id !== "string"
     || record.source_batch_id.trim().length === 0
@@ -1668,6 +1671,9 @@ function validNisarConfirmBatchRequest(request: DesktopNisarConfirmSubsetBatchTa
     || record.concurrency > 8
     || !validNisarCreatedAt(record.created_at)
   ) return false;
+  if (record.concat_adjacent_rslc_frames !== undefined && typeof record.concat_adjacent_rslc_frames !== "boolean") {
+    return false;
+  }
   return !hasForbiddenTransportField(record);
 }
 
@@ -1691,6 +1697,7 @@ function validNisarCreateSubsetFromScenesRequest(
       "selected_frequencies",
       "selected_polarizations",
       "items",
+      ...(record.concat_adjacent_rslc_frames === undefined ? [] : ["concat_adjacent_rslc_frames"]),
     ])
     || typeof record.task_id !== "string"
     || record.task_id.trim().length === 0
@@ -1716,6 +1723,7 @@ function validNisarCreateSubsetFromScenesRequest(
     || record.selected_polarizations.length < 1
     || record.selected_polarizations.length > 4
     || !record.selected_polarizations.every((value) => typeof value === "string" && value.trim().length > 0)
+    || (record.concat_adjacent_rslc_frames !== undefined && typeof record.concat_adjacent_rslc_frames !== "boolean")
     || !Array.isArray(record.items)
     || record.items.length < 1
     || record.items.length > 250

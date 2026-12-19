@@ -738,6 +738,10 @@ pub struct NisarPrepareSubsetBatchV2Request {
     #[serde(default)]
     pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
+    /// Whether same-pass adjacent L1 RSLC frames should be concatenated along-track
+    /// after all constituent frame subsets complete.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -782,6 +786,10 @@ pub struct NisarConfirmSubsetBatchTaskV2Request {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    /// When true, trigger post-download same-pass L1 RSLC along-track concatenation
+    /// once all constituent frame subsets succeed.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 /// Append exact source scenes to an active AOI subset task. The service
@@ -1844,6 +1852,12 @@ impl ApplicationService {
                 "nisar_subset_transfer_mode".to_owned(),
                 Value::String("remote_range".to_owned()),
             );
+            if request.concat_adjacent_rslc_frames {
+                task_item.metadata.insert(
+                    "nisar_rslc_concat_adjacent_frames".to_owned(),
+                    Value::Bool(true),
+                );
+            }
             embed_nisar_subset_prepared_intent_v2_envelope(
                 &mut task_item.metadata,
                 &item.prepared_intent,

@@ -844,6 +844,41 @@ impl ApplicationService {
         .unwrap_or(false)
     }
 
+    /// Return the persisted lifecycle status and runtime revision of one task if it still exists in Store.
+    pub fn task_lifecycle_status_and_revision(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(TaskLifecycleStatus, u64)>, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store
+                .load_task_record(task_id)?
+                .map(|task| (task.runtime.status, task.runtime.revision)))
+        })
+    }
+
+    /// Durably rewrite `destination` paths for already-completed task items (used after
+    /// post-download same-pass RSLC along-track concatenation succeeds, before cleaning
+    /// up temporary constituent `_SUBSET.h5` files).
+    pub fn update_completed_task_item_destinations(
+        &self,
+        task_id: &str,
+        updates: &[(String, std::path::PathBuf)],
+    ) -> Result<usize, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            Ok(store.update_completed_item_destinations_atomic(task_id, updates)?)
+        })
+    }
+
     /// Startup recovery: mark orphaned Queued/Running background NISAR subset
     /// rows (left by a crashed/restarted job) Failed so Download Center never
     /// shows a permanently stuck pending row.

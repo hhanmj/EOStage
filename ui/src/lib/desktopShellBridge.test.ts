@@ -2614,6 +2614,22 @@ test("Tauri batch bridge uses exact prepare, confirm, append, resume, and start 
   });
   assert.equal(invalidFrequencies.ok, false);
   assert.equal(invalidFrequencies.code, "NISAR_SUBSET_V2_REQUEST_INVALID");
+  const preparedWithConcat = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    concat_adjacent_rslc_frames: true,
+  });
+  assert.deepEqual(preparedWithConcat, { ok: true, prepared: preparedBatch });
+  const confirmedWithConcat = await bridge.application.confirmNisarSubsetBatchTaskV2({
+    ...confirmRequest,
+    concat_adjacent_rslc_frames: true,
+  });
+  assert.equal(confirmedWithConcat.ok, true);
+  const invalidConcat = await bridge.application.prepareNisarSubsetBatchV2({
+    ...prepareRequest,
+    concat_adjacent_rslc_frames: "yes" as unknown as boolean,
+  });
+  assert.equal(invalidConcat.ok, false);
+  assert.equal(invalidConcat.code, "NISAR_SUBSET_V2_REQUEST_INVALID");
 
   assert.deepEqual(calls, [
     ["application_preflight_nisar_subset_batch_v2", { request: preflightRequest }],
@@ -2623,6 +2639,8 @@ test("Tauri batch bridge uses exact prepare, confirm, append, resume, and start 
     ["application_resume_nisar_subset_task", { taskId: confirmRequest.task_id }],
     ["application_start_newly_confirmed_task", { taskId: confirmRequest.task_id }],
     ["application_prepare_nisar_subset_batch_v2", { request: { ...prepareRequest, selected_frequencies: ["A"] } }],
+    ["application_prepare_nisar_subset_batch_v2", { request: { ...prepareRequest, concat_adjacent_rslc_frames: true } }],
+    ["application_confirm_nisar_subset_batch_task_v2", { request: { ...confirmRequest, concat_adjacent_rslc_frames: true } }],
   ]);
   assert.doesNotMatch(JSON.stringify(calls), /(?:url|secret|token|authorization|password)/i);
 });

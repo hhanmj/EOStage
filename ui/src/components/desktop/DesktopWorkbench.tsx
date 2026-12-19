@@ -14624,6 +14624,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 selected_frequency: subFreqs?.[0] ?? "A",
                 selected_frequencies: subFreqs ?? ["A"],
                 selected_polarizations: [...subPols],
+                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
               });
               if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
               await handleConfirmNisarSubsetBatch({
@@ -14638,6 +14639,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
                 concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
                 created_at: new Date().toISOString(),
+                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
               });
             } else {
               const items = session.scenes
@@ -14660,6 +14662,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 selected_frequencies: subFreqs ?? ["A"],
                 selected_polarizations: [...subPols],
                 items,
+                concat_adjacent_rslc_frames: concatAdjacentFrames === true,
               });
               if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
               const projected = projectApplicationCoreSnapshot(snapshot);
@@ -14678,7 +14681,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
               await taskOverviewSource.refreshNow();
             }
-            if (groupSamePassAdjacentFrames(targetSceneIds).length > 0) {
+            if (
+              concatAdjacentFrames !== true
+              && groupSamePassAdjacentFrames(targetSceneIds).length > 0
+            ) {
               void writeNisarMultiframeManifest({
                 output_dir: cleanOut,
                 product_level: session.productLevel,
@@ -14690,7 +14696,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
                 ],
                 granule_ids: targetSceneIds,
-                concat_adjacent_frames: concatAdjacentFrames === true,
+                concat_adjacent_frames: false,
               }).catch(() => undefined);
             }
             if (
@@ -14718,7 +14724,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
                 datasets: req.datasets,
               })),
-              { mosaic_adjacent_frames: mosaicAdjacentFrames === true },
+              {
+                mosaic_adjacent_frames: mosaicAdjacentFrames === true,
+                concat_adjacent_rslc_frames: false,
+              },
             )) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {
               return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };

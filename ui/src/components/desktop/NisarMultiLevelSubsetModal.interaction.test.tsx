@@ -995,11 +995,35 @@ test("Item 102: L1 RSLC adjacent same-pass frames show along-track concat toggle
   const toggle = view.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
   assert.equal(toggle.checked, true);
 
-  fireEvent.click(toggle);
-  assert.equal(toggle.checked, false);
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
   await waitFor(() => {
-    assert.equal(capturedConcatFlag, false);
+    assert.equal(capturedConcatFlag, true);
+  });
+  view.unmount();
+
+  let capturedOffFlag: boolean | undefined;
+  const viewOff = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[f16, f17]}
+      aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
+      aoiLabel="Nyingchi"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitRslcBatch={async ({ concatAdjacentFrames }) => {
+        capturedOffFlag = concatAdjacentFrames;
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  const toggleOff = viewOff.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
+  assert.equal(toggleOff.checked, true);
+  fireEvent.click(toggleOff);
+  assert.equal(toggleOff.checked, false);
+  fireEvent.click(viewOff.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    assert.equal(capturedOffFlag, false);
   });
 });
 

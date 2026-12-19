@@ -4607,6 +4607,66 @@ impl TaskStore {
         Ok(true)
     }
 
+    /// Update only the durable `destination` path inside `download_results.result_json`
+    /// for items already persisted with `outcome = 'completed'`. Never mutates task
+    /// lifecycle status or non-completed items.
+    pub fn update_completed_item_destinations_atomic(
+        &mut self,
+        task_id: &str,
+        updates: &[(String, std::path::PathBuf)],
+    ) -> Result<usize, StoreError> {
+        if task_id.trim().is_empty() {
+            return Err(StoreError::invalid("task_id must not be empty"));
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _runtime = crate::runtime::load_runtime_snapshot_connection(&transaction, task_id)?
+            .ok_or(StoreError::NotFound)?;
+        let mut updated = 0usize;
+        for (item_id, new_destination) in updates {
+            if item_id.trim().is_empty() || new_destination.as_os_str().is_empty() {
+                return Err(StoreError::invalid(
+                    "item_id and new destination must not be empty",
+                ));
+            }
+            let row: Option<(String, String)> = transaction
+                .query_row(
+                    "SELECT outcome, result_json FROM download_results WHERE task_id = ?1 AND item_id = ?2",
+                    params![task_id, item_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((outcome, result_json)) = row else {
+                continue;
+            };
+            if outcome != "completed" {
+                continue;
+            }
+            let mut result: insar_core::DownloadItemResult =
+                serde_json::from_str(&result_json).map_err(StoreError::Corrupt)?;
+            if result.outcome != insar_core::DownloadOutcome::Completed {
+                continue;
+            }
+            result.destination = new_destination.clone();
+            result.validate().map_err(StoreError::invalid)?;
+            let updated_json = serde_json::to_string(&result).map_err(StoreError::Corrupt)?;
+            let affected = transaction.execute(
+                "UPDATE download_results SET result_json = ?1 \
+                 WHERE task_id = ?2 AND item_id = ?3 AND outcome = 'completed'",
+                params![updated_json, task_id, item_id],
+            )?;
+            updated = updated
+                .checked_add(affected)
+                .ok_or_else(|| StoreError::invalid("updated destination count overflow"))?;
+        }
+        transaction.commit()?;
+        Ok(updated)
+    }
+
     /// Finalize a multi-item external subset task atomically. Each item result
     /// is persisted in place and the single parent task settles only after all
     /// items have reached a terminal state.

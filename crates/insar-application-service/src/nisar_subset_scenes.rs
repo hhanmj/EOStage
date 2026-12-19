@@ -70,6 +70,10 @@ pub struct NisarCreateSubsetTaskFromScenesV2Request {
     pub selected_frequencies: Vec<String>,
     pub selected_polarizations: Vec<String>,
     pub items: Vec<NisarSubsetSceneSourceV2>,
+    /// When true, trigger post-download same-pass L1 RSLC along-track concatenation
+    /// once all constituent frame subsets succeed.
+    #[serde(default)]
+    pub concat_adjacent_rslc_frames: bool,
 }
 
 fn invalid(reason: impl Into<String>) -> ApplicationServiceError {
@@ -681,6 +685,7 @@ impl ApplicationService {
                 selected_frequency: request.selected_frequency.clone(),
                 selected_frequencies: request.selected_frequencies.clone(),
                 selected_polarizations: request.selected_polarizations.clone(),
+                concat_adjacent_rslc_frames: request.concat_adjacent_rslc_frames,
             })?;
         self.confirm_nisar_subset_batch_task_v2(&super::NisarConfirmSubsetBatchTaskV2Request {
             source_batch_id: batch_id,
@@ -698,6 +703,7 @@ impl ApplicationService {
             layout: request.layout.clone(),
             concurrency: request.concurrency,
             created_at: request.created_at.clone(),
+            concat_adjacent_rslc_frames: request.concat_adjacent_rslc_frames,
         })?;
         self.start_newly_confirmed_task(&request.task_id)
     }

@@ -29255,6 +29255,31 @@ pub fn submit_nisar_subset_download_background(
     }))
 }
 
+/// Compute the deterministic per-item dedup cache key for a NISAR subset batch,
+/// including multiframe mode so toggling L2 mosaic or L1 RSLC along-track concat
+/// never reuses a batch submitted under a different mode.
+pub fn nisar_batch_item_dedup_cache_key(
+    request: &insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest,
+    mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
+) -> Option<String> {
+    let base = insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(request)
+        .ok()?;
+    let is_rslc = request.product_level.eq_ignore_ascii_case("RSLC");
+    let mode = if is_rslc {
+        if concat_adjacent_rslc_frames {
+            "rslc_concat=1"
+        } else {
+            "multiframe=0"
+        }
+    } else if mosaic_adjacent_frames {
+        "l2_mosaic=1"
+    } else {
+        "multiframe=0"
+    };
+    Some(format!("{base}|{mode}"))
+}
+
 /// Submit all scenes from one modal request as ONE Store-tracked multi-item
 /// task. Scene transfers run sequentially on the blocking pool.
 pub fn submit_nisar_subset_download_batch_background(
@@ -29262,6 +29287,7 @@ pub fn submit_nisar_subset_download_batch_background(
     service: &std::sync::Arc<insar_application_service::ApplicationService>,
     requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
     mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
 ) -> Result<serde_json::Value, String> {
     use tauri::Emitter;
     if requests.is_empty() || requests.len() > 250 {
@@ -29293,18 +29319,11 @@ pub fn submit_nisar_subset_download_batch_background(
                 datasets: request.datasets.clone().unwrap_or_default(),
                 band: Some(request.band.clone()),
                 product_level: Some(request.product_level.clone()),
-                cache_key:
-                    insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(
-                        request,
-                    )
-                    .ok()
-                    .map(|base| {
-                        if mosaic_adjacent_frames {
-                            format!("{base}|multiframe=1")
-                        } else {
-                            format!("{base}|multiframe=0")
-                        }
-                    }),
+                cache_key: nisar_batch_item_dedup_cache_key(
+                    request,
+                    mosaic_adjacent_frames,
+                    concat_adjacent_rslc_frames,
+                ),
             },
         )
         .collect::<Vec<_>>();
@@ -29334,16 +29353,20 @@ pub fn submit_nisar_subset_download_batch_background(
         // Hold items belonging to L2 mosaic groups unsettled until mosaicking finishes so
         // `finalize_pending_external_download_batch` persists the durable mosaic destination
         // path in the Download Center store BEFORE deleting temporary constituent files!
-        let mosaic_member_ids: std::collections::BTreeSet<String> = if mosaic_adjacent_frames {
-            let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
-            insar_core::group_same_pass_adjacent_frames(&all_ids)
-                .into_iter()
-                .filter(|g| g.can_seamless_mosaic || g.can_along_track_concat)
-                .flat_map(|g| g.member_ids)
-                .collect()
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        let mosaic_member_ids: std::collections::BTreeSet<String> =
+            if mosaic_adjacent_frames || concat_adjacent_rslc_frames {
+                let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
+                insar_core::group_same_pass_adjacent_frames(&all_ids)
+                    .into_iter()
+                    .filter(|g| {
+                        (g.can_seamless_mosaic && mosaic_adjacent_frames)
+                            || (g.can_along_track_concat && concat_adjacent_rslc_frames)
+                    })
+                    .flat_map(|g| g.member_ids)
+                    .collect()
+            } else {
+                std::collections::BTreeSet::new()
+            };
         for request in &requests {
             if service.pending_external_download_task_cancelled(&task_id_for_job) {
                 results.push(insar_core::DownloadItemResult {
@@ -29464,6 +29487,7 @@ pub fn submit_nisar_subset_download_batch_background(
                     &requests,
                     &completed_by_granule,
                     mosaic_adjacent_frames,
+                    concat_adjacent_rslc_frames,
                 )
             } else {
                 (
@@ -29545,6 +29569,7 @@ fn prepare_nisar_batch_multiframe(
     requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
     completed_by_granule: &std::collections::BTreeMap<String, std::path::PathBuf>,
     mosaic_adjacent_frames: bool,
+    concat_adjacent_rslc_frames: bool,
 ) -> PreparedNisarMultiframe {
     if requests.is_empty() {
         return (
@@ -29683,7 +29708,7 @@ fn prepare_nisar_batch_multiframe(
                     members,
                 });
             }
-        } else if group.can_along_track_concat && mosaic_adjacent_frames {
+        } else if group.can_along_track_concat && concat_adjacent_rslc_frames {
             if all_completed {
                 let inputs: Vec<std::path::PathBuf> = member_paths
                     .iter()
@@ -29915,6 +29940,417 @@ pub fn concat_nisar_rslc_subsets(
     let res = insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&req)
         .map_err(|err| err.to_string())?;
     serde_json::to_value(res).map_err(|err| format!("serialize rslc concat result: {err}"))
+}
+
+fn update_bbox_from_coords(value: &serde_json::Value, bounds: &mut Option<[f64; 4]>) {
+    let Some(arr) = value.as_array() else {
+        return;
+    };
+    if arr.len() >= 2 {
+        if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            if lon.is_finite() && lat.is_finite() {
+                match bounds {
+                    Some(b) => {
+                        b[0] = b[0].min(lon);
+                        b[1] = b[1].min(lat);
+                        b[2] = b[2].max(lon);
+                        b[3] = b[3].max(lat);
+                    }
+                    None => *bounds = Some([lon, lat, lon, lat]),
+                }
+                return;
+            }
+        }
+    }
+    for elem in arr {
+        update_bbox_from_coords(elem, bounds);
+    }
+}
+
+/// Extract a finite WGS84 `[west, south, east, north]` bounding box from a GeoJSON object.
+pub fn extract_geojson_bbox_wgs84(
+    geojson: &serde_json::Map<String, serde_json::Value>,
+) -> Option<[f64; 4]> {
+    if let Some(bbox) = geojson.get("bbox").and_then(serde_json::Value::as_array) {
+        if bbox.len() >= 4 {
+            let vals = [
+                bbox[0].as_f64(),
+                bbox[1].as_f64(),
+                bbox[2].as_f64(),
+                bbox[3].as_f64(),
+            ];
+            if let [Some(w), Some(s), Some(e), Some(n)] = vals {
+                if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() {
+                    return Some([w, s, e, n]);
+                }
+            }
+        }
+    }
+    let mut bounds: Option<[f64; 4]> = None;
+    if let Some(coords) = geojson.get("coordinates") {
+        update_bbox_from_coords(coords, &mut bounds);
+    }
+    if let Some(geom) = geojson
+        .get("geometry")
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(b) = extract_geojson_bbox_wgs84(geom) {
+            return Some(b);
+        }
+    }
+    if let Some(features) = geojson
+        .get("features")
+        .and_then(serde_json::Value::as_array)
+    {
+        for feat in features {
+            if let Some(obj) = feat.as_object() {
+                if let Some(b) = extract_geojson_bbox_wgs84(obj) {
+                    match &mut bounds {
+                        Some(acc) => {
+                            acc[0] = acc[0].min(b[0]);
+                            acc[1] = acc[1].min(b[1]);
+                            acc[2] = acc[2].max(b[2]);
+                            acc[3] = acc[3].max(b[3]);
+                        }
+                        None => bounds = Some(b),
+                    }
+                }
+            }
+        }
+    }
+    bounds
+}
+
+/// Post-download finalizer for V2 Store-backed L1 RSLC subset tasks.
+///
+/// Reads completed task items from Store, groups same-pass adjacent frames, runs
+/// `execute_nisar_rslc_concat`, durably updates completed Store item destinations
+/// to the concatenated `*_CONCAT_SUBSET.h5` path BEFORE writing the post-execution
+/// `multiframe_manifest.json` and cleaning up temporary constituent `_SUBSET.h5` files.
+/// On incompatibility or failure, preserves all constituent files and records
+/// `fallback_separate` in the manifest.
+pub fn finalize_nisar_rslc_concat_for_v2_task(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    output_dir: &std::path::Path,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: &str,
+) -> Result<(Vec<serde_json::Value>, bool), String> {
+    let (_status, expected_revision) = service
+        .task_lifecycle_status_and_revision(task_id)
+        .map_err(|err| format!("load task status: {err}"))?
+        .ok_or_else(|| format!("task {task_id} not found"))?;
+    let mut completed_by_granule = std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+    let mut item_id_by_granule = std::collections::BTreeMap::<String, String>::new();
+    let mut all_granule_ids = Vec::<String>::new();
+    let mut page_index = 0u64;
+    loop {
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: task_id.to_owned(),
+                expected_revision,
+                page_index,
+                page_size: 200,
+            })
+            .map_err(|err| format!("load task page {page_index}: {err}"))?;
+        if page.items.is_empty() {
+            break;
+        }
+        for entry in page.items {
+            let gid = entry
+                .item
+                .metadata
+                .get("granule_id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    entry
+                        .destination
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.strip_suffix("_SUBSET.h5"))
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| entry.item.item_id.clone());
+            item_id_by_granule.insert(gid.clone(), entry.item.item_id);
+            all_granule_ids.push(gid.clone());
+            if entry.status == insar_core::DownloadItemStatus::Completed {
+                if let Some(dest) = entry.destination {
+                    completed_by_granule.insert(gid, dest);
+                }
+            }
+        }
+        let fetched = (page_index + 1).saturating_mul(200);
+        if fetched >= page.total_count {
+            break;
+        }
+        page_index = page_index.saturating_add(1);
+    }
+
+    let groups = insar_core::group_same_pass_adjacent_frames(&all_granule_ids);
+    if groups.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+
+    let mut manifest_groups = Vec::with_capacity(groups.len());
+    let mut events = Vec::new();
+    let mut pending_cleanup: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)> = Vec::new();
+
+    for group in &groups {
+        let member_paths: Vec<Option<&std::path::PathBuf>> = group
+            .member_ids
+            .iter()
+            .map(|gid| completed_by_granule.get(gid))
+            .collect();
+        let all_completed = member_paths.iter().all(Option::is_some);
+        let members: Vec<insar_core::NisarMultiframeManifestMember> = group
+            .member_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, gid)| insar_core::NisarMultiframeManifestMember {
+                granule_id: gid.clone(),
+                frame: group.frames[idx],
+                output_file: member_paths[idx]
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned),
+            })
+            .collect();
+
+        if !group.can_along_track_concat {
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id.clone(),
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames.clone(),
+                frame_span_token: group.frame_span_token.clone(),
+                pass_date: group.pass_date.clone(),
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            });
+            continue;
+        }
+
+        if !all_completed {
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id.clone(),
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames.clone(),
+                frame_span_token: group.frame_span_token.clone(),
+                pass_date: group.pass_date.clone(),
+                status: "fallback_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: Some("incomplete_group_frames".to_owned()),
+                members,
+            });
+            continue;
+        }
+
+        let inputs: Vec<std::path::PathBuf> = member_paths
+            .iter()
+            .filter_map(|p| p.map(|pb| (*pb).clone()))
+            .collect();
+        let concat_req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+            input_paths: inputs.clone(),
+            product_level: group.product_level.clone(),
+            band: group.band.clone(),
+            frame_numbers: group.frames.clone(),
+            source_granule_ids: group.member_ids.clone(),
+            aoi_bbox_wgs84,
+            output_dir: output_dir.to_path_buf(),
+            output_filename: Some(group.canonical_concat_filename.clone()),
+        };
+        match insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&concat_req) {
+            Ok(concat_res) => {
+                let updates: Vec<(String, std::path::PathBuf)> = group
+                    .member_ids
+                    .iter()
+                    .filter_map(|gid| {
+                        item_id_by_granule
+                            .get(gid)
+                            .map(|item_id| (item_id.clone(), concat_res.output_path.clone()))
+                    })
+                    .collect();
+                let store_updated =
+                    match service.update_completed_task_item_destinations(task_id, &updates) {
+                        Ok(count) => count == updates.len(),
+                        Err(err) => {
+                            events.push(serde_json::json!({
+                                "ok": false,
+                                "mode": "rslc_along_track_concat",
+                                "fallback_separate": true,
+                                "task_id": task_id,
+                                "group_id": group.group_id,
+                                "error": format!("STORE_DESTINATION_UPDATE_FAILED: {err}"),
+                            }));
+                            false
+                        }
+                    };
+                if store_updated {
+                    pending_cleanup.push((
+                        concat_res.output_path.clone(),
+                        inputs,
+                        concat_res.output_bytes,
+                    ));
+                }
+                events.push(serde_json::json!({
+                    "ok": true,
+                    "mode": "rslc_along_track_concat",
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                    "output_path": concat_res.output_path.to_string_lossy(),
+                    "output_filename": concat_res.output_filename,
+                    "output_bytes": concat_res.output_bytes,
+                    "collision_renamed": concat_res.collision_renamed,
+                    "store_updated": store_updated,
+                    "frame_span": concat_res.frame_span_token,
+                    "primary_anchor_frame": concat_res.primary_anchor_frame,
+                    "anchor_selection_reason": concat_res.anchor_selection_reason,
+                    "total_azimuth_lines": concat_res.total_azimuth_lines,
+                    "seam_stats": concat_res.seam_stats,
+                    "warnings": concat_res.warnings,
+                }));
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id.clone(),
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames.clone(),
+                    frame_span_token: group.frame_span_token.clone(),
+                    pass_date: group.pass_date.clone(),
+                    status: "rslc_concat_completed".to_owned(),
+                    mosaic_output_file: Some(concat_res.output_filename),
+                    diagnostic: if concat_res.warnings.is_empty() {
+                        None
+                    } else {
+                        Some(concat_res.warnings.join("; "))
+                    },
+                    members,
+                });
+            }
+            Err(err) => {
+                let diag = err.to_string();
+                events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "fallback_separate": true,
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                    "error": diag,
+                }));
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id.clone(),
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames.clone(),
+                    frame_span_token: group.frame_span_token.clone(),
+                    pass_date: group.pass_date.clone(),
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some(diag),
+                    members,
+                });
+            }
+        }
+    }
+
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: "RSLC".to_owned(),
+        band: band_hint.to_owned(),
+        product_class: insar_core::NisarProductClass::L1,
+        bbox_wgs84: aoi_bbox_wgs84.unwrap_or([0.0, 0.0, 0.0, 0.0]),
+        groups: manifest_groups,
+    };
+    let manifest_written =
+        insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok();
+    // ONLY delete temporary constituent `_SUBSET.h5` files AFTER:
+    // 1) deep-verified concat succeeded,
+    // 2) durable Store destination update succeeded,
+    // 3) durable multiframe_manifest.json write succeeded, and
+    // 4) concat output file is verified intact (regular non-symlink, exact byte size).
+    if manifest_written {
+        for (concat_path, inputs, expected_bytes) in pending_cleanup {
+            let intact = std::fs::symlink_metadata(&concat_path)
+                .map(|m| {
+                    !m.file_type().is_symlink()
+                        && m.is_file()
+                        && m.len() == expected_bytes
+                        && expected_bytes > 0
+                })
+                .unwrap_or(false);
+            if intact {
+                for p in &inputs {
+                    if *p != concat_path {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+    Ok((events, manifest_written))
+}
+
+/// Spawn a non-blocking watcher that waits for a V2 Store-backed L1 RSLC subset task
+/// to settle, then runs `finalize_nisar_rslc_concat_for_v2_task` and emits events.
+pub fn spawn_nisar_rslc_concat_after_v2_task(
+    app: tauri::AppHandle,
+    service: std::sync::Arc<insar_application_service::ApplicationService>,
+    task_id: String,
+    output_dir: std::path::PathBuf,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    band_hint: String,
+) {
+    use tauri::Emitter;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut ever_started = false;
+        let mut paused_ticks = 0u32;
+        loop {
+            match service.task_lifecycle_status_and_revision(&task_id) {
+                Ok(Some((insar_core::TaskLifecycleStatus::Completed, _)))
+                | Ok(Some((insar_core::TaskLifecycleStatus::Failed, _))) => {
+                    if let Ok((events, _)) = finalize_nisar_rslc_concat_for_v2_task(
+                        &service,
+                        &task_id,
+                        &output_dir,
+                        aoi_bbox_wgs84,
+                        &band_hint,
+                    ) {
+                        for event in events {
+                            let _ = app.emit("nisar:subset-mosaic-done", event);
+                        }
+                    }
+                    break;
+                }
+                Ok(Some((insar_core::TaskLifecycleStatus::Cancelled, _)))
+                | Ok(Some((insar_core::TaskLifecycleStatus::Interrupted, _)))
+                | Ok(None)
+                | Err(_) => {
+                    break;
+                }
+                Ok(Some((insar_core::TaskLifecycleStatus::Paused, _))) => {
+                    paused_ticks = paused_ticks.saturating_add(1);
+                    let max_paused = if ever_started { 300 } else { 60 };
+                    if paused_ticks >= max_paused {
+                        break;
+                    }
+                }
+                Ok(Some((insar_core::TaskLifecycleStatus::Queued, _)))
+                | Ok(Some((insar_core::TaskLifecycleStatus::Running, _))) => {
+                    ever_started = true;
+                    paused_ticks = 0;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
 }
 
 pub fn maybe_record_geodata_download_task(
@@ -47565,6 +48001,186 @@ mod raster_probe_source_tests {
                 .collect::<Vec<_>>(),
             vec![0]
         );
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn nisar_rslc_concat_dedup_key_and_v2_finalize_fallback_and_store_update() {
+        let base_req = insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest {
+            url: "https://datapool.asf.alaska.edu/RSLC/NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001.h5".to_owned(),
+            granule_id: "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001".to_owned(),
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            bbox_wgs84: [94.0, 29.0, 95.0, 30.0],
+            output_dir: PathBuf::from("/tmp/eostage-dedup-test"),
+            frequency: Some("A".to_owned()),
+            frequencies: Some(vec!["A".to_owned()]),
+            datasets: None,
+            estimated_subset_bytes: Some(1_024),
+        };
+        let key_off = nisar_batch_item_dedup_cache_key(&base_req, false, false).unwrap();
+        let key_on = nisar_batch_item_dedup_cache_key(&base_req, false, true).unwrap();
+        assert_ne!(
+            key_off, key_on,
+            "toggling RSLC concat MUST change batch dedup cache key"
+        );
+        assert!(key_on.ends_with("|rslc_concat=1"));
+        assert!(key_off.ends_with("|multiframe=0"));
+
+        let mut l2_req = base_req.clone();
+        l2_req.product_level = "GSLC".to_owned();
+        let l2_off = nisar_batch_item_dedup_cache_key(&l2_req, false, false).unwrap();
+        let l2_on = nisar_batch_item_dedup_cache_key(&l2_req, true, false).unwrap();
+        assert_ne!(l2_off, l2_on);
+        assert!(l2_on.ends_with("|l2_mosaic=1"));
+
+        // GeoJSON bbox extraction
+        let poly_json: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "type": "Polygon",
+            "coordinates": [[[94.1, 29.2], [94.9, 29.2], [94.9, 29.8], [94.1, 29.8], [94.1, 29.2]]]
+        }))
+        .unwrap();
+        assert_eq!(
+            extract_geojson_bbox_wgs84(&poly_json),
+            Some([94.1, 29.2, 94.9, 29.8])
+        );
+
+        // End-to-end V2 post-download hook: Store update + manifest + fallback preserving constituents
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_finalize_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let f1 = out_dir.join(format!("{gid1}_SUBSET.h5"));
+        let f2 = out_dir.join(format!("{gid2}_SUBSET.h5"));
+        // Deliberately write invalid bytes so concat rejects (fail-closed fallback)
+        fs::write(&f1, b"not-hdf5-1").unwrap();
+        fs::write(&f2, b"not-hdf5-2").unwrap();
+
+        let req1 = insar_application_service::PendingExternalDownloadTaskRequest {
+            dataset: "nisar_hdf5_subset".to_owned(),
+            provider_label: "NISAR_SUBSET".to_owned(),
+            item_id: gid1.to_owned(),
+            display_name: gid1.to_owned(),
+            acquisition_datetime: None,
+            bbox: Some([94.0, 29.0, 95.0, 30.0]),
+            output_root: out_dir.clone(),
+            estimated_bytes: 10,
+            frequencies: vec!["A".to_owned()],
+            datasets: Vec::new(),
+            band: Some("L".to_owned()),
+            product_level: Some("RSLC".to_owned()),
+            cache_key: Some("k1|rslc_concat=1".to_owned()),
+        };
+        let mut req2 = req1.clone();
+        req2.item_id = gid2.to_owned();
+        req2.display_name = gid2.to_owned();
+        req2.cache_key = Some("k2|rslc_concat=1".to_owned());
+        let recorded = service
+            .record_pending_external_download_batch(&[req1, req2])
+            .unwrap();
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f2.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec,
+            },
+        ];
+        assert!(service
+            .finalize_pending_external_download_batch(&recorded.task_id, &results, 10)
+            .unwrap());
+
+        let (events, manifest_written) = finalize_nisar_rslc_concat_for_v2_task(
+            &service,
+            &recorded.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+        )
+        .unwrap();
+        assert!(manifest_written);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["fallback_separate"], true);
+        assert!(f1.exists(), "fallback must preserve constituent file 1");
+        assert!(f2.exists(), "fallback must preserve constituent file 2");
+        let manifest_text = fs::read_to_string(out_dir.join("multiframe_manifest.json")).unwrap();
+        assert!(manifest_text.contains("\"fallback_separate\""));
+
+        // Verify durable Store destination update helper only mutates completed rows
+        let (_, rev_before) = service
+            .task_lifecycle_status_and_revision(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        let before_page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: rev_before,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        let target_item_id = before_page
+            .items
+            .iter()
+            .find(|it| it.destination.as_deref() == Some(f1.as_path()))
+            .unwrap()
+            .item
+            .item_id
+            .clone();
+        let new_dest = out_dir.join("durable_concat.h5");
+        let updated = service
+            .update_completed_task_item_destinations(
+                &recorded.task_id,
+                &[(target_item_id.clone(), new_dest.clone())],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let (_, rev) = service
+            .task_lifecycle_status_and_revision(&recorded.task_id)
+            .unwrap()
+            .unwrap();
+        let page = service
+            .task_page(&insar_core::StoreTaskPageRequest {
+                task_id: recorded.task_id.clone(),
+                expected_revision: rev,
+                page_index: 0,
+                page_size: 10,
+            })
+            .unwrap();
+        let item1 = page
+            .items
+            .iter()
+            .find(|it| it.item.item_id == target_item_id)
+            .unwrap();
+        assert_eq!(item1.destination.as_deref(), Some(new_dest.as_path()));
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);

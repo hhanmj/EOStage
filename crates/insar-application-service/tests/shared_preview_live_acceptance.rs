@@ -261,6 +261,7 @@ fn verify_nisar_preview_after_task_creation(
             selected_frequency: "A".into(),
             selected_frequencies: Vec::new(),
             selected_polarizations: vec!["HH".into()],
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap_or_else(|error| panic!("preview subset prepare failed: {}", error.code()));
     service
@@ -280,6 +281,7 @@ fn verify_nisar_preview_after_task_creation(
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-09-05T00:00:02Z".into(),
+            concat_adjacent_rslc_frames: false,
         })
         .unwrap_or_else(|error| panic!("preview subset confirmation failed: {}", error.code()));
     verify("after-subset-task");
