@@ -64,6 +64,119 @@ fn transfer_active_millis(connection: &Connection, task_id: &str) -> Result<u64,
         .map_err(|_| StoreError::invalid("task transfer active milliseconds are negative"))
 }
 
+fn civil_epoch_seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    // Howard Hinnant's civil-date conversion, with Euclidean division for year 0000.
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let epoch_days = era * 146_097 + day_of_era - 719_468;
+    epoch_days
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
+}
+
+/// Parses an RFC 3339 timestamp with full nanosecond precision and UTC offset
+/// conversion (`Z`, `z`, `+HH:MM`, `-HH:MM`), failing closed on invalid forms.
+pub(crate) fn parse_rfc3339_utc_nanos(value: &str) -> Option<(i64, u32)> {
+    if value.len() < 20 || !value.is_ascii() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let number = |start: usize, end: usize| value.get(start..end)?.parse::<i64>().ok();
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    let local_epoch_secs = civil_epoch_seconds(year, month, day, hour, minute, second)?;
+
+    let rest = value.get(19..)?;
+    let (fraction, offset_str) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digit_count = after_dot
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digit_count == 0 {
+            return None;
+        }
+        (&after_dot[..digit_count], &after_dot[digit_count..])
+    } else {
+        ("", rest)
+    };
+
+    let nanos = if fraction.is_empty() {
+        0
+    } else {
+        let mut nano_buf = fraction.chars().take(9).collect::<String>();
+        while nano_buf.len() < 9 {
+            nano_buf.push('0');
+        }
+        nano_buf.parse::<u32>().ok()?
+    };
+
+    let offset_secs: i64 = match offset_str {
+        "Z" | "z" => 0,
+        _ => {
+            if offset_str.len() != 6 {
+                return None;
+            }
+            let sign = match offset_str.as_bytes().first() {
+                Some(b'+') => 1i64,
+                Some(b'-') => -1i64,
+                _ => return None,
+            };
+            if offset_str.as_bytes().get(3) != Some(&b':') {
+                return None;
+            }
+            let off_hours = offset_str.get(1..3)?.parse::<i64>().ok()?;
+            let off_mins = offset_str.get(4..6)?.parse::<i64>().ok()?;
+            if !(0..=23).contains(&off_hours) || !(0..=59).contains(&off_mins) {
+                return None;
+            }
+            sign * (off_hours * 3_600 + off_mins * 60)
+        }
+    };
+
+    let utc_epoch_secs = local_epoch_secs.checked_sub(offset_secs)?;
+    Some((utc_epoch_secs, nanos))
+}
+
 pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> {
     if value.len() < 20 || value.len() > 30 || !value.is_ascii() || !value.ends_with('Z') {
         return None;
@@ -84,20 +197,7 @@ pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> 
     let hour = number(11, 13)?;
     let minute = number(14, 16)?;
     let second = number(17, 19)?;
-    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if day < 1 || day > max_day {
-        return None;
-    }
+    let epoch_secs = civil_epoch_seconds(year, month, day, hour, minute, second)?;
     let fractional = value.get(19..value.len() - 1)?;
     let milliseconds = if fractional.is_empty() {
         0
@@ -116,20 +216,7 @@ pub(crate) fn canonical_archive_timestamp(value: &str) -> Option<(String, i64)> 
         millis.parse::<i64>().ok()?
     };
 
-    // Howard Hinnant's civil-date conversion, with Euclidean division for year 0000.
-    let adjusted_year = year - i64::from(month <= 2);
-    let era = adjusted_year.div_euclid(400);
-    let year_of_era = adjusted_year - era * 400;
-    let adjusted_month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let epoch_days = era * 146_097 + day_of_era - 719_468;
-    let epoch_ms = epoch_days
-        .checked_mul(86_400_000)?
-        .checked_add(hour.checked_mul(3_600_000)?)?
-        .checked_add(minute.checked_mul(60_000)?)?
-        .checked_add(second.checked_mul(1_000)?)?
-        .checked_add(milliseconds)?;
+    let epoch_ms = epoch_secs.checked_mul(1_000)?.checked_add(milliseconds)?;
     let canonical = if milliseconds == 0 {
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
     } else {
@@ -1051,5 +1138,44 @@ fn layout_name(layout: &DownloadLayout) -> &'static str {
         DownloadLayout::Sentinel1Slc => "sentinel1_slc",
         DownloadLayout::SentinelOrbitAuxPoeorb => "sentinel_orbit_aux_poeorb",
         DownloadLayout::SarDatasetProcessing => "sar_dataset_processing",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rfc3339_utc_nanos;
+
+    #[test]
+    fn parse_rfc3339_utc_nanos_handles_subsec_offsets_and_rejects_malformed() {
+        let base = parse_rfc3339_utc_nanos("2026-12-18T08:00:00Z").unwrap();
+        let nano_0 = parse_rfc3339_utc_nanos("2026-12-18T08:00:00.000100000Z").unwrap();
+        let nano_1 = parse_rfc3339_utc_nanos("2026-12-18T08:00:00.000100001Z").unwrap();
+        assert_eq!(base.1, 0);
+        assert_eq!(nano_0.0, base.0);
+        assert_eq!(nano_0.1, 100_000);
+        assert_eq!(nano_1.1, 100_001);
+        assert!(nano_1 > nano_0);
+
+        let plus_eight = parse_rfc3339_utc_nanos("2026-12-18t16:00:00.000100001+08:00").unwrap();
+        assert_eq!(plus_eight, nano_1);
+
+        let minus_five = parse_rfc3339_utc_nanos("2026-12-18T03:00:00-05:00").unwrap();
+        assert_eq!(minus_five, base);
+
+        let over_nine_digits =
+            parse_rfc3339_utc_nanos("2026-12-18T08:00:00.123456789999z").unwrap();
+        assert_eq!(over_nine_digits, (base.0, 123_456_789));
+
+        for invalid in [
+            "",
+            "2026-12-18T08:00:00",
+            "2026-12-18T08:00:00.Z",
+            "2026-12-18T08:00:00+24:00",
+            "2026-12-18T08:00:00+08:60",
+            "2026-02-29T08:00:00Z",
+            "not-a-timestamp",
+        ] {
+            assert_eq!(parse_rfc3339_utc_nanos(invalid), None, "{invalid}");
+        }
     }
 }
