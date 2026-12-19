@@ -34,6 +34,69 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.2",
+    date: "2026-12-19",
+    title: "EOStage v0.1.2 正式版",
+    titleEn: "EOStage v0.1.2",
+    titleJa: "EOStage v0.1.2",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复复杂或高顶点研究区在部分数据源检索失败的问题，以及切换数据源或重新检索后仍残留过期结果提示的问题。",
+          "修复 NISAR 裁剪任务提交时误报无法调度，以及部分双频与单极化规划校验误判失败的问题。",
+          "修复应用更新在网络受限时的回退检查失败，并优化 Windows 安装更新时的自动退出衔接体验。",
+        ],
+        itemsEn: [
+          "Fixed search failures for complex or high-vertex study areas across providers, and cleared stale result banners after fresh searches or source switches.",
+          "Fixed false not-schedulable errors when submitting NISAR subset tasks and false validation failures on certain dual-frequency or single-polarization plans.",
+          "Fixed network fallback failures during app update checks and improved Windows automatic exit handoff when launching updates.",
+        ],
+        itemsJa: [
+          "複雑または頂点数の多い対象領域で一部データソースの検索に失敗する問題と、検索更新・データソース切替後に古い結果バナーが残る問題を修正しました。",
+          "NISAR 切り出しタスク送信時の誤ったスケジュール不可エラーと、一部デュアル周波数・単一偏波プランの検証誤判定を修正しました。",
+          "アプリ更新チェック時のネットワークフォールバック失敗を修正し、Windows 更新インストール時の自動終了連携を改善しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "新增 NISAR L1 RSLC 同轨相邻多景沿轨拼接裁剪，可合并为单一连续结果并保留完整元数据，失败重试时自动衔接拼接。",
+          "新增 NISAR 同轨多景自动归组与 L2 地理编码产品（GSLC、GCOV、GUNW、GOFF）无缝镶嵌输出，优先选取研究区重叠最大的主参考帧并保持相位基准一致。",
+          "新增中国行政区本地秒级地名检索，海外行政区边界查询默认走系统代理，提升定位响应速度。",
+        ],
+        itemsEn: [
+          "Added along-track frame concatenation for adjacent NISAR L1 RSLC scenes into a single continuous output with full metadata preserved and automatic retry continuation.",
+          "Added automatic NISAR cross-frame grouping and seamless L2 mosaicking (GSLC, GCOV, GUNW, GOFF), selecting the highest AOI-overlap anchor while keeping phase references aligned.",
+          "Added instant local place-name search for China administrative divisions and defaulted overseas boundary lookups to the system proxy.",
+        ],
+        itemsJa: [
+          "隣接する NISAR L1 RSLC シーンの軌道方向連結切り出しに対応し、メタデータを完全に保持した単一連続ファイルの出力と再試行時の自動連携を実現しました。",
+          "NISAR 同一パス多シーンの自動グループ化と L2 地理参照プロダクト（GSLC、GCOV、GUNW、GOFF）のシームレスモザイク出力を追加し、対象領域との重複が最大の基準フレーム選択と位相基準整合に対応しました。",
+          "中国行政区のローカル即時地名検索を追加し、海外行政境界の検索で既定のシステムプロキシ利用に対応しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "自动更新检测默认开启并每 6 小时静默检查一次，失败不会锁定后续检测；消息中心与顶部栏同步展示新版本提示。",
+          "全数据源统一采用外接矩形远端检索并在本地执行精确多边形相交筛选，兼顾复杂边界稳定性与结果准确性。",
+          "升级双平台并行发布流程，同步产出 Windows 与 macOS 安装包及统一校验摘要。",
+        ],
+        itemsEn: [
+          "Enabled automatic update checks by default on a 6-hour interval without locking cooldown after failures, surfacing new releases in both the Notification Center and top bar.",
+          "Unified bounding-box remote queries with exact local polygon filtering across providers for reliable complex-boundary matching.",
+          "Upgraded the release workflow to build Windows and macOS installers in parallel with unified checksum verification.",
+        ],
+        itemsJa: [
+          "自動更新チェックを既定で有効化し、6 時間ごとにバックグラウンド確認（失敗時に待機ロックなし）して、通知センターと上部バーの両方に新バージョンを表示します。",
+          "全データソースで外接矩形によるリモート検索とローカルでの厳密なポリゴン交差フィルタリングを統一し、複雑な境界の検索安定性と精度を向上しました。",
+          "Windows と macOS インストーラーの並列ビルドと統合チェックサム検証に対応したリリースワークフローへ刷新しました。",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.1",
     date: "2026-12-17",
     title: "EOStage v0.1.1 正式版",

@@ -37,7 +37,7 @@ function sampleUpdate(
   overrides: Partial<AppUpdateCheckResultView> = {},
 ): AppUpdateCheckResultView {
   return {
-    current_version: "0.1.1",
+    current_version: "0.1.2",
     latest_version: "v0.2.0",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -51,7 +51,7 @@ function sampleUpdate(
     install_strategy: "windows_installer",
     checked_at: "2026-12-01T08:05:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0（当前 0.1.1），可下载安装。",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.2），可下载安装。",
     ...overrides,
   };
 }
@@ -180,7 +180,7 @@ test("DesktopWorkbench auto-checks by default (notify only), skips cooldown on o
         checkCalls += 1;
         if (returnOfflineFirst) {
           return {
-            current_version: "0.1.1",
+            current_version: "0.1.2",
             latest_version: null,
             has_update: false,
             release_url: null,
