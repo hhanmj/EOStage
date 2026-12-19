@@ -29838,7 +29838,21 @@ fn prepare_nisar_batch_multiframe(
         groups: manifest_groups,
     };
     let manifest_written =
-        insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok();
+        match insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest) {
+            Ok(_) => true,
+            Err(err) => {
+                let diag = format!("NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED: {err}");
+                eprintln!("[nisar-multiframe] task={task_id} {diag}");
+                mosaic_events.push(serde_json::json!({
+                    "ok": false,
+                    "fallback_separate": true,
+                    "manifest_written": false,
+                    "task_id": task_id,
+                    "error": diag,
+                }));
+                false
+            }
+        };
     (
         mosaic_dest_by_granule,
         pending_cleanup,
@@ -30359,7 +30373,22 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
         groups: manifest_groups,
     };
     let manifest_written =
-        insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok();
+        match insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest) {
+            Ok(_) => true,
+            Err(err) => {
+                let diag = format!("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED: {err}");
+                eprintln!("[nisar-rslc-concat] task={task_id} {diag}");
+                events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "fallback_separate": true,
+                    "manifest_written": false,
+                    "task_id": task_id,
+                    "error": diag,
+                }));
+                false
+            }
+        };
     // ONLY delete temporary constituent `_SUBSET.h5` files AFTER:
     // 1) deep-verified concat succeeded,
     // 2) durable Store destination update succeeded,
@@ -30412,9 +30441,25 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
                     aoi_bbox_wgs84,
                     band_hint,
                 ) {
-                    Ok((events, _)) => {
+                    Ok((events, manifest_written)) => {
+                        let already_reported = events.iter().any(|ev| {
+                            ev.get("manifest_written") == Some(&serde_json::Value::Bool(false))
+                        });
                         for event in events {
                             emit_event(event);
+                        }
+                        if !manifest_written && !already_reported {
+                            let diag =
+                                "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED: manifest was not written";
+                            eprintln!("[nisar-rslc-concat] task={task_id} {diag}");
+                            emit_event(serde_json::json!({
+                                "ok": false,
+                                "mode": "rslc_along_track_concat",
+                                "fallback_separate": true,
+                                "manifest_written": false,
+                                "task_id": task_id,
+                                "error": diag,
+                            }));
                         }
                     }
                     Err(err) => {
@@ -48575,6 +48620,104 @@ mod raster_probe_source_tests {
             "watcher must stay alive across Paused and finalize after Resume"
         );
         assert_eq!(events[0]["fallback_separate"], true);
+        assert!(f1.exists() && f2.exists());
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn finalize_surfaces_manifest_write_failure_and_preserves_constituents() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_v2_rslc_manifest_fail_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        // Force manifest write failure by occupying multiframe_manifest.json with a directory.
+        fs::create_dir_all(out_dir.join("multiframe_manifest.json")).unwrap();
+        let db_path = root.join("tasks.sqlite");
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(db_path),
+        );
+        service.startup().unwrap();
+
+        let gid1 = "NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001";
+        let gid2 = "NISAR_L1_PR_RSLC_038_038_A_166_2005_DHDH_A_20261213T211135_20261213T211210_P05036_N_F_J_001";
+        let f1 = out_dir.join(format!("{gid1}_SUBSET.h5"));
+        let f2 = out_dir.join(format!("{gid2}_SUBSET.h5"));
+        fs::write(&f1, b"not-hdf5-1").unwrap();
+        fs::write(&f2, b"not-hdf5-2").unwrap();
+
+        let mk_req =
+            |gid: &str, key: &str| insar_application_service::PendingExternalDownloadTaskRequest {
+                dataset: "nisar_hdf5_subset".to_owned(),
+                provider_label: "NISAR_SUBSET".to_owned(),
+                item_id: gid.to_owned(),
+                display_name: gid.to_owned(),
+                acquisition_datetime: None,
+                bbox: Some([94.0, 29.0, 95.0, 30.0]),
+                output_root: out_dir.clone(),
+                estimated_bytes: 10,
+                frequencies: vec!["A".to_owned()],
+                datasets: Vec::new(),
+                band: Some("L".to_owned()),
+                product_level: Some("RSLC".to_owned()),
+                cache_key: Some(key.to_owned()),
+            };
+        let recorded = service
+            .record_pending_external_download_batch(&[
+                mk_req(gid1, "m1|rslc_concat=1"),
+                mk_req(gid2, "m2|rslc_concat=1"),
+            ])
+            .unwrap();
+        let now_sec = "2026-12-18T00:00:00Z".to_owned();
+        let results = vec![
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid1.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f1.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec.clone(),
+            },
+            insar_core::DownloadItemResult {
+                task_id: recorded.task_id.clone(),
+                item_id: gid2.to_owned(),
+                outcome: insar_core::DownloadOutcome::Completed,
+                destination: f2.clone(),
+                bytes_written: 10,
+                attempt_count: 1,
+                failure: None,
+                finished_at: now_sec,
+            },
+        ];
+        service
+            .finalize_pending_external_download_batch(&recorded.task_id, &results, 10)
+            .unwrap();
+
+        let (events, manifest_written) = finalize_nisar_rslc_concat_for_v2_task(
+            &service,
+            &recorded.task_id,
+            &out_dir,
+            Some([94.0, 29.0, 95.0, 30.0]),
+            "L",
+        )
+        .unwrap();
+        assert!(!manifest_written);
+        assert!(
+            events.iter().any(|ev| {
+                ev.get("manifest_written") == Some(&serde_json::Value::Bool(false))
+                    && ev
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| s.contains("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"))
+            }),
+            "manifest write failure must be surfaced in events: {events:?}"
+        );
         assert!(f1.exists() && f2.exists());
 
         let _ = service.shutdown();

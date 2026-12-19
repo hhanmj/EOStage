@@ -2381,6 +2381,159 @@ fn candidate_concat_paths(
 
 type FreqIdentitySummary = (f64, f64, f64, usize, Vec<String>, Vec<String>);
 
+const PAYLOAD_SHA256_ATTR: &str = "eostage_concat_payload_sha256";
+const PAYLOAD_SHA256_DOMAIN: &[u8] = b"eostage-nisar-rslc-payload-v1\0";
+
+struct ConcatOutputExpectations {
+    band: String,
+    expected_az: usize,
+    require_list_of_frequencies: bool,
+    require_orbit: bool,
+    expected_orbit_epochs: Option<usize>,
+    require_attitude: bool,
+    expected_attitude_epochs: Option<usize>,
+    require_geolocation: bool,
+    expected_geo_shape: Option<[usize; 3]>,
+    expected_payload_sha256: Option<String>,
+}
+
+struct VerifiedConcatSummary {
+    orbit_epochs: usize,
+    attitude_epochs: usize,
+    geo_shape: Option<[usize; 3]>,
+}
+
+fn hash_dataset_if_present(
+    file: &H5File,
+    path: &str,
+    hasher: &mut Sha256,
+) -> Result<(), NisarRslcConcatError> {
+    let Ok(ds) = file.dataset(path) else {
+        hasher.update(b"absent:");
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        return Ok(());
+    };
+    let (sh, bytes, kind) = read_dataset_raw_bytes(&ds).map_err(|e| {
+        NisarRslcConcatError::VerificationFailed(format!("hash read {path} failed: {e}"))
+    })?;
+    hasher.update(b"present:");
+    hasher.update(path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update([kind as u8]);
+    hasher.update((sh.len() as u64).to_le_bytes());
+    for d in sh {
+        hasher.update((d as u64).to_le_bytes());
+    }
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(&bytes);
+    Ok(())
+}
+
+fn compute_concat_payload_sha256_on_file(
+    file: &H5File,
+    band: &str,
+    freq_plans: &[FreqPlan],
+) -> Result<String, NisarRslcConcatError> {
+    let mut hasher = Sha256::new();
+    hasher.update(PAYLOAD_SHA256_DOMAIN);
+    hasher.update(band.as_bytes());
+    hasher.update(b"\0");
+
+    // Swaths zeroDopplerTime
+    let zt_path = format!("/science/{band}/RSLC/swaths/zeroDopplerTime");
+    hash_dataset_if_present(file, &zt_path, &mut hasher)?;
+
+    // Every frequency slantRange + polarization 2D raw bytes (chunked slab reads)
+    for fp in freq_plans {
+        let sr_path = format!("/science/{band}/RSLC/swaths/{}/slantRange", fp.name);
+        hash_dataset_if_present(file, &sr_path, &mut hasher)?;
+        for pol in &fp.pols {
+            let pol_path = format!("/science/{band}/RSLC/swaths/{}/{pol}", fp.name);
+            let ds = file.dataset(&pol_path).map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!("missing {pol_path}: {e}"))
+            })?;
+            let sh = ds.shape();
+            if sh.len() != 2 {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "{pol_path} expected 2D shape, got {sh:?}"
+                )));
+            }
+            let kind = classify_dataset_scalar_kind(&ds).ok_or_else(|| {
+                NisarRslcConcatError::VerificationFailed(format!(
+                    "{pol_path} unsupported scalar kind"
+                ))
+            })?;
+            let elem_sz = kind.elem_size();
+            hasher.update(b"pol:");
+            hasher.update(pol_path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update([kind as u8]);
+            hasher.update((sh[0] as u64).to_le_bytes());
+            hasher.update((sh[1] as u64).to_le_bytes());
+            let (rows, cols) = (sh[0], sh[1]);
+            let chunk_rows = 256usize;
+            let mut r = 0usize;
+            while r < rows {
+                let len = (rows - r).min(chunk_rows);
+                let slab = read_2d_rows_raw(&ds, r, len, 0, cols, elem_sz).map_err(|e| {
+                    NisarRslcConcatError::VerificationFailed(format!(
+                        "hash slab {pol_path} [{r}..{}]: {e}",
+                        r + len
+                    ))
+                })?;
+                hasher.update(&slab);
+                r += len;
+            }
+        }
+    }
+
+    // Core identification & metadata LUT datasets
+    let ident_list_path = format!("/science/{band}/identification/listOfFrequencies");
+    if let Ok(ds) = file.dataset(&ident_list_path) {
+        if let Ok(items) = read_string_list(&ds) {
+            hasher.update(b"lof:");
+            hasher.update((items.len() as u64).to_le_bytes());
+            for it in items {
+                hasher.update(it.as_bytes());
+                hasher.update(b"\0");
+            }
+        } else {
+            hasher.update(b"lof:unreadable\0");
+        }
+    } else {
+        hasher.update(b"lof:absent\0");
+    }
+    for rel in [
+        format!("/science/{band}/RSLC/metadata/orbit/time"),
+        format!("/science/{band}/RSLC/metadata/orbit/position"),
+        format!("/science/{band}/RSLC/metadata/orbit/velocity"),
+        format!("/science/{band}/RSLC/metadata/attitude/time"),
+        format!("/science/{band}/RSLC/metadata/attitude/quaternions"),
+        format!("/science/{band}/RSLC/metadata/geolocationGrid/zeroDopplerTime"),
+        format!("/science/{band}/RSLC/metadata/geolocationGrid/slantRange"),
+        format!("/science/{band}/RSLC/metadata/geolocationGrid/coordinateX"),
+        format!("/science/{band}/RSLC/metadata/geolocationGrid/coordinateY"),
+    ] {
+        hash_dataset_if_present(file, &rel, &mut hasher)?;
+    }
+
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn read_ident_string_list_non_empty(file: &H5File, band: &str, name: &str) -> bool {
+    let Ok(grp) = file.group(&format!("/science/{band}/identification")) else {
+        return false;
+    };
+    let Ok(ds) = grp.dataset(name) else {
+        return false;
+    };
+    let Ok(list) = read_string_list(&ds) else {
+        return false;
+    };
+    list.iter().any(|s| !s.trim().is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_concat_identity(
     band: &str,
@@ -3421,56 +3574,86 @@ pub fn execute_nisar_rslc_concat(
         req.output_filename.as_deref(),
         &concat_fp,
     )?;
+    let require_list_of_frequencies = ordered_files
+        .iter()
+        .any(|f| read_ident_string_list_non_empty(f, &primary_band, "listOfFrequencies"));
+    let require_orbit = ordered_files.iter().any(|f| {
+        f.group(&format!("/science/{primary_band}/RSLC/metadata/orbit"))
+            .is_ok()
+    });
+    let require_attitude = ordered_files.iter().any(|f| {
+        f.group(&format!("/science/{primary_band}/RSLC/metadata/attitude"))
+            .is_ok()
+    });
+    let require_geolocation = ordered_files.iter().any(|f| {
+        f.group(&format!(
+            "/science/{primary_band}/RSLC/metadata/geolocationGrid"
+        ))
+        .is_ok()
+    });
+    let reuse_expectations = ConcatOutputExpectations {
+        band: primary_band.clone(),
+        expected_az: total_az,
+        require_list_of_frequencies,
+        require_orbit,
+        expected_orbit_epochs: None,
+        require_attitude,
+        expected_attitude_epochs: None,
+        require_geolocation,
+        expected_geo_shape: None,
+        expected_payload_sha256: None,
+    };
     // If any candidate already holds the exact same eostage_concat_identity AND passes
-    // full structural/payload verification, reuse it cleanly; if a pre-existing file
-    // has a matching attribute but is corrupted/truncated, skip it so we build a fresh
-    // verified staging file and promote to a non-clobbering suffixed filename.
+    // strict source-derived metadata + payload SHA-256 verification, reuse it cleanly;
+    // otherwise skip it so we build a fresh verified staging file and promote via
+    // no-clobber to a suffixed filename (never reusing or overwriting a corrupt file).
     for (cand_path, cand_name, is_alt) in &candidates {
         if cand_path.exists() || cand_path.symlink_metadata().is_ok() {
             check_target_not_symlink(cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
             if existing_file_matches_identity(cand_path, &concat_fp)
                 && verify_regular_non_symlink(cand_path).is_ok()
-                && verify_concat_output(cand_path, &primary_band, total_az, &freq_plans, 0, 0, None)
-                    .is_ok()
-                && verify_existing_optional_metadata(cand_path, &primary_band).is_ok()
             {
-                let meta =
-                    verify_regular_non_symlink(cand_path).map_err(NisarRslcConcatError::Io)?;
-                let mut freq_shapes_out = BTreeMap::new();
-                for fp in &freq_plans {
-                    freq_shapes_out.insert(fp.name.clone(), [total_az, fp.merged_sr.len()]);
+                if let Ok(summary) =
+                    verify_concat_output(cand_path, &freq_plans, &reuse_expectations)
+                {
+                    let meta =
+                        verify_regular_non_symlink(cand_path).map_err(NisarRslcConcatError::Io)?;
+                    let mut freq_shapes_out = BTreeMap::new();
+                    for fp in &freq_plans {
+                        freq_shapes_out.insert(fp.name.clone(), [total_az, fp.merged_sr.len()]);
+                    }
+                    let bounding_polygon_wkt = read_ident_string(
+                        &H5File::open(cand_path)
+                            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?,
+                        &primary_band,
+                        "boundingPolygon",
+                    )
+                    .unwrap_or_default();
+                    return Ok(NisarRslcConcatResult {
+                        output_path: cand_path.clone(),
+                        output_filename: cand_name.clone(),
+                        output_bytes: meta.len(),
+                        collision_renamed: *is_alt,
+                        concat_fingerprint: concat_fp,
+                        band: primary_band,
+                        product_level: "RSLC".to_owned(),
+                        frame_numbers: sorted_frames,
+                        frame_span_token,
+                        primary_anchor_frame: frames[anchor_pos].frame_number,
+                        primary_anchor_granule_id: frames[anchor_pos].granule_id.clone(),
+                        anchor_selection_reason: anchor_order.selection_reason,
+                        reference_epoch_units: ref_epoch_units,
+                        total_azimuth_lines: total_az,
+                        frequency_shapes: freq_shapes_out,
+                        bounding_polygon_wkt,
+                        orbit_epochs: summary.orbit_epochs,
+                        attitude_epochs: summary.attitude_epochs,
+                        geolocation_grid_shape: summary.geo_shape,
+                        datasets_concatenated: Vec::new(),
+                        seam_stats,
+                        warnings,
+                    });
                 }
-                let bounding_polygon_wkt = read_ident_string(
-                    &H5File::open(cand_path)
-                        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?,
-                    &primary_band,
-                    "boundingPolygon",
-                )
-                .unwrap_or_default();
-                return Ok(NisarRslcConcatResult {
-                    output_path: cand_path.clone(),
-                    output_filename: cand_name.clone(),
-                    output_bytes: meta.len(),
-                    collision_renamed: *is_alt,
-                    concat_fingerprint: concat_fp,
-                    band: primary_band,
-                    product_level: "RSLC".to_owned(),
-                    frame_numbers: sorted_frames,
-                    frame_span_token,
-                    primary_anchor_frame: frames[anchor_pos].frame_number,
-                    primary_anchor_granule_id: frames[anchor_pos].granule_id.clone(),
-                    anchor_selection_reason: anchor_order.selection_reason,
-                    reference_epoch_units: ref_epoch_units,
-                    total_azimuth_lines: total_az,
-                    frequency_shapes: freq_shapes_out,
-                    bounding_polygon_wkt,
-                    orbit_epochs: 0,
-                    attitude_epochs: 0,
-                    geolocation_grid_shape: None,
-                    datasets_concatenated: Vec::new(),
-                    seam_stats,
-                    warnings,
-                });
             }
         }
     }
@@ -4265,7 +4448,15 @@ pub fn execute_nisar_rslc_concat(
     let _ = write_u8_attr(dst_ident.id(), "eostageConcatSchemaVersion", 2);
     let _ = write_u32_attr(dst_ident.id(), "eostageConcatFrameCount", frame_count_u32);
 
-    // Flush & close staging file completely before deep readback verification.
+    // Flush, compute deterministic SHA-256 over written payload & metadata, store it
+    // on identification, then flush & close completely before deep readback verification.
+    dst_file
+        .flush()
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    let staged_payload_sha256 =
+        compute_concat_payload_sha256_on_file(&dst_file, &primary_band, &freq_plans)?;
+    write_str_attr(dst_ident.id(), PAYLOAD_SHA256_ATTR, &staged_payload_sha256)
+        .map_err(NisarRslcConcatError::Io)?;
     dst_file
         .flush()
         .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
@@ -4275,16 +4466,20 @@ pub fn execute_nisar_rslc_concat(
     drop(dst_root);
     drop(dst_file);
 
-    // 11. Deep readback verification on the closed staging file.
-    verify_concat_output(
-        &tmp_path,
-        &primary_band,
-        total_az,
-        &freq_plans,
-        orbit_epochs,
-        attitude_epochs,
-        geo_shape,
-    )?;
+    // 11. Deep readback verification on the closed staging file (including payload SHA-256).
+    let exact_expectations = ConcatOutputExpectations {
+        band: primary_band.clone(),
+        expected_az: total_az,
+        require_list_of_frequencies,
+        require_orbit: require_orbit || orbit_epochs > 0,
+        expected_orbit_epochs: (orbit_epochs > 0).then_some(orbit_epochs),
+        require_attitude: require_attitude || attitude_epochs > 0,
+        expected_attitude_epochs: (attitude_epochs > 0).then_some(attitude_epochs),
+        require_geolocation: require_geolocation || geo_shape.is_some(),
+        expected_geo_shape: geo_shape,
+        expected_payload_sha256: Some(staged_payload_sha256),
+    };
+    let _staged_summary = verify_concat_output(&tmp_path, &freq_plans, &exact_expectations)?;
 
     // 12. Atomic no-clobber promotion to canonical (or collision-safe) target path.
     let meta = verify_regular_non_symlink(&tmp_path).map_err(NisarRslcConcatError::Io)?;
@@ -4299,16 +4494,7 @@ pub fn execute_nisar_rslc_concat(
         if cand_path.symlink_metadata().is_ok() {
             check_target_not_symlink(&cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
             if existing_file_matches_identity(&cand_path, &concat_fp)
-                && verify_concat_output(
-                    &cand_path,
-                    &primary_band,
-                    total_az,
-                    &freq_plans,
-                    orbit_epochs,
-                    attitude_epochs,
-                    geo_shape,
-                )
-                .is_ok()
+                && verify_concat_output(&cand_path, &freq_plans, &exact_expectations).is_ok()
             {
                 let existing_meta =
                     verify_regular_non_symlink(&cand_path).map_err(NisarRslcConcatError::Io)?;
@@ -4328,16 +4514,7 @@ pub fn execute_nisar_rslc_concat(
             NoClobberPromoteOutcome::TargetExists => {
                 check_target_not_symlink(&cand_path).map_err(NisarRslcConcatError::UnsafePath)?;
                 if existing_file_matches_identity(&cand_path, &concat_fp)
-                    && verify_concat_output(
-                        &cand_path,
-                        &primary_band,
-                        total_az,
-                        &freq_plans,
-                        orbit_epochs,
-                        attitude_epochs,
-                        geo_shape,
-                    )
-                    .is_ok()
+                    && verify_concat_output(&cand_path, &freq_plans, &exact_expectations).is_ok()
                 {
                     let existing_meta =
                         verify_regular_non_symlink(&cand_path).map_err(NisarRslcConcatError::Io)?;
@@ -4382,32 +4559,36 @@ pub fn execute_nisar_rslc_concat(
 
 fn verify_concat_output(
     path: &Path,
-    band: &str,
-    expected_az: usize,
     freq_plans: &[FreqPlan],
-    expected_orbit_epochs: usize,
-    expected_attitude_epochs: usize,
-    expected_geo_shape: Option<[usize; 3]>,
-) -> Result<(), NisarRslcConcatError> {
+    exp: &ConcatOutputExpectations,
+) -> Result<VerifiedConcatSummary, NisarRslcConcatError> {
+    let band = exp.band.as_str();
+    let expected_az = exp.expected_az;
     let f = H5File::open(path).map_err(|e| {
-        NisarRslcConcatError::VerificationFailed(format!("reopen staging failed: {e}"))
+        NisarRslcConcatError::VerificationFailed(format!("reopen candidate failed: {e}"))
     })?;
 
-    // Identification checks
+    // Identification checks (including required non-empty listOfFrequencies array)
     for required in [
         "granuleId",
         "zeroDopplerStartTime",
         "zeroDopplerEndTime",
         "boundingPolygon",
         "productType",
-        "listOfFrequencies",
     ] {
         let v = read_ident_string(&f, band, required).unwrap_or_default();
-        if v.is_empty() && required != "listOfFrequencies" {
+        if v.is_empty() {
             return Err(NisarRslcConcatError::VerificationFailed(format!(
                 "missing or empty identification/{required}"
             )));
         }
+    }
+    if exp.require_list_of_frequencies
+        && !read_ident_string_list_non_empty(&f, band, "listOfFrequencies")
+    {
+        return Err(NisarRslcConcatError::VerificationFailed(
+            "missing or empty identification/listOfFrequencies".to_owned(),
+        ));
     }
 
     // Swaths zeroDopplerTime monotonic check
@@ -4470,80 +4651,102 @@ fn verify_concat_output(
         }
     }
 
-    // Orbit monotonic check
-    if expected_orbit_epochs > 0 {
+    // Orbit required/monotonic check
+    let mut verified_orbit_epochs = 0usize;
+    if exp.require_orbit || exp.expected_orbit_epochs.is_some() {
         let orb = f
             .group(&format!("/science/{band}/RSLC/metadata/orbit"))
             .map_err(|e| NisarRslcConcatError::VerificationFailed(format!("orbit missing: {e}")))?;
         let ot = read_f64_1d(&orb, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
-        if ot.len() != expected_orbit_epochs {
-            return Err(NisarRslcConcatError::VerificationFailed(format!(
-                "orbit/time len {} != {expected_orbit_epochs}",
-                ot.len()
-            )));
+        if ot.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "orbit/time is empty".to_owned(),
+            ));
+        }
+        if let Some(expected_len) = exp.expected_orbit_epochs {
+            if ot.len() != expected_len {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "orbit/time len {} != {expected_len}",
+                    ot.len()
+                )));
+            }
         }
         if ot.len() >= 2 {
             validate_strict_monotonic_axis(&ot, "verify orbit/time")
                 .map_err(NisarRslcConcatError::VerificationFailed)?;
         }
         for vec_name in ["position", "velocity"] {
-            if let Ok(ds) = orb.dataset(vec_name) {
-                if ds.shape().first().copied() != Some(expected_orbit_epochs) {
-                    return Err(NisarRslcConcatError::VerificationFailed(format!(
-                        "orbit/{vec_name} shape {:?} != [{expected_orbit_epochs}, 3]",
-                        ds.shape()
-                    )));
-                }
+            let ds = orb.dataset(vec_name).map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!("orbit/{vec_name} missing: {e}"))
+            })?;
+            if ds.shape().first().copied() != Some(ot.len()) {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "orbit/{vec_name} shape {:?} != [{}, 3]",
+                    ds.shape(),
+                    ot.len()
+                )));
             }
         }
+        verified_orbit_epochs = ot.len();
     }
 
-    // Attitude monotonic & quaternion continuity check
-    if expected_attitude_epochs > 0 {
+    // Attitude required/monotonic & quaternion continuity check
+    let mut verified_attitude_epochs = 0usize;
+    if exp.require_attitude || exp.expected_attitude_epochs.is_some() {
         let att = f
             .group(&format!("/science/{band}/RSLC/metadata/attitude"))
             .map_err(|e| {
                 NisarRslcConcatError::VerificationFailed(format!("attitude missing: {e}"))
             })?;
         let at = read_f64_1d(&att, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
-        if at.len() != expected_attitude_epochs {
-            return Err(NisarRslcConcatError::VerificationFailed(format!(
-                "attitude/time len {} != {expected_attitude_epochs}",
-                at.len()
-            )));
+        if at.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "attitude/time is empty".to_owned(),
+            ));
+        }
+        if let Some(expected_len) = exp.expected_attitude_epochs {
+            if at.len() != expected_len {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "attitude/time len {} != {expected_len}",
+                    at.len()
+                )));
+            }
         }
         if at.len() >= 2 {
             validate_strict_monotonic_axis(&at, "verify attitude/time")
                 .map_err(NisarRslcConcatError::VerificationFailed)?;
         }
-        if let Ok(qds) = att.dataset("quaternions") {
-            let (sh, qbytes, kind) =
-                read_dataset_raw_bytes(&qds).map_err(NisarRslcConcatError::VerificationFailed)?;
-            if sh.first().copied() != Some(expected_attitude_epochs) {
-                return Err(NisarRslcConcatError::VerificationFailed(format!(
-                    "attitude/quaternions shape {sh:?} != [{expected_attitude_epochs}, 4]"
-                )));
-            }
-            if kind == ScalarKind::F64 && sh.len() == 2 && sh[1] == 4 {
-                for r in 1..sh[0] {
-                    let dot = (0..4)
-                        .map(|c| {
-                            read_f64_elem(&qbytes, (r - 1) * 4 + c)
-                                * read_f64_elem(&qbytes, r * 4 + c)
-                        })
-                        .sum::<f64>();
-                    if dot < -1e-6 {
-                        return Err(NisarRslcConcatError::VerificationFailed(format!(
-                            "quaternion hemisphere flip at row {r}: dot={dot:.6}"
-                        )));
-                    }
+        let qds = att.dataset("quaternions").map_err(|e| {
+            NisarRslcConcatError::VerificationFailed(format!("attitude/quaternions missing: {e}"))
+        })?;
+        let (sh, qbytes, kind) =
+            read_dataset_raw_bytes(&qds).map_err(NisarRslcConcatError::VerificationFailed)?;
+        if sh.first().copied() != Some(at.len()) {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "attitude/quaternions shape {sh:?} != [{}, 4]",
+                at.len()
+            )));
+        }
+        if kind == ScalarKind::F64 && sh.len() == 2 && sh[1] == 4 {
+            for r in 1..sh[0] {
+                let dot = (0..4)
+                    .map(|c| {
+                        read_f64_elem(&qbytes, (r - 1) * 4 + c) * read_f64_elem(&qbytes, r * 4 + c)
+                    })
+                    .sum::<f64>();
+                if dot < -1e-6 {
+                    return Err(NisarRslcConcatError::VerificationFailed(format!(
+                        "quaternion hemisphere flip at row {r}: dot={dot:.6}"
+                    )));
                 }
             }
         }
+        verified_attitude_epochs = at.len();
     }
 
-    // GeolocationGrid monotonic & 3D shape check
-    if let Some([nh, ny, nx]) = expected_geo_shape {
+    // GeolocationGrid required/monotonic & 3D shape check
+    let mut verified_geo_shape: Option<[usize; 3]> = None;
+    if exp.require_geolocation || exp.expected_geo_shape.is_some() {
         let geo = f
             .group(&format!("/science/{band}/RSLC/metadata/geolocationGrid"))
             .map_err(|e| {
@@ -4551,107 +4754,75 @@ fn verify_concat_output(
             })?;
         let gt = read_f64_1d(&geo, "zeroDopplerTime")
             .map_err(NisarRslcConcatError::VerificationFailed)?;
-        if gt.len() != ny {
-            return Err(NisarRslcConcatError::VerificationFailed(format!(
-                "geolocationGrid/zeroDopplerTime len {} != {ny}",
-                gt.len()
-            )));
+        if gt.is_empty() {
+            return Err(NisarRslcConcatError::VerificationFailed(
+                "geolocationGrid/zeroDopplerTime is empty".to_owned(),
+            ));
         }
         if gt.len() >= 2 {
             validate_strict_monotonic_axis(&gt, "verify geolocationGrid/zeroDopplerTime")
                 .map_err(NisarRslcConcatError::VerificationFailed)?;
         }
-        if let Ok(cx) = geo.dataset("coordinateX") {
-            if cx.shape() != [nh, ny, nx] {
+        let cx = geo.dataset("coordinateX").map_err(|e| {
+            NisarRslcConcatError::VerificationFailed(format!(
+                "geolocationGrid/coordinateX missing: {e}"
+            ))
+        })?;
+        let cx_shape = cx.shape();
+        if let Some([nh, ny, nx]) = exp.expected_geo_shape {
+            if gt.len() != ny {
                 return Err(NisarRslcConcatError::VerificationFailed(format!(
-                    "geolocationGrid/coordinateX shape {:?} != [{nh}, {ny}, {nx}]",
-                    cx.shape()
+                    "geolocationGrid/zeroDopplerTime len {} != {ny}",
+                    gt.len()
                 )));
             }
+            if cx_shape != [nh, ny, nx] {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "geolocationGrid/coordinateX shape {cx_shape:?} != [{nh}, {ny}, {nx}]"
+                )));
+            }
+            verified_geo_shape = Some([nh, ny, nx]);
+        } else if cx_shape.len() == 3 && cx_shape[1] == gt.len() {
+            verified_geo_shape = Some([cx_shape[0], cx_shape[1], cx_shape[2]]);
+        } else {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "geolocationGrid/coordinateX shape {cx_shape:?} incompatible with time len {}",
+                gt.len()
+            )));
         }
     }
 
-    Ok(())
-}
+    // Payload SHA-256 integrity check (catches single-byte corruption in same-shape/same-dtype files!)
+    let ident_grp = f
+        .group(&format!("/science/{band}/identification"))
+        .map_err(|e| {
+            NisarRslcConcatError::VerificationFailed(format!("identification missing: {e}"))
+        })?;
+    let stored_payload_sha =
+        read_attr_string(&ident_grp, PAYLOAD_SHA256_ATTR).ok_or_else(|| {
+            NisarRslcConcatError::VerificationFailed(format!(
+                "missing identification/{PAYLOAD_SHA256_ATTR} attribute"
+            ))
+        })?;
+    let actual_payload_sha = compute_concat_payload_sha256_on_file(&f, band, freq_plans)?;
+    if stored_payload_sha != actual_payload_sha {
+        return Err(NisarRslcConcatError::VerificationFailed(format!(
+            "payload SHA-256 mismatch: stored {stored_payload_sha} != actual {actual_payload_sha}"
+        )));
+    }
+    if let Some(ref expected_sha) = exp.expected_payload_sha256 {
+        if actual_payload_sha != *expected_sha {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "payload SHA-256 differs from staged output: {actual_payload_sha} != {expected_sha}"
+            )));
+        }
+    }
 
-/// Validates any present `orbit`, `attitude`, or `geolocationGrid` groups in an
-/// already-written concat candidate during the pre-staging reuse check, before
-/// exact expected epoch counts are computed.
-fn verify_existing_optional_metadata(path: &Path, band: &str) -> Result<(), NisarRslcConcatError> {
-    let f = H5File::open(path).map_err(|e| {
-        NisarRslcConcatError::VerificationFailed(format!("reopen candidate failed: {e}"))
-    })?;
-    if let Ok(orb) = f.group(&format!("/science/{band}/RSLC/metadata/orbit")) {
-        let ot = read_f64_1d(&orb, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
-        if ot.is_empty() {
-            return Err(NisarRslcConcatError::VerificationFailed(
-                "orbit/time empty in existing candidate".to_owned(),
-            ));
-        }
-        if ot.len() >= 2 {
-            validate_strict_monotonic_axis(&ot, "verify existing orbit/time")
-                .map_err(NisarRslcConcatError::VerificationFailed)?;
-        }
-        for vec_name in ["position", "velocity"] {
-            if let Ok(ds) = orb.dataset(vec_name) {
-                if ds.shape().first().copied() != Some(ot.len()) {
-                    return Err(NisarRslcConcatError::VerificationFailed(format!(
-                        "orbit/{vec_name} shape mismatch in existing candidate"
-                    )));
-                }
-            }
-        }
-    }
-    if let Ok(att) = f.group(&format!("/science/{band}/RSLC/metadata/attitude")) {
-        let at = read_f64_1d(&att, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
-        if at.is_empty() {
-            return Err(NisarRslcConcatError::VerificationFailed(
-                "attitude/time empty in existing candidate".to_owned(),
-            ));
-        }
-        if at.len() >= 2 {
-            validate_strict_monotonic_axis(&at, "verify existing attitude/time")
-                .map_err(NisarRslcConcatError::VerificationFailed)?;
-        }
-        if let Ok(qds) = att.dataset("quaternions") {
-            let (sh, qbytes, kind) =
-                read_dataset_raw_bytes(&qds).map_err(NisarRslcConcatError::VerificationFailed)?;
-            if sh.first().copied() != Some(at.len()) {
-                return Err(NisarRslcConcatError::VerificationFailed(
-                    "attitude/quaternions shape mismatch in existing candidate".to_owned(),
-                ));
-            }
-            if kind == ScalarKind::F64 && sh.len() == 2 && sh[1] == 4 {
-                for r in 1..sh[0] {
-                    let dot = (0..4)
-                        .map(|c| {
-                            read_f64_elem(&qbytes, (r - 1) * 4 + c)
-                                * read_f64_elem(&qbytes, r * 4 + c)
-                        })
-                        .sum::<f64>();
-                    if dot < -1e-6 {
-                        return Err(NisarRslcConcatError::VerificationFailed(
-                            "quaternion hemisphere flip in existing candidate".to_owned(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(geo) = f.group(&format!("/science/{band}/RSLC/metadata/geolocationGrid")) {
-        let gt = read_f64_1d(&geo, "zeroDopplerTime")
-            .map_err(NisarRslcConcatError::VerificationFailed)?;
-        if gt.is_empty() {
-            return Err(NisarRslcConcatError::VerificationFailed(
-                "geolocationGrid/zeroDopplerTime empty in existing candidate".to_owned(),
-            ));
-        }
-        if gt.len() >= 2 {
-            validate_strict_monotonic_axis(&gt, "verify existing geolocationGrid/zeroDopplerTime")
-                .map_err(NisarRslcConcatError::VerificationFailed)?;
-        }
-    }
-    Ok(())
+    Ok(VerifiedConcatSummary {
+        orbit_epochs: verified_orbit_epochs,
+        attitude_epochs: verified_attitude_epochs,
+        geo_shape: verified_geo_shape,
+    })
 }
 
 #[cfg(test)]
@@ -6789,6 +6960,169 @@ mod tests {
             err.to_string().contains("exceeds i64::MAX"),
             "unexpected u64 overflow error: {err}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_rejects_missing_metadata_groups_and_flipped_payload_bytes() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("reuse_strict_payload");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.500000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+
+        let aoi = Some([94.0, 29.1, 94.9, 29.9]);
+
+        // Case (a): Missing required metadata (orbit + listOfFrequencies) with matching identity
+        let out_a = dir.join("out_missing_meta");
+        let first_a = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_a.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat A should succeed");
+        {
+            let h5 = H5File::open_rw(&first_a.output_path).unwrap();
+            let meta = h5.group("/science/LSAR/RSLC/metadata").unwrap();
+            meta.unlink("orbit").unwrap();
+            let ident = h5.group("/science/LSAR/identification").unwrap();
+            let _ = ident.unlink("listOfFrequencies");
+            h5.flush().unwrap();
+        }
+        let corrupt_a_bytes = fs::read(&first_a.output_path).unwrap();
+        let second_a = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_a,
+            output_filename: None,
+        })
+        .expect("missing metadata must bypass reuse via suffixed no-clobber file");
+        assert!(second_a.collision_renamed);
+        assert_ne!(second_a.output_path, first_a.output_path);
+        assert_eq!(fs::read(&first_a.output_path).unwrap(), corrupt_a_bytes);
+        let check_a = H5File::open(&second_a.output_path).unwrap();
+        assert!(check_a.group("/science/LSAR/RSLC/metadata/orbit").is_ok());
+        assert!(read_ident_string_list_non_empty(
+            &check_a,
+            "LSAR",
+            "listOfFrequencies"
+        ));
+
+        // Case (b): Same shape & dtype + matching identity, but flipped byte in HH payload!
+        let out_b = dir.join("out_flipped_byte");
+        let first_b = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_b.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat B should succeed");
+        {
+            let h5 = H5File::open_rw(&first_b.output_path).unwrap();
+            let fg = h5.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            let hh = fg.dataset("HH").unwrap();
+            let (sh, mut raw, _kind) = read_dataset_raw_bytes(&hh).unwrap();
+            assert_eq!(sh, vec![30, 16]);
+            // Flip a single byte in the middle of the HH complex64 buffer
+            let mid = raw.len() / 2;
+            raw[mid] ^= 0x01;
+            fg.unlink("HH").unwrap();
+            write_complex_2d_raw(&fg, "HH", 30, 16, false, &raw);
+            h5.flush().unwrap();
+        }
+        let corrupt_b_bytes = fs::read(&first_b.output_path).unwrap();
+        assert!(existing_file_matches_identity(
+            &first_b.output_path,
+            &first_b.concat_fingerprint
+        ));
+        let second_b = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_b,
+            output_filename: None,
+        })
+        .expect("flipped HH byte must fail SHA-256 reuse check and promote suffixed file");
+        assert!(second_b.collision_renamed);
+        assert_ne!(second_b.output_path, first_b.output_path);
+        assert_eq!(fs::read(&first_b.output_path).unwrap(), corrupt_b_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
