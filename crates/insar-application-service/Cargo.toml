@@ -33,6 +33,8 @@ zip = { version = "=9.8.2", default-features = false, features = ["deflate"] }
 zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "rustls-tls-webpki-roots", "system-proxy"] }
 chrono = "0.4"
+geo = "0.29"
+geojson = { version = "0.24", features = ["geo-types"] }
 insar-agent = { path = "../insar-agent" }
 insar-core = { path = "../insar-core" }
 insar-download = { path = "../insar-download" }

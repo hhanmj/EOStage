@@ -5,7 +5,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use insar_core::{RegionAoiState, TaskLifecycleStatus};
+use geo::Intersects;
+use insar_core::{RegionAoiState, SnapshotItem, TaskLifecycleStatus};
 use insar_store::{
     ExperimentProjectItemRecord, ExperimentProjectRecord, ExperimentProjectStore,
     ExperimentProjectUpsertItem, StoreError, StoreTaskHistoryPageRequest, StoreTaskSummary,
@@ -33,7 +34,13 @@ pub struct ExperimentProjectItemView {
     pub integrity_status: String,
     pub license_id: String,
     pub is_noncommercial: bool,
+    /// Artifact coverage only. Never falls back to the study AOI.
     pub bbox: Option<[f64; 4]>,
+    pub source_item_id: Option<String>,
+    pub acquisition_datetime: Option<String>,
+    pub source_footprint_geojson: Option<Value>,
+    /// unknown | artifact_bbox | legacy_aoi_bbox
+    pub coverage_status: String,
     pub added_at: String,
 }
 
@@ -50,6 +57,16 @@ pub struct ExperimentProjectSnapshot {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ExperimentProjectQuery {
+    #[serde(default)]
+    pub aoi_geojson: Option<Value>,
+    #[serde(default)]
+    pub time_start: Option<String>,
+    #[serde(default)]
+    pub time_end: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExperimentProjectExportResult {
     pub project_id: String,
@@ -57,9 +74,12 @@ pub struct ExperimentProjectExportResult {
     pub manifest_path: String,
     pub aoi_geojson_path: String,
     pub footprints_geojson_path: String,
+    pub stac_items_path: String,
     pub readme_path: String,
     pub verified_count: usize,
     pub missing_or_modified_count: usize,
+    pub stac_exported_count: usize,
+    pub stac_skipped_count: usize,
     pub has_noncommercial_restricted_data: bool,
 }
 
@@ -97,6 +117,21 @@ fn parse_bbox_json(raw: Option<&str>) -> Option<[f64; 4]> {
         return None;
     }
     serde_json::from_str::<[f64; 4]>(raw).ok()
+}
+
+fn read_artifact_bbox_from_provenance(path: Option<&Path>) -> Option<[f64; 4]> {
+    let raw = fs::read_to_string(path?).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    let bbox = value.get("output")?.get("bbox_wgs84")?.as_array()?;
+    if bbox.len() != 4 {
+        return None;
+    }
+    let values: Vec<f64> = bbox.iter().filter_map(|item| item.as_f64()).collect();
+    if values.len() != 4 || values.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let bbox = [values[0], values[1], values[2], values[3]];
+    (bbox[0] <= bbox[2] && bbox[1] <= bbox[3]).then_some(bbox)
 }
 
 fn is_noncommercial_license(provider_id: &str, dataset_id: &str, license_id: &str) -> bool {
@@ -167,6 +202,16 @@ fn verify_item_on_disk(record: &ExperimentProjectItemRecord) -> ExperimentProjec
         "missing_or_modified".to_owned()
     };
 
+    let artifact_bbox = if record.coverage_status == "artifact_bbox" {
+        parse_bbox_json(record.artifact_bbox_json.as_deref())
+    } else {
+        None
+    };
+    let source_footprint_geojson = record
+        .source_footprint_geojson
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+
     ExperimentProjectItemView {
         item_id: record.item_id.clone(),
         task_id: record.task_id.clone(),
@@ -185,7 +230,11 @@ fn verify_item_on_disk(record: &ExperimentProjectItemRecord) -> ExperimentProjec
             &record.dataset_id,
             &record.license_id,
         ),
-        bbox: parse_bbox_json(record.bbox_json.as_deref()),
+        bbox: artifact_bbox,
+        source_item_id: record.source_item_id.clone(),
+        acquisition_datetime: record.source_acquisition_datetime.clone(),
+        source_footprint_geojson,
+        coverage_status: record.coverage_status.clone(),
         added_at: record.added_at.clone(),
     }
 }
@@ -339,7 +388,7 @@ fn discover_primary_artifact(
 fn find_task_summary_in_store(
     store: &insar_store::TaskStore,
     task_id: &str,
-) -> Result<(StoreTaskSummary, ActiveAoiContext), ApplicationServiceError> {
+) -> Result<(StoreTaskSummary, ActiveAoiContext, Option<SnapshotItem>), ApplicationServiceError> {
     let core = store.core_restore(true)?;
     let aoi_ctx = if let Some(region) = core.region_aoi.as_ref() {
         extract_region_aoi_context(region)
@@ -357,34 +406,50 @@ fn find_task_summary_in_store(
         }
     };
 
-    if let Some(found) = core.tasks.into_iter().find(|t| t.task_id == task_id) {
-        return Ok((found, aoi_ctx));
-    }
-
-    let mut after_epoch: Option<i64> = None;
-    let mut after_task_id: Option<String> = None;
-    for _ in 0..50 {
-        let page = store.load_task_history_page(&StoreTaskHistoryPageRequest {
-            page_size: MAX_TASK_HISTORY_PAGE_SIZE,
-            after_archived_at_epoch_ms: after_epoch,
-            after_task_id: after_task_id.clone(),
-        })?;
-        if let Some(item) = page.items.into_iter().find(|i| i.task.task_id == task_id) {
-            return Ok((item.task, aoi_ctx));
+    let summary = if let Some(found) = core.tasks.into_iter().find(|t| t.task_id == task_id) {
+        found
+    } else {
+        let mut after_epoch: Option<i64> = None;
+        let mut after_task_id: Option<String> = None;
+        let mut found = None;
+        for _ in 0..50 {
+            let page = store.load_task_history_page(&StoreTaskHistoryPageRequest {
+                page_size: MAX_TASK_HISTORY_PAGE_SIZE,
+                after_archived_at_epoch_ms: after_epoch,
+                after_task_id: after_task_id.clone(),
+            })?;
+            if let Some(item) = page.items.into_iter().find(|i| i.task.task_id == task_id) {
+                found = Some(item.task);
+                break;
+            }
+            if !page.has_more {
+                break;
+            }
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            after_epoch = Some(cursor.archived_at_epoch_ms);
+            after_task_id = Some(cursor.task_id);
         }
-        if !page.has_more {
-            break;
-        }
-        let Some(cursor) = page.next_cursor else {
-            break;
-        };
-        after_epoch = Some(cursor.archived_at_epoch_ms);
-        after_task_id = Some(cursor.task_id);
-    }
+        found.ok_or_else(|| ApplicationServiceError::InvalidRequest {
+            reason: format!("未找到任务 {task_id} 的持久化记录"),
+        })?
+    };
 
-    Err(ApplicationServiceError::InvalidRequest {
-        reason: format!("未找到任务 {task_id} 的持久化记录"),
-    })
+    let source_item = store
+        .load_task_with_source_batch_snapshot(task_id)?
+        .and_then(|(task, batch)| {
+            if task.runtime.selected_item_ids.len() != 1 {
+                return None;
+            }
+            let selected_id = &task.runtime.selected_item_ids[0];
+            batch
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.item_id == *selected_id)
+        });
+
+    Ok((summary, aoi_ctx, source_item))
 }
 
 fn load_active_aoi_from_store(
@@ -424,6 +489,162 @@ fn bbox_polygon_geometry(bbox: [f64; 4]) -> Value {
     })
 }
 
+fn artifact_file_name(item: &ExperimentProjectItemView) -> Option<String> {
+    Path::new(&item.primary_artifact_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(ToOwned::to_owned)
+}
+
+fn public_export_item(item: &ExperimentProjectItemView) -> Value {
+    json!({
+        "item_id": item.item_id,
+        "task_id": item.task_id,
+        "provider_id": item.provider_id,
+        "dataset_id": item.dataset_id,
+        "task_type": item.task_type,
+        "artifact_file_name": artifact_file_name(item),
+        "size_bytes": item.size_bytes,
+        "sha256": item.sha256,
+        "integrity_status": item.integrity_status,
+        "license_id": item.license_id,
+        "is_noncommercial": item.is_noncommercial,
+        "source_item_id": item.source_item_id,
+        "acquisition_datetime": item.acquisition_datetime,
+        "source_footprint_geojson": item.source_footprint_geojson,
+        "artifact_bbox": item.bbox,
+        "coverage_status": item.coverage_status,
+        "added_at": item.added_at,
+    })
+}
+
+fn stac_item_for_experiment(item: &ExperimentProjectItemView) -> Option<Value> {
+    let bbox = item.bbox?;
+    let datetime = item.acquisition_datetime.as_deref()?;
+    let file_name = artifact_file_name(item)?;
+    Some(json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": item.item_id,
+        "geometry": bbox_polygon_geometry(bbox),
+        "bbox": bbox,
+        "properties": {
+            "datetime": datetime,
+            "eoStage:task_id": item.task_id,
+            "eoStage:provider_id": item.provider_id,
+            "eoStage:dataset_id": item.dataset_id,
+            "eoStage:license_id": item.license_id,
+            "eoStage:sha256": item.sha256,
+            "eoStage:integrity_status": item.integrity_status,
+            "eoStage:coverage_status": item.coverage_status,
+        },
+        "assets": {
+            "data": {
+                "href": file_name,
+                "type": "application/octet-stream",
+                "eoStage:local_reference": true
+            }
+        },
+        "links": []
+    }))
+}
+
+struct PreparedExperimentQuery {
+    geometry: Option<geo::Geometry<f64>>,
+    time_start: Option<chrono::DateTime<chrono::FixedOffset>>,
+    time_end: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+fn prepare_experiment_query(
+    query: &ExperimentProjectQuery,
+) -> Result<PreparedExperimentQuery, ApplicationServiceError> {
+    let geometry = query
+        .aoi_geojson
+        .as_ref()
+        .map(|value| {
+            let geometry: geojson::Geometry =
+                serde_json::from_value(value.clone()).map_err(|err| {
+                    ApplicationServiceError::InvalidRequest {
+                        reason: format!("AOI GeoJSON 无效: {err}"),
+                    }
+                })?;
+            let geometry = geo::Geometry::<f64>::try_from(&geometry.value).map_err(|err| {
+                ApplicationServiceError::InvalidRequest {
+                    reason: format!("AOI GeoJSON 无法转换为空间几何: {err}"),
+                }
+            })?;
+            Ok::<_, ApplicationServiceError>(geometry)
+        })
+        .transpose()?;
+    let parse_time = |value: &str, field: &str| {
+        chrono::DateTime::parse_from_rfc3339(value).map_err(|err| {
+            ApplicationServiceError::InvalidRequest {
+                reason: format!("{field} 必须是 RFC3339 时间: {err}"),
+            }
+        })
+    };
+    let time_start = query
+        .time_start
+        .as_deref()
+        .map(|value| parse_time(value, "time_start"))
+        .transpose()?;
+    let time_end = query
+        .time_end
+        .as_deref()
+        .map(|value| parse_time(value, "time_end"))
+        .transpose()?;
+    if matches!((time_start, time_end), (Some(start), Some(end)) if start > end) {
+        return Err(ApplicationServiceError::InvalidRequest {
+            reason: "time_start 不能晚于 time_end".to_owned(),
+        });
+    }
+    Ok(PreparedExperimentQuery {
+        geometry,
+        time_start,
+        time_end,
+    })
+}
+
+fn experiment_item_matches_query(
+    item: &ExperimentProjectItemView,
+    query: &PreparedExperimentQuery,
+) -> bool {
+    if query.time_start.is_some() || query.time_end.is_some() {
+        let Some(acquired) = item
+            .acquisition_datetime
+            .as_deref()
+            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        else {
+            return false;
+        };
+        if query.time_start.is_some_and(|start| acquired < start)
+            || query.time_end.is_some_and(|end| acquired > end)
+        {
+            return false;
+        }
+    }
+    if let Some(aoi) = query.geometry.as_ref() {
+        let Some(bbox) = item.bbox else {
+            return false;
+        };
+        let [west, south, east, north] = bbox;
+        let artifact = geo::Polygon::new(
+            geo::LineString::from(vec![
+                geo::Coord { x: west, y: south },
+                geo::Coord { x: east, y: south },
+                geo::Coord { x: east, y: north },
+                geo::Coord { x: west, y: north },
+                geo::Coord { x: west, y: south },
+            ]),
+            vec![],
+        );
+        if !geo::Geometry::Polygon(artifact).intersects(aoi) {
+            return false;
+        }
+    }
+    true
+}
+
 fn write_file_atomic(dest: &Path, content: &[u8]) -> Result<(), ApplicationServiceError> {
     let file_name = dest
         .file_name()
@@ -447,6 +668,13 @@ fn build_snapshot(
     records: Vec<ExperimentProjectItemRecord>,
 ) -> ExperimentProjectSnapshot {
     let items: Vec<ExperimentProjectItemView> = records.iter().map(verify_item_on_disk).collect();
+    build_snapshot_from_views(project, items)
+}
+
+fn build_snapshot_from_views(
+    project: ExperimentProjectRecord,
+    items: Vec<ExperimentProjectItemView>,
+) -> ExperimentProjectSnapshot {
     let has_noncommercial_restricted_data = items.iter().any(|item| item.is_noncommercial);
     let item_count = items.len();
     ExperimentProjectSnapshot {
@@ -515,6 +743,26 @@ impl ApplicationService {
         Ok(build_snapshot(project, items))
     }
 
+    pub fn experiment_project_query(
+        &self,
+        query: &ExperimentProjectQuery,
+    ) -> Result<ExperimentProjectSnapshot, ApplicationServiceError> {
+        let prepared = prepare_experiment_query(query)?;
+        let task_store_path = self.experiment_store_path()?;
+        let now = now_utc_iso();
+        let db_path = ExperimentProjectStore::sibling_path_for_task_store(task_store_path);
+        let mut exp_store = ExperimentProjectStore::open(&db_path)?;
+        let (project, records) = exp_store
+            .load_or_init_default(&now)
+            .map_err(map_experiment_store_error)?;
+        let items: Vec<ExperimentProjectItemView> = records
+            .iter()
+            .map(verify_item_on_disk)
+            .filter(|item| experiment_item_matches_query(item, &prepared))
+            .collect();
+        Ok(build_snapshot_from_views(project, items))
+    }
+
     pub fn experiment_project_add_task(
         &self,
         task_id: &str,
@@ -526,7 +774,7 @@ impl ApplicationService {
             });
         }
         let task_store_path = self.experiment_store_path()?;
-        let (summary, aoi_ctx) = {
+        let (summary, aoi_ctx, source_item) = {
             let store = self.store_handle()?;
             let guard = store
                 .lock()
@@ -546,6 +794,22 @@ impl ApplicationService {
                 reason: "数据产物为空文件，无法纳入实验工程".to_owned(),
             });
         }
+
+        let artifact_bbox = read_artifact_bbox_from_provenance(provenance_path.as_deref());
+        let artifact_bbox_json = artifact_bbox.and_then(|bbox| serde_json::to_string(&bbox).ok());
+        let coverage_status = if artifact_bbox.is_some() {
+            "artifact_bbox"
+        } else {
+            "unknown"
+        };
+        let source_item_id = source_item.as_ref().map(|item| item.item_id.clone());
+        let source_acquisition_datetime = source_item
+            .as_ref()
+            .and_then(|item| item.acquisition_datetime.clone());
+        let source_footprint_geojson = source_item
+            .as_ref()
+            .and_then(|item| item.footprint_geojson.as_ref())
+            .and_then(|geometry| serde_json::to_string(geometry).ok());
 
         let dataset_id = summary
             .dataset_id
@@ -582,7 +846,12 @@ impl ApplicationService {
                 provenance_path: provenance_path.map(|p| p.to_string_lossy().to_string()),
                 size_bytes,
                 sha256,
-                bbox_json: aoi_bbox_json,
+                bbox_json: None,
+                source_item_id,
+                source_acquisition_datetime,
+                source_footprint_geojson,
+                artifact_bbox_json,
+                coverage_status: coverage_status.to_owned(),
                 license_id,
                 timestamp: now,
             })
@@ -615,6 +884,27 @@ impl ApplicationService {
         &self,
         export_dir: Option<PathBuf>,
     ) -> Result<ExperimentProjectExportResult, ApplicationServiceError> {
+        self.export_experiment_project(export_dir, None)
+    }
+
+    pub fn experiment_project_export_selected(
+        &self,
+        export_dir: Option<PathBuf>,
+        item_ids: &[String],
+    ) -> Result<ExperimentProjectExportResult, ApplicationServiceError> {
+        if item_ids.is_empty() {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "导出选择不能为空".to_owned(),
+            });
+        }
+        self.export_experiment_project(export_dir, Some(item_ids))
+    }
+
+    fn export_experiment_project(
+        &self,
+        export_dir: Option<PathBuf>,
+        item_ids: Option<&[String]>,
+    ) -> Result<ExperimentProjectExportResult, ApplicationServiceError> {
         let task_store_path = self.experiment_store_path()?;
         let aoi_ctx = {
             let store = self.store_handle()?;
@@ -641,6 +931,16 @@ impl ApplicationService {
         let (project, records) = exp_store
             .load_or_init_default(&now)
             .map_err(map_experiment_store_error)?;
+        let records = if let Some(item_ids) = item_ids {
+            let selected: std::collections::BTreeSet<&str> =
+                item_ids.iter().map(String::as_str).collect();
+            records
+                .into_iter()
+                .filter(|record| selected.contains(record.item_id.as_str()))
+                .collect::<Vec<_>>()
+        } else {
+            records
+        };
 
         let target_dir = match export_dir.filter(|p| !p.to_string_lossy().trim().is_empty()) {
             Some(dir) => dir,
@@ -663,7 +963,12 @@ impl ApplicationService {
         let manifest_path = target_dir.join("experiment-project.v1.json");
         let aoi_geojson_path = target_dir.join("study_area.aoi.geojson");
         let footprints_geojson_path = target_dir.join("scene_footprints.geojson");
+        let stac_items_path = target_dir.join("stac-items.json");
         let readme_path = target_dir.join("README_EXPERIMENT.md");
+
+        let stac_items: Vec<Value> = items.iter().filter_map(stac_item_for_experiment).collect();
+        let stac_exported_count = stac_items.len();
+        let stac_skipped_count = items.len().saturating_sub(stac_exported_count);
 
         let manifest_json = json!({
             "schema_version": "experiment-project.v1",
@@ -674,12 +979,14 @@ impl ApplicationService {
             "item_count": items.len(),
             "verified_count": verified_count,
             "missing_or_modified_count": missing_or_modified_count,
+            "stac_exported_count": stac_exported_count,
+            "stac_skipped_count": stac_skipped_count,
             "has_noncommercial_restricted_data": has_noncommercial_restricted_data,
             "aoi": {
                 "display_name": project.aoi_display_name,
                 "bbox": project_bbox,
             },
-            "items": items,
+            "items": items.iter().map(public_export_item).collect::<Vec<_>>(),
         });
         let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).map_err(|err| {
             ApplicationServiceError::InvalidRequest {
@@ -721,7 +1028,7 @@ impl ApplicationService {
 
         let mut footprint_features: Vec<Value> = Vec::new();
         for item in &items {
-            if let Some(bbox) = item.bbox.or(project_bbox) {
+            if let Some(bbox) = item.bbox {
                 footprint_features.push(json!({
                     "type": "Feature",
                     "id": item.item_id,
@@ -736,7 +1043,8 @@ impl ApplicationService {
                         "integrity_status": item.integrity_status,
                         "size_bytes": item.size_bytes,
                         "sha256": item.sha256,
-                        "primary_artifact_path": item.primary_artifact_path,
+                        "artifact_file_name": artifact_file_name(item),
+                        "coverage_status": item.coverage_status,
                     }
                 }));
             }
@@ -752,6 +1060,20 @@ impl ApplicationService {
             }
         })?;
         write_file_atomic(&footprints_geojson_path, &footprints_bytes)?;
+
+        let stac_collection = json!({
+            "type": "FeatureCollection",
+            "stac_version": "1.0.0",
+            "name": "eoStage_local_artifacts",
+            "description": "Local EOStage artifacts with trusted acquisition time and artifact coverage.",
+            "features": stac_items,
+        });
+        let stac_bytes = serde_json::to_vec_pretty(&stac_collection).map_err(|err| {
+            ApplicationServiceError::InvalidRequest {
+                reason: format!("序列化 STAC Item 集合失败: {err}"),
+            }
+        })?;
+        write_file_atomic(&stac_items_path, &stac_bytes)?;
 
         let mut readme = String::new();
         let _ = writeln!(&mut readme, "# EOStage Reproducible Experiment Bundle\n");
@@ -811,11 +1133,15 @@ impl ApplicationService {
         let _ = writeln!(&mut readme, "\n## QGIS Quick Import\n");
         let _ = writeln!(
             &mut readme,
-            "1. Drag `study_area.aoi.geojson` and `scene_footprints.geojson` into QGIS to inspect AOI & product coverage."
+            "1. Drag `study_area.aoi.geojson` and `scene_footprints.geojson` into QGIS to inspect the study AOI and known artifact coverage."
         );
         let _ = writeln!(
             &mut readme,
-            "2. Refer to `experiment-project.v1.json` for exact local raster paths and SHA-256 digests."
+            "2. Refer to `experiment-project.v1.json` for artifact file names, SHA-256 digests, provenance fields and integrity status. Absolute local paths are intentionally omitted."
+        );
+        let _ = writeln!(
+            &mut readme,
+            "3. `stac-items.json` contains only records with trusted acquisition time and artifact coverage; skipped records remain listed in the manifest with `coverage_status`."
         );
         write_file_atomic(&readme_path, readme.as_bytes())?;
 
@@ -825,9 +1151,12 @@ impl ApplicationService {
             manifest_path: manifest_path.to_string_lossy().to_string(),
             aoi_geojson_path: aoi_geojson_path.to_string_lossy().to_string(),
             footprints_geojson_path: footprints_geojson_path.to_string_lossy().to_string(),
+            stac_items_path: stac_items_path.to_string_lossy().to_string(),
             readme_path: readme_path.to_string_lossy().to_string(),
             verified_count,
             missing_or_modified_count,
+            stac_exported_count,
+            stac_skipped_count,
             has_noncommercial_restricted_data,
         })
     }
