@@ -1095,6 +1095,10 @@ test("Item 102: L1 RSLC adjacent same-pass frames show along-track concat toggle
   assert.equal(toggle.checked, true);
   const rslcSummary = view.getByText(/F016\+F017/);
   assert.ok(rslcSummary.className.includes("truncate"));
+  assert.equal(
+    rslcSummary.textContent,
+    "已检测到 1 组相邻帧（F016+F017）· *_CONCAT_SUBSET.h5",
+  );
 
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
   await waitFor(() => {

@@ -2623,6 +2623,47 @@ export interface TaskStitchMeta {
   sceneCount: number | null;
 }
 
+export interface TaskMultiframeFallbackMeta {
+  mode: TaskStitchMode;
+  code: string | null;
+  reason: string;
+  frameSpan: string | null;
+  constituentFrames: string[];
+  fallbackGroupCount: number;
+  completedGroupCount: number;
+  isMixed: boolean;
+}
+
+export interface TaskMultiframeSynthesisSummary {
+  hasAnyFallback: boolean;
+  hasAnyCompleted: boolean;
+  isMixed: boolean;
+  fallbackGroupCount: number;
+  completedGroupCount: number;
+  fallbackMeta: TaskMultiframeFallbackMeta | null;
+  completedMode: TaskStitchMode | null;
+}
+
+export interface TaskEventLike {
+  sequence?: number | null;
+  group_id?: string | null;
+  item_label?: string | null;
+  ok?: boolean | null;
+  fallback_separate?: boolean | null;
+  warning_kind?: string | null;
+  event_type?: string | null;
+  event_kind?: string | null;
+  type?: string | null;
+  kind?: string | null;
+  code?: string | null;
+  message?: string | null;
+  message_zh?: string | null;
+  summary?: string | null;
+  detail?: string | null;
+  payload?: Record<string, unknown> | null;
+  data?: Record<string, unknown> | null;
+}
+
 const CANONICAL_NISAR_CONCAT_FILE_RE =
   /^NISAR_.*_CONCAT(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
 const CANONICAL_NISAR_MOSAIC_FILE_RE =
@@ -2645,6 +2686,497 @@ function readEnvelopeBoolFlag(meta: Record<string, unknown>, key: string): boole
     return (envRec.intent as Record<string, unknown>)[key] === true;
   }
   return false;
+}
+
+function isFallbackStatusValue(val: unknown): boolean {
+  return typeof val === "string" && val.trim().toLowerCase() === "fallback_separate";
+}
+
+function isCompletedMultiframeStatusValue(val: unknown): boolean {
+  if (typeof val !== "string") return false;
+  const s = val.trim().toLowerCase();
+  return s === "rslc_concat_completed" || s === "l2_mosaic_completed" || s === "completed";
+}
+
+const ALLOWLISTED_MULTIFRAME_CODES: ReadonlySet<string> = new Set([
+  "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS",
+  "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL",
+  "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL",
+  "NISAR_RSLC_CONCAT_PASS_MISMATCH",
+  "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE",
+  "NISAR_RSLC_CONCAT_AZIMUTH_GAP",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA",
+  "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT",
+  "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+  "NISAR_RSLC_CONCAT_GRID_TOO_LARGE",
+  "NISAR_RSLC_CONCAT_UNSAFE_PATH",
+  "NISAR_RSLC_CONCAT_VERIFY_FAILED",
+  "NISAR_RSLC_CONCAT_IO",
+  "NISAR_RSLC_CONCAT_GRID_MISMATCH",
+  "NISAR_RSLC_CONCAT_PHASE_MISMATCH",
+  "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+  "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED",
+  "NISAR_RSLC_CONCAT_FINALIZE_FAILED",
+  "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED",
+  "NISAR_MOSAIC_INSUFFICIENT_INPUTS",
+  "NISAR_MOSAIC_UNSUPPORTED_LEVEL",
+  "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL",
+  "NISAR_MOSAIC_INCOMPATIBLE_CRS",
+  "NISAR_MOSAIC_INCOMPATIBLE_SPACING",
+  "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE",
+  "NISAR_MOSAIC_INVALID_AXIS",
+  "NISAR_MOSAIC_GRID_TOO_LARGE",
+  "NISAR_MOSAIC_UNSUPPORTED_DTYPE",
+  "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS",
+  "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER",
+  "NISAR_MOSAIC_DISCONNECTED_FRAME",
+  "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA",
+  "NISAR_MOSAIC_NO_COMMON_GRIDS",
+  "NISAR_MOSAIC_UNSAFE_PATH",
+  "NISAR_MOSAIC_IO_FAILED",
+  "NISAR_L2_MOSAIC_GRID_MISMATCH",
+  "NISAR_L2_MOSAIC_CROSS_UTM",
+  "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID",
+  "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE",
+  "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA",
+  "NISAR_L2_MOSAIC_IO",
+  "NISAR_L2_MOSAIC_VERIFY_FAILED",
+  "NISAR_L2_MOSAIC_INCOMPLETE_GROUP",
+  "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED",
+  "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
+]);
+
+export function extractAllowlistedMultiframeCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (ALLOWLISTED_MULTIFRAME_CODES.has(trimmed)) {
+    return trimmed;
+  }
+  const tokens = trimmed.split(/[^A-Z0-9_]+/);
+  for (const tok of tokens) {
+    if (ALLOWLISTED_MULTIFRAME_CODES.has(tok)) {
+      return tok;
+    }
+  }
+  return null;
+}
+
+/**
+ * Maps an allowlisted static multiframe diagnostic code to a localized user-facing reason.
+ * Never echoes arbitrary raw text, paths, URLs, or bearer tokens.
+ */
+export function resolveMultiframeFallbackReason(code: string | null): string {
+  if (!code || !ALLOWLISTED_MULTIFRAME_CODES.has(code)) {
+    return t("downloads.detail.stitchFallbackReasonGeneric");
+  }
+  switch (code) {
+    case "NISAR_RSLC_CONCAT_GRID_MISMATCH":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID":
+    case "NISAR_L2_MOSAIC_GRID_MISMATCH":
+    case "NISAR_L2_MOSAIC_CROSS_UTM":
+    case "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID":
+    case "NISAR_MOSAIC_INCOMPATIBLE_CRS":
+    case "NISAR_MOSAIC_INCOMPATIBLE_SPACING":
+    case "NISAR_MOSAIC_INVALID_AXIS":
+    case "NISAR_MOSAIC_NO_COMMON_GRIDS":
+    case "NISAR_MOSAIC_GRID_TOO_LARGE":
+      return t("downloads.detail.stitchFallbackCodeGridMismatch");
+    case "NISAR_RSLC_CONCAT_PHASE_MISMATCH":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH":
+    case "NISAR_RSLC_CONCAT_AZIMUTH_GAP":
+    case "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE":
+      return t("downloads.detail.stitchFallbackCodePhaseMismatch");
+    case "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE":
+    case "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE":
+    case "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS":
+    case "NISAR_MOSAIC_DISCONNECTED_FRAME":
+      return t("downloads.detail.stitchFallbackCodeLowCoherence");
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA":
+    case "NISAR_RSLC_CONCAT_PASS_MISMATCH":
+    case "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES":
+    case "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL":
+    case "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL":
+    case "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA":
+    case "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA":
+    case "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER":
+    case "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL":
+    case "NISAR_MOSAIC_UNSUPPORTED_LEVEL":
+    case "NISAR_MOSAIC_UNSUPPORTED_DTYPE":
+      return t("downloads.detail.stitchFallbackCodeOrbitMismatch");
+    case "NISAR_RSLC_CONCAT_IO":
+    case "NISAR_RSLC_CONCAT_VERIFY_FAILED":
+    case "NISAR_RSLC_CONCAT_UNSAFE_PATH":
+    case "NISAR_RSLC_CONCAT_FINALIZE_FAILED":
+    case "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED":
+    case "NISAR_L2_MOSAIC_IO":
+    case "NISAR_L2_MOSAIC_VERIFY_FAILED":
+    case "NISAR_MOSAIC_IO_FAILED":
+    case "NISAR_MOSAIC_UNSAFE_PATH":
+    case "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED":
+      return t("downloads.detail.stitchFallbackCodeIo");
+    case "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP":
+    case "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS":
+    case "NISAR_L2_MOSAIC_INCOMPLETE_GROUP":
+    case "NISAR_MOSAIC_INSUFFICIENT_INPUTS":
+      return t("downloads.detail.stitchFallbackCodeIncompleteGroup");
+    case "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED":
+    case "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED":
+      return t("downloads.detail.stitchFallbackCodeStoreUpdate");
+    default:
+      return t("downloads.detail.stitchFallbackReasonGeneric");
+  }
+}
+
+interface GroupOutcomeEntry {
+  status: "fallback_separate" | "completed";
+  mode: TaskStitchMode;
+  code: string | null;
+  frameSpan: string | null;
+  frames: string[];
+}
+
+const DEFAULT_MULTIFRAME_GROUP_KEY = "__default__";
+
+function readModeFromRecord(record: Record<string, unknown> | null | undefined): TaskStitchMode | null {
+  if (!record || typeof record !== "object") return null;
+  const rawMode =
+    typeof record.mode === "string"
+      ? record.mode
+      : typeof record.multiframe_mode === "string"
+        ? record.multiframe_mode
+        : null;
+  if (rawMode) {
+    const lm = rawMode.trim().toLowerCase();
+    if (lm.includes("rslc") || lm.includes("concat")) return "rslc_concat";
+    if (lm.includes("mosaic") || lm.includes("l2")) return "l2_mosaic";
+  }
+  if (readBoolFlag(record, "concat_adjacent_rslc_frames")) return "rslc_concat";
+  if (readBoolFlag(record, "mosaic_adjacent_frames")) return "l2_mosaic";
+  return null;
+}
+
+function readGroupKey(record: Record<string, unknown> | null | undefined): string | null {
+  if (!record || typeof record !== "object") return null;
+  for (const key of ["group_id", "item_label"]) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function absorbMultiframeRecordIntoMap(
+  record: Record<string, unknown> | null | undefined,
+  byGroup: Map<string, GroupOutcomeEntry>,
+  defaultMode: TaskStitchMode | null,
+): TaskStitchMode | null {
+  if (!record || typeof record !== "object") return defaultMode;
+  const recMode = readModeFromRecord(record) ?? defaultMode;
+  const manifest = record.multiframe_manifest;
+  if (manifest && typeof manifest === "object") {
+    const mRec = manifest as Record<string, unknown>;
+    const level = typeof mRec.product_level === "string" ? mRec.product_level.trim().toUpperCase() : "";
+    const mMode: TaskStitchMode = recMode ?? (level === "RSLC" ? "rslc_concat" : "l2_mosaic");
+    const groups = Array.isArray(mRec.groups) ? mRec.groups : [];
+    groups.forEach((grp, idx) => {
+      if (!grp || typeof grp !== "object") return;
+      const gRec = grp as Record<string, unknown>;
+      const gKey = readGroupKey(gRec) ?? `manifest_${idx}`;
+      const frames: string[] = [];
+      collectFrameTokensFromValue(gRec.frames, frames);
+      const frameSpan =
+        typeof gRec.frame_span_token === "string" && gRec.frame_span_token.trim()
+          ? gRec.frame_span_token.trim()
+          : null;
+      if (isFallbackStatusValue(gRec.status)) {
+        byGroup.set(gKey, {
+          status: "fallback_separate",
+          mode: mMode,
+          code: extractAllowlistedMultiframeCode(gRec.diagnostic),
+          frameSpan,
+          frames,
+        });
+      } else if (isCompletedMultiframeStatusValue(gRec.status)) {
+        byGroup.set(gKey, {
+          status: "completed",
+          mode: mMode,
+          code: null,
+          frameSpan,
+          frames,
+        });
+      }
+    });
+  }
+
+  const isFallback =
+    record.fallback_separate === true ||
+    isFallbackStatusValue(record.multiframe_status) ||
+    isFallbackStatusValue(record.stitch_status) ||
+    isFallbackStatusValue(record.status);
+  const isCompleted =
+    !isFallback &&
+    (record.ok === true ||
+      isCompletedMultiframeStatusValue(record.multiframe_status) ||
+      isCompletedMultiframeStatusValue(record.stitch_status) ||
+      isCompletedMultiframeStatusValue(record.status));
+  if (!isFallback && !isCompleted) {
+    return recMode;
+  }
+  const gKey = readGroupKey(record) ?? DEFAULT_MULTIFRAME_GROUP_KEY;
+  const frames: string[] = [];
+  collectFrameTokensFromValue(record.frames, frames);
+  const frameSpan =
+    typeof record.frame_span_token === "string" && record.frame_span_token.trim()
+      ? record.frame_span_token.trim()
+      : typeof record.frame_span === "string" && record.frame_span.trim()
+        ? record.frame_span.trim()
+        : null;
+  if (isFallback) {
+    const code =
+      extractAllowlistedMultiframeCode(record.code) ??
+      extractAllowlistedMultiframeCode(record.multiframe_fallback_code) ??
+      extractAllowlistedMultiframeCode(record.multiframe_fallback_reason) ??
+      extractAllowlistedMultiframeCode(record.fallback_reason) ??
+      extractAllowlistedMultiframeCode(record.multiframe_diagnostic) ??
+      extractAllowlistedMultiframeCode(record.diagnostic) ??
+      extractAllowlistedMultiframeCode(record.error);
+    byGroup.set(gKey, {
+      status: "fallback_separate",
+      mode: recMode ?? "rslc_concat",
+      code,
+      frameSpan,
+      frames,
+    });
+  } else {
+    byGroup.set(gKey, {
+      status: "completed",
+      mode: recMode ?? "rslc_concat",
+      code: null,
+      frameSpan,
+      frames,
+    });
+  }
+  return recMode;
+}
+
+/**
+ * Resolves latest multiframe synthesis outcome independently per `group_id`.
+ * A newer successful event for group X supersedes an earlier `fallback_separate` for group X,
+ * while mixed groups keep each group's latest outcome intact.
+ */
+export function taskMultiframeSynthesisSummary(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  events?: readonly TaskEventLike[] | null,
+): TaskMultiframeSynthesisSummary {
+  if (!task) {
+    return {
+      hasAnyFallback: false,
+      hasAnyCompleted: false,
+      isMixed: false,
+      fallbackGroupCount: 0,
+      completedGroupCount: 0,
+      fallbackMeta: null,
+      completedMode: null,
+    };
+  }
+  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
+  const allItems: readonly NisarHierarchyItemInput[] = [
+    ...normalizedExtra,
+    ...(task.items ?? []),
+    ...(task.scene_items ?? []),
+  ];
+
+  const byGroup = new Map<string, GroupOutcomeEntry>();
+  let inferredMode: TaskStitchMode | null = null;
+  inferredMode = absorbMultiframeRecordIntoMap(
+    task.frozen_search_params as Record<string, unknown> | null | undefined,
+    byGroup,
+    inferredMode,
+  );
+  for (const item of allItems) {
+    const meta = item.metadata && typeof item.metadata === "object"
+      ? (item.metadata as Record<string, unknown>)
+      : null;
+    if (!meta) continue;
+    inferredMode = absorbMultiframeRecordIntoMap(meta, byGroup, inferredMode);
+    if (!inferredMode) {
+      if (readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames")) inferredMode = "rslc_concat";
+      else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) inferredMode = "l2_mosaic";
+    }
+    const envelope = meta.nisar_subset_prepared_intent_v2_envelope;
+    if (envelope && typeof envelope === "object") {
+      inferredMode = absorbMultiframeRecordIntoMap(
+        envelope as Record<string, unknown>,
+        byGroup,
+        inferredMode,
+      );
+    }
+  }
+
+  // Order events oldest-to-newest so latest event per group_id wins deterministically.
+  // Persisted Store pages arrive DESC with numeric `sequence`; live events carry high sequences
+  // or preserve arrival order after sequenced entries.
+  const orderedEvents = (events ?? [])
+    .map((ev, index) => ({ ev, index }))
+    .filter((entry): entry is { ev: TaskEventLike; index: number } => Boolean(entry.ev && typeof entry.ev === "object"))
+    .sort((a, b) => {
+      const seqA = typeof a.ev.sequence === "number" && Number.isFinite(a.ev.sequence) ? a.ev.sequence : null;
+      const seqB = typeof b.ev.sequence === "number" && Number.isFinite(b.ev.sequence) ? b.ev.sequence : null;
+      if (seqA !== null && seqB !== null && seqA !== seqB) {
+        return seqA - seqB;
+      }
+      if (seqA !== null && seqB === null) return -1;
+      if (seqA === null && seqB !== null) return 1;
+      return a.index - b.index;
+    });
+
+  for (const { ev } of orderedEvents) {
+    if (ev.warning_kind === "manifest_write_failed") continue;
+    const evRec = ev as Record<string, unknown>;
+    const payloadRec = ev.payload && typeof ev.payload === "object" ? ev.payload : null;
+    const dataRec = ev.data && typeof ev.data === "object" ? ev.data : null;
+    const gKey =
+      readGroupKey(evRec) ??
+      readGroupKey(payloadRec) ??
+      readGroupKey(dataRec) ??
+      DEFAULT_MULTIFRAME_GROUP_KEY;
+    const codeText = typeof ev.code === "string" ? ev.code.trim() : "";
+    const msgText = typeof ev.message_zh === "string" ? ev.message_zh.trim() : "";
+    const evType = typeof ev.event_type === "string" ? ev.event_type.trim() : "";
+
+    const prevMode = inferredMode;
+    if (payloadRec) {
+      inferredMode = absorbMultiframeRecordIntoMap(
+        { group_id: gKey, ...payloadRec, ...(ev.code ? { code: ev.code } : {}) },
+        byGroup,
+        inferredMode,
+      );
+    }
+    if (dataRec) {
+      inferredMode = absorbMultiframeRecordIntoMap(
+        { group_id: gKey, ...dataRec, ...(ev.code ? { code: ev.code } : {}) },
+        byGroup,
+        inferredMode,
+      );
+    }
+    inferredMode = absorbMultiframeRecordIntoMap(
+      { group_id: gKey, ...evRec },
+      byGroup,
+      inferredMode,
+    );
+
+    const isFallbackMsg =
+      evType === "nisar_multiframe_fallback" ||
+      /fallback_separate/i.test(codeText) ||
+      /fallback_separate/i.test(msgText);
+    const isCompletedMsg =
+      !isFallbackMsg &&
+      (evType === "nisar_multiframe_completed" ||
+        msgText.includes("跨帧合成已完成"));
+
+    if (isFallbackMsg) {
+      const m: TaskStitchMode =
+        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText) ? "l2_mosaic" : null) ??
+        readModeFromRecord(payloadRec) ??
+        readModeFromRecord(dataRec) ??
+        prevMode ??
+        inferredMode ??
+        "rslc_concat";
+      inferredMode = m;
+      const code =
+        extractAllowlistedMultiframeCode(codeText) ??
+        extractAllowlistedMultiframeCode(msgText) ??
+        extractAllowlistedMultiframeCode(payloadRec?.code) ??
+        extractAllowlistedMultiframeCode(dataRec?.code);
+      byGroup.set(gKey, {
+        status: "fallback_separate",
+        mode: m,
+        code,
+        frameSpan: byGroup.get(gKey)?.frameSpan ?? null,
+        frames: byGroup.get(gKey)?.frames ?? [],
+      });
+    } else if (isCompletedMsg) {
+      const m: TaskStitchMode =
+        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText) ? "l2_mosaic" : null) ??
+        readModeFromRecord(payloadRec) ??
+        readModeFromRecord(dataRec) ??
+        prevMode ??
+        inferredMode ??
+        "rslc_concat";
+      inferredMode = m;
+      byGroup.set(gKey, {
+        status: "completed",
+        mode: m,
+        code: null,
+        frameSpan: byGroup.get(gKey)?.frameSpan ?? null,
+        frames: byGroup.get(gKey)?.frames ?? [],
+      });
+    }
+  }
+
+  const fallbackGroups: GroupOutcomeEntry[] = [];
+  const completedGroups: GroupOutcomeEntry[] = [];
+  for (const entry of byGroup.values()) {
+    if (entry.status === "fallback_separate") fallbackGroups.push(entry);
+    else completedGroups.push(entry);
+  }
+  const hasAnyFallback = fallbackGroups.length > 0;
+  const hasAnyCompleted = completedGroups.length > 0;
+  const isMixed = hasAnyFallback && hasAnyCompleted;
+
+  let fallbackMeta: TaskMultiframeFallbackMeta | null = null;
+  if (hasAnyFallback) {
+    const primary = fallbackGroups.find((g) => g.code !== null) ?? fallbackGroups[0];
+    const frames = [...new Set(fallbackGroups.flatMap((g) => g.frames))];
+    const frameSpan = fallbackGroups.find((g) => g.frameSpan !== null)?.frameSpan ?? null;
+    fallbackMeta = {
+      mode: primary.mode,
+      code: primary.code,
+      reason: resolveMultiframeFallbackReason(primary.code),
+      frameSpan,
+      constituentFrames: frames,
+      fallbackGroupCount: fallbackGroups.length,
+      completedGroupCount: completedGroups.length,
+      isMixed,
+    };
+  }
+
+  return {
+    hasAnyFallback,
+    hasAnyCompleted,
+    isMixed,
+    fallbackGroupCount: fallbackGroups.length,
+    completedGroupCount: completedGroups.length,
+    fallbackMeta,
+    completedMode: completedGroups[0]?.mode ?? null,
+  };
+}
+
+/**
+ * Detects when a task requested cross-frame concatenation/mosaic (`l2_mosaic` or `rslc_concat`)
+ * and its latest outcome per group still has at least one `fallback_separate` group.
+ * Uses a strict static-code allowlist — NEVER echoes raw diagnostic text, paths, URLs, or tokens.
+ */
+export function taskMultiframeFallbackMeta(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  events?: readonly TaskEventLike[] | null,
+): TaskMultiframeFallbackMeta | null {
+  return taskMultiframeSynthesisSummary(task, extraItems, events).fallbackMeta;
 }
 
 function collectFrameTokensFromValue(val: unknown, out: string[]): void {
@@ -2676,8 +3208,13 @@ function collectFrameTokensFromValue(val: unknown, out: string[]): void {
 export function taskStitchMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  events?: readonly TaskEventLike[] | null,
 ): TaskStitchMeta | null {
   if (!task) return null;
+  const synthesis = taskMultiframeSynthesisSummary(task, extraItems, events);
+  if (synthesis.hasAnyFallback && !synthesis.hasAnyCompleted) {
+    return null;
+  }
   const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
     ? []
     : Array.isArray(extraItems)
