@@ -3,6 +3,7 @@ import { LOCALES, t } from "@/i18n";
 import { MESSAGES } from "@/i18n/locales";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import {
+  AOI_IMPORT_CANCELLED_CODE,
   previewAoiFile,
   previewAoiFileBundle,
   previewAoiFileBytes,
@@ -161,13 +162,21 @@ function featureIdsFromPreview(preview: AoiPreviewOk): string[] {
   );
 }
 
+function cancelledVectorImport(): VectorImportFailure {
+  return { ok: false, error: "AOI import superseded", code: AOI_IMPORT_CANCELLED_CODE };
+}
+
 async function normalizeOrPersistPreview(
   preview: AoiPreviewOk,
   fallbackName: string,
   persistWorkingAoi: boolean,
   selectedFeatureIds?: string[],
   displayName?: string,
+  shouldCommit?: () => boolean,
 ): Promise<VectorDropImportResult> {
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledVectorImport();
+  }
   if (!preview.geojson) {
     return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
   }
@@ -182,7 +191,11 @@ async function normalizeOrPersistPreview(
       nameField,
       "merge",
       label,
+      shouldCommit ? { shouldCommit } : undefined,
     );
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledVectorImport();
+    }
     if (!result.ok) {
       return {
         ok: false,
@@ -225,6 +238,9 @@ async function normalizeOrPersistPreview(
       name_field: nameField,
       download_mode: "merge",
     });
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledVectorImport();
+    }
     if (!normalized || typeof normalized !== "object") {
       return { ok: false, error: t("errors.bridgeText.aoiNormalizeFailedFallback"), code: "AOI_NORMALIZE_INVALID" };
     }
@@ -273,10 +289,18 @@ async function normalizeOrPersistPreview(
 export async function importVectorPreview(
   preview: AoiPreviewOk,
   fallbackName: string,
-  options: { persistWorkingAoi: boolean; featureIds?: string[]; displayName?: string },
+  options: { persistWorkingAoi: boolean; featureIds?: string[]; displayName?: string; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!preview.geojson) return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
-  return normalizeOrPersistPreview(preview, fallbackName, options.persistWorkingAoi, options.featureIds, options.displayName);
+  return normalizeOrPersistPreview(
+    preview,
+    fallbackName,
+    options.persistWorkingAoi,
+    options.featureIds,
+    options.displayName,
+    options.shouldCommit,
+  );
 }
 
 export async function previewVectorFromNativePaths(paths: readonly string[]): Promise<VectorPreviewResult> {
@@ -289,25 +313,29 @@ export async function previewVectorFromNativePaths(paths: readonly string[]): Pr
 
 export async function importVectorFromNativePaths(
   paths: readonly string[],
-  options: { persistWorkingAoi: boolean },
+  options: { persistWorkingAoi: boolean; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   const primaryPath = pickPrimaryVectorPath(paths);
   if (!primaryPath) {
     return previewFailure("请拖入 .shp、.zip (Shapefile 压缩包)、.geojson、.json、.kml 或 .kmz 矢量文件。");
   }
   const preview = await previewAoiFile(primaryPath);
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!preview.ok) return previewFailure(preview.error, preview.code, preview.context);
-  return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi);
+  return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi, undefined, undefined, options.shouldCommit);
 }
 
 export async function importVectorFromHtml5Files(
   fileList: FileList | readonly File[],
-  options: { persistWorkingAoi: boolean },
+  options: { persistWorkingAoi: boolean; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   const files = Array.from(fileList).filter((f) => isVectorOrSidecarFileName(f.name));
   const result = await previewVectorFromHtml5Files(files);
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!result.ok) return result;
-  return normalizeOrPersistPreview(result.preview, result.primaryFile, options.persistWorkingAoi);
+  return normalizeOrPersistPreview(result.preview, result.primaryFile, options.persistWorkingAoi, undefined, undefined, options.shouldCommit);
 }
 
 type NativeDropRegistration = {

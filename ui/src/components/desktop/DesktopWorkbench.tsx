@@ -410,6 +410,9 @@ import {
   confirmNisarSubsetBatchTaskV2,
   startNewlyConfirmedTask,
   projectApplicationCoreSnapshot,
+  advanceWorkingAoiMutationEpoch,
+  captureWorkingAoiMutationEpoch,
+  isCancelledWorkingAoiResult,
   searchAdminBoundaries,
   resolveAdminBoundary,
   pickOpenFile,
@@ -10841,9 +10844,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }
 
   const handleClearAoi = useCallback(async () => {
+    const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
     setAoiErrorResetRevision((revision) => revision + 1);
     try {
-      const res = await clearWorkingAoi();
+      const res = await clearWorkingAoi({ shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (res && res.ok) {
         setWorkingAoiState(null);
         setWorkingGeometry(null);
@@ -10859,6 +10868,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
       }
     } catch (err: any) {
+      if (!isCurrent()) return;
       alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.clearAoiFailed")));
     }
   }, [clearManualAoiSearchState, downloadConfirmationDraft]);
@@ -10866,6 +10876,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAoiChange = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
     if (bbox) {
+      const selectionVersion = ++aoiSelectionVersionRef.current;
+      const mutationEpoch = advanceWorkingAoiMutationEpoch();
+      const isCurrent = () =>
+        selectionVersion === aoiSelectionVersionRef.current &&
+        mutationEpoch === captureWorkingAoiMutationEpoch();
       setAoiErrorResetRevision((revision) => revision + 1);
       const label = translate("mapWorkbench.desktop.drawnRectangle");
       const polygonGeojson: Json = {
@@ -10879,7 +10894,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         ]],
       };
       try {
-        const res = await setWorkingAoi(polygonGeojson, label, "manual_bbox");
+        const res = await setWorkingAoi(polygonGeojson, label, "manual_bbox", { shouldCommit: isCurrent });
+        if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
         if (res && res.ok) {
           setWorkingAoiState(bbox);
           setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
@@ -10889,6 +10905,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAoiBackendFailed")));
         }
       } catch (err: any) {
+        if (!isCurrent()) return;
         alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.saveDrawnAoiFailed")));
       }
     } else {
@@ -10899,6 +10916,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handlePolygonDraw = useCallback(async (ring: [number, number][]) => {
     setDrawActive(false);
     if (!ring || ring.length < 3) return;
+    const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
     setAoiErrorResetRevision((revision) => revision + 1);
     const first = ring[0];
     const last = ring[ring.length - 1];
@@ -10920,7 +10942,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
 
     try {
-      const res = await setWorkingAoi(polygonGeojson, label, "manual_polygon");
+      const res = await setWorkingAoi(polygonGeojson, label, "manual_polygon", { shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (res && res.ok) {
         setWorkingAoiState(bbox);
         setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
@@ -10930,6 +10953,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.savePolygonFailed")));
       }
     } catch (err: any) {
+      if (!isCurrent()) return;
       alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.savePolygonFailed")));
     }
   }, []);
@@ -10962,7 +10986,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
-      const res = await clearWorkingAoi();
+      const selectionVersion = ++aoiSelectionVersionRef.current;
+      const mutationEpoch = advanceWorkingAoiMutationEpoch();
+      const isCurrent = () =>
+        selectionVersion === aoiSelectionVersionRef.current &&
+        mutationEpoch === captureWorkingAoiMutationEpoch();
+      const res = await clearWorkingAoi({ shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.restoreEmptyFailed")));
       setWorkingAoiState(null);
       setWorkingGeometry(null);
@@ -11004,9 +11034,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
     if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
     const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
     try {
-      const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary");
-      if (selectionVersion !== aoiSelectionVersionRef.current) return;
+      const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary", { shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAdminFailed")));
       const authBbox =
         Array.isArray((res as any).bbox) && (res as any).bbox.length === 4
@@ -11032,7 +11066,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         authoritySource: "administrative_boundary",
       });
     } catch (err) {
-      if (selectionVersion !== aoiSelectionVersionRef.current) return;
+      if (!isCurrent()) return;
       emitTopToast({
         text: formatAoiSaveError(err, translate("mapWorkbench.desktop.saveAdminException")),
         tone: "danger",

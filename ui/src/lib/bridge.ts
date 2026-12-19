@@ -4207,77 +4207,147 @@ async function currentTauriRegionId(): Promise<string | ApiError> {
 }
 
 let mockWorkingAoi: WorkingAoiOk | null = null;
+let workingAoiMutationEpoch = 0;
+let workingAoiMutationQueue: Promise<unknown> = Promise.resolve();
+
+export const AOI_IMPORT_CANCELLED_CODE = "AOI_IMPORT_CANCELLED";
+
+export type WorkingAoiCommitOptions = {
+  shouldCommit?: () => boolean;
+};
+
+export function captureWorkingAoiMutationEpoch(): number {
+  return workingAoiMutationEpoch;
+}
+
+export function advanceWorkingAoiMutationEpoch(): number {
+  workingAoiMutationEpoch += 1;
+  return workingAoiMutationEpoch;
+}
+
+export function isCancelledWorkingAoiResult(value: unknown): boolean {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      (value as { ok?: unknown }).ok === false &&
+      (value as { code?: unknown }).code === AOI_IMPORT_CANCELLED_CODE,
+  );
+}
+
+function cancelledWorkingAoiResult(): ApiError {
+  return {
+    ok: false,
+    code: AOI_IMPORT_CANCELLED_CODE,
+    error: "AOI import superseded",
+  };
+}
+
+function enqueueWorkingAoiMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = workingAoiMutationQueue.then(task, task);
+  workingAoiMutationQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export async function setWorkingAoi(
   geometry: Json,
   displayName = "工作范围",
   sourceKind = "manual_polygon",
+  options?: WorkingAoiCommitOptions,
 ): Promise<WorkingAoiResult> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
   const bbox = bboxFromGeojson(geometry);
-  if (isTauriDesktopHost()) {
-    const setter = getDesktopShellBridge().application.setWorkingAoi;
-    if (typeof setter !== "function") {
-      return { ok: false, error: "当前桌面 API 未暴露工作 AOI 命令", code: "GUI003" };
+  return enqueueWorkingAoiMutation(async () => {
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledWorkingAoiResult();
     }
-    const request: DesktopSetWorkingAoiRequest = {
+    if (isTauriDesktopHost()) {
+      const setter = getDesktopShellBridge().application.setWorkingAoi;
+      if (typeof setter !== "function") {
+        return { ok: false, error: "当前桌面 API 未暴露工作 AOI 命令", code: "GUI003" };
+      }
+      const request: DesktopSetWorkingAoiRequest = {
+        source_kind: sourceKind,
+        geometry: (recordValue(geometry) ?? {}) as Record<string, unknown>,
+        bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
+        crs: "EPSG:4326",
+        display_name: displayName,
+      };
+      const value: DesktopWorkingAoi | ApiError = await setter(request);
+      if ("ok" in value) {
+        return value;
+      }
+      const working = {
+        ok: true as const,
+        state: "working" as const,
+        source_kind: value.source_kind,
+        geometry: value.geometry,
+        bbox: value.bbox,
+        crs: value.crs,
+        display_name: value.display_name,
+      };
+      if (!shouldCommit || shouldCommit()) {
+        notifyContextChanged();
+      }
+      return working;
+    }
+    if (hasBridge()) {
+      return {
+        ok: false,
+        error: "当前正式桌面路由未提供 working AOI 命令",
+        code: "GUI003",
+      };
+    }
+    mockWorkingAoi = {
+      ok: true,
+      state: "working",
       source_kind: sourceKind,
-      geometry: (recordValue(geometry) ?? {}) as Record<string, unknown>,
+      geometry,
       bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
       crs: "EPSG:4326",
       display_name: displayName,
     };
-    const value: DesktopWorkingAoi | ApiError = await setter(request);
-    if ("ok" in value) {
-      return value;
+    if (!shouldCommit || shouldCommit()) {
+      notifyContextChanged();
     }
-    const working = {
-      ok: true as const,
-      state: "working" as const,
-      source_kind: value.source_kind,
-      geometry: value.geometry,
-      bbox: value.bbox,
-      crs: value.crs,
-      display_name: value.display_name,
-    };
-    notifyContextChanged();
-    return working;
-  }
-  if (hasBridge()) {
-    return {
-      ok: false,
-      error: "当前正式桌面路由未提供 working AOI 命令",
-      code: "GUI003",
-    };
-  }
-  mockWorkingAoi = {
-    ok: true,
-    state: "working",
-    source_kind: sourceKind,
-    geometry,
-    bbox: [bbox.west, bbox.south, bbox.east, bbox.north],
-    crs: "EPSG:4326",
-    display_name: displayName,
-  };
-  notifyContextChanged();
-  return mockWorkingAoi;
+    return mockWorkingAoi;
+  });
 }
 
-export async function clearWorkingAoi(): Promise<{ ok: true } | ApiError> {
-  if (isTauriDesktopHost()) {
-    const clearer = getDesktopShellBridge().application.clearWorkingAoi;
-    if (typeof clearer !== "function") {
-      return { ok: false, error: "当前桌面 API 未暴露工作 AOI 清除命令", code: "GUI003" };
+export async function clearWorkingAoi(
+  options?: WorkingAoiCommitOptions,
+): Promise<{ ok: true } | ApiError> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  return enqueueWorkingAoiMutation(async () => {
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledWorkingAoiResult();
     }
-    const value = await clearer();
-    if (value.ok) notifyContextChanged();
-    return value;
-  }
-  if (hasBridge()) {
-    return { ok: false, error: "当前正式桌面路由未提供 working AOI 命令", code: "GUI003" };
-  }
-  mockWorkingAoi = null;
-  notifyContextChanged();
-  return { ok: true };
+    if (isTauriDesktopHost()) {
+      const clearer = getDesktopShellBridge().application.clearWorkingAoi;
+      if (typeof clearer !== "function") {
+        return { ok: false, error: "当前桌面 API 未暴露工作 AOI 清除命令", code: "GUI003" };
+      }
+      const value = await clearer();
+      if (value.ok && (!shouldCommit || shouldCommit())) notifyContextChanged();
+      return value;
+    }
+    if (hasBridge()) {
+      return { ok: false, error: "当前正式桌面路由未提供 working AOI 命令", code: "GUI003" };
+    }
+    mockWorkingAoi = null;
+    if (!shouldCommit || shouldCommit()) {
+      notifyContextChanged();
+    }
+    return { ok: true };
+  });
 }
 
 export async function getWorkingAoi(): Promise<WorkingAoiResult | { ok: true; state: "no_aoi" }> {
@@ -4602,13 +4672,12 @@ export async function setWorkingAoiFile(path: string): Promise<WorkingAoiResult>
   return setWorkingAoi(preview.geojson, preview.file_name || "文件工作范围", "uploaded_geometry");
 }
 
-export async function setWorkingAoiGeojsonFeatures(
+export async function normalizeWorkingAoiGeojsonFeatures(
   geojson: Json,
   featureIds: string[],
   nameField = "",
   downloadMode: "merge" | "split" = "merge",
-  displayName = "矢量文件选区",
-): Promise<WorkingAoiResult> {
+): Promise<{ ok: true; geometry: Json } | ApiError> {
   if (isTauriDesktopHost()) {
     const normalizer = getDesktopShellBridge().application.aoiNormalize;
     if (typeof normalizer !== "function") {
@@ -4632,10 +4701,32 @@ export async function setWorkingAoiGeojsonFeatures(
     if (!normalizedGeometry || typeof normalizedGeometry !== "object") {
       return { ok: false, error: "AOI 归一化未返回有效的 Polygon 或 MultiPolygon 几何", code: "AOI_NORMALIZE_INVALID" };
     }
-    return setWorkingAoi(normalizedGeometry as Json, displayName, "uploaded_geometry");
+    return { ok: true, geometry: normalizedGeometry as Json };
   }
 
-  return setWorkingAoi(geojson, displayName, "uploaded_geometry");
+  return { ok: true, geometry: geojson };
+}
+
+export async function setWorkingAoiGeojsonFeatures(
+  geojson: Json,
+  featureIds: string[],
+  nameField = "",
+  downloadMode: "merge" | "split" = "merge",
+  displayName = "矢量文件选区",
+  options?: WorkingAoiCommitOptions,
+): Promise<WorkingAoiResult> {
+  const shouldCommit = options?.shouldCommit;
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  const normalized = await normalizeWorkingAoiGeojsonFeatures(geojson, featureIds, nameField, downloadMode);
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledWorkingAoiResult();
+  }
+  if (!normalized.ok) {
+    return normalized;
+  }
+  return setWorkingAoi(normalized.geometry, displayName, "uploaded_geometry", { shouldCommit });
 }
 
 export type NormalizedAoiGeometryResult =

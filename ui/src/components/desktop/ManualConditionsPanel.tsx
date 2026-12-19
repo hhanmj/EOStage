@@ -106,6 +106,9 @@ import {
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
 import {
+  advanceWorkingAoiMutationEpoch,
+  captureWorkingAoiMutationEpoch,
+  isCancelledWorkingAoiResult,
   setWorkingAoiGeojsonFeatures,
   pickDirectory,
   pickOpenFile,
@@ -1050,6 +1053,8 @@ export function ManualConditionsPanel({
   const [vectorError, setVectorError] = useState<string | null>(null);
   const vectorImportVersionRef = useRef(0);
   const vectorImportOwnerRef = useRef(0);
+  const latestAoiErrorResetRevisionRef = useRef(aoiErrorResetRevision);
+  latestAoiErrorResetRevisionRef.current = aoiErrorResetRevision;
   const lastAoiErrorResetRef = useRef(aoiErrorResetRevision);
   const clearVectorError = useCallback(() => {
     vectorImportVersionRef.current += 1;
@@ -1769,11 +1774,19 @@ export function ManualConditionsPanel({
     displayName: string,
     existingVersion?: number,
     existingOwner?: number,
+    existingEpoch?: number,
+    existingResetRevision?: number,
   ) => {
     const reqVersion = existingVersion ?? ++vectorImportVersionRef.current;
     const importOwner = existingOwner ?? ++vectorImportOwnerRef.current;
+    const importEpoch = existingEpoch ?? advanceWorkingAoiMutationEpoch();
+    const startResetRevision = existingResetRevision ?? latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     if (!preview.geojson) {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (isCurrent()) {
         setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
       }
       if (importOwner === vectorImportOwnerRef.current) {
@@ -1789,9 +1802,10 @@ export function ManualConditionsPanel({
         featureIds,
         displayField,
         "merge",
-        displayName
+        displayName,
+        { shouldCommit: isCurrent },
       );
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      if (!isCurrent() || isCancelledWorkingAoiResult(result)) return;
       if (!result.ok) {
         setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
@@ -1808,7 +1822,7 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (isCurrent()) {
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
@@ -1821,16 +1835,22 @@ export function ManualConditionsPanel({
   const processVectorFiles = async (files: readonly File[]) => {
     const reqVersion = ++vectorImportVersionRef.current;
     const importOwner = ++vectorImportOwnerRef.current;
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
     if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
       setVectorBusy(false);
       return;
     }
+    const importEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromHtml5Files(files);
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      if (!isCurrent()) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
@@ -1856,9 +1876,9 @@ export function ManualConditionsPanel({
           )
         : [];
       const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
-      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion, importOwner);
+      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion, importOwner, importEpoch, startResetRevision);
     } catch (err) {
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      if (!isCurrent()) return;
       setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
@@ -1885,11 +1905,17 @@ export function ManualConditionsPanel({
   const importDroppedPaths = async (paths: readonly string[]) => {
     const reqVersion = ++vectorImportVersionRef.current;
     const importOwner = ++vectorImportOwnerRef.current;
+    const importEpoch = advanceWorkingAoiMutationEpoch();
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current &&
+      importEpoch === captureWorkingAoiMutationEpoch();
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromNativePaths(paths);
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      if (!isCurrent()) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         return;
@@ -1898,8 +1924,11 @@ export function ManualConditionsPanel({
         setPendingVectorPreview(parsed.preview);
         return;
       }
-      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, {
+        persistWorkingAoi: true,
+        shouldCommit: isCurrent,
+      });
+      if (!isCurrent() || isCancelledWorkingAoiResult(imported)) return;
       if (!imported.ok) {
         setVectorError(imported.error);
         return;
@@ -1907,7 +1936,7 @@ export function ManualConditionsPanel({
       setPendingVectorPreview(null);
       onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
     } catch (err) {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (isCurrent()) {
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
@@ -1933,18 +1962,22 @@ export function ManualConditionsPanel({
     }
     const reqVersion = ++vectorImportVersionRef.current;
     const importOwner = ++vectorImportOwnerRef.current;
+    const startResetRevision = latestAoiErrorResetRevisionRef.current;
+    const isCurrent = () =>
+      reqVersion === vectorImportVersionRef.current &&
+      startResetRevision === latestAoiErrorResetRevisionRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
       const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
-      if (reqVersion !== vectorImportVersionRef.current) return;
+      if (!isCurrent()) return;
       if (!picked.ok) {
         setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
         return;
       }
       if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
     } catch (err) {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (isCurrent()) {
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
