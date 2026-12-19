@@ -384,18 +384,23 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
     </I18nProvider>,
   );
 
+  const headerCard = view.getByTestId("about-header-card");
   const slot = view.getByTestId("about-update-status-slot");
   const actionGrid = view.getByTestId("about-action-grid");
+  assert.equal(headerCard.contains(slot), true);
+  assert.equal(headerCard.nextElementSibling === actionGrid, true);
   assert.ok(slot.className.includes("h-10"));
   assert.ok(slot.className.includes("min-h-[40px]"));
-  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.ok(slot.className.includes("border-t"));
   assert.equal(view.queryByTestId("about-update-status") === null, true);
+  const idleHint = view.getByTestId("about-update-idle-hint");
+  assert.equal(idleHint.textContent, "点击右上角「检查更新」检测新版本");
 
   // checking state keeps exact same slot node & classes
   fireEvent.click(view.getByTestId("about-check-update-btn"));
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
-  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.equal(headerCard.nextElementSibling === actionGrid, true);
 
   // up_to_date state
   await act(async () => {
@@ -413,7 +418,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   await waitFor(() => assert.ok(view.getByTestId("about-update-status") !== null));
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
-  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.equal(headerCard.nextElementSibling === actionGrid, true);
 
   // update_available state with long message keeps ALL action buttons unclipped
   fireEvent.click(view.getByTestId("about-check-update-btn"));
@@ -421,7 +426,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
   assert.ok(slot.className.includes("min-w-0"));
-  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.equal(headerCard.nextElementSibling === actionGrid, true);
   const statusBar = view.getByTestId("about-update-status");
   assert.ok(statusBar.className.includes("min-w-0"));
   assert.equal(statusBar.className.includes("overflow-hidden"), false);
@@ -448,7 +453,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   );
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
-  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.equal(headerCard.nextElementSibling === actionGrid, true);
   const errStatusBar = view.getByTestId("about-update-status");
   const errMsgSpan = errStatusBar.querySelector("span") as HTMLElement;
   assert.ok(errMsgSpan.className.includes("min-w-0"));

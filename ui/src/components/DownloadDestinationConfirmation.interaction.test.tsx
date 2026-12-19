@@ -989,3 +989,31 @@ test("Enter key during IME composition (isComposing or keyCode 229) never submit
   fireEvent.keyDown(outputInput, { key: "Enter" });
   await waitFor(() => assert.equal(confirmCount, 1));
 });
+
+test("Sentinel-1 Burst confirmation dialog displays Sentinel-1 SLC-BURST product label", async () => {
+  const burstDraft = createDownloadAcquisitionDraft({
+    sourceBatchId: "batch-burst",
+    sourceBatchRevision: 1,
+    selectionScope: "checked",
+    selectedProductIds: ["BURST-A", "BURST-B"],
+    selectedProductCount: 2,
+    acquisition: { kind: "burst", frozenParameters: {} },
+    destinationPrefill: "F:/downloads/burst",
+    layout: "sar_dataset_processing",
+    taskPolicy: "manual",
+    concurrency: 2,
+  });
+
+  render(
+    <DownloadDestinationConfirmation
+      draft={burstDraft}
+      chooseDirectory={async () => null}
+      onCancel={() => undefined}
+      onConfirm={async () => undefined}
+    />,
+  );
+
+  const dialog = screen.getByRole("dialog", { name: "确认下载任务" });
+  assert.ok(dialog.textContent?.includes("Sentinel-1 SLC-BURST"));
+  assert.equal(dialog.textContent?.includes("产品：Sentinel-1 SLC-BURST"), true);
+});

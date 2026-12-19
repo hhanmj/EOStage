@@ -139,7 +139,7 @@ function acquisitionSummary(
     const details: string[] = [];
     if (parameters.download_orbit === true) details.push(t("panels.downloadDestination.companionOrbit"));
     if (parameters.request_gacos === true) details.push(t("panels.downloadDestination.companionGacos"));
-    return { label: "Sentinel-1 Burst", details };
+    return { label: "Sentinel-1 SLC-BURST", details };
   }
   if (draft.acquisition.kind === "generic_sar") {
     const parameters = draft.acquisition.frozenParameters;
