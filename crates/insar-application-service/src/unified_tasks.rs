@@ -3449,6 +3449,64 @@ fn extract_item_orbit_direction(item: &SnapshotItem) -> Option<String> {
     }
 }
 
+/// Derives the canonical Sentinel-1 Burst scene identifier from frozen metadata
+/// without mutating `item.display_name` (which execution policy pins to the
+/// on-disk asset basename such as `3.tiff` / `3.xml`).
+pub(crate) fn canonical_burst_scene_name(item: &SnapshotItem) -> Option<&str> {
+    let is_burst = item
+        .metadata
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|dataset| dataset.eq_ignore_ascii_case("SLC-BURST"))
+        || item
+            .metadata
+            .get("product_family")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|family| family.eq_ignore_ascii_case("BURST"));
+    if !is_burst {
+        return None;
+    }
+    let is_bare_asset = |value: &str| {
+        let lower = value.to_ascii_lowercase();
+        let Some((stem, _ext)) = lower.rsplit_once('.') else {
+            return false;
+        };
+        (lower.ends_with(".tiff") || lower.ends_with(".tif") || lower.ends_with(".xml"))
+            && !stem.is_empty()
+            && stem.len() <= 16
+            && stem
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    };
+    for key in ["product_id", "scene_id"] {
+        if let Some(value) = item
+            .metadata
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !is_bare_asset(value))
+        {
+            return Some(value);
+        }
+    }
+    if let Some(source_id) = item
+        .metadata
+        .get("source_item_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .and_then(|value| value.strip_prefix("ASF::SLC-BURST::"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !is_bare_asset(value))
+    {
+        return Some(source_id);
+    }
+    item.metadata
+        .get("provider_product_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !is_bare_asset(value))
+}
+
 fn matches_selection_predicate(item: &SnapshotItem, predicate: &BatchSelectionPredicate) -> bool {
     if let Some(expected_dir) = predicate.orbit_direction.as_deref() {
         if extract_item_orbit_direction(item).as_deref() != Some(expected_dir) {
@@ -3505,7 +3563,9 @@ fn matches_selection_predicate(item: &SnapshotItem, predicate: &BatchSelectionPr
         let q = query.to_ascii_lowercase();
         let in_id = item.item_id.to_ascii_lowercase().contains(&q);
         let in_name = item.display_name.to_ascii_lowercase().contains(&q);
-        if !in_id && !in_name {
+        let in_burst = canonical_burst_scene_name(item)
+            .is_some_and(|name| name.to_ascii_lowercase().contains(&q));
+        if !in_id && !in_name && !in_burst {
             return false;
         }
     }
@@ -4311,5 +4371,68 @@ mod all_match_tests {
 
         let _ = app.shutdown();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn canonical_burst_scene_name_derives_id_instead_of_bare_asset_basename() {
+        let canonical = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST";
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "dataset".to_owned(),
+            serde_json::Value::String("SLC-BURST".to_owned()),
+        );
+        metadata.insert(
+            "product_family".to_owned(),
+            serde_json::Value::String("BURST".to_owned()),
+        );
+        metadata.insert(
+            "product_id".to_owned(),
+            serde_json::Value::String(canonical.to_owned()),
+        );
+        metadata.insert(
+            "scene_id".to_owned(),
+            serde_json::Value::String(canonical.to_owned()),
+        );
+        metadata.insert(
+            "source_item_id".to_owned(),
+            serde_json::Value::String(format!("ASF::SLC-BURST::{canonical}")),
+        );
+        metadata.insert(
+            "provider_product_id".to_owned(),
+            serde_json::Value::String("G1234567890-ASF".to_owned()),
+        );
+        let item = SnapshotItem {
+            item_id: "stable-asset-key-tiff".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: "3.tiff".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata,
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        assert_eq!(canonical_burst_scene_name(&item), Some(canonical));
+
+        let predicate = BatchSelectionPredicate {
+            text_query: Some("IW3_VV_ABCD-BURST".to_owned()),
+            ..BatchSelectionPredicate::default()
+        };
+        assert!(matches_selection_predicate(&item, &predicate));
+
+        // Legacy fallback without product_id/scene_id derives from ASF::SLC-BURST:: prefix
+        let mut legacy = item.clone();
+        legacy.metadata.remove("product_id");
+        legacy.metadata.remove("scene_id");
+        assert_eq!(canonical_burst_scene_name(&legacy), Some(canonical));
+
+        // Non-burst items return None
+        let mut non_burst = item;
+        non_burst.metadata.insert(
+            "dataset".to_owned(),
+            serde_json::Value::String("SLC".to_owned()),
+        );
+        non_burst.metadata.remove("product_family");
+        assert_eq!(canonical_burst_scene_name(&non_burst), None);
     }
 }

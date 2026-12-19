@@ -707,6 +707,7 @@ where
     run_with_hard_deadline_err::<T, String, F>(deadline, timeout_code, cancelled, task)
 }
 
+#[cfg(test)]
 fn run_with_hard_deadline_err<T, E, F>(
     deadline: Instant,
     timeout_code: &str,
@@ -1666,40 +1667,6 @@ fn send_validated_hop_with_resolver(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_with_validated_redirects_with_resolver(
-    application: &AgentApplication,
-    initial_url: &str,
-    initial_kind: UrlAllowlistKind,
-    redirect_kind: UrlAllowlistKind,
-    accept_header: Option<&str>,
-    deadline: Instant,
-    timeout_code: &str,
-    allow_test_loopback: bool,
-    initial_force_system_proxy: bool,
-    allow_loopback_proxy_in_test: bool,
-    system_proxy_lookup: &SystemProxyLookup,
-    proxy_fallback_attempted: Option<&AtomicBool>,
-) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
-    fetch_with_validated_redirects_with_resolver_and_caps(
-        application,
-        initial_url,
-        initial_kind,
-        redirect_kind,
-        accept_header,
-        deadline,
-        timeout_code,
-        allow_test_loopback,
-        initial_force_system_proxy,
-        allow_loopback_proxy_in_test,
-        system_proxy_lookup,
-        proxy_fallback_attempted,
-        DIRECT_METADATA_FALLBACK_CAP,
-        DIRECT_DOWNLOAD_FALLBACK_CAP,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn fetch_with_validated_redirects_with_resolver_and_caps(
     application: &AgentApplication,
     initial_url: &str,
@@ -2127,6 +2094,7 @@ pub fn check_latest_release(
         false,
         false,
         &SystemProxyLookup::OsAndEnv,
+        None,
     );
     update_verified_release_cache(seq, &result.status, result.has_update, verified);
     result
@@ -2148,10 +2116,12 @@ fn check_latest_release_from_url(
         allow_test_loopback,
         false,
         &SystemProxyLookup::OsAndEnv,
+        None,
     )
     .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_latest_release_from_url_inner(
     application: &AgentApplication,
     current_version: &str,
@@ -2160,6 +2130,7 @@ fn check_latest_release_from_url_inner(
     allow_test_loopback: bool,
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
+    user_cancelled: Option<&Arc<AtomicBool>>,
 ) -> (AppUpdateCheckResult, Option<VerifiedReleaseRecord>) {
     let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let make_offline = |msg: String| AppUpdateCheckResult {
@@ -2193,6 +2164,13 @@ fn check_latest_release_from_url_inner(
         .map(|s| s.proxy_mode())
         .unwrap_or(NetworkProxyMode::Auto);
 
+    let make_cancelled =
+        || make_offline(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"));
+
+    if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return (make_cancelled(), None);
+    }
+
     let proxy_fallback_attempted = Arc::new(AtomicBool::new(false));
     let run_metadata_fetch =
         |force_system_proxy: bool| -> Result<(MetadataFetchResult, bool), DirectFetchError> {
@@ -2201,25 +2179,40 @@ fn check_latest_release_from_url_inner(
             let lookup_clone = system_proxy_lookup.clone();
             let proxy_attempted_clone = Arc::clone(&proxy_fallback_attempted);
             let cancel_flag = Arc::new(AtomicBool::new(false));
-            run_with_hard_deadline_err(
+            let user_cancel_for_hop = user_cancelled.map(Arc::clone);
+            run_with_hard_deadline_cancellable(
                 deadline,
                 "UPDATE_CHECK_TIMEOUT",
                 &cancel_flag,
+                user_cancelled,
+                None,
                 move |cancelled| {
-                    let (resp, _, used_proxy) = fetch_with_validated_redirects_with_resolver(
-                        &app_clone,
-                        &url_owned,
-                        UrlAllowlistKind::ReleaseCheck,
-                        UrlAllowlistKind::ReleaseCheck,
-                        Some("application/vnd.github+json"),
-                        deadline,
-                        "UPDATE_CHECK_TIMEOUT",
-                        allow_test_loopback,
-                        force_system_proxy,
-                        allow_loopback_proxy_in_test,
-                        &lookup_clone,
-                        Some(proxy_attempted_clone.as_ref()),
-                    )?;
+                    let (resp, _, used_proxy) =
+                        fetch_with_validated_redirects_with_resolver_and_caps(
+                            &app_clone,
+                            &url_owned,
+                            UrlAllowlistKind::ReleaseCheck,
+                            UrlAllowlistKind::ReleaseCheck,
+                            Some("application/vnd.github+json"),
+                            deadline,
+                            "UPDATE_CHECK_TIMEOUT",
+                            allow_test_loopback,
+                            force_system_proxy,
+                            allow_loopback_proxy_in_test,
+                            &lookup_clone,
+                            Some(proxy_attempted_clone.as_ref()),
+                            DIRECT_METADATA_FALLBACK_CAP,
+                            DIRECT_DOWNLOAD_FALLBACK_CAP,
+                            user_cancel_for_hop.as_deref(),
+                        )?;
+                    if user_cancel_for_hop
+                        .as_deref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        return Err(DirectFetchError::Terminal(format!(
+                            "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+                        )));
+                    }
                     if cancelled.load(Ordering::Acquire) {
                         return Err(DirectFetchError::RetryableTransport(
                             "UPDATE_CHECK_TIMEOUT: 更新检查超时".to_owned(),
@@ -2258,9 +2251,16 @@ fn check_latest_release_from_url_inner(
     let (fetched, _) = match first_attempt {
         Ok(outcome) => outcome,
         Err(err)
+            if err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+        {
+            return (make_cancelled(), None);
+        }
+        Err(err)
             if proxy_mode == NetworkProxyMode::Direct
                 && err.is_retryable()
                 && Instant::now() < deadline
+                && !user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire))
                 && !proxy_fallback_attempted.swap(true, Ordering::AcqRel)
                 && validate_url_against_allowlist(
                     check_url,
@@ -2279,6 +2279,12 @@ fn check_latest_release_from_url_inner(
         {
             match run_metadata_fetch(true) {
                 Ok(outcome) => outcome,
+                Err(retry_err)
+                    if retry_err.message().contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                        || user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+                {
+                    return (make_cancelled(), None);
+                }
                 Err(retry_err) if retry_err.message().contains("UPDATE_CHECK_TIMEOUT") => {
                     return (
                         make_offline("检查更新失败：请求超时，请检查网络或代理设置。".to_owned()),
@@ -4424,7 +4430,15 @@ fn download_and_apply_app_update_inner_with_controls(
                 allow_test_loopback,
                 allow_loopback_proxy_in_test,
                 system_proxy_lookup,
+                user_cancel_ref,
             );
+            if check_res
+                .message_zh
+                .contains(UPDATE_DOWNLOAD_CANCELLED_CODE)
+                || user_cancel_ref.is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(format!("{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"));
+            }
             if !allow_test_loopback {
                 update_verified_release_cache(
                     seq,
@@ -7108,6 +7122,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             true,
             &proxy_lookup,
+            None,
         );
         assert_eq!(check_res.status, "update_available");
         assert!(check_res.has_update);
@@ -7180,6 +7195,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             true,
             &SystemProxyLookup::Fixed(Some(working_proxy.clone())),
+            None,
         )
         .0;
         assert_eq!(manual_res.status, "offline_error");
@@ -7200,6 +7216,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             true,
             &SystemProxyLookup::Fixed(None),
+            None,
         )
         .0;
         assert_eq!(no_proxy_res.status, "offline_error");
@@ -7443,6 +7460,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             true,
             true,
             &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
+            None,
         )
         .0;
         assert_eq!(redir_res.status, "offline_error");
@@ -8746,5 +8764,212 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             elapsed < Duration::from_secs(3),
             "stall fallback must happen quickly, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn cancelling_during_stalled_metadata_refresh_aborts_promptly_and_releases_guards() {
+        let tmp = TestTempDir::new("upd-meta-cancel");
+        let app = test_application(tmp.path());
+        let (asset_name, payload_bytes) = build_valid_host_installer_bytes();
+        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
+        let payload_len = payload_bytes.len();
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind stall meta server");
+        let stall_port = stall_listener.local_addr().unwrap().port();
+        stall_listener
+            .set_nonblocking(true)
+            .expect("nonblocking stall listener");
+        let stop_stall = Arc::new(AtomicBool::new(false));
+        let stop_stall_srv = Arc::clone(&stop_stall);
+        let (meta_accepted_tx, meta_accepted_rx) = mpsc::channel::<()>();
+
+        let stall_handle = std::thread::spawn(move || {
+            while !stop_stall_srv.load(Ordering::Acquire) {
+                match stall_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut req_buf = [0u8; 4096];
+                        let _ = stream.read(&mut req_buf);
+                        let _ = meta_accepted_tx.send(());
+                        while !stop_stall_srv.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind healthy server");
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_meta_url =
+            format!("http://127.0.0.1:{ok_port}/repos/hhanmj/EOStage/releases/latest");
+        let ok_asset_url = format!(
+            "http://127.0.0.1:{ok_port}/hhanmj/EOStage/releases/download/v0.2.0/{asset_name}"
+        );
+        let ok_meta_body = serde_json::to_vec(&serde_json::json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": ok_asset_url,
+                    "digest": format!("sha256:{expected_sha}"),
+                    "size": payload_len,
+                }
+            ]
+        }))
+        .unwrap();
+        let ok_payload = payload_bytes.clone();
+        let ok_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = ok_listener.accept().expect("accept healthy request");
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_head = String::from_utf8_lossy(&req_buf[..n]);
+                if req_head.contains("/releases/latest") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_meta_body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&ok_meta_body);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        ok_payload.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&ok_payload);
+                }
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let registry = Arc::new(Mutex::new(UpdateDownloadRegistry::default()));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let attempt_1_id = "attempt-meta-cancel".to_owned();
+        let cancel_1 = Arc::new(AtomicBool::new(false));
+        let guard_1 = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            attempt_1_id.clone(),
+            "0.2.0".to_owned(),
+            Arc::clone(&cancel_1),
+        )
+        .expect("register attempt 1");
+
+        let app_1 = AgentApplication(Arc::clone(&app.0));
+        let out_dir_1 = tmp.path().to_path_buf();
+        let in_flight_1 = Arc::clone(&in_flight);
+        let stall_meta_url =
+            format!("http://127.0.0.1:{stall_port}/repos/hhanmj/EOStage/releases/latest");
+        let req_1 = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some(attempt_1_id.clone()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha.clone()),
+            launch_after_download: Some(false),
+        };
+        let worker_1 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = download_and_apply_app_update_inner_with_controls(
+                &app_1,
+                &out_dir_1,
+                "0.1.1",
+                &req_1,
+                &stall_meta_url,
+                &in_flight_1,
+                true,
+                false,
+                MAX_INSTALLER_BYTES,
+                &SystemProxyLookup::Fixed(None),
+                INSTALLER_STREAM_STALL_TIMEOUT,
+                Some(attempt_1_id),
+                Some(cancel_1),
+                None,
+            );
+            (res, started.elapsed())
+        });
+
+        // Wait deterministically until the stalled metadata server has accepted the connecting request.
+        meta_accepted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("metadata request must reach stalled server");
+        let cancel_at = Instant::now();
+        let cancel_res = cancel_update_download_in_registry(
+            &registry,
+            Some("v0.2.0"),
+            Some("attempt-meta-cancel"),
+        );
+        assert!(
+            cancel_res.cancelled,
+            "active metadata refresh attempt must be cancellable"
+        );
+        let (res_1, _total_elapsed) = worker_1.join().expect("attempt 1 thread must exit cleanly");
+        let cancel_latency = cancel_at.elapsed();
+        drop(guard_1);
+
+        let err_1 = res_1.expect_err("stalled metadata refresh must abort when user cancels");
+        assert!(
+            err_1.contains(UPDATE_DOWNLOAD_CANCELLED_CODE),
+            "expected cancellation error code, got: {err_1}"
+        );
+        assert!(
+            cancel_latency < Duration::from_secs(2),
+            "cancellation during connecting phase must return promptly (<2s), got {cancel_latency:?}"
+        );
+        assert!(
+            !in_flight.load(Ordering::Acquire),
+            "in_flight single-flight guard must be released immediately after cancellation"
+        );
+
+        // Immediately start a second attempt using the same registry and in_flight flag.
+        let attempt_2_id = "attempt-meta-retry".to_owned();
+        let cancel_2 = Arc::new(AtomicBool::new(false));
+        let guard_2 = ActiveDownloadSessionGuard::try_register(
+            &registry,
+            attempt_2_id.clone(),
+            "0.2.0".to_owned(),
+            Arc::clone(&cancel_2),
+        )
+        .expect("register retry attempt after cancel without UPDATE_INSTALL_IN_PROGRESS");
+        let req_2 = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some(attempt_2_id.clone()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(expected_sha.clone()),
+            launch_after_download: Some(false),
+        };
+        let res_2 = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.1",
+            &req_2,
+            &ok_meta_url,
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            INSTALLER_STREAM_STALL_TIMEOUT,
+            Some(attempt_2_id),
+            Some(cancel_2),
+            None,
+        )
+        .expect("subsequent attempt after cancelling stalled metadata refresh must succeed without UPDATE_INSTALL_IN_PROGRESS");
+        drop(guard_2);
+
+        stop_stall.store(true, Ordering::Release);
+        let _ = stall_handle.join();
+        let _ = ok_handle.join();
+
+        assert_eq!(res_2.sha256, expected_sha);
+        assert_eq!(res_2.size_bytes, payload_len as u64);
     }
 }

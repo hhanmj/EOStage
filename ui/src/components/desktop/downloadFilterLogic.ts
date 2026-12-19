@@ -1,5 +1,6 @@
 import { t } from "../../i18n/index.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
+import type { TaskLifecycleStatus, TaskSceneItem } from "../../shell/api/types.ts";
 
 export type NisarRadarBand = "L-Band" | "S-Band";
 export type NisarProductLevel =
@@ -580,6 +581,15 @@ export function taskDataTypeKey(
     sourceProviderLower === "asf.catalog" ||
     sourceProviderLower === "asf.sentinel1"
   ) {
+    if (
+      dsUpper === "SLC-BURST" ||
+      dsUpper === "S1-BURST" ||
+      dsUpper.includes("SLC-BURST") ||
+      taskType.includes("burst") ||
+      isSentinel1BurstTask(task)
+    ) {
+      return "Sentinel-1";
+    }
     if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
       return "Sentinel-1 GRD";
     }
@@ -669,6 +679,14 @@ export function taskDataTypeKey(
       dsLower.includes("sentinel-1-rtc")
     ) {
       return "MPC Sentinel-1 RTC";
+    }
+    if (
+      dsUpper === "SLC-BURST" ||
+      dsUpper === "S1-BURST" ||
+      dsUpper.includes("SLC-BURST") ||
+      taskType.includes("burst")
+    ) {
+      return "Sentinel-1";
     }
     if (dsLower.includes("sentinel-1") || dsLower.includes("sentinel1") || dsLower.includes("s1")) {
       if (taskType === "sentinel1_grd" || dsUpper.includes("GRD") || nameUpper.includes("GRD")) {
@@ -783,6 +801,313 @@ export function taskDataTypeLabel(typeKey: string): string {
   return typeKey;
 }
 
+export function isSentinel1BurstTask(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+): boolean {
+  if (!task) return false;
+  const dsUpper = (task.dataset || "").trim().toUpperCase();
+  const taskTypeLower = (task.task_type || "").trim().toLowerCase();
+  const nameUpper = (task.name || "").trim().toUpperCase();
+  if (
+    dsUpper === "SLC-BURST" ||
+    dsUpper === "S1-BURST" ||
+    dsUpper.includes("SLC-BURST") ||
+    taskTypeLower.includes("burst") ||
+    nameUpper.includes("SLC-BURST")
+  ) {
+    return true;
+  }
+  const extraList: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
+  const candidates: readonly NisarHierarchyItemInput[] = [
+    ...extraList,
+    ...(task.items ?? []),
+    ...(task.scene_items ?? []),
+  ];
+  for (const item of candidates) {
+    if ((item as { is_burst_asset?: boolean }).is_burst_asset === true) {
+      return true;
+    }
+    const meta = item.metadata;
+    if (meta && typeof meta === "object") {
+      const mds = typeof meta.dataset === "string" ? meta.dataset.trim().toUpperCase() : "";
+      const mfam = typeof meta.product_family === "string" ? meta.product_family.trim().toUpperCase() : "";
+      const msrc = typeof meta.source_item_id === "string" ? meta.source_item_id.trim().toUpperCase() : "";
+      if (
+        mds === "SLC-BURST" ||
+        mfam === "BURST" ||
+        msrc.startsWith("ASF::SLC-BURST::") ||
+        Boolean(meta.burst_asset_policy)
+      ) {
+        return true;
+      }
+    }
+    const dest = typeof item.destination === "string" ? item.destination : "";
+    if (dest && /-BURST[\\/]/i.test(dest)) {
+      return true;
+    }
+  }
+  return (task.scene_ids ?? []).some((id) => /-BURST$/i.test((id || "").trim()));
+}
+
+function combinedBurstStatus(statuses: readonly TaskLifecycleStatus[]): TaskLifecycleStatus {
+  if (statuses.some((s) => s === "running")) return "running";
+  if (statuses.length > 0 && statuses.every((s) => s === "completed")) return "completed";
+  if (statuses.some((s) => s === "failed")) return "failed";
+  if (statuses.some((s) => s === "interrupted")) return "interrupted";
+  if (statuses.some((s) => s === "paused")) return "paused";
+  if (statuses.some((s) => s === "queued")) return "queued";
+  if (statuses.some((s) => s === "cancelled")) return "cancelled";
+  return statuses[0] ?? "queued";
+}
+
+function sortAssetBasenames(names: Iterable<string>): string[] {
+  const unique = Array.from(new Set(Array.from(names).map((n) => n.trim()).filter(Boolean)));
+  const rank = (name: string) => {
+    const lower = name.toLowerCase();
+    if (lower.endsWith(".tiff") || lower.endsWith(".tif")) return 0;
+    if (lower.endsWith(".xml")) return 1;
+    return 2;
+  };
+  return unique.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+export function burstExtensionSummary(assetBasenames: readonly string[] | undefined): string | null {
+  if (!assetBasenames || assetBasenames.length < 2) return null;
+  const exts = Array.from(
+    new Set(
+      sortAssetBasenames(assetBasenames)
+        .map((name) => {
+          const idx = name.lastIndexOf(".");
+          return idx >= 0 ? name.slice(idx).toLowerCase() : "";
+        })
+        .filter(Boolean),
+    ),
+  );
+  if (exts.length < 2) return null;
+  return exts.join(" + ");
+}
+
+/**
+ * Group ASF Sentinel-1 SLC-BURST companion files (`.tiff` + `.xml` sharing the
+ * same canonical Burst scene ID) into one logical row for the Download Center
+ * expanded list while preserving every member `item_id` for pause/resume/cancel/retry.
+ * Non-burst items pass through untouched.
+ */
+export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskSceneItem[] {
+  if (items.length <= 1) return [...items];
+  const groupKeyCounts = new Map<string, number>();
+  const isCandidateBurstItem = (item: TaskSceneItem): boolean => {
+    if (item.is_burst_asset) return true;
+    const dest = item.destination ?? "";
+    if (dest && /-BURST[\\/]/i.test(dest)) return true;
+    const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
+    return Boolean(key && /-BURST$/i.test(key));
+  };
+  for (const item of items) {
+    if (!isCandidateBurstItem(item)) continue;
+    const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
+    if (!key) continue;
+    groupKeyCounts.set(key, (groupKeyCounts.get(key) ?? 0) + 1);
+  }
+  const output: TaskSceneItem[] = [];
+  const groupedIndices = new Map<string, number>();
+  const groupMembers = new Map<string, TaskSceneItem[]>();
+
+  for (const item of items) {
+    const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
+    const shouldGroup = isCandidateBurstItem(item) && key && (groupKeyCounts.get(key) ?? 0) > 1;
+    if (!shouldGroup) {
+      output.push(item);
+      continue;
+    }
+    const existingIdx = groupedIndices.get(key);
+    if (existingIdx === undefined) {
+      groupedIndices.set(key, output.length);
+      groupMembers.set(key, [item]);
+      output.push(item);
+    } else {
+      groupMembers.get(key)!.push(item);
+    }
+  }
+
+  for (const [key, members] of groupMembers.entries()) {
+    const idx = groupedIndices.get(key);
+    if (idx === undefined || members.length <= 1) continue;
+    const primary =
+      members.find((m) => (m.asset_basenames ?? []).some((n) => /\.tiff?$/i.test(n))) ??
+      members.find((m) => /\.tiff?$/i.test(m.destination ?? "")) ??
+      members[0]!;
+    const doneBytes = members.reduce(
+      (sum, m) => sum + (typeof m.done_bytes === "number" && Number.isFinite(m.done_bytes) ? m.done_bytes : 0),
+      0,
+    );
+    const knownPositiveTotals = members
+      .map((m) => (typeof m.total_bytes === "number" && Number.isFinite(m.total_bytes) && m.total_bytes > 0 ? m.total_bytes : null))
+      .filter((v): v is number => v !== null);
+    const totalBytes =
+      knownPositiveTotals.length > 0
+        ? knownPositiveTotals.reduce((sum, v) => sum + v, 0)
+        : null;
+    const memberIds = Array.from(
+      new Set(
+        members
+          .flatMap((m) => (m.member_item_ids && m.member_item_ids.length > 0 ? m.member_item_ids : m.item_id ? [m.item_id] : []))
+          .filter(Boolean),
+      ),
+    );
+    const memberStatuses: Record<string, TaskLifecycleStatus> = {};
+    for (const member of members) {
+      if (member.member_statuses) {
+        Object.assign(memberStatuses, member.member_statuses);
+      } else if (member.item_id) {
+        memberStatuses[member.item_id] = member.status;
+      }
+    }
+    const basenames = sortAssetBasenames(
+      members.flatMap((m) => {
+        if (m.asset_basenames && m.asset_basenames.length > 0) return m.asset_basenames;
+        const destBase = m.destination?.split(/[\\/]+/).pop()?.trim() ?? "";
+        return destBase ? [destBase] : [];
+      }),
+    );
+    const failure = members.find((m) => m.failure?.reason_zh)?.failure ?? null;
+    output[idx] = {
+      ...primary,
+      scene_id: key,
+      status: combinedBurstStatus(members.map((m) => m.status)),
+      done_bytes: doneBytes,
+      total_bytes: totalBytes,
+      failure,
+      is_burst_asset: true,
+      burst_group_key: key,
+      ...(memberIds.length > 0 ? { item_id: primary.item_id ?? memberIds[0], member_item_ids: memberIds } : {}),
+      ...(Object.keys(memberStatuses).length > 0 ? { member_statuses: memberStatuses } : {}),
+      ...(basenames.length > 0 ? { asset_basenames: basenames } : {}),
+      burst_member_count: members.length,
+    };
+  }
+
+  return output;
+}
+
+export type ItemActionEligibilityKind = "pause" | "resume" | "retry" | "cancel";
+
+/**
+ * Filter a (possibly grouped Burst) row's member item_ids to only those eligible
+ * for the requested action, preventing e.g. `retry` from hitting an already
+ * completed `.tiff` sibling when only `.xml` failed.
+ */
+export function eligibleMemberIdsForAction(
+  item: Pick<TaskSceneItem, "item_id" | "status" | "member_item_ids" | "member_statuses">,
+  action: ItemActionEligibilityKind,
+): string[] {
+  const memberIds =
+    item.member_item_ids && item.member_item_ids.length > 0
+      ? item.member_item_ids
+      : item.item_id
+        ? [item.item_id]
+        : [];
+  if (memberIds.length === 0) return [];
+  const isEligible = (status: TaskLifecycleStatus): boolean => {
+    switch (action) {
+      case "pause":
+        return status === "queued" || status === "running";
+      case "resume":
+        return status === "paused";
+      case "retry":
+        return status === "failed" || status === "cancelled" || status === "interrupted";
+      case "cancel":
+        return status === "queued" || status === "running" || status === "paused";
+    }
+  };
+  return memberIds.filter((id) => {
+    const memberStatus = item.member_statuses?.[id] ?? item.status;
+    return isEligible(memberStatus);
+  });
+}
+
+/**
+ * Compute task-wide logical Burst display counts without truncating multi-page
+ * tasks to page 0 (`MAX_UI_TASK_PAGE_SIZE = 100`).
+ */
+export function computeBurstDisplayCounts(input: {
+  itemsCount: number;
+  completedItemsCount: number | null | undefined;
+  taskStatus: string;
+  itemsUnit?: string | null;
+  isOrbitTask: boolean;
+  isBurstTask: boolean;
+  rawSceneItems: readonly TaskSceneItem[] | null | undefined;
+  groupedSceneItems: readonly TaskSceneItem[] | null | undefined;
+  hiddenCount: number;
+}): { done: number; total: number; unit: "scenes" | "files" } {
+  const {
+    itemsCount,
+    completedItemsCount,
+    taskStatus,
+    itemsUnit,
+    isOrbitTask,
+    isBurstTask,
+    rawSceneItems,
+    groupedSceneItems,
+    hiddenCount,
+  } = input;
+  const fallbackDone =
+    typeof completedItemsCount === "number"
+      ? completedItemsCount
+      : taskStatus === "completed"
+        ? itemsCount
+        : 0;
+  const hasGroupedPairs =
+    isBurstTask &&
+    Boolean(
+      rawSceneItems &&
+        groupedSceneItems &&
+        rawSceneItems.length > 0 &&
+        groupedSceneItems.length < rawSceneItems.length,
+    );
+  if (!hasGroupedPairs) {
+    return {
+      done: fallbackDone,
+      total: itemsCount,
+      unit: itemsUnit === "files" || isOrbitTask ? "files" : "scenes",
+    };
+  }
+  const pageCoversFullTask =
+    rawSceneItems!.length >= itemsCount && hiddenCount <= 0;
+  if (pageCoversFullTask) {
+    return {
+      done: groupedSceneItems!.filter((item) => item.status === "completed").length,
+      total: groupedSceneItems!.length,
+      unit: "scenes",
+    };
+  }
+  // Multi-page task: never clamp total to page-0 length and never estimate
+  // completed Burst scenes as floor(completedFiles / 2) (which would miscount
+  // 1 file from Burst A + 1 file from Burst B as 1 completed Burst).
+  const groupedBurstItems = groupedSceneItems!.filter((item) => item.is_burst_asset);
+  const allObservedArePairs =
+    groupedBurstItems.length > 0 &&
+    groupedBurstItems.every((item) => item.burst_member_count === 2);
+  if (taskStatus === "completed" && allObservedArePairs && itemsCount % 2 === 0) {
+    return {
+      done: itemsCount / 2,
+      total: itemsCount / 2,
+      unit: "scenes",
+    };
+  }
+  return {
+    done: fallbackDone,
+    total: itemsCount,
+    unit: "files",
+  };
+}
+
 export function taskProductBadgeMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
@@ -792,6 +1117,13 @@ export function taskProductBadgeMeta(
     return {
       label: nisarMeta.attributeLabel ?? "",
       isSubset: nisarMeta.isSubset,
+      modeLabel: null,
+    };
+  }
+  if (isSentinel1BurstTask(task, extraItems)) {
+    return {
+      label: "SLC-BURST",
+      isSubset: false,
       modeLabel: null,
     };
   }
@@ -923,20 +1255,14 @@ export function taskDataChannelLabel(provider: string | null | undefined): strin
  * 将底层原始数据集代号（如 COP30、bhoonidhi_sband_products、内部点号 ID）规范化为人类可读名称。
  */
 export function normalizeTaskDisplayName(
-  task:
-    | {
-        name?: string | null;
-        dataset?: string | null;
-        category?: string | null;
-        provider?: string | null;
-        source_provider_id?: string | null;
-        task_type?: string | null;
-      }
-    | null
-    | undefined
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): string {
   if (isNisarRadarTask(task)) {
     return "NISAR";
+  }
+  if (isSentinel1BurstTask(task, extraItems)) {
+    return "Sentinel-1";
   }
   const rawName = (task?.name || "").trim();
   const fallbackDs = (task?.dataset || "").trim();

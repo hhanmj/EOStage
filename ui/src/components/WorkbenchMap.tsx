@@ -76,7 +76,9 @@ import {
   type PreviewRuntimeState,
 } from "@/lib/catalogPreview";
 import {
+  MAP_AOI_BOUNDARY_PANE_Z_INDEX,
   MAP_PREVIEW_PANE_Z_INDEX,
+  MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
   MAP_TILE_Z_INDEX,
   effectiveAnnotationOverlays,
   mapSummaryBbox,
@@ -5622,7 +5624,7 @@ function WorkbenchMapComponent({
         <Pane
           name="aoi-boundary-pane"
           style={{
-            zIndex: MAP_PREVIEW_PANE_Z_INDEX + 15,
+            zIndex: MAP_AOI_BOUNDARY_PANE_Z_INDEX,
             pointerEvents: "none",
             opacity: gisLayerOpacity("aoi:active", 1),
           }}
@@ -5772,7 +5774,7 @@ function WorkbenchMapComponent({
           <Pane
             name="gis-scene-footprints"
             style={{
-              zIndex: gisPaneZIndex("workbench:scene-footprints", MAP_PREVIEW_PANE_Z_INDEX + 5),
+              zIndex: gisPaneZIndex("workbench:scene-footprints", MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX),
             }}
           >
             {orderedSceneEntries.map(({ scene, footprint, index }) => {

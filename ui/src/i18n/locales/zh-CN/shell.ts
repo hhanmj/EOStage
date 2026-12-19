@@ -833,6 +833,7 @@ export const shell = {
     wechatQrAlt: "作者微信二维码",
     wechatScanHint: "微信扫一扫添加作者",
     checkUpdate: "检查更新",
+    updateIdleHint: "点击右上角「检查更新」检测新版本",
     openReleasePage: "打开发布页",
     authorTitle: "作者主页",
     authorSubtitle: "github.com/hhanmj",

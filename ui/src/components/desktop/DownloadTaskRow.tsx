@@ -80,7 +80,12 @@ import {
   type TaskOutputRef,
 } from "./DesktopDownloadDrawer.tsx";
 import {
+  burstExtensionSummary,
+  computeBurstDisplayCounts,
+  eligibleMemberIdsForAction,
+  groupBurstCompanionItems,
   isNisarRadarTask,
+  isSentinel1BurstTask,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
@@ -383,6 +388,20 @@ export function DownloadTaskRow({
     (!task.scene_items || task.scene_items.length === 0);
 
   const needExpandedLoad = expanded && !hasCachedSingleScene;
+  const isActiveTaskForLiveRefresh =
+    task.status === "queued" ||
+    task.status === "running" ||
+    (task.status as string) === "planning";
+  const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}`;
+  const liveRefreshInFlightRef = useRef(false);
+  const livePendingFollowupRef = useRef(false);
+  const liveNextTimerRef = useRef<number | null>(null);
+  const liveSessionActiveRef = useRef(false);
+  const liveRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
+  const liveScheduleFnRef = useRef<((delayMs: number) => void) | null>(null);
+  const lastLiveRefreshAtRef = useRef(0);
+  const liveRefreshGenRef = useRef(0);
+  const prevLiveProgressKeyRef = useRef(liveProgressKey);
 
   useEffect(() => {
     if (
@@ -461,6 +480,7 @@ export function DownloadTaskRow({
             const rawItemId = result.page.items[index]?.item?.item_id;
             return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
           });
+          lastLiveRefreshAtRef.current = Date.now();
           setScenePage({
             taskId,
             revision,
@@ -486,12 +506,189 @@ export function DownloadTaskRow({
     };
   }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.status, task.category]);
 
+  // Live child-row progress refresh: byte/planning telemetry advances
+  // download_engine_state.revision without bumping task_runtime.revision.
+  // Keep session lifecycle decoupled from `liveProgressKey` so rapid telemetry
+  // ticks NEVER cancel an in-flight `loadApplicationTaskPage` read.
+  useEffect(() => {
+    if (
+      !expanded ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
+      return;
+    }
+    let sessionCancelled = false;
+    liveSessionActiveRef.current = true;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    const taskStatus = task.status;
+
+    const clearScheduledTimer = () => {
+      if (liveNextTimerRef.current !== null) {
+        window.clearTimeout(liveNextTimerRef.current);
+        liveNextTimerRef.current = null;
+      }
+    };
+
+    // Single coalesced scheduler shared by telemetry trailing nudges (800ms)
+    // and periodic heartbeat refreshes (1000ms), avoiding back-to-back reads.
+    const scheduleNext = (delayMs: number) => {
+      if (sessionCancelled || !liveSessionActiveRef.current) return;
+      clearScheduledTimer();
+      liveNextTimerRef.current = window.setTimeout(() => {
+        liveNextTimerRef.current = null;
+        void refreshExpandedScenePage();
+      }, Math.max(50, delayMs));
+    };
+
+    const refreshExpandedScenePage = async () => {
+      if (sessionCancelled || !liveSessionActiveRef.current) return;
+      if (liveRefreshInFlightRef.current) {
+        livePendingFollowupRef.current = true;
+        return;
+      }
+      clearScheduledTimer();
+      const gen = ++liveRefreshGenRef.current;
+      liveRefreshInFlightRef.current = true;
+      livePendingFollowupRef.current = false;
+      lastLiveRefreshAtRef.current = Date.now();
+      try {
+        const result = await loadApplicationTaskPage({
+          task_id: taskId,
+          expected_revision: revision,
+          page_index: 0,
+          page_size: MAX_UI_TASK_PAGE_SIZE,
+        });
+        const current = latestTaskRef.current;
+        if (
+          sessionCancelled ||
+          !liveSessionActiveRef.current ||
+          liveRefreshGenRef.current !== gen ||
+          current.task_id !== taskId ||
+          current.revision !== revision
+        ) {
+          return;
+        }
+        if (
+          !result.ok ||
+          result.page.task_id !== taskId ||
+          result.page.revision !== revision
+        ) {
+          return;
+        }
+        const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
+          .map((entry) => entry.item
+            ? {
+                item_id: entry.item.item_id,
+                display_name: entry.item.display_name,
+                destination: entry.destination ?? null,
+                metadata: entry.item.metadata ?? null,
+                payload: entry.item.payload ?? null,
+              }
+            : null)
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        setNisarMetaState({
+          taskId,
+          revision,
+          status: taskStatus,
+          items: loadedHierarchyItems,
+          totalCount: result.page.total_count ?? null,
+          envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
+        });
+        const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
+          const rawItemId = result.page.items[index]?.item?.item_id;
+          return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
+        });
+        setScenePage({
+          taskId,
+          revision,
+          items: mappedItems,
+          hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+        });
+      } catch {
+        // Keep last rendered child-row snapshot on transient background refresh failures.
+      } finally {
+        if (liveRefreshGenRef.current === gen) {
+          liveRefreshInFlightRef.current = false;
+          if (!sessionCancelled && liveSessionActiveRef.current) {
+            const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+            if (livePendingFollowupRef.current) {
+              livePendingFollowupRef.current = false;
+              scheduleNext(800 - elapsed);
+            } else {
+              scheduleNext(1000 - elapsed);
+            }
+          }
+        }
+      }
+    };
+
+    liveRefreshFnRef.current = refreshExpandedScenePage;
+    liveScheduleFnRef.current = scheduleNext;
+    const initialElapsed = Date.now() - lastLiveRefreshAtRef.current;
+    scheduleNext(1000 - initialElapsed);
+
+    return () => {
+      sessionCancelled = true;
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
+      liveScheduleFnRef.current = null;
+      liveRefreshGenRef.current += 1;
+      liveRefreshInFlightRef.current = false;
+      clearScheduledTimer();
+    };
+  }, [
+    expanded,
+    isActiveTaskForLiveRefresh,
+    hasCachedSingleScene,
+    task.task_id,
+    task.revision,
+    task.status,
+    task.category,
+  ]);
+
+  // Telemetry nudge effect: NEVER cancels in-flight reads; marks pendingFollowup
+  // when a read is already running or coalesces into the single scheduled timer.
+  useEffect(() => {
+    const telemetryChanged = prevLiveProgressKeyRef.current !== liveProgressKey;
+    prevLiveProgressKeyRef.current = liveProgressKey;
+    if (
+      !telemetryChanged ||
+      !expanded ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      !liveSessionActiveRef.current
+    ) {
+      return;
+    }
+    if (liveRefreshInFlightRef.current) {
+      livePendingFollowupRef.current = true;
+      return;
+    }
+    const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+    if (elapsed >= 800) {
+      void liveRefreshFnRef.current?.();
+    } else {
+      liveScheduleFnRef.current?.(800 - elapsed);
+    }
+  }, [liveProgressKey, expanded, isActiveTaskForLiveRefresh, hasCachedSingleScene]);
+
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
     : null;
   const rawSceneItems = currentScenePage?.items ?? task.scene_items;
   const sceneItems = useMemo(
-    () => (rawSceneItems ? sortTaskSceneItemsByPriority(rawSceneItems) : rawSceneItems),
+    () =>
+      rawSceneItems
+        ? sortTaskSceneItemsByPriority(groupBurstCompanionItems(rawSceneItems))
+        : rawSceneItems,
     [rawSceneItems]
   );
   const taskEstimatedBytes = lookupSubsetSizeEstimate(task.task_id, task.scene_ids);
@@ -596,12 +793,25 @@ export function DownloadTaskRow({
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
   ) => {
-    if (!onItemAction || !item.item_id || itemBusyKey) return;
-    const key = `${item.item_id}:${action}`;
+    const memberIds = eligibleMemberIdsForAction(item, action);
+    if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
+    const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
-      await onItemAction(task, item, action);
+      for (const memberId of memberIds) {
+        await onItemAction(
+          task,
+          memberId === item.item_id
+            ? item
+            : {
+                ...item,
+                item_id: memberId,
+                status: item.member_statuses?.[memberId] ?? item.status,
+              },
+          action,
+        );
+      }
     } catch (err: unknown) {
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
     } finally {
@@ -621,13 +831,6 @@ export function DownloadTaskRow({
   const isGacosWebform = isGacosWebformTask(task);
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
-  const displayTitle = normalizeTaskDisplayName(task);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
-  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
-  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
-  const showDataChannel =
-    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
-  const isDem = task.category === "dem_convert";
   const currentNisarState =
     nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
       ? nisarMetaState
@@ -650,6 +853,14 @@ export function DownloadTaskRow({
             return fallbackMeta ? { ...item, metadata: fallbackMeta } : item;
           })
         : inlineItems;
+  const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
+  const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
+  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
+  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
+  const showDataChannel =
+    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
+  const isDem = task.category === "dem_convert";
   const currentNisarTotalCount =
     currentNisarState?.totalCount ??
     (currentScenePage ? currentScenePage.items.length + currentScenePage.hiddenCount : null) ??
@@ -840,7 +1051,11 @@ export function DownloadTaskRow({
   // 拼接第二行摘要信息
   const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
   if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
-  if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
+  if (
+    task.dataset &&
+    !shouldHideRedundantDatasetToken(task.dataset) &&
+    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST")
+  ) {
     line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
@@ -853,17 +1068,22 @@ export function DownloadTaskRow({
     }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
-      const done =
-        typeof task.completed_items_count === "number"
-          ? task.completed_items_count
-          : task.status === "completed"
-            ? task.items_count
-            : 0;
+      const counts = computeBurstDisplayCounts({
+        itemsCount: task.items_count,
+        completedItemsCount: task.completed_items_count,
+        taskStatus: task.status,
+        itemsUnit: task.items_unit,
+        isOrbitTask,
+        isBurstTask,
+        rawSceneItems,
+        groupedSceneItems: sceneItems,
+        hiddenCount: currentScenePage?.hiddenCount ?? 0,
+      });
       line2Parts.push({
         text:
-          task.items_unit === "files" || isOrbitTask
-            ? t("downloads.row.fileCount", { done, total: task.items_count })
-            : t("downloads.row.sceneCount", { done, total: task.items_count }),
+          counts.unit === "files"
+            ? t("downloads.row.fileCount", { done: counts.done, total: counts.total })
+            : t("downloads.row.sceneCount", { done: counts.done, total: counts.total }),
       });
     }
     const hasNetworkBytes =
@@ -1442,6 +1662,18 @@ export function DownloadTaskRow({
                           text={item.scene_id}
                           className="font-mono text-xs flex-1 text-sp-text"
                         />
+                        {(() => {
+                          const extSummary = burstExtensionSummary(item.asset_basenames);
+                          return extSummary ? (
+                            <span
+                              data-testid="burst-pair-badge"
+                              className="shrink-0 rounded-sp-xs bg-sp-surface px-1.5 py-0.5 font-mono text-xs leading-none text-sp-text-muted border border-sp-line whitespace-nowrap"
+                              title={item.asset_basenames?.join(", ")}
+                            >
+                              {extSummary}
+                            </span>
+                          ) : null;
+                        })()}
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
                           {item.status === "running" && !itemDenominator ? (
                             <div
@@ -1491,62 +1723,67 @@ export function DownloadTaskRow({
                           !isGacosWebform &&
                           !independentOrbit &&
                           Boolean(item.item_id) &&
-                          Boolean(onItemAction) && (
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              {(item.status === "running" || item.status === "queued") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "pause")}
-                                  aria-label={`暂停 ${item.scene_id}`}
-                                  title="暂停此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
-                                >
-                                  <Pause className="h-3 w-3" />
-                                </button>
-                              )}
-                              {item.status === "paused" && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "resume")}
-                                  aria-label={`继续 ${item.scene_id}`}
-                                  title="继续此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
-                                >
-                                  <Play className="h-3 w-3" />
-                                </button>
-                              )}
-                              {(item.status === "failed" ||
-                                item.status === "cancelled" ||
-                                item.status === "interrupted") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "retry")}
-                                  aria-label={`重试 ${item.scene_id}`}
-                                  title="重试此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-warning-text hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                </button>
-                              )}
-                              {(item.status === "running" ||
-                                item.status === "queued" ||
-                                item.status === "paused") && (
-                                <button
-                                  type="button"
-                                  disabled={itemBusyKey !== null}
-                                  onClick={() => void runSceneItemAction(item, "cancel")}
-                                  aria-label={`取消 ${item.scene_id}`}
-                                  title="取消此景下载"
-                                  className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          Boolean(onItemAction) && (() => {
+                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
+                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
+                            const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
+                            if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
+                              return null;
+                            }
+                            return (
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                {canPauseItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "pause")}
+                                    aria-label={`暂停 ${item.scene_id}`}
+                                    title="暂停此景下载"
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Pause className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canResumeItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    aria-label={`继续 ${item.scene_id}`}
+                                    title="继续此景下载"
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <Play className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canRetryItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "retry")}
+                                    aria-label={`重试 ${item.scene_id}`}
+                                    title="重试此景下载"
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-warning-text hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                  </button>
+                                )}
+                                {canCancelItem && (
+                                  <button
+                                    type="button"
+                                    disabled={itemBusyKey !== null}
+                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    aria-label={`取消 ${item.scene_id}`}
+                                    title="取消此景下载"
+                                    className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })()}
                       </div>
                       {item.failure?.reason_zh && (() => {
                         const cleanReason =

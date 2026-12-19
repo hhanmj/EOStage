@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import {
+  MAP_AOI_BOUNDARY_PANE_Z_INDEX,
+  MAP_PREVIEW_PANE_Z_INDEX,
+  MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
+} from "./mapLayerOrder.ts";
 
 const css = readFileSync(new URL("../index.css", import.meta.url), "utf8");
 const workbenchMap = readFileSync(
@@ -53,4 +58,28 @@ test("scene focus contract rejects broad focus-outline fixtures", () => {
   for (const fixture of fixtures) {
     assert.throws(() => assertSceneFocusOutlineContract(fixture), assert.AssertionError);
   }
+});
+
+test("2D Leaflet aoi-boundary-pane sits strictly below gis-scene-footprints so AOI fill never covers scene highlights", () => {
+  assert.ok(
+    MAP_AOI_BOUNDARY_PANE_Z_INDEX > MAP_PREVIEW_PANE_Z_INDEX,
+    "AOI outline stays visible above base preview panes",
+  );
+  assert.ok(
+    MAP_AOI_BOUNDARY_PANE_Z_INDEX < MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
+    `expected aoi-boundary-pane (${MAP_AOI_BOUNDARY_PANE_Z_INDEX}) < gis-scene-footprints (${MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX})`,
+  );
+  assert.match(
+    workbenchMap,
+    /name="aoi-boundary-pane"[\s\S]*?zIndex:\s*MAP_AOI_BOUNDARY_PANE_Z_INDEX/,
+  );
+  assert.match(
+    workbenchMap,
+    /name="gis-scene-footprints"[\s\S]*?MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX/,
+  );
+  // Selected scene entry is ordered after unselected and hovered entries inside gis-scene-footprints.
+  assert.match(
+    workbenchMap,
+    /entries\.filter\(\(entry\) => sceneIdentity\(entry\.scene\) === selectedSceneId\)/,
+  );
 });

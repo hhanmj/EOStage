@@ -9901,10 +9901,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const productTypeStr = rowScene?.product_type?.trim().toUpperCase() || (isAgentIsolatedCall ? "SLC" : productType || "SLC");
-      const orbitApplicable = isSentinel1OrbitApplicable(targetResourceId, productTypeStr);
+      const isBurst =
+        targetResourceId === "science.sentinel-1.slc-burst.v1" ||
+        targetResourceId.includes("slc-burst") ||
+        productTypeStr === "SLC-BURST" ||
+        productTypeStr === "BURST" ||
+        rowScene?.dataset?.trim().toUpperCase() === "SLC-BURST" ||
+        rowScene?.product_type?.trim().toUpperCase() === "SLC-BURST" ||
+        rowScene?.product_type?.trim().toUpperCase() === "BURST";
+      const effectiveProductTypeStr = isBurst ? "SLC-BURST" : productTypeStr;
+      const orbitApplicable = isSentinel1OrbitApplicable(targetResourceId, effectiveProductTypeStr);
       const sarCompanionApplicable = isSentinel1Resource(targetResourceId);
       const orbitPreference = orbitApplicable
-        ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(targetResourceId, productTypeStr))
+        ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(targetResourceId, effectiveProductTypeStr))
         : false;
       const gacosPreference = sarCompanionApplicable
         ? Boolean(companionStateRef.current.gacos)
@@ -9912,8 +9921,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       const demPreference = sarCompanionApplicable
         ? Boolean(companionStateRef.current.dem)
         : false;
-      const isBurst = productTypeStr === "SLC-BURST" || productTypeStr === "BURST";
-      const sentinel1Slc = (targetResourceId === "science.sentinel-1.standard.v1" || targetResourceId.includes("sentinel-1")) && productTypeStr === "SLC";
+      const sentinel1Slc =
+        !isBurst &&
+        (targetResourceId === "science.sentinel-1.standard.v1" || targetResourceId.includes("sentinel-1")) &&
+        effectiveProductTypeStr === "SLC";
 
       const rowDraftAoiBbox = isAgentIsolatedCall
         ? (agentWs?.workingAoi ?? null)
@@ -9939,7 +9950,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
                   allow_companion_gacos: true,
                   request_gacos: batchSettings?.includeGacos ?? gacosPreference,
-                  source_key: getOrbitPreferenceSourceKey(targetResourceId, productTypeStr),
+                  source_key: getOrbitPreferenceSourceKey(targetResourceId, effectiveProductTypeStr),
                 }
               : sarCompanionApplicable
                 ? {
@@ -10103,18 +10114,32 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           return;
         }
         const productTypeStr = grp.scenes[0]?.product_type?.trim().toUpperCase() || "SLC";
-        const orbitApplicable = isSentinel1OrbitApplicable(grp.resourceId, productTypeStr);
+        const isBurst =
+          grp.resourceId === "science.sentinel-1.slc-burst.v1" ||
+          grp.resourceId.includes("slc-burst") ||
+          productTypeStr === "SLC-BURST" ||
+          productTypeStr === "BURST" ||
+          (grp.scenes.length > 0 &&
+            grp.scenes.every(
+              (s) =>
+                s.dataset?.trim().toUpperCase() === "SLC-BURST" ||
+                s.product_type?.trim().toUpperCase() === "SLC-BURST" ||
+                s.product_type?.trim().toUpperCase() === "BURST",
+            ));
+        const effectiveProductTypeStr = isBurst ? "SLC-BURST" : productTypeStr;
+        const orbitApplicable = isSentinel1OrbitApplicable(grp.resourceId, effectiveProductTypeStr);
         const sarCompanionApplicable = isSentinel1Resource(grp.resourceId);
         const orbitPreference = orbitApplicable
           ? (companionStateRef.current.preciseOrbit ??
-              getPreciseOrbitPreference(grp.resourceId, productTypeStr))
+              getPreciseOrbitPreference(grp.resourceId, effectiveProductTypeStr))
           : false;
         const gacosPreference = sarCompanionApplicable ? Boolean(companionStateRef.current.gacos) : false;
         const demPreference = sarCompanionApplicable ? Boolean(companionStateRef.current.dem) : false;
         const sentinel1Slc =
+          !isBurst &&
           (grp.resourceId === "science.sentinel-1.standard.v1" ||
             grp.resourceId.includes("sentinel-1")) &&
-          productTypeStr === "SLC";
+          effectiveProductTypeStr === "SLC";
         const checkedDraftAoiBbox = agentWs?.workingAoi ?? null;
         const checkedDraftAoiGeometry = agentWs?.workingGeometry ?? null;
         setDownloadConfirmationDraft(
@@ -10128,7 +10153,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             frozenAoiGeometry: checkedDraftAoiGeometry ? structuredClone(checkedDraftAoiGeometry) : null,
             frozenSelectedScenes: [...grp.scenes],
             acquisition: {
-              kind: sentinel1Slc ? "sentinel1" : "generic_sar",
+              kind: sentinel1Slc ? "sentinel1" : isBurst ? "burst" : "generic_sar",
               frozenParameters: {
                 ...(orbitApplicable
                   ? {
@@ -10136,7 +10161,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
                       allow_companion_gacos: true,
                       request_gacos: batchSettings?.includeGacos ?? gacosPreference,
-                      source_key: getOrbitPreferenceSourceKey(grp.resourceId, productTypeStr),
+                      source_key: getOrbitPreferenceSourceKey(grp.resourceId, effectiveProductTypeStr),
                     }
                   : sarCompanionApplicable
                     ? {
@@ -10610,10 +10635,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           ? confirmedDownloadSettings
           : null;
         const productTypeStr = productType?.trim().toUpperCase() || "SLC";
-        const orbitApplicable = isSentinel1OrbitApplicable(activeResourceId, productTypeStr);
+        const isBurst =
+          activeResourceId === "science.sentinel-1.slc-burst.v1" ||
+          activeResourceId.includes("slc-burst") ||
+          productTypeStr === "SLC-BURST" ||
+          productTypeStr === "BURST" ||
+          (scenes.length > 0 &&
+            scenes.every(
+              (s) =>
+                s.dataset?.trim().toUpperCase() === "SLC-BURST" ||
+                s.product_type?.trim().toUpperCase() === "SLC-BURST" ||
+                s.product_type?.trim().toUpperCase() === "BURST",
+            ));
+        const effectiveProductTypeStr = isBurst ? "SLC-BURST" : productTypeStr;
+        const orbitApplicable = isSentinel1OrbitApplicable(activeResourceId, effectiveProductTypeStr);
         const sarCompanionApplicable = isSentinel1Resource(activeResourceId);
         const orbitPreference = orbitApplicable
-          ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(activeResourceId, productTypeStr))
+          ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(activeResourceId, effectiveProductTypeStr))
           : false;
         const gacosPreference = sarCompanionApplicable
           ? Boolean(companionStateRef.current.gacos)
@@ -10621,8 +10659,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         const demPreference = sarCompanionApplicable
           ? Boolean(companionStateRef.current.dem)
           : false;
-        const isBurst = productTypeStr === "SLC-BURST" || productTypeStr === "BURST";
-        const sentinel1Slc = (activeResourceId === "science.sentinel-1.standard.v1" || activeResourceId.includes("sentinel-1")) && productTypeStr === "SLC";
+        const sentinel1Slc =
+          !isBurst &&
+          (activeResourceId === "science.sentinel-1.standard.v1" || activeResourceId.includes("sentinel-1")) &&
+          effectiveProductTypeStr === "SLC";
         setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
           sourceBatchId: batchId,
           sourceBatchRevision: revision,
@@ -10644,7 +10684,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                     download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
                     allow_companion_gacos: true,
                     request_gacos: batchSettings?.includeGacos ?? gacosPreference,
-                    source_key: getOrbitPreferenceSourceKey(activeResourceId, productTypeStr),
+                    source_key: getOrbitPreferenceSourceKey(activeResourceId, effectiveProductTypeStr),
                   }
                 : sarCompanionApplicable
                   ? {
@@ -10762,10 +10802,23 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     const productTypeStr = productType?.trim().toUpperCase() || "SLC";
-    const orbitApplicable = isSentinel1OrbitApplicable(activeResourceId, productTypeStr);
+    const isBurst =
+      activeResourceId === "science.sentinel-1.slc-burst.v1" ||
+      activeResourceId.includes("slc-burst") ||
+      productTypeStr === "SLC-BURST" ||
+      productTypeStr === "BURST" ||
+      (checkedScenes.length > 0 &&
+        checkedScenes.every(
+          (s) =>
+            s.dataset?.trim().toUpperCase() === "SLC-BURST" ||
+            s.product_type?.trim().toUpperCase() === "SLC-BURST" ||
+            s.product_type?.trim().toUpperCase() === "BURST",
+        ));
+    const effectiveProductTypeStr = isBurst ? "SLC-BURST" : productTypeStr;
+    const orbitApplicable = isSentinel1OrbitApplicable(activeResourceId, effectiveProductTypeStr);
     const sarCompanionApplicable = isSentinel1Resource(activeResourceId);
     const orbitPreference = orbitApplicable
-      ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(activeResourceId, productTypeStr))
+      ? (companionStateRef.current.preciseOrbit ?? getPreciseOrbitPreference(activeResourceId, effectiveProductTypeStr))
       : false;
     const gacosPreference = sarCompanionApplicable
       ? Boolean(companionStateRef.current.gacos)
@@ -10773,8 +10826,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const demPreference = sarCompanionApplicable
       ? Boolean(companionStateRef.current.dem)
       : false;
-    const isBurst = productTypeStr === "SLC-BURST" || productTypeStr === "BURST";
-    const sentinel1Slc = (activeResourceId === "science.sentinel-1.standard.v1" || activeResourceId.includes("sentinel-1")) && productTypeStr === "SLC";
+    const sentinel1Slc =
+      !isBurst &&
+      (activeResourceId === "science.sentinel-1.standard.v1" || activeResourceId.includes("sentinel-1")) &&
+      effectiveProductTypeStr === "SLC";
 
     setDownloadConfirmationDraft(createDownloadAcquisitionDraft({
       sourceBatchId: currentView.batch_id,
@@ -10794,7 +10849,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 download_orbit: batchSettings?.includePreciseOrbit ?? orbitPreference,
                 allow_companion_gacos: true,
                 request_gacos: batchSettings?.includeGacos ?? gacosPreference,
-                source_key: getOrbitPreferenceSourceKey(activeResourceId, productTypeStr),
+                source_key: getOrbitPreferenceSourceKey(activeResourceId, effectiveProductTypeStr),
               }
             : sarCompanionApplicable
               ? {
