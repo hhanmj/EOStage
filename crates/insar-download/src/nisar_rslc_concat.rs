@@ -2456,6 +2456,117 @@ fn collect_group_dataset_paths(
     Ok(())
 }
 
+unsafe fn h5_type_is_fixed_non_vlen(tid: hdf5_sys::h5i::hid_t) -> bool {
+    use hdf5_sys::h5t::{
+        H5T_class_t, H5Tclose, H5Tget_class, H5Tget_member_type, H5Tget_nmembers, H5Tget_super,
+        H5Tis_variable_str,
+    };
+    let cls = H5Tget_class(tid);
+    match cls {
+        H5T_class_t::H5T_INTEGER
+        | H5T_class_t::H5T_FLOAT
+        | H5T_class_t::H5T_BITFIELD
+        | H5T_class_t::H5T_OPAQUE
+        | H5T_class_t::H5T_TIME => true,
+        H5T_class_t::H5T_STRING => H5Tis_variable_str(tid) <= 0,
+        H5T_class_t::H5T_ENUM | H5T_class_t::H5T_ARRAY => {
+            let super_tid = H5Tget_super(tid);
+            if super_tid < 0 {
+                return false;
+            }
+            let ok = h5_type_is_fixed_non_vlen(super_tid);
+            H5Tclose(super_tid);
+            ok
+        }
+        H5T_class_t::H5T_COMPOUND => {
+            let n = H5Tget_nmembers(tid);
+            if n < 0 {
+                return false;
+            }
+            let Ok(n_u32) = u32::try_from(n) else {
+                return false;
+            };
+            for i in 0..n_u32 {
+                let mtid = H5Tget_member_type(tid, i);
+                if mtid < 0 {
+                    return false;
+                }
+                let ok = h5_type_is_fixed_non_vlen(mtid);
+                H5Tclose(mtid);
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn read_fixed_metadata_raw_bytes(
+    ds: &hdf5::Dataset,
+    path: &str,
+) -> Result<(i32, usize, Vec<usize>, Vec<u8>), NisarRslcConcatError> {
+    let sh = ds.shape();
+    let npoints = sh
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            NisarRslcConcatError::VerificationFailed(format!(
+                "metadata dataset {path} shape overflow: {sh:?}"
+            ))
+        })?;
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        let tid = H5Dget_type(ds.id());
+        if tid < 0 {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "H5Dget_type failed on metadata dataset {path}"
+            )));
+        }
+        let cls = hdf5_sys::h5t::H5Tget_class(tid);
+        if !h5_type_is_fixed_non_vlen(tid) {
+            H5Tclose(tid);
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "unsupported variable-length or non-fixed metadata dataset {path} (class={cls:?})"
+            )));
+        }
+        let elem_size = hdf5_sys::h5t::H5Tget_size(tid);
+        if elem_size == 0 {
+            H5Tclose(tid);
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "metadata dataset {path} has zero element size"
+            )));
+        }
+        let Some(byte_len) = npoints.checked_mul(elem_size) else {
+            H5Tclose(tid);
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "metadata dataset {path} byte size overflow ({npoints} * {elem_size})"
+            )));
+        };
+        let mut buf = vec![0u8; byte_len];
+        if byte_len > 0 {
+            let rc = H5Dread(
+                ds.id(),
+                tid,
+                hdf5_sys::h5s::H5S_ALL,
+                hdf5_sys::h5s::H5S_ALL,
+                hdf5_sys::h5p::H5P_DEFAULT,
+                buf.as_mut_ptr().cast(),
+            );
+            H5Tclose(tid);
+            if rc < 0 {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "H5Dread failed on fixed-size metadata dataset {path}"
+                )));
+            }
+        } else {
+            H5Tclose(tid);
+        }
+        Ok((cls as i32, elem_size, sh, buf))
+    }
+}
+
 fn hash_metadata_dataset(
     file: &H5File,
     path: &str,
@@ -2491,12 +2602,16 @@ fn hash_metadata_dataset(
         hasher.update((s.len() as u64).to_le_bytes());
         hasher.update(s.as_bytes());
     } else {
-        let sh = ds.shape();
-        hasher.update(b"other:");
+        let (cls_id, elem_size, sh, bytes) = read_fixed_metadata_raw_bytes(&ds, path)?;
+        hasher.update(b"fixed:");
+        hasher.update(cls_id.to_le_bytes());
+        hasher.update((elem_size as u64).to_le_bytes());
         hasher.update((sh.len() as u64).to_le_bytes());
         for d in sh {
             hasher.update((d as u64).to_le_bytes());
         }
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
     }
     Ok(())
 }
@@ -7450,6 +7565,108 @@ mod tests {
         assert!(second_d.collision_renamed);
         assert_ne!(second_d.output_path, first_d.output_path);
         assert_eq!(fs::read(&first_d.output_path).unwrap(), corrupt_d);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_rejects_modified_enum_metadata_dataset() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("reuse_enum_hash");
+        let (f73, f74) = write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+
+        // Attach a fixed-size H5T_ENUM metadata dataset to both inputs under metadata/.
+        let write_enum_ds = |path: &Path, val: u8| {
+            let h5 = H5File::open_rw(path).unwrap();
+            let grp = h5.group("/science/LSAR/RSLC/metadata").unwrap();
+            let _ = grp.unlink("qaModeEnum");
+            let _guard = hdf5_sys::LOCK.lock();
+            unsafe {
+                let etid = hdf5_sys::h5t::H5Tenum_create(*hdf5_sys::h5t::H5T_STD_U8LE);
+                assert!(etid >= 0);
+                let n0 = CString::new("NOMINAL").unwrap();
+                let n1 = CString::new("DEGRADED").unwrap();
+                let v0: u8 = 0;
+                let v1: u8 = 1;
+                assert!(
+                    hdf5_sys::h5t::H5Tenum_insert(etid, n0.as_ptr(), (&v0 as *const u8).cast())
+                        >= 0
+                );
+                assert!(
+                    hdf5_sys::h5t::H5Tenum_insert(etid, n1.as_ptr(), (&v1 as *const u8).cast())
+                        >= 0
+                );
+                let dims: [u64; 1] = [2];
+                let sid = hdf5_sys::h5s::H5Screate_simple(1, dims.as_ptr(), std::ptr::null());
+                assert!(sid >= 0);
+                let dname = CString::new("qaModeEnum").unwrap();
+                let did = H5Dcreate2(
+                    grp.id(),
+                    dname.as_ptr(),
+                    etid,
+                    sid,
+                    hdf5_sys::h5p::H5P_DEFAULT,
+                    hdf5_sys::h5p::H5P_DEFAULT,
+                    hdf5_sys::h5p::H5P_DEFAULT,
+                );
+                assert!(did >= 0);
+                let buf = [val, 0u8];
+                assert!(
+                    H5Dwrite(
+                        did,
+                        etid,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        buf.as_ptr().cast(),
+                    ) >= 0
+                );
+                H5Dclose(did);
+                hdf5_sys::h5s::H5Sclose(sid);
+                H5Tclose(etid);
+            }
+            h5.flush().unwrap();
+        };
+        write_enum_ds(&f73, 0);
+        write_enum_ds(&f74, 0);
+
+        let aoi = Some([94.0, 29.1, 94.9, 29.9]);
+        let out_dir = dir.join("out");
+        let first = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat with H5T_ENUM metadata should succeed");
+        assert!(!first.collision_renamed);
+
+        // Mutate the enum value in the existing output (same shape, same enum dtype!).
+        write_enum_ds(&first.output_path, 1);
+        let modified_bytes = fs::read(&first.output_path).unwrap();
+        assert!(existing_file_matches_identity(
+            &first.output_path,
+            &first.concat_fingerprint
+        ));
+
+        let second = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("modified H5T_ENUM metadata must reject reuse via suffixed no-clobber file");
+        assert!(second.collision_renamed);
+        assert_ne!(second.output_path, first.output_path);
+        assert_eq!(fs::read(&first.output_path).unwrap(), modified_bytes);
 
         let _ = fs::remove_dir_all(&dir);
     }
