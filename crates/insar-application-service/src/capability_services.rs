@@ -492,7 +492,7 @@ fn feature_name(feature: &Value, name_field: Option<&str>, index: usize) -> Stri
 }
 
 fn feature_collection(value: &Value) -> Result<(Value, Vec<Value>), ApplicationServiceError> {
-    let features = json_features(value);
+    let mut features = json_features(value);
     if features.is_empty() {
         return Err(invalid(
             "AOI 只接受 Polygon、MultiPolygon 或 FeatureCollection",
@@ -506,6 +506,10 @@ fn feature_collection(value: &Value) -> Result<(Value, Vec<Value>), ApplicationS
         .any(|feature| geometry_of(feature).is_none_or(|geometry| !polygonal_geometry(geometry)))
     {
         return Err(invalid("AOI 中存在无效或非面几何"));
+    }
+    for feature in &mut features {
+        insar_gis::normalize_geojson_polygon_rings(feature)
+            .map_err(|err| invalid(err.to_string()))?;
     }
     let normalized = json!({
         "type": "FeatureCollection",

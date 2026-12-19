@@ -69,7 +69,16 @@ import {
   useNativeVectorDropTarget,
   vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
-import { openExternalUrl, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import {
+  advanceWorkingAoiMutationEpoch,
+  captureWorkingAoiMutationEpoch,
+  isCancelledWorkingAoiResult,
+  openExternalUrl,
+  type AoiPreviewOk,
+  type Bbox,
+  type Json,
+  type SceneRow,
+} from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
 import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
@@ -3118,19 +3127,44 @@ function WorkbenchMapComponent({
 
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const [vectorFeatureBusy, setVectorFeatureBusy] = useState(false);
+  const vectorImportVersionRef = useRef(0);
 
-  const importPreview = useCallback(async (preview: AoiPreviewOk, name: string, featureIds?: string[], displayName?: string) => {
-    const result = await importVectorPreview(preview, name, { persistWorkingAoi: true, featureIds, displayName });
+  const importPreview = useCallback(async (
+    preview: AoiPreviewOk,
+    name: string,
+    featureIds?: string[],
+    displayName?: string,
+    existingToken?: { version: number; epoch: number },
+  ) => {
+    const version = existingToken?.version ?? ++vectorImportVersionRef.current;
+    const epoch = existingToken?.epoch ?? advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      version === vectorImportVersionRef.current &&
+      epoch === captureWorkingAoiMutationEpoch();
+    const result = await importVectorPreview(preview, name, {
+      persistWorkingAoi: true,
+      featureIds,
+      displayName,
+      shouldCommit: isCurrent,
+    });
+    if (!isCurrent() || isCancelledWorkingAoiResult(result)) return false;
     applyDroppedVectorResult(result);
     return result.ok;
   }, [applyDroppedVectorResult]);
 
-  const beginVectorPreview = useCallback((preview: AoiPreviewOk, name: string) => {
+  const beginVectorPreview = useCallback((
+    preview: AoiPreviewOk,
+    name: string,
+    token?: { version: number; epoch: number },
+  ) => {
+    if (token && (token.version !== vectorImportVersionRef.current || token.epoch !== captureWorkingAoiMutationEpoch())) {
+      return;
+    }
     if ((preview.features?.length ?? 0) > 1) {
       setPendingVectorPreview(preview);
       return;
     }
-    void importPreview(preview, name);
+    void importPreview(preview, name, undefined, undefined, token);
   }, [importPreview]);
 
   useNativeVectorDropTarget({
@@ -3144,17 +3178,29 @@ function WorkbenchMapComponent({
         return;
       }
       if (!onVectorAoiImported) return;
+      const version = ++vectorImportVersionRef.current;
+      const epoch = advanceWorkingAoiMutationEpoch();
+      const isCurrent = () =>
+        version === vectorImportVersionRef.current &&
+        epoch === captureWorkingAoiMutationEpoch();
       setVectorImportBusy(true);
       void previewVectorFromNativePaths(paths)
         .then((result) => {
+          if (!isCurrent()) return;
           if (!result.ok) {
             setVectorDropError(result.error);
             return;
           }
-          beginVectorPreview(result.preview, result.primaryFile);
+          beginVectorPreview(result.preview, result.primaryFile, { version, epoch });
         })
-        .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
-        .finally(() => setVectorImportBusy(false));
+        .catch((err) => {
+          if (isCurrent()) {
+            setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+          }
+        })
+        .finally(() => {
+          if (version === vectorImportVersionRef.current) setVectorImportBusy(false);
+        });
     },
   });
   const [containerWidth, setContainerWidth] = useState<number>(1000);
@@ -4990,17 +5036,29 @@ function WorkbenchMapComponent({
           return;
         }
         if (!onVectorAoiImported) return;
+        const version = ++vectorImportVersionRef.current;
+        const epoch = advanceWorkingAoiMutationEpoch();
+        const isCurrent = () =>
+          version === vectorImportVersionRef.current &&
+          epoch === captureWorkingAoiMutationEpoch();
         setVectorImportBusy(true);
         void previewVectorFromHtml5Files(files)
           .then((result) => {
+            if (!isCurrent()) return;
             if (!result.ok) {
               setVectorDropError(result.error);
               return;
             }
-            beginVectorPreview(result.preview, result.primaryFile);
+            beginVectorPreview(result.preview, result.primaryFile, { version, epoch });
           })
-          .catch((err) => setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))))
-          .finally(() => setVectorImportBusy(false));
+          .catch((err) => {
+            if (isCurrent()) {
+              setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+            }
+          })
+          .finally(() => {
+            if (version === vectorImportVersionRef.current) setVectorImportBusy(false);
+          });
       }}
     >
       {globeMode ? (

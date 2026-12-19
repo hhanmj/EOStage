@@ -326,6 +326,10 @@ export const errors = {
     dlrEnmapPortalHint: "DLR EOC 公开目录暂不可用；若已确认景号，请前往 eoweb.dlr.de 登录下载。",
     tiandituTokenRequired: "批量下载天地图瓦片需要配置您自己的天地图 Key，请在「设置 → 数据服务账号」中填写后重试。",
     openTiandituAccount: "前往配置天地图 Token",
+    aoiGeometryInvalid: "矢量范围几何无效，请检查多边形闭合、顶点与坐标是否合法后重试。",
+    aoiFormatUnsupported: "不支持该矢量文件格式，请选择 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ。",
+    aoiImportFailedFallback: "无法导入或解析该矢量文件，请检查文件内容后重试。",
+    aoiNormalizeFailedFallback: "无法完成矢量范围归一化，请检查多边形拓扑后重试。",
   },
   messageKeys: {
     shell: {

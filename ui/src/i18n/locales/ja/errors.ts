@@ -328,6 +328,10 @@ export const errors: Messages["errors"] = {
     dlrEnmapPortalHint: "DLR EOC の公開 STAC カタログが一時的に利用できません。シーン ID を確認後、eoweb.dlr.de にログインしてダウンロードしてください。",
     tiandituTokenRequired: "天地図タイルのバッチダウンロードにはご自身の天地図 Key が必要です。「設定 → データサービスアカウント」で入力してから再試行してください。",
     openTiandituAccount: "天地図 Token を設定",
+    aoiGeometryInvalid: "ベクター範囲のジオメトリが無効です。ポリゴンの閉合・頂点・座標を確認してから再試行してください。",
+    aoiFormatUnsupported: "未対応のベクターファイル形式です。GeoJSON、JSON、Shapefile（.shp または .zip）、KML、KMZ を選択してください。",
+    aoiImportFailedFallback: "ベクターファイルをインポートまたは解析できませんでした。ファイル内容を確認して再試行してください。",
+    aoiNormalizeFailedFallback: "ベクター範囲を正規化できませんでした。ポリゴンのトポロジを確認して再試行してください。",
   },
   messageKeys: {
     shell: {

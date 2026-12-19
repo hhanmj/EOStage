@@ -220,6 +220,37 @@ export function formatBridgeErrorValue(
     if (codeText === "V3_STORE_READINESS_UNSUPPORTED" && contextValue === "formal_dem_credential") {
       return t("errors.bridgeText.demCredentialUnavailable");
     }
+    const aoiContextPrefix = /^(AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:\s*(.*)$/.exec(contextValue);
+    const aoiKind =
+      codeText === "AOI_GEOMETRY_INVALID" || aoiContextPrefix?.[1] === "AOI_GEOMETRY_INVALID"
+        ? "geometry"
+        : codeText === "AOI_FORMAT_UNSUPPORTED" || aoiContextPrefix?.[1] === "AOI_FORMAT_UNSUPPORTED"
+          ? "format"
+          : codeText === "AOI_PREVIEW_INVALID"
+            ? "preview"
+            : codeText === "AOI_NORMALIZE_INVALID"
+              ? "normalize"
+              : null;
+    if (aoiKind) {
+      const strippedDetail = (aoiContextPrefix ? aoiContextPrefix[2] : contextValue).trim();
+      const safeAoiDetail = strippedDetail.length > 0
+        && strippedDetail.length <= 240
+        && /^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、（）]+$/u.test(strippedDetail)
+        && !containsInternalContextTerm(strippedDetail)
+        && !/(?:password|token|secret|authorization|api_key|api_secret|private_key|client_secret|ya29\.|\b(?:Bearer|Basic)\b)/i.test(strippedDetail)
+        && !strippedDetail.includes("://")
+        && !/[A-Za-z]:[\\/]/.test(strippedDetail)
+        && !/(?:^|[\s([{"'])\/(?:[A-Za-z0-9._-]+\/){2,}/.test(strippedDetail)
+        ? strippedDetail
+        : "";
+      if (safeAoiDetail && (sourceLocale || !CJK_TEXT.test(safeAoiDetail))) {
+        return safeAoiDetail;
+      }
+      if (aoiKind === "geometry") return t("errors.bridgeText.aoiGeometryInvalid");
+      if (aoiKind === "format") return t("errors.bridgeText.aoiFormatUnsupported");
+      if (aoiKind === "normalize") return t("errors.bridgeText.aoiNormalizeFailedFallback");
+      return t("errors.bridgeText.aoiImportFailedFallback");
+    }
     const contextContainsInternalTerm = containsInternalContextTerm(contextValue);
     const safeContext = contextValue.length > 0
       && contextValue.length <= 240
