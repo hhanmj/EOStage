@@ -8,8 +8,8 @@
 //! held across a service call (the service takes the same lock).
 use crate::{
     aoi, catalog, citation,
-    executor::{self, ErrorClass, ExecutionError, Executor},
-    goal_manifest,
+    executor::{self, ErrorClass, ExecutionError, Executor, ToolPort},
+    experts, goal_manifest,
     guardrails::{self, S1PolarizationDecision, SearchCircuitBreaker},
     history,
     host::{self, HostPort, UnifiedApplication},
@@ -1437,7 +1437,9 @@ create_task 执行结果里的 output_dir_source 与 output_dir_note_zh 说明�
 最终回答直接用清晰自然的中文 Markdown 写给用户看（支持小标题、列表、表格与加粗重点），主机将自动挂载本次运行核验过的批次与任务证据卡片：\
 正文中不要复述内部编号（task-…、run-…、plan-…、batch-…），\
 也不要写英文状态词（queued、running、paused、completed、failed、cancelled、interrupted），改用与任务卡相同的说法（排队中、传输中、已暂停、已完成、已失败、已取消、已中断），\
-任务与批次用数据源、区域、日期、景数等描述。（如需显式附带结构化引用，仍兼容输出单个 {\"text\":\"…\",\"claims\":[…]} JSON 对象，引用只能指向本次运行实际读到的任务或批次。）";
+任务与批次用数据源、区域、日期、景数等描述。（如需显式附带结构化引用，仍兼容输出单个 {\"text\":\"…\",\"claims\":[…]} JSON 对象，引用只能指向本次运行实际读到的任务或批次。）\
+专家委派：当子任务边界清晰、自包含，且专家方法论能显著提高质量时，调用 `delegate_expert` 交给对应专家（能用你的全部只读与查询工具，但不能提交计划、不能直接写文件或建任务）。专家有独立上下文，看不到本会话历史：`task` 必须自包含（用户目标、范围、已知数据/批次/任务编号或本机路径），`report` 写清必须汇报的内容（产物路径、关键数值、字段图层名、坐标系、未完成项）。不要为普通读写、一次查询、单次转换而委派；专家已做过的事不要重复做。\
+专家是只读执行者：需要向用户确认或提交计划的写操作（设置工作区、发起检索、建任务、控制任务、导出文件）仍由你根据专家汇报，用 `propose_plan` 提交并等待确认卡。若用户消息里用 `@专家名` 点名了专家，必须对该专家发起真实的 `delegate_expert` 调用。";
 
 const CASUAL_SYSTEM_PROMPT: &str = "你是 EOStage 遥感与地球科学智能工作台助手。用户当前处于日常问候阶段：请直接用自然、友好的简短中文（或随用户语言）回复，不要输出 JSON，不要调用任何工具。（消息末尾 [context] 中的 passive_workspace_snapshot 仅作当前界面状态参考，禁止据此主动检索或下载。）";
 
@@ -1514,6 +1516,9 @@ fn is_pure_casual_greeting(text: &str) -> bool {
 pub(crate) fn input_schema(tool_id: &str) -> Value {
     if tool_id == "goal_manifest" {
         return goal_manifest::schema();
+    }
+    if tool_id == "delegate_expert" {
+        return experts::delegate_expert_schema();
     }
     let page_size = json!({"type": "integer", "minimum": 1, "maximum": 100});
     let index = json!({"type": "integer", "minimum": 0, "description": "从 0 开始"});
@@ -1844,6 +1849,12 @@ pub fn model_tools() -> Vec<ToolDescription> {
         description: "Define, bind store-backed batch/task evidence, and check completion status for multi-item scientific data preparation checklists."
             .into(),
         parameters: input_schema("goal_manifest"),
+    });
+    described.push(ToolDescription {
+        name: "delegate_expert".into(),
+        description: "Delegate one self-contained sub-task to a built-in expert (a role prompt + working method in an isolated context) and wait for its report. Experts can use all read-only tools and skills, but cannot submit plans, write files or create download tasks; use them for analysis, data review, methodology-driven advice, or multi-step read-only work. The expert cannot see this conversation history: put every needed fact (goal, scope, ids, paths) into `task`, and list what must come back in `report`. Do not delegate simple one-step reads."
+            .into(),
+        parameters: input_schema("delegate_expert"),
     });
     described
 }
@@ -3392,6 +3403,11 @@ fn tool_target_label(tool_id: &str, args: &Value, summary: Option<&Value>) -> Op
             .map(str::to_owned)
     };
     let raw = match tool_id {
+        "delegate_expert" => pick_str("expert_id").map(|id| {
+            experts::find(&id)
+                .map(|expert| expert.display_zh.to_owned())
+                .unwrap_or(id)
+        }),
         "skill_read" => {
             let sid = pick_str("skill_id").or_else(|| pick_str("id"));
             let path = pick_str("file_path").or_else(|| pick_str("path"));
@@ -3691,6 +3707,33 @@ fn tool_output_summary(tool_id: &str, summary: &Value) -> Option<String> {
     }
 
     let body = match tool_id {
+        "delegate_expert" => {
+            let name = safe
+                .get("expert_name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    safe.get("expert_id")
+                        .and_then(Value::as_str)
+                        .and_then(experts::find)
+                        .map(|expert| expert.display_zh.to_owned())
+                })
+                .unwrap_or_else(|| "专家".to_owned());
+            let steps = safe.get("steps").and_then(Value::as_u64);
+            let result = safe
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match (result, steps) {
+                (Some(text), Some(n)) => {
+                    format!("{name} 已汇报（{n} 步）：{}", clip_summary_text(text, 120))
+                }
+                (Some(text), None) => format!("{name} 已汇报：{}", clip_summary_text(text, 120)),
+                (None, Some(n)) => format!("{name} 执行 {n} 步"),
+                (None, None) => format!("{name} 已回复"),
+            }
+        }
         "skill_read" => {
             let sid = safe
                 .get("skill_id")
@@ -6648,6 +6691,9 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
 
 struct TurnDispatcher<'h, S, M> {
     host: &'h AgentHost<S, M>,
+    /// The opened model of this run; experts reuse it (route and key stay
+    /// the coordinator's) instead of opening a second channel.
+    model: &'h (dyn Model + Send),
     run_id: String,
     session_id: String,
     run_epoch: u64,
@@ -6679,7 +6725,20 @@ struct TurnDispatcher<'h, S, M> {
     web_tainted: std::sync::atomic::AtomicBool,
     source_ledger: Mutex<crate::web::SourceLedger>,
     casual_fast_path: bool,
+    /// Experts delegated in this run, in call order (the parent budget).
+    expert_delegations: AtomicU64,
 }
+
+/// Most expert delegations one coordinator run may make.
+const MAX_EXPERT_DELEGATIONS_PER_RUN: u64 = 6;
+/// Most model calls one expert may make before it must report.
+const MAX_EXPERT_STEPS: usize = 8;
+/// Longest expert task text accepted from the coordinator.
+const MAX_EXPERT_TASK_CHARS: usize = 16_000;
+/// Longest expert report handed back to the coordinator.
+const MAX_EXPERT_RESULT_CHARS: usize = 16_000;
+/// Most tool calls one expert step may issue.
+const MAX_EXPERT_TOOL_CALLS_PER_STEP: usize = 8;
 
 impl<S, M> Dispatcher for TurnDispatcher<'_, S, M>
 where
@@ -7532,6 +7591,54 @@ where
                     Ok(result)
                 }
             };
+        }
+        if call.name == "delegate_expert" {
+            let started_ms = std::time::Instant::now();
+            let summary = self.run_delegate_expert(&call.arguments);
+            let ok = summary.get("ok") == Some(&Value::Bool(true));
+            let mut writer = lock(&self.writer);
+            if ok {
+                self.reset_failures();
+            } else {
+                self.note_failure();
+            }
+            let safe_in =
+                run::safe_value(&host::sanitize(&call.arguments)).unwrap_or_else(|_| json!({}));
+            let safe_out = run::safe_value(&host::sanitize(&summary)).unwrap_or_else(|_| {
+                json!({
+                    "ok": summary.get("ok").cloned().unwrap_or(Value::Null),
+                    "expert_id": summary.get("expert_id").cloned().unwrap_or(Value::Null),
+                    "note": "result_redacted",
+                })
+            });
+            let fp = format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&safe_out).unwrap_or_default())
+            );
+            let _ = self.host.trace(
+                &mut writer,
+                "tool_call",
+                &json!({
+                    "tool_id": "delegate_expert",
+                    "version": 1,
+                    "tier": "none",
+                    "input": safe_in,
+                    "duration_ms": u64::try_from(started_ms.elapsed().as_millis()).unwrap_or(u64::MAX),
+                }),
+            );
+            let _ = self.host.trace(
+                &mut writer,
+                "tool_result",
+                &json!({
+                    "tool_id": "delegate_expert",
+                    "summary": safe_out,
+                    "sha256": fp,
+                    "observed_at": now(),
+                    "source": "expert_delegate",
+                }),
+            );
+            round(if ok { "done" } else { "failed" }, true, Some(&summary));
+            return Ok(summary);
         }
         let mut ext_args = call.arguments.clone();
         if let Some(obj) = ext_args.as_object_mut() {
@@ -8449,6 +8556,441 @@ where
                 Ok(result)
             }
         }
+    }
+
+    /// Tools an expert may call: the catalog's direct read tools plus the
+    /// extension tools known to be read-only (and read-only MCP connectors).
+    /// Planning, file writes, download tasks and delegation are never offered.
+    fn expert_tools(&self) -> Vec<ToolDescription> {
+        let mut tools: Vec<ToolDescription> = catalog::catalog()
+            .tools
+            .into_iter()
+            .filter(|tool| tool.effect == "read" && tool.confirmation == "none")
+            .map(|tool| ToolDescription {
+                name: tool.tool_id.clone(),
+                description: tool.description.clone(),
+                parameters: input_schema(&tool.tool_id),
+            })
+            .collect();
+        for tool in self.host.service.application_extension_tools() {
+            let allowed = matches!(
+                tool.name.as_str(),
+                "skill_read"
+                    | "web_search"
+                    | "web_fetch"
+                    | "global_disaster_search"
+                    | "aoi_validate_boundary"
+                    | "nisar_subset_preflight"
+                    | "gis_toolchains_status"
+                    | "gee_catalog_search"
+                    | "gee_dataset_advisor"
+                    | "gee_export_preflight"
+                    | "gee_check_availability"
+                    | "gee_quota_status"
+            ) || (tool.name.starts_with("mcp__")
+                && self
+                    .host
+                    .service
+                    .application_extension_tool_is_read_only(&tool.name));
+            if allowed {
+                tools.push(tool);
+            }
+        }
+        tools
+    }
+
+    /// Execute one read-only tool call on behalf of an expert. Never plans,
+    /// never writes; anything outside the offered read-only set is refused.
+    fn expert_call_tool(
+        &self,
+        call: &ToolCall,
+        offered: &[ToolDescription],
+        ledger: &mut crate::web::SourceLedger,
+    ) -> Value {
+        if !offered.iter().any(|tool| tool.name == call.name) {
+            return json!({
+                "ok": false,
+                "error": "tool_denied",
+                "reason": "tool_not_offered",
+                "tool_id": call.name,
+                "message_zh": "该工具未向专家开放：专家只能调用只读查询、技能读取与受控联网检索，不能提交计划、写文件或创建下载任务。",
+                "hint_zh": "请把需要写的步骤写进最终汇报，由主 Agent 决定是否用 propose_plan 提交。",
+            });
+        }
+        let mut args = call.arguments.clone();
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("_resolved_host_input_path");
+            obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_validated_source_sha256");
+        }
+        if let Ok(tool) = catalog::resolve(&call.name) {
+            if tool.effect == "read" && tool.confirmation == "none" {
+                if let Some(problem) = host::input_problem(&call.name, &args) {
+                    return json!({
+                        "ok": false,
+                        "error": "tool_denied",
+                        "reason": "input_invalid",
+                        "tool_id": call.name,
+                        "message_zh": "查询条件格式不对，缺少或多出了内容。",
+                        "detail": history::outbound_text(&problem),
+                    });
+                }
+                if is_local_file_tool(&call.name) {
+                    resolve_local_file_message_dir(
+                        &call.name,
+                        &mut args,
+                        self.local.message_dir.as_deref(),
+                    );
+                }
+                let mut port = HostPort::new_isolated(self.host.service.clone());
+                let context = crate::executor::ReadContext {
+                    message_file: self.local.message_file.clone(),
+                };
+                return match port.read_with_context(&tool.target_command, &args, &context) {
+                    Ok(outcome) => outcome.summary,
+                    Err(class) => ToolDenial::of_service(class, &call.name).result(&args),
+                };
+            }
+        }
+        let host_args = prepare_host_extension_args(&call.name, &args, &self.local.user_text);
+        if let Some(invalid) = validate_extension_tool_args_before_approval(&call.name, &args)
+            .or_else(|| {
+                self.host
+                    .service
+                    .application_validate_extension_tool(&call.name, &host_args)
+            })
+        {
+            return invalid;
+        }
+        let mut host_args = host_args;
+        if call.name == "web_fetch" {
+            resolve_web_fetch_source_target(ledger, &mut host_args);
+        }
+        match self
+            .host
+            .service
+            .application_call_extension_tool(&call.name, &host_args)
+        {
+            None => json!({
+                "ok": false,
+                "error": "tool_denied",
+                "reason": "tool_unknown",
+                "tool_id": call.name,
+                "message_zh": "请求的操作不在可用的工具里。",
+            }),
+            Some(Err(class)) => ToolDenial::of_service(class, &call.name).result(&args),
+            Some(Ok(mut summary)) => {
+                // Experts see text only; tool-injected vision images are dropped.
+                let _ = take_validated_tool_vision_message(&mut summary, &call.name);
+                if matches!(call.name.as_str(), "web_search" | "web_fetch") {
+                    let tainted = process_web_tool_output(
+                        &call.name,
+                        &mut summary,
+                        ledger,
+                        &self.web_tainted,
+                    );
+                    if tainted {
+                        let _ = self.host.save_session_web_taint_for_run(
+                            &self.session_id,
+                            self.run_epoch,
+                            &self.truncated,
+                            true,
+                        );
+                    }
+                }
+                summary
+            }
+        }
+    }
+
+    /// Run one expert in its own context: role prompt + delegated task, a
+    /// bounded read-only tool loop, one self-contained report back.
+    fn run_delegate_expert(&self, arguments: &Value) -> Value {
+        let expert_id = arguments
+            .get("expert_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let Some(expert) = experts::find(expert_id) else {
+            return json!({
+                "ok": false,
+                "error": "UNKNOWN_EXPERT",
+                "expert_id": expert_id,
+                "message_zh": "没有这个专家 id；expert_id 必须取 delegate_expert 描述里列出的内置专家。",
+            });
+        };
+        let task = arguments
+            .get("task")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if task.is_empty() {
+            return json!({
+                "ok": false,
+                "expert_id": expert.id,
+                "error": "TASK_REQUIRED",
+                "message_zh": "delegate_expert 的 task 不能为空：请写清目标、范围和已知数据位置。",
+            });
+        }
+        if task.chars().count() > MAX_EXPERT_TASK_CHARS {
+            return json!({
+                "ok": false,
+                "expert_id": expert.id,
+                "error": "TASK_TOO_LONG",
+                "message_zh": format!("task 超过 {MAX_EXPERT_TASK_CHARS} 字，请精炼后重试。"),
+            });
+        }
+        let report = arguments
+            .get("report")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let delegated = self.expert_delegations.fetch_add(1, Ordering::Relaxed);
+        if delegated >= MAX_EXPERT_DELEGATIONS_PER_RUN {
+            return json!({
+                "ok": false,
+                "expert_id": expert.id,
+                "error": "EXPERT_BUDGET_EXCEEDED",
+                "message_zh": format!("本轮已委派 {MAX_EXPERT_DELEGATIONS_PER_RUN} 次专家，已达上限；请基于已有汇报直接总结并向用户说明。"),
+            });
+        }
+        let has_cjk = |text: &str| text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+        let zh = has_cjk(&self.local.user_text) || has_cjk(task);
+        let system = experts::expert_system_prompt(expert, zh);
+        let user = if zh {
+            let mut body = format!("## 任务\n{task}\n");
+            if !report.is_empty() {
+                body.push_str("\n## 必须汇报的内容\n");
+                for line in report.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    body.push_str(&format!("- {line}\n"));
+                }
+            }
+            body.push_str("\n请直接动手完成任务，并在最终回复中给出结构化汇报。");
+            body
+        } else {
+            let mut body = format!("## Task\n{task}\n");
+            if !report.is_empty() {
+                body.push_str("\n## Must report\n");
+                for line in report.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    body.push_str(&format!("- {line}\n"));
+                }
+            }
+            body.push_str("\nStart working on the task now and return a structured report as your final reply.");
+            body
+        };
+        let tools = self.expert_tools();
+        let cancel = lock(&self.host.live)
+            .get(&self.run_id)
+            .map(|live| live.cancel.clone())
+            .unwrap_or_default();
+        let mut messages = vec![
+            Message {
+                role: "system".into(),
+                content: system,
+            },
+            Message {
+                role: "user".into(),
+                content: user,
+            },
+        ];
+        let mut ledger = crate::web::SourceLedger::new();
+        let mut final_text = String::new();
+        let mut failure: Option<Value> = None;
+        let mut steps_used = 0usize;
+        let mut previous_signature: Option<Vec<(String, String)>> = None;
+        for _ in 0..MAX_EXPERT_STEPS {
+            if self.truncated.load(Ordering::Acquire) || cancel.is_cancelled() {
+                failure = Some(json!({
+                    "ok": false,
+                    "error": "cancelled",
+                    "message_zh": "任务已取消，专家执行中止。",
+                }));
+                break;
+            }
+            let prepared = outbound::messages(&messages);
+            // Same invariant as the coordinator's RecordingModel: every body
+            // that leaves the machine is archived to the run record first.
+            match self.model.request_body(&prepared, &tools) {
+                Some(Err(error)) => {
+                    failure = Some(json!({
+                        "ok": false,
+                        "error": "expert_request_blocked",
+                        "message_zh": format!("专家请求未通过安全检查，已中止：{}", error.sanitized_summary_zh()),
+                    }));
+                    break;
+                }
+                Some(Ok(body)) => match run::safe_value(&body) {
+                    Ok(safe) if safe == body => {
+                        if lock(&self.writer).outbound(&body).is_err() {
+                            failure = Some(json!({
+                                "ok": false,
+                                "error": "expert_record_failed",
+                                "message_zh": "专家请求未能写入运行记录，已中止。",
+                            }));
+                            break;
+                        }
+                    }
+                    _ => {
+                        failure = Some(json!({
+                            "ok": false,
+                            "error": "expert_request_blocked",
+                            "message_zh": "专家请求包含无法安全记录的内容，已中止。",
+                        }));
+                        break;
+                    }
+                },
+                None => {}
+            }
+            let mut noop = |_: ModelEvent| {};
+            let completion = match block_on(
+                self.model.complete(&prepared, &tools, &cancel, &mut noop),
+            ) {
+                Ok(completion) => completion,
+                Err(error) => {
+                    failure = Some(json!({
+                        "ok": false,
+                        "error": "expert_model_failed",
+                        "message_zh": format!("专家调用模型失败：{}", error.sanitized_summary_zh()),
+                    }));
+                    break;
+                }
+            };
+            steps_used += 1;
+            {
+                // Usage of expert calls is part of this run's cost; a reply
+                // flag (truncated / reasoning) is still recorded for the run.
+                let usage = (completion.usage.input_tokens.is_some()
+                    || completion.usage.output_tokens.is_some()
+                    || completion.usage.cached_input_tokens.is_some()
+                    || completion.usage.cache_creation_input_tokens.is_some())
+                .then(|| {
+                    let mut map = serde_json::Map::new();
+                    map.insert("prompt".into(), json!(completion.usage.input_tokens));
+                    map.insert("completion".into(), json!(completion.usage.output_tokens));
+                    map.insert(
+                        "total".into(),
+                        json!(completion
+                            .usage
+                            .input_tokens
+                            .unwrap_or(0)
+                            .saturating_add(completion.usage.output_tokens.unwrap_or(0))),
+                    );
+                    if let Some(cached) = completion.usage.cached_input_tokens {
+                        map.insert("cached".into(), json!(cached));
+                    }
+                    if let Some(cache_creation) = completion.usage.cache_creation_input_tokens {
+                        map.insert("cache_creation".into(), json!(cache_creation));
+                    }
+                    if let Some(reasoning) = completion.usage.reasoning_tokens {
+                        map.insert("reasoning".into(), json!(reasoning));
+                    }
+                    Value::Object(map)
+                });
+                let mut reply = json!({
+                    "expert_id": expert.id,
+                    "truncated": completion.truncated,
+                    "think_block_unclosed": completion.think_block_unclosed,
+                });
+                if let Some(usage) = usage {
+                    reply["usage"] = usage;
+                }
+                if completion.thinking_ms.is_some() || !completion.reasoning_text.is_empty() {
+                    reply["thinking_ms"] = json!(completion.thinking_ms);
+                    reply["reasoning_chars"] = json!(completion.reasoning_text.chars().count());
+                }
+                let _ = lock(&self.writer).append("model_reply", &reply);
+            }
+            if completion.truncated {
+                failure = Some(json!({
+                    "ok": false,
+                    "error": "expert_model_truncated",
+                    "message_zh": "专家模型回复被截断，未能得到完整汇报。",
+                }));
+                break;
+            }
+            if completion.tool_calls.is_empty() {
+                let parsed = insar_agent_model::agent::parse_answer(&completion.text);
+                final_text = if parsed.answer.text.trim().is_empty() {
+                    without_think(&completion.text).trim().to_owned()
+                } else {
+                    parsed.answer.text
+                };
+                break;
+            }
+            if completion.tool_calls.len() > MAX_EXPERT_TOOL_CALLS_PER_STEP {
+                failure = Some(json!({
+                    "ok": false,
+                    "error": "expert_too_many_tool_calls",
+                    "message_zh": format!("专家单步请求了 {} 个工具调用，超过上限 {MAX_EXPERT_TOOL_CALLS_PER_STEP}；请缩小任务范围后重试。", completion.tool_calls.len()),
+                }));
+                break;
+            }
+            let signature: Vec<(String, String)> = completion
+                .tool_calls
+                .iter()
+                .map(|call| (call.name.clone(), call.arguments.to_string()))
+                .collect();
+            if previous_signature.as_ref() == Some(&signature) {
+                failure = Some(json!({
+                    "ok": false,
+                    "error": "expert_repeated_tool_call",
+                    "message_zh": "专家连续重复同一工具调用，已停止并返回已有结果。",
+                }));
+                break;
+            }
+            previous_signature = Some(signature);
+            messages.push(Message {
+                role: "assistant_tool_calls".into(),
+                content: json!({
+                    "text": without_think(&completion.text),
+                    "tool_calls": completion.tool_calls,
+                })
+                .to_string(),
+            });
+            for call in &completion.tool_calls {
+                let result = self.expert_call_tool(call, &tools, &mut ledger);
+                messages.push(Message {
+                    role: "tool".into(),
+                    content: json!({
+                        "id": call.id,
+                        "result": privacy::scrub(&result),
+                    })
+                    .to_string(),
+                });
+            }
+        }
+        if let Some(error) = failure {
+            let mut out = error;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("expert_id".into(), json!(expert.id));
+                obj.insert("steps".into(), json!(steps_used));
+            }
+            return out;
+        }
+        if final_text.trim().is_empty() {
+            return json!({
+                "ok": false,
+                "expert_id": expert.id,
+                "steps": steps_used,
+                "error": "expert_no_final_report",
+                "message_zh": format!("专家在 {MAX_EXPERT_STEPS} 步内没有给出最终汇报；可在汇报里说明并请主 Agent 重试或缩小任务范围。"),
+            });
+        }
+        let clipped: String = if final_text.chars().count() > MAX_EXPERT_RESULT_CHARS {
+            let mut text: String = final_text.chars().take(MAX_EXPERT_RESULT_CHARS).collect();
+            text.push_str("\n…（专家汇报过长，已截断）");
+            text
+        } else {
+            final_text
+        };
+        json!({
+            "ok": true,
+            "expert_id": expert.id,
+            "expert_name": expert.display_zh,
+            "steps": steps_used,
+            "result": clipped,
+            "note_zh": "以上是专家在独立上下文里的最终汇报。请据此综合答复；专家未执行的写操作（计划、下载、导出）仍需你通过 propose_plan 提交确认。",
+        })
     }
 }
 
@@ -11807,9 +12349,12 @@ where
             self.clear_resume_checkpoint_for_run(&session_id, run_epoch, &truncated);
             None
         };
+        // `@专家名` in the user's message summons those experts for this turn.
+        let summoned_experts = experts::mentioned_experts(&outbound_text);
         let casual_fast_path = earlier.is_empty()
             && context.attachments.is_empty()
             && resumed_from.is_none()
+            && summoned_experts.is_empty()
             && !outbound_text.trim().is_empty()
             && is_pure_casual_greeting(&outbound_text);
         let has_images = context
@@ -11924,6 +12469,10 @@ where
             if let Some(file) = &message_file {
                 request["message_file_sha256"] =
                     json!(path_digest(run_id, &file.to_string_lossy()));
+            }
+            if !summoned_experts.is_empty() {
+                request["summoned_experts"] =
+                    json!(summoned_experts.iter().map(|e| e.id).collect::<Vec<_>>());
             }
             // Sizes only: what history went with this message.
             request["history_turns"] = json!(history_turns_count);
@@ -12185,7 +12734,7 @@ where
                 "time_range": context.time_range,
                 "source": context.source,
             }))?;
-            let sys_prompt = if casual_fast_path {
+            let mut sys_prompt = if casual_fast_path {
                 CASUAL_SYSTEM_PROMPT.to_owned()
             } else {
                 match self.service.application_extension_system_prompt() {
@@ -12193,6 +12742,12 @@ where
                     _ => SYSTEM_PROMPT.to_owned(),
                 }
             };
+            if !summoned_experts.is_empty() && !casual_fast_path {
+                let zh = outbound_text
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+                sys_prompt.push_str(&experts::summon_block(&summoned_experts, zh));
+            }
             let mut messages = vec![Message {
                 role: "system".into(),
                 content: sys_prompt,
@@ -12352,6 +12907,7 @@ where
         let current_step = Arc::new(AtomicU64::new(initial_steps));
         let dispatcher = TurnDispatcher {
             host: &**self,
+            model: &*model,
             run_id: run_id.clone(),
             session_id: session_id.clone(),
             run_epoch: session_epoch,
@@ -12382,6 +12938,7 @@ where
             web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
             source_ledger: Mutex::new(source_ledger),
             casual_fast_path,
+            expert_delegations: AtomicU64::new(0),
         };
         let buffer = Mutex::new(StepStreamBuf::default());
         let close_open_thinking = |buf: &mut StepStreamBuf, step_idx: u64| {

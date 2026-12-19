@@ -61,6 +61,7 @@ export function ChatTokenizedText({
               "sp-chat-token-chip",
               seg.kind === "skill" && "sp-chat-token-chip--skill",
               seg.kind === "dataset" && "sp-chat-token-chip--dataset",
+              seg.kind === "expert" && "sp-chat-token-chip--expert",
               seg.kind === "aoi" && "sp-chat-token-chip--aoi"
             )}
           >

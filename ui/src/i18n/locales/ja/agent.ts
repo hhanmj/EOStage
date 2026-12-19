@@ -69,6 +69,11 @@ export const agent: Messages["agent"] = {
     mentionDescWhuClcd: "武漢大学 年次 30m 中国土地被覆データ (v1.0.4)",
     mentionDescEot20: "ミュンヘン工科大学 全球海洋潮汐モデル",
     mentionDescGebco: "全球 15 秒 陸海統合水深・地形グリッド",
+    expertDescCollector: "地理データ収集エキスパート：取得・保存・出典確認",
+    expertDescProcessor: "地理データ処理エキスパート：投影・切り抜き・ラスター計算・統計",
+    expertDescRemoteSensing: "リモートセンシング専門家：画像・指数・マスク・時系列",
+    expertDescWebgis: "WebGIS 開発エキスパート：インタラクティブ地図とフロントエンド GIS",
+    expertDescCartographer: "地図製図エキスパート：投影・縮尺・配色・レイアウト・印刷出力",
   },
   channels: {
     idRequired: "チャネル ID は必須です",
@@ -356,6 +361,7 @@ export const agent: Messages["agent"] = {
     webSearch: "制御ウェブ検索",
     webFetch: "公開ウェブページ取得",
     proposePlan: "実行プラン作成",
+    delegateExpert: "エキスパートへタスク委任",
   },
   thinking: {
     durationSec: "{seconds}秒",

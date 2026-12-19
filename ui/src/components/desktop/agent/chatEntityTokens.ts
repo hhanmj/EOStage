@@ -6,7 +6,7 @@
 
 import type { AgentSkill } from "@/lib/agentSkills";
 
-export type ChatEntityTokenKind = "text" | "skill" | "dataset" | "aoi";
+export type ChatEntityTokenKind = "text" | "skill" | "dataset" | "expert" | "aoi";
 
 export interface ChatEntitySegment {
   kind: ChatEntityTokenKind;
@@ -15,6 +15,25 @@ export interface ChatEntitySegment {
 
 const ENTITY_TOKEN_PATTERN =
   /(?:^|(?<=[\s([（【]))((\/[a-zA-Z\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5._-]{1,31})|(@[a-zA-Z0-9\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5._-]{1,40})|(#[\p{L}\p{N}_-]{1,32}))(?=$|[\s)\]）】.,;:!?，。；：！？])/gu;
+
+/** Display names of the built-in experts (must match the backend catalog). */
+export const EXPERT_MENTION_NAMES = [
+  "地理数据采集专家",
+  "地理数据处理专家",
+  "遥感与云计算专家",
+  "WebGIS 开发专家",
+  "地图制图专家",
+] as const;
+
+/** Map an `@Name` token to an expert display name (zh or en alias), or null. */
+export function matchExpertMention(token: string): string | null {
+  if (!token.startsWith("@")) return null;
+  const name = token.slice(1).trim();
+  for (const display of EXPERT_MENTION_NAMES) {
+    if (name === display) return display;
+  }
+  return null;
+}
 
 /**
  * Losslessly split message text into plain segments and typed entity chips.
@@ -36,7 +55,13 @@ export function tokenizeChatEntities(text: string): ChatEntitySegment[] {
 
     const prefix = token[0];
     const kind: ChatEntityTokenKind =
-      prefix === "/" ? "skill" : prefix === "@" ? "dataset" : "aoi";
+      prefix === "/"
+        ? "skill"
+        : prefix === "@"
+          ? matchExpertMention(token)
+            ? "expert"
+            : "dataset"
+          : "aoi";
     segments.push({ kind, value: token });
     cursor = index + token.length;
   }

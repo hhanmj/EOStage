@@ -67,6 +67,11 @@ export const agent = {
     mentionDescWhuClcd: "武汉大学中国逐年 30m 土地覆盖数据集 (v1.0.4)",
     mentionDescEot20: "慕尼黑工大全球海潮/负荷潮模型",
     mentionDescGebco: "全球 15 弧秒陆海联合地形网格",
+    expertDescCollector: "地理数据采集专家：取数、落盘与来源核对",
+    expertDescProcessor: "地理数据处理专家：投影、裁剪、栅格计算与统计",
+    expertDescRemoteSensing: "遥感与云计算专家：影像、指数、掩膜与时间序列",
+    expertDescWebgis: "WebGIS 开发专家：交互地图网页与前端 GIS 工具",
+    expertDescCartographer: "地图制图专家：投影比例尺、配色、整饰与印前输出",
   },
   channels: {
     idRequired: "渠道标识不能为空",
@@ -354,6 +359,7 @@ export const agent = {
     webSearch: "受控联网检索",
     webFetch: "安全读取公开网页",
     proposePlan: "生成多步检索与执行计划",
+    delegateExpert: "委派专家子任务",
   },
   thinking: {
     durationSec: "{seconds} 秒",
