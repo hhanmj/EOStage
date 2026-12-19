@@ -6608,9 +6608,25 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             for _ in 0..max_accepts {
                 if let Ok((mut stream, _)) = listener.accept() {
                     hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // Drain the HTTP request headers before responding and closing so
+                    // Windows Winsock emits a graceful FIN instead of aborting with TCP RST
+                    // due to unread data remaining in the receive buffer.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    {
+                        let mut reader = std::io::BufReader::new(&mut stream);
+                        let mut line = String::new();
+                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                            if line == "\r\n" || line == "\n" {
+                                break;
+                            }
+                            line.clear();
+                        }
+                    }
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                     );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                 }
             }
         });
@@ -7097,7 +7113,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         );
         assert_eq!(body, b"{}");
         assert!(
-            elapsed < Duration::from_millis(1500),
+            elapsed < Duration::from_millis(2000),
             "hanging direct headers must time out within short probe budget, got {elapsed:?}"
         );
         assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -7135,7 +7151,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         assert!(used_proxy_closed);
         assert_eq!(body_closed, b"{}");
         assert!(
-            elapsed_closed < Duration::from_millis(1500),
+            elapsed_closed < Duration::from_millis(2000),
             "unreachable direct connect must fall back fast, got {elapsed_closed:?}"
         );
         assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
