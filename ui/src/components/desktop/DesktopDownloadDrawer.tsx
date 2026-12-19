@@ -138,7 +138,8 @@ import {
   taskDataTypeLabel,
   taskMatchesStatusFilter,
   taskScienceParamSummary,
-  taskMultiframeFallbackMeta,
+  extractAllowlistedMultiframeCode,
+  taskMultiframeSynthesisSummary,
   taskStitchMeta,
   type DownloadStatusFilter,
   type TaskEventLike,
@@ -2050,6 +2051,7 @@ export function TaskDetailView({
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
+  const liveSynthSeqRef = useRef(1_000_000_000);
   const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
   const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
@@ -2199,19 +2201,30 @@ export function TaskDetailView({
       (payload) => {
         if (!payload || typeof payload !== "object") return;
         if (payload.task_id !== task.task_id) return;
+        if (payload.warning_kind === "manifest_write_failed") return;
         const rawMode = typeof payload.mode === "string" ? payload.mode : null;
         const rawCode = typeof payload.code === "string" ? payload.code : null;
-        const rawError = typeof payload.error === "string" ? payload.error : null;
+        const cleanCode = extractAllowlistedMultiframeCode(rawCode);
+        const rawGroupId = typeof payload.group_id === "string" ? payload.group_id.trim() : "";
         const isFallback = payload.fallback_separate === true;
+        const isOk = !isFallback && payload.ok === true;
+        if (!isFallback && !isOk) return;
+        liveSynthSeqRef.current += 1;
         setLiveSynthesisEvents((prev) => [
           ...prev,
           {
+            sequence: liveSynthSeqRef.current,
+            group_id: rawGroupId || null,
+            ok: isOk,
+            fallback_separate: isFallback,
             event_kind: "updated",
-            code: rawCode,
+            code: cleanCode,
             payload: {
               mode: rawMode,
+              group_id: rawGroupId || null,
+              ok: isOk,
               fallback_separate: isFallback,
-              code: rawCode ?? rawError,
+              ...(cleanCode ? { code: cleanCode } : {}),
             },
           },
         ]);
@@ -2323,22 +2336,26 @@ export function TaskDetailView({
   });
   const detailEventLikes: readonly TaskEventLike[] = useMemo(
     () => [
-      ...liveSynthesisEvents,
       ...events.map((ev) => ({
+        sequence: ev.sequence,
+        item_label: ev.item_label,
         event_kind: ev.event_kind,
         code: ev.code,
         message_zh: ev.message_zh,
       })),
+      ...liveSynthesisEvents,
     ],
     [events, liveSynthesisEvents],
   );
-  const detailFallbackMeta = useMemo(
-    () => taskMultiframeFallbackMeta(task, allPageHierarchyItems, detailEventLikes),
+  const detailSynthesis = useMemo(
+    () => taskMultiframeSynthesisSummary(task, allPageHierarchyItems, detailEventLikes),
     [task, allPageHierarchyItems, detailEventLikes],
   );
-  const detailStitchMeta = detailFallbackMeta
-    ? null
-    : taskStitchMeta(task, allPageHierarchyItems, detailEventLikes);
+  const detailFallbackMeta = detailSynthesis.fallbackMeta;
+  const detailStitchMeta =
+    detailFallbackMeta && !detailSynthesis.hasAnyCompleted
+      ? null
+      : taskStitchMeta(task, allPageHierarchyItems, detailEventLikes);
   const detailStitchModeLabel = detailStitchMeta
     ? detailStitchMeta.mode === "rslc_concat"
       ? t("downloads.detail.stitchRslcConcatMode")

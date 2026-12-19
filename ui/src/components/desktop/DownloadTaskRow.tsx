@@ -93,7 +93,8 @@ import {
   normalizeTaskProviderLabel,
   shouldHideRedundantDatasetToken,
   taskDataChannelLabel,
-  taskMultiframeFallbackMeta,
+  extractAllowlistedMultiframeCode,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
@@ -875,10 +876,12 @@ export function DownloadTaskRow({
     loadedCount: currentNisarItems.length,
     totalCount: currentNisarTotalCount,
   });
+  const liveSynthSeqRef = useRef(1_000_000_000);
   const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [persistedSynthesisEvents, setPersistedSynthesisEvents] = useState<{
     taskId: string;
     revision: number;
+    status: "resolved" | "failed";
     events: TaskEventLike[];
   } | null>(null);
   const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
@@ -888,15 +891,13 @@ export function DownloadTaskRow({
       persistedSynthesisEvents.revision === task.revision
         ? persistedSynthesisEvents.events
         : [];
-    return [...liveSynthesisEvents, ...persisted];
+    return [...persisted, ...liveSynthesisEvents];
   }, [liveSynthesisEvents, persistedSynthesisEvents, task.task_id, task.revision]);
-  const hasRowMultiframeFallback = useMemo(
-    () => taskMultiframeFallbackMeta(task, currentNisarItems, rowEventLikes) !== null,
+  const synthesisSummary = useMemo(
+    () => taskMultiframeSynthesisSummary(task, currentNisarItems, rowEventLikes),
     [task, currentNisarItems, rowEventLikes],
   );
-  const stitchMeta = hasRowMultiframeFallback
-    ? null
-    : taskStitchMeta(task, currentNisarItems, rowEventLikes);
+  const stitchMeta = taskStitchMeta(task, currentNisarItems, rowEventLikes);
 
   const hasCanonicalStitchedOutput = useMemo(
     () =>
@@ -916,19 +917,30 @@ export function DownloadTaskRow({
       (payload) => {
         if (!payload || typeof payload !== "object") return;
         if (payload.task_id !== task.task_id) return;
+        if (payload.warning_kind === "manifest_write_failed") return;
         const rawMode = typeof payload.mode === "string" ? payload.mode : null;
         const rawCode = typeof payload.code === "string" ? payload.code : null;
-        const rawError = typeof payload.error === "string" ? payload.error : null;
+        const cleanCode = extractAllowlistedMultiframeCode(rawCode);
+        const rawGroupId = typeof payload.group_id === "string" ? payload.group_id.trim() : "";
         const isFallback = payload.fallback_separate === true;
+        const isOk = !isFallback && payload.ok === true;
+        if (!isFallback && !isOk) return;
+        liveSynthSeqRef.current += 1;
         setLiveSynthesisEvents((prev) => [
           ...prev,
           {
+            sequence: liveSynthSeqRef.current,
+            group_id: rawGroupId || null,
+            ok: isOk,
+            fallback_separate: isFallback,
             event_kind: "updated",
-            code: rawCode,
+            code: cleanCode,
             payload: {
               mode: rawMode,
+              group_id: rawGroupId || null,
+              ok: isOk,
               fallback_separate: isFallback,
-              code: rawCode ?? rawError,
+              ...(cleanCode ? { code: cleanCode } : {}),
             },
           },
         ]);
@@ -937,8 +949,8 @@ export function DownloadTaskRow({
   }, [task.task_id]);
 
   // After restart, verify persisted task_events once for completed stitch-flagged tasks
-  // whose delivered outputs are separate _SUBSET.h5 files so fallback tasks never show
-  // a misleading Combine icon on the card row.
+  // whose delivered outputs are separate _SUBSET.h5 files so fallback or unverified tasks
+  // never show a misleading Combine icon on the card row while pending or after failure.
   const shouldCheckPersistedFallback =
     task.status === "completed" &&
     stitchMeta !== null &&
@@ -958,24 +970,57 @@ export function DownloadTaskRow({
     })
       .then((res) => {
         if (cancelled) return;
-        const mapped: TaskEventLike[] = res.ok
-          ? res.items.map((ev) => ({
-              event_kind: ev.event_kind,
-              code: ev.code,
-              message_zh: ev.message_zh,
-            }))
-          : [];
-        setPersistedSynthesisEvents({ taskId, revision, events: mapped });
+        if (res.ok) {
+          const mapped: TaskEventLike[] = res.items.map((ev) => ({
+            sequence: ev.sequence,
+            item_label: ev.item_label,
+            event_kind: ev.event_kind,
+            code: ev.code,
+            message_zh: ev.message_zh,
+          }));
+          setPersistedSynthesisEvents({
+            taskId,
+            revision,
+            status: "resolved",
+            events: mapped,
+          });
+        } else {
+          setPersistedSynthesisEvents({
+            taskId,
+            revision,
+            status: "failed",
+            events: [],
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) {
-          setPersistedSynthesisEvents({ taskId, revision, events: [] });
+          setPersistedSynthesisEvents({
+            taskId,
+            revision,
+            status: "failed",
+            events: [],
+          });
         }
       });
     return () => {
       cancelled = true;
     };
   }, [shouldCheckPersistedFallback, task.task_id, task.revision]);
+  const persistedLookupResolved =
+    persistedSynthesisEvents?.taskId === task.task_id &&
+    persistedSynthesisEvents.revision === task.revision &&
+    persistedSynthesisEvents.status === "resolved";
+  const isTerminalStitchTask =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled";
+  const showStitchBadge =
+    stitchMeta !== null &&
+    (hasCanonicalStitchedOutput ||
+      synthesisSummary.hasAnyCompleted ||
+      !isTerminalStitchTask ||
+      persistedLookupResolved);
   const stitchTooltip = stitchMeta
     ? stitchMeta.mode === "rslc_concat"
       ? t("downloads.row.stitchRslcConcatTooltip")
@@ -1337,7 +1382,7 @@ export function DownloadTaskRow({
                   )}
                 </span>
               ) : null}
-              {stitchMeta && (
+              {showStitchBadge && stitchMeta && (
                 <span
                   data-testid="stitch-badge"
                   data-stitch-mode={stitchMeta.mode}

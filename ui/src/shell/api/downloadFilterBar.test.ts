@@ -16,6 +16,7 @@ import {
   taskDataTypeKey,
   taskDataTypeLabel,
   taskMultiframeFallbackMeta,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
@@ -1394,6 +1395,9 @@ test("Item 108: taskMultiframeFallbackMeta uses strict static-code allowlist, su
     reason: "相邻帧斜距或像元网格不一致",
     frameSpan: null,
     constituentFrames: [],
+    fallbackGroupCount: 1,
+    completedGroupCount: 0,
+    isMixed: false,
   });
   assert.equal(
     taskStitchMeta(taskWithManifestAndEvent, null, [
@@ -1613,4 +1617,88 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
     }),
     { done: 2, total: 131, unit: "files" },
   );
+});
+
+test("Round 3: fixed-code allowlist rejects unknown prefix codes, latest event per group_id supersedes stale fallback, and mixed groups stay accurate", () => {
+  setCurrentLocale("zh-CN");
+  try {
+    const baseTask = {
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      frozen_search_params: { concat_adjacent_rslc_frames: true },
+    };
+
+    // Unknown prefix-only codes must be rejected (mapped to generic reason, code=null).
+    const bogusMeta = taskMultiframeFallbackMeta(baseTask, null, [
+      {
+        sequence: 1,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_ARBITRARY_SECRET_123",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ]);
+    assert.ok(bogusMeta !== null);
+    assert.equal(bogusMeta.code, null);
+    assert.equal(bogusMeta.reason.includes("ARBITRARY_SECRET"), false);
+
+    // Retry succeeding on group g1 supersedes an earlier fallback_separate on g1.
+    const retriedEvents = [
+      {
+        sequence: 20,
+        item_label: "g1",
+        event_kind: "updated",
+        code: null,
+        message_zh: "跨帧合成已完成",
+      },
+      {
+        sequence: 10,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ];
+    const retriedSummary = taskMultiframeSynthesisSummary(baseTask, null, retriedEvents);
+    assert.equal(retriedSummary.hasAnyFallback, false);
+    assert.equal(retriedSummary.hasAnyCompleted, true);
+    assert.equal(retriedSummary.isMixed, false);
+    assert.equal(taskMultiframeFallbackMeta(baseTask, null, retriedEvents), null);
+    assert.ok(taskStitchMeta(baseTask, null, retriedEvents) !== null);
+
+    // Mixed groups: g1 completed + g2 fallback keeps BOTH stitch badge AND fallback meta.
+    const mixedEvents = [
+      {
+        sequence: 30,
+        item_label: "g2",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+      {
+        sequence: 25,
+        item_label: "g1",
+        event_kind: "updated",
+        code: null,
+        message_zh: "跨帧合成已完成",
+      },
+      {
+        sequence: 10,
+        item_label: "g1",
+        event_kind: "updated",
+        code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+        message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+      },
+    ];
+    const mixedSummary = taskMultiframeSynthesisSummary(baseTask, null, mixedEvents);
+    assert.equal(mixedSummary.hasAnyFallback, true);
+    assert.equal(mixedSummary.hasAnyCompleted, true);
+    assert.equal(mixedSummary.isMixed, true);
+    assert.equal(mixedSummary.completedGroupCount, 1);
+    assert.equal(mixedSummary.fallbackGroupCount, 1);
+    assert.equal(mixedSummary.fallbackMeta?.code, "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP");
+    assert.ok(taskStitchMeta(baseTask, null, mixedEvents) !== null);
+  } finally {
+    setCurrentLocale("zh-CN");
+  }
 });

@@ -1032,6 +1032,7 @@ impl ApplicationService {
         task_id: &str,
         mode: &str,
         status: &str,
+        group_id: Option<&str>,
         static_code: Option<&str>,
     ) -> Result<bool, ApplicationServiceError> {
         self.startup()?;
@@ -1047,6 +1048,7 @@ impl ApplicationService {
                 task_id,
                 mode,
                 status,
+                group_id,
                 static_code,
                 &now_sec,
             )?)

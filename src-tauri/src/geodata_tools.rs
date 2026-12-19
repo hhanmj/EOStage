@@ -29923,13 +29923,21 @@ fn prepare_nisar_batch_multiframe(
                     }
                     Err(err) => {
                         let diag = err.to_string();
-                        mosaic_events.push(serde_json::json!({
+                        let static_code = extract_static_multiframe_code(&diag);
+                        eprintln!(
+                            "[nisar-l2-mosaic] task={task_id} group={} failed: {diag}",
+                            group.group_id
+                        );
+                        let mut ev = serde_json::json!({
                             "ok": false,
                             "fallback_separate": true,
                             "task_id": task_id,
                             "group_id": group.group_id,
-                            "error": diag,
-                        }));
+                        });
+                        if let Some(code) = static_code {
+                            ev["code"] = serde_json::Value::String(code);
+                        }
+                        mosaic_events.push(ev);
                         manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                             group_id: group.group_id,
                             cycle: group.cycle,
@@ -30023,14 +30031,22 @@ fn prepare_nisar_batch_multiframe(
                     }
                     Err(err) => {
                         let diag = err.to_string();
-                        mosaic_events.push(serde_json::json!({
+                        let static_code = extract_static_multiframe_code(&diag);
+                        eprintln!(
+                            "[nisar-rslc-concat] task={task_id} group={} failed: {diag}",
+                            group.group_id
+                        );
+                        let mut ev = serde_json::json!({
                             "ok": false,
                             "mode": "rslc_along_track_concat",
                             "fallback_separate": true,
                             "task_id": task_id,
                             "group_id": group.group_id,
-                            "error": diag,
-                        }));
+                        });
+                        if let Some(code) = static_code {
+                            ev["code"] = serde_json::Value::String(code);
+                        }
+                        mosaic_events.push(ev);
                         manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                             group_id: group.group_id,
                             cycle: group.cycle,
@@ -30502,7 +30518,6 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
                 "code": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
                 "task_id": task_id,
                 "group_id": group.group_id,
-                "error": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
             }));
             manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                 group_id: group.group_id.clone(),
@@ -30606,14 +30621,15 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
                     Err(diag) => {
                         // NEVER report concat success or delete constituent temporary files
                         // if durable Store destination persistence failed!
+                        eprintln!("[nisar-rslc-concat] task={task_id} group={} store update failed: {diag}", group.group_id);
                         events.push(serde_json::json!({
                             "ok": false,
                             "mode": "rslc_along_track_concat",
                             "fallback_separate": true,
                             "store_updated": false,
+                            "code": "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED",
                             "task_id": task_id,
                             "group_id": group.group_id,
-                            "error": diag,
                         }));
                         manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                             group_id: group.group_id.clone(),
@@ -30633,14 +30649,22 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
             }
             Err(err) => {
                 let diag = err.to_string();
-                events.push(serde_json::json!({
+                let static_code = extract_static_multiframe_code(&diag);
+                eprintln!(
+                    "[nisar-rslc-concat] task={task_id} group={} failed: {diag}",
+                    group.group_id
+                );
+                let mut ev = serde_json::json!({
                     "ok": false,
                     "mode": "rslc_along_track_concat",
                     "fallback_separate": true,
                     "task_id": task_id,
                     "group_id": group.group_id,
-                    "error": diag,
-                }));
+                });
+                if let Some(code) = static_code {
+                    ev["code"] = serde_json::Value::String(code);
+                }
+                events.push(ev);
                 manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                     group_id: group.group_id.clone(),
                     cycle: group.cycle,
@@ -30816,8 +30840,63 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
     );
 }
 
-/// Extracts ONLY a strict static diagnostic code (`NISAR_RSLC_CONCAT_*` or
-/// `NISAR_L2_MOSAIC_*`), never forwarding arbitrary text, file paths, or tokens.
+fn is_allowlisted_multiframe_code(code: &str) -> bool {
+    matches!(
+        code,
+        "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS"
+            | "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL"
+            | "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL"
+            | "NISAR_RSLC_CONCAT_PASS_MISMATCH"
+            | "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE"
+            | "NISAR_RSLC_CONCAT_AZIMUTH_GAP"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT"
+            | "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE"
+            | "NISAR_RSLC_CONCAT_GRID_TOO_LARGE"
+            | "NISAR_RSLC_CONCAT_UNSAFE_PATH"
+            | "NISAR_RSLC_CONCAT_VERIFY_FAILED"
+            | "NISAR_RSLC_CONCAT_IO"
+            | "NISAR_RSLC_CONCAT_GRID_MISMATCH"
+            | "NISAR_RSLC_CONCAT_PHASE_MISMATCH"
+            | "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP"
+            | "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED"
+            | "NISAR_RSLC_CONCAT_FINALIZE_FAILED"
+            | "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"
+            | "NISAR_MOSAIC_INSUFFICIENT_INPUTS"
+            | "NISAR_MOSAIC_UNSUPPORTED_LEVEL"
+            | "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL"
+            | "NISAR_MOSAIC_INCOMPATIBLE_CRS"
+            | "NISAR_MOSAIC_INCOMPATIBLE_SPACING"
+            | "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE"
+            | "NISAR_MOSAIC_INVALID_AXIS"
+            | "NISAR_MOSAIC_GRID_TOO_LARGE"
+            | "NISAR_MOSAIC_UNSUPPORTED_DTYPE"
+            | "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS"
+            | "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER"
+            | "NISAR_MOSAIC_DISCONNECTED_FRAME"
+            | "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA"
+            | "NISAR_MOSAIC_NO_COMMON_GRIDS"
+            | "NISAR_MOSAIC_UNSAFE_PATH"
+            | "NISAR_MOSAIC_IO_FAILED"
+            | "NISAR_L2_MOSAIC_GRID_MISMATCH"
+            | "NISAR_L2_MOSAIC_CROSS_UTM"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID"
+            | "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA"
+            | "NISAR_L2_MOSAIC_IO"
+            | "NISAR_L2_MOSAIC_VERIFY_FAILED"
+            | "NISAR_L2_MOSAIC_INCOMPLETE_GROUP"
+            | "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED"
+            | "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED"
+    )
+}
+
+/// Extracts ONLY a fixed allowlisted static diagnostic code, never forwarding arbitrary text,
+/// file paths, or tokens.
 fn extract_static_multiframe_code(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -30831,18 +30910,13 @@ fn extract_static_multiframe_code(raw: &str) -> Option<String> {
     }
     let candidate = trimmed
         .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-        .find(|tok| {
-            let rest = tok
-                .strip_prefix("NISAR_RSLC_CONCAT_")
-                .or_else(|| tok.strip_prefix("NISAR_L2_MOSAIC_"));
-            matches!(rest, Some(suffix) if (1..=48).contains(&suffix.len()))
-        })?;
+        .find(|tok| is_allowlisted_multiframe_code(tok))?;
     Some(candidate.to_owned())
 }
 
 /// Persists strictly sanitized multiframe synthesis outcome events (`fallback_separate` or
-/// completed) to the Store's `task_events` table and attaches the static `code` field onto
-/// live events before emitting to the frontend.
+/// completed) to the Store's `task_events` table, strips raw error strings from emitted live
+/// events, and logs Store persistence failures explicitly.
 fn persist_multiframe_synthesis_events(
     service: &insar_application_service::ApplicationService,
     task_id: &str,
@@ -30860,6 +30934,12 @@ fn persist_multiframe_synthesis_events(
         let is_manifest_warn = obj.get("warning_kind").and_then(serde_json::Value::as_str)
             == Some("manifest_write_failed");
         if is_manifest_warn {
+            // Do not forward raw filesystem/error paths in live frontend events.
+            obj.remove("warning");
+            obj.insert(
+                "code".to_owned(),
+                serde_json::Value::String("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED".to_owned()),
+            );
             continue;
         }
         let raw_mode = obj
@@ -30871,6 +30951,12 @@ fn persist_multiframe_synthesis_events(
         } else {
             "l2_mosaic"
         };
+        let group_id = obj
+            .get("group_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty())
+            .map(ToOwned::to_owned);
         if is_fallback {
             let static_code = obj
                 .get("code")
@@ -30881,22 +30967,42 @@ fn persist_multiframe_synthesis_events(
                         .and_then(serde_json::Value::as_str)
                         .and_then(extract_static_multiframe_code)
                 });
+            // Strip any raw diagnostic/error string before emitting to the frontend.
+            obj.remove("error");
+            obj.remove("warning");
             if let Some(ref code) = static_code {
                 obj.insert("code".to_owned(), serde_json::Value::String(code.clone()));
+            } else {
+                obj.remove("code");
             }
-            let _ = service.record_multiframe_synthesis_event(
+            if let Err(err) = service.record_multiframe_synthesis_event(
                 task_id,
                 mode,
                 "fallback_separate",
+                group_id.as_deref(),
                 static_code.as_deref(),
-            );
+            ) {
+                eprintln!(
+                    "[nisar-multiframe] task={task_id} failed to persist fallback event: {err}"
+                );
+            }
         } else if is_ok {
             let status = if mode == "rslc_along_track_concat" {
                 "rslc_concat_completed"
             } else {
                 "l2_mosaic_completed"
             };
-            let _ = service.record_multiframe_synthesis_event(task_id, mode, status, None);
+            if let Err(err) = service.record_multiframe_synthesis_event(
+                task_id,
+                mode,
+                status,
+                group_id.as_deref(),
+                None,
+            ) {
+                eprintln!(
+                    "[nisar-multiframe] task={task_id} failed to persist completion event: {err}"
+                );
+            }
         }
     }
 }
@@ -30949,13 +31055,13 @@ fn watch_v2_rslc_concat_loop<F>(
                         }
                     }
                     Err(err) => {
+                        eprintln!("[nisar-rslc-concat] task={task_id} finalize failed: {err}");
                         let mut fallback_events = vec![serde_json::json!({
                             "ok": false,
                             "mode": "rslc_along_track_concat",
                             "fallback_separate": true,
                             "code": "NISAR_RSLC_CONCAT_FINALIZE_FAILED",
                             "task_id": task_id,
-                            "error": format!("NISAR_RSLC_CONCAT_FINALIZE_FAILED: {err}"),
                         })];
                         persist_multiframe_synthesis_events(service, task_id, &mut fallback_events);
                         for ev in fallback_events {
@@ -50191,6 +50297,14 @@ mod raster_probe_source_tests {
             extract_static_multiframe_code("C:\\My Docs\\secret folder\\f14.h5"),
             None
         );
+        assert_eq!(
+            extract_static_multiframe_code("NISAR_RSLC_CONCAT_FAKE_SECRET_123"),
+            None
+        );
+        assert_eq!(
+            extract_static_multiframe_code("NISAR_L2_MOSAIC_UNKNOWN_TOKEN"),
+            None
+        );
 
         let root = std::env::temp_dir().join(format!(
             "eostage-multiframe-event-persist-{}",
@@ -50237,11 +50351,16 @@ mod raster_probe_source_tests {
             "ok": false,
             "mode": "rslc_along_track_concat",
             "fallback_separate": true,
+            "group_id": "cycle_037_track_155_A_f13_14",
             "task_id": task_id,
             "error": "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: Bearer leaked-secret /data/private user/out.h5",
         })];
         persist_multiframe_synthesis_events(&service, &task_id, &mut events);
         assert_eq!(events[0]["code"], "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE");
+        assert!(
+            events[0].get("error").is_none(),
+            "raw error text must be stripped from emitted events"
+        );
 
         let (_, rev) = service
             .task_lifecycle_status_and_revision(&task_id)
@@ -50265,6 +50384,10 @@ mod raster_probe_source_tests {
         assert_eq!(
             fallback_item.code.as_deref(),
             Some("NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE")
+        );
+        assert_eq!(
+            fallback_item.item_label.as_deref(),
+            Some("cycle_037_track_155_A_f13_14")
         );
         assert!(!fallback_item.message_zh.contains("leaked-secret"));
         assert!(!fallback_item.message_zh.contains("private user"));

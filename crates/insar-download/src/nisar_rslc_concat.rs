@@ -106,6 +106,7 @@ const LUT_DEDUP_DT_S: f64 = 1e-4;
 const GEO_SR_RESAMPLE_JITTER_M: f64 = 1.0;
 const OVERLAP_MIN_COHERENCE: f64 = 0.8;
 const OVERLAP_PHASE_WARN_RAD: f64 = 1e-3;
+const CONTAINED_OWNER_PHASE_CONSISTENCY_TOL_RAD: f64 = OVERLAP_PHASE_WARN_RAD * 2.0;
 const OVERLAP_MAX_SAMPLE_BANDS: usize = 16;
 const OVERLAP_SAMPLE_BAND_ROWS: usize = 64;
 const OVERLAP_FULL_CHECK_MAX_PIXELS: usize = 2_000_000;
@@ -1455,6 +1456,36 @@ fn uncovered_col_spans(
     rem
 }
 
+/// Returns `(donor_frame_idx, fc0, fc1)` wing column spans owned by contained (dominated)
+/// frames over `[sub_r0, sub_r1)` outside `owner_span`. SLC, `inputDataExceptionMask`, and
+/// `validSamplesSubSwath` all call this helper so donor ownership is strictly identical.
+fn compute_wing_donor_spans(
+    sub_r0: usize,
+    sub_r1: usize,
+    owner_span: (usize, usize),
+    frames: &[ValidatedFrame],
+    fp: &FreqPlan,
+    dominated_indices: &[usize],
+) -> Vec<(usize, usize, usize)> {
+    let mut covered = vec![owner_span];
+    let mut donors = Vec::new();
+    for &other_idx in dominated_indices {
+        let of = &frames[other_idx];
+        let o_start = of.az_row_start;
+        let o_end = o_start.saturating_add(of.zt_aligned.len());
+        if sub_r0 < o_start || sub_r1 > o_end {
+            continue;
+        }
+        let oc_start = fp.frame_col_starts[other_idx];
+        let oc_end = oc_start.saturating_add(fp.frame_col_lens[other_idx]);
+        for (fc0, fc1) in uncovered_col_spans(oc_start, oc_end, &covered) {
+            donors.push((other_idx, fc0, fc1));
+            covered.push((fc0, fc1));
+        }
+    }
+    donors
+}
+
 /// Builds a strictly monotonic time index using deterministic midpoint cuts across consecutive
 /// frames (ideal for `geolocationGrid` whose sample times can have slight cross-frame phase jitter).
 /// Filters out strictly contained frames first so outer frames retain their full trailing coverage.
@@ -2437,6 +2468,47 @@ fn merge_geolocation_grid(
                 continue;
             }
             let kind = frame_bufs[anchor_local].2;
+            if !matches!(kind, ScalarKind::F64 | ScalarKind::F32) {
+                return Err(format!(
+                    "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} has unsupported dtype {kind:?}"
+                ));
+            }
+            for (local_i, (cshape, cbuf, ckind)) in frame_bufs.iter().enumerate() {
+                let frame_pos = present[local_i].0;
+                let expected_ny = time_sources[local_i].time.len();
+                let expected_nx = sr_axes[local_i].len();
+                if cshape.len() != 3 {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} rank {} != 3",
+                        cshape.len()
+                    ));
+                }
+                if cshape[0] != nh || cshape[1] != expected_ny || cshape[2] != expected_nx {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} shape {cshape:?} incompatible with expected ({nh}, {expected_ny}, {expected_nx})"
+                    ));
+                }
+                if *ckind != kind {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} dtype mismatch: expected {kind:?}, got {ckind:?}"
+                    ));
+                }
+                let expected_bytes = cshape[0]
+                    .checked_mul(cshape[1])
+                    .and_then(|v| v.checked_mul(cshape[2]))
+                    .and_then(|v| v.checked_mul(ckind.elem_size()))
+                    .ok_or_else(|| {
+                        format!(
+                            "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} byte size overflow"
+                        )
+                    })?;
+                if cbuf.len() < expected_bytes {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} buffer truncated ({} < {expected_bytes})",
+                        cbuf.len()
+                    ));
+                }
+            }
             let fill_bytes = read_explicit_fill_bytes(&src_ds, kind);
             let init = default_buffer_init_bytes(kind, fill_bytes.as_deref());
             let total_elems = nh
@@ -2502,11 +2574,19 @@ fn merge_geolocation_grid(
                                         (lo, hi, frac)
                                     }
                                 };
-                            let (ref cshape, ref cbuf, _) = frame_bufs[cont_pos];
+                            let (ref cshape, ref cbuf, ckind) = frame_bufs[cont_pos];
+                            if cshape.len() != 3 || cshape[0] != nh || ckind != kind {
+                                continue;
+                            }
                             let c_ny = cshape[1];
                             let c_nx = cshape[2];
                             let c_sr = &sr_axes[cont_pos];
-                            if c_sr.is_empty() || c_nx != c_sr.len() {
+                            if c_ny == 0
+                                || tr0 >= c_ny
+                                || tr1 >= c_ny
+                                || c_sr.is_empty()
+                                || c_nx != c_sr.len()
+                            {
                                 continue;
                             }
                             let c_base0 = (h * c_ny + tr0) * c_nx;
@@ -4342,6 +4422,7 @@ pub fn execute_nisar_rslc_concat(
 
                 let mut total_dom_sampled = 0usize;
                 let mut best_align: Option<(usize, f64)> = None;
+                let mut ref_owner_rot: Option<(u32, f64)> = None;
                 let mut checked_any_owner = false;
 
                 for &(ow_idx, ow_r0, ow_r1) in &env_owned_ranges {
@@ -4423,9 +4504,28 @@ pub fn execute_nisar_rslc_concat(
                         warn_msg = Some(msg);
                         applied_corr = phase_diff;
                     }
+                    let measured_target_rot = rots[ow_idx] + phase_diff;
+                    if let Some((ref_frame_num, ref_rot)) = ref_owner_rot {
+                        let raw_diff = measured_target_rot - ref_rot;
+                        let wrapped = (raw_diff + std::f64::consts::PI)
+                            .rem_euclid(2.0 * std::f64::consts::PI)
+                            - std::f64::consts::PI;
+                        if wrapped.abs() > CONTAINED_OWNER_PHASE_CONSISTENCY_TOL_RAD {
+                            return Err(NisarRslcConcatError::IncompatibleSchema {
+                                reason: format!(
+                                    "contained frame F{} phase mismatch across owning frames F{ref_frame_num} and F{} for {}/{pol}: delta={wrapped:.4e} rad exceeds tolerance {CONTAINED_OWNER_PHASE_CONSISTENCY_TOL_RAD}",
+                                    frames[dom_idx].frame_number,
+                                    frames[ow_idx].frame_number,
+                                    fp.name
+                                ),
+                            });
+                        }
+                    } else {
+                        ref_owner_rot = Some((frames[ow_idx].frame_number, measured_target_rot));
+                    }
                     if best_align.is_none_or(|(best_s, _)| sampled > best_s) {
                         let target_rot = if phase_diff.abs() > OVERLAP_PHASE_WARN_RAD {
-                            rots[ow_idx] + phase_diff
+                            measured_target_rot
                         } else {
                             rots[ow_idx]
                         };
@@ -4796,21 +4896,18 @@ pub fn execute_nisar_rslc_concat(
                                     continue;
                                 }
                                 let sub_n = sub_r1 - sub_r0;
-                                let mut covered = vec![owner_span];
-                                for &other_idx in &dominated_indices {
+                                let wing_donors = compute_wing_donor_spans(
+                                    sub_r0,
+                                    sub_r1,
+                                    owner_span,
+                                    &frames,
+                                    fp,
+                                    &dominated_indices,
+                                );
+                                for (other_idx, fc0, fc1) in wing_donors {
                                     let of = &frames[other_idx];
                                     let o_start = of.az_row_start;
-                                    let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                    if sub_r0 < o_start || sub_r1 > o_end {
-                                        continue;
-                                    }
                                     let oc_start = fp.frame_col_starts[other_idx];
-                                    let oc_end =
-                                        oc_start.saturating_add(fp.frame_col_lens[other_idx]);
-                                    let spans = uncovered_col_spans(oc_start, oc_end, &covered);
-                                    if spans.is_empty() {
-                                        continue;
-                                    }
                                     let other_ds = ordered_files[other_idx]
                                         .dataset(&format!("/{freq_rel}/{pol}"))
                                         .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
@@ -4818,39 +4915,35 @@ pub fn execute_nisar_rslc_concat(
                                     let o_rot = o_dphi.abs() > 1e-12;
                                     let (o_cos, o_sin) = (o_dphi.cos(), o_dphi.sin());
                                     let o_local_r = sub_r0 - o_start;
-                                    for (fc0, fc1) in spans {
-                                        let fc_len = fc1 - fc0;
-                                        let fill_src = read_2d_rows_raw(
-                                            &other_ds,
-                                            o_local_r,
-                                            sub_n,
-                                            fc0 - oc_start,
-                                            fc_len,
-                                            elem_size,
-                                        )
-                                        .map_err(NisarRslcConcatError::Io)?;
-                                        for sr in 0..sub_n {
-                                            let dst_rr = (sub_r0 - cur) + sr;
-                                            let s_off = sr * fc_len * elem_size;
-                                            let d_off = (dst_rr * out_cols + fc0) * elem_size;
-                                            buf[d_off..d_off + fc_len * elem_size].copy_from_slice(
-                                                &fill_src[s_off..s_off + fc_len * elem_size],
-                                            );
-                                            if o_rot {
-                                                for c in 0..fc_len {
-                                                    let idx = dst_rr * out_cols + fc0 + c;
-                                                    if let Some((re, im)) =
-                                                        read_complex_elem(&buf, idx, kind)
-                                                    {
-                                                        write_complex_elem_rotated(
-                                                            &mut buf, idx, kind, re, im, o_cos,
-                                                            o_sin,
-                                                        );
-                                                    }
+                                    let fc_len = fc1 - fc0;
+                                    let fill_src = read_2d_rows_raw(
+                                        &other_ds,
+                                        o_local_r,
+                                        sub_n,
+                                        fc0 - oc_start,
+                                        fc_len,
+                                        elem_size,
+                                    )
+                                    .map_err(NisarRslcConcatError::Io)?;
+                                    for sr in 0..sub_n {
+                                        let dst_rr = (sub_r0 - cur) + sr;
+                                        let s_off = sr * fc_len * elem_size;
+                                        let d_off = (dst_rr * out_cols + fc0) * elem_size;
+                                        buf[d_off..d_off + fc_len * elem_size].copy_from_slice(
+                                            &fill_src[s_off..s_off + fc_len * elem_size],
+                                        );
+                                        if o_rot {
+                                            for c in 0..fc_len {
+                                                let idx = dst_rr * out_cols + fc0 + c;
+                                                if let Some((re, im)) =
+                                                    read_complex_elem(&buf, idx, kind)
+                                                {
+                                                    write_complex_elem_rotated(
+                                                        &mut buf, idx, kind, re, im, o_cos, o_sin,
+                                                    );
                                                 }
                                             }
                                         }
-                                        covered.push((fc0, fc1));
                                     }
                                 }
                             }
@@ -5053,52 +5146,46 @@ pub fn execute_nisar_rslc_concat(
                                     continue;
                                 }
                                 let sub_n = sub_r1 - sub_r0;
-                                let mut covered = vec![owner_span];
-                                for &other_idx in &dominated_indices {
+                                let wing_donors = compute_wing_donor_spans(
+                                    sub_r0,
+                                    sub_r1,
+                                    owner_span,
+                                    &frames,
+                                    fp,
+                                    &dominated_indices,
+                                );
+                                for (other_idx, fc0, fc1) in wing_donors {
                                     let of = &frames[other_idx];
                                     let o_start = of.az_row_start;
-                                    let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                    if sub_r0 < o_start || sub_r1 > o_end {
-                                        continue;
-                                    }
                                     let oc_start = fp.frame_col_starts[other_idx];
-                                    let oc_end =
-                                        oc_start.saturating_add(fp.frame_col_lens[other_idx]);
-                                    let spans = uncovered_col_spans(oc_start, oc_end, &covered);
-                                    if spans.is_empty() {
-                                        continue;
-                                    }
-                                    let other_m = ordered_files[other_idx]
+                                    let Ok(other_m) = ordered_files[other_idx]
                                         .dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
-                                        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+                                    else {
+                                        continue;
+                                    };
                                     let o_local_r = sub_r0 - o_start;
-                                    for (fc0, fc1) in spans {
-                                        let fc_len = fc1 - fc0;
-                                        let fill_bytes = fc_len
-                                            .checked_mul(mask_elem_size)
-                                            .ok_or_else(|| {
-                                                NisarRslcConcatError::Io(
-                                                    "mask fill byte size overflow".to_owned(),
-                                                )
-                                            })?;
-                                        let fill_src = read_2d_rows_raw(
-                                            &other_m,
-                                            o_local_r,
-                                            sub_n,
-                                            fc0 - oc_start,
-                                            fc_len,
-                                            mask_elem_size,
-                                        )
-                                        .map_err(NisarRslcConcatError::Io)?;
-                                        for sr in 0..sub_n {
-                                            let dst_rr = (sub_r0 - cur) + sr;
-                                            let s_off = sr * fill_bytes;
-                                            let d_off = (dst_rr * out_cols + fc0) * mask_elem_size;
-                                            buf[d_off..d_off + fill_bytes].copy_from_slice(
-                                                &fill_src[s_off..s_off + fill_bytes],
-                                            );
-                                        }
-                                        covered.push((fc0, fc1));
+                                    let fc_len = fc1 - fc0;
+                                    let fill_bytes =
+                                        fc_len.checked_mul(mask_elem_size).ok_or_else(|| {
+                                            NisarRslcConcatError::Io(
+                                                "mask fill byte size overflow".to_owned(),
+                                            )
+                                        })?;
+                                    let fill_src = read_2d_rows_raw(
+                                        &other_m,
+                                        o_local_r,
+                                        sub_n,
+                                        fc0 - oc_start,
+                                        fc_len,
+                                        mask_elem_size,
+                                    )
+                                    .map_err(NisarRslcConcatError::Io)?;
+                                    for sr in 0..sub_n {
+                                        let dst_rr = (sub_r0 - cur) + sr;
+                                        let s_off = sr * fill_bytes;
+                                        let d_off = (dst_rr * out_cols + fc0) * mask_elem_size;
+                                        buf[d_off..d_off + fill_bytes]
+                                            .copy_from_slice(&fill_src[s_off..s_off + fill_bytes]);
                                     }
                                 }
                             }
@@ -5234,24 +5321,30 @@ pub fn execute_nisar_rslc_concat(
                                 }
                             })?;
                         }
-                        // Expand valid slant-range interval ONLY when a contained (dominated) frame
-                        // contributes contiguous wing samples with NO uncopied interior gap.
+                        // Expand valid slant-range interval ONLY using the EXACT wing spans donated
+                        // by each contained frame's SLC pixels; never let a later donor overwrite
+                        // or bridge across an earlier donor's invalid/uncopied interior columns.
                         if !dominated_indices.is_empty() {
-                            let ow_cs = i64::try_from(fp.frame_col_starts[owner]).unwrap_or(0);
-                            let ow_ce = ow_cs.saturating_add(
-                                i64::try_from(fp.frame_col_lens[owner]).unwrap_or(0),
+                            let ow_cs_u = fp.frame_col_starts[owner];
+                            let ow_ce_u = ow_cs_u.saturating_add(fp.frame_col_lens[owner]);
+                            let wing_donors = compute_wing_donor_spans(
+                                r,
+                                r + 1,
+                                (ow_cs_u, ow_ce_u),
+                                &frames,
+                                fp,
+                                &dominated_indices,
                             );
-                            for &other_idx in &dominated_indices {
-                                let other_entry = &per_frame[other_idx];
-                                let o_start = frames[other_idx].az_row_start;
-                                let o_end =
-                                    o_start.saturating_add(frames[other_idx].zt_aligned.len());
-                                if r < o_start || r >= o_end {
-                                    continue;
-                                }
-                                let Some((ref osh, ref obuf, ofkind)) = *other_entry else {
+                            let mut intervals: Vec<(i64, i64)> = Vec::new();
+                            let owner_interval = (v0 >= 0 && v1 > v0).then_some((v0, v1));
+                            if let Some(iv) = owner_interval {
+                                intervals.push(iv);
+                            }
+                            for (other_idx, fc0, fc1) in wing_donors {
+                                let Some((ref osh, ref obuf, ofkind)) = per_frame[other_idx] else {
                                     continue;
                                 };
+                                let o_start = frames[other_idx].az_row_start;
                                 let o_local = r - o_start;
                                 if osh.len() != 2 || osh[1] != 2 || o_local >= osh[0] {
                                     continue;
@@ -5290,64 +5383,59 @@ pub fn execute_nisar_rslc_concat(
                                             fp.frame_col_starts[other_idx]
                                         ),
                                     })?;
-                                let mut ov0 = o_read(0).map_err(|reason| {
+                                let ov0 = o_read(0).map_err(|reason| {
                                     NisarRslcConcatError::IncompatibleSchema { reason }
                                 })?;
-                                let mut ov1 = o_read(1).map_err(|reason| {
+                                let ov1 = o_read(1).map_err(|reason| {
                                     NisarRslcConcatError::IncompatibleSchema { reason }
                                 })?;
                                 if ov0 >= 0 && ov1 > ov0 {
-                                    ov0 = ov0.checked_add(o_shift).ok_or_else(|| {
+                                    let ov0_g = ov0.checked_add(o_shift).ok_or_else(|| {
                                         NisarRslcConcatError::IncompatibleSchema {
                                             reason: format!(
                                                 "validSamples start overflow: {ov0} + {o_shift}"
                                             ),
                                         }
                                     })?;
-                                    ov1 = ov1.checked_add(o_shift).ok_or_else(|| {
+                                    let ov1_g = ov1.checked_add(o_shift).ok_or_else(|| {
                                         NisarRslcConcatError::IncompatibleSchema {
                                             reason: format!(
                                                 "validSamples end overflow: {ov1} + {o_shift}"
                                             ),
                                         }
                                     })?;
-                                    // Never bridge across an uncopied fill interior gap!
-                                    if v0 >= 0 && v1 > v0 {
-                                        if ov0 < v0 && ov1 >= v0 {
-                                            // Contiguous left extension (clipped to copied wing if owner starts right).
-                                            let ext_start = ov0.max(
-                                                i64::try_from(fp.frame_col_starts[other_idx])
-                                                    .unwrap_or(ov0),
-                                            );
-                                            if ext_start < ow_cs && v0 <= ow_cs {
-                                                v0 = v0.min(ext_start);
-                                            }
-                                        }
-                                        if ov1 > v1 && ov0 <= v1 {
-                                            let oc_end = fp.frame_col_starts[other_idx]
-                                                .saturating_add(fp.frame_col_lens[other_idx]);
-                                            let ext_end =
-                                                ov1.min(i64::try_from(oc_end).unwrap_or(ov1));
-                                            if ext_end > ow_ce && v1 >= ow_ce {
-                                                v1 = v1.max(ext_end);
-                                            }
-                                        }
-                                    } else {
-                                        // Owner had no valid samples on this row: only adopt wing
-                                        // intervals strictly outside owner's column span.
-                                        let oc_end_i = i64::try_from(
-                                            fp.frame_col_starts[other_idx]
-                                                .saturating_add(fp.frame_col_lens[other_idx]),
-                                        )
-                                        .unwrap_or(ov1);
-                                        if ov0 < ow_cs && ov1 <= ow_cs {
-                                            v0 = ov0;
-                                            v1 = ov1;
-                                        } else if ov0 >= ow_ce && ov1 > ow_ce {
-                                            v0 = ov0;
-                                            v1 = ov1.min(oc_end_i);
+                                    let clip_s = ov0_g.max(i64::try_from(fc0).unwrap_or(ov0_g));
+                                    let clip_e = ov1_g.min(i64::try_from(fc1).unwrap_or(ov1_g));
+                                    if clip_e > clip_s {
+                                        intervals.push((clip_s, clip_e));
+                                    }
+                                }
+                            }
+                            if !intervals.is_empty() {
+                                intervals.sort_unstable_by_key(|&(s, e)| (s, e));
+                                let mut merged: Vec<(i64, i64)> =
+                                    Vec::with_capacity(intervals.len());
+                                for (s, e) in intervals {
+                                    if let Some(last) = merged.last_mut() {
+                                        if s <= last.1 {
+                                            last.1 = last.1.max(e);
+                                            continue;
                                         }
                                     }
+                                    merged.push((s, e));
+                                }
+                                if let Some((os, oe)) = owner_interval {
+                                    if let Some(&(ms, me)) =
+                                        merged.iter().find(|&&(s, e)| s <= os && e >= oe)
+                                    {
+                                        v0 = ms;
+                                        v1 = me;
+                                    }
+                                } else if let Some(&(ms, me)) =
+                                    merged.iter().max_by_key(|&&(s, e)| e - s)
+                                {
+                                    v0 = ms;
+                                    v1 = me;
                                 }
                             }
                         }
@@ -5454,7 +5542,15 @@ pub fn execute_nisar_rslc_concat(
         ref_epoch_ns,
         &ref_epoch_units,
     )
-    .map_err(NisarRslcConcatError::Io)?;
+    .map_err(|reason| {
+        if let Some(rest) = reason.strip_prefix("INCOMPATIBLE_SCHEMA:") {
+            NisarRslcConcatError::IncompatibleSchema {
+                reason: rest.trim().to_owned(),
+            }
+        } else {
+            NisarRslcConcatError::Io(reason)
+        }
+    })?;
     datasets_concatenated.extend(geo_w);
 
     let anchor_src_root = ordered_files[anchor_pos]
@@ -10437,6 +10533,477 @@ mod tests {
             out_bbox[2] >= 102.45 - 1e-6,
             "boundingPolygon must enclose wider contained wing east bound: {out_bbox:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_rejects_mismatched_contained_geolocation_dtype_and_dims() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("geo-dtype-dims-guard");
+        let out_dir = dir.join("out");
+        let dt = 0.001;
+        let dr = 10.0;
+        let sr0 = 1_000_000.0;
+
+        for case in ["f32_dtype", "bad_height_dim"] {
+            let sub = dir.join(case);
+            fs::create_dir_all(&sub).unwrap();
+            let f13 = sub.join("F13.h5");
+            let f14 = sub.join("F14.h5");
+            synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+                path: f13.clone(),
+                band: "LSAR",
+                granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+                frame_number: 13,
+                track: 155,
+                pass_dir: "Ascending",
+                epoch_units: "seconds since 2026-12-09T00:00:00",
+                az_start_s: 100.0,
+                az_len: 100,
+                dt,
+                sr_start_m: sr0,
+                sr_len: 24,
+                dr,
+                freqs: &["frequencyA"],
+                pols: &["HH"],
+                use_complex32: false,
+                phase_shift_rad: 0.0,
+                noise_amp: 0.0,
+                flip_quats: false,
+                orbit_pos_offset_m: 0.0,
+                geo_sr_jitter_m: 0.0,
+                geo_bbox: [102.0, 23.1, 102.2, 23.3],
+                center_freq_hz: 1.257_5e9,
+                range_bw_hz: 20e6,
+                valid_sample_range: [0, 24],
+                has_exc_flag: 0,
+                ident_start_utc: "2026-12-09T00:01:40.000000",
+                ident_end_utc: "2026-12-09T00:01:40.100000",
+            });
+            synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+                path: f14.clone(),
+                band: "LSAR",
+                granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+                frame_number: 14,
+                track: 155,
+                pass_dir: "Ascending",
+                epoch_units: "seconds since 2026-12-09T00:00:00",
+                az_start_s: 100.0 + 20.0 * dt,
+                az_len: 40,
+                dt,
+                sr_start_m: sr0,
+                sr_len: 32,
+                dr,
+                freqs: &["frequencyA"],
+                pols: &["HH"],
+                use_complex32: false,
+                phase_shift_rad: 0.0,
+                noise_amp: 0.0,
+                flip_quats: false,
+                orbit_pos_offset_m: 0.0,
+                geo_sr_jitter_m: 0.0,
+                geo_bbox: [102.0, 23.15, 102.35, 23.25],
+                center_freq_hz: 1.257_5e9,
+                range_bw_hz: 20e6,
+                valid_sample_range: [0, 32],
+                has_exc_flag: 0,
+                ident_start_utc: "2026-12-09T00:01:40.020000",
+                ident_end_utc: "2026-12-09T00:01:40.060000",
+            });
+            {
+                let h14 = H5File::open_rw(&f14).unwrap();
+                let g14 = h14
+                    .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+                    .unwrap();
+                let inner_t: Vec<f64> = (0..5).map(|r| 100.2 + (r as f64) * 0.2).collect();
+                g14.dataset("zeroDopplerTime")
+                    .unwrap()
+                    .write_raw(&inner_t)
+                    .unwrap();
+                let _ = g14.unlink("coordinateX");
+                if case == "f32_dtype" {
+                    let bad_cx = vec![102.1_f32; 2 * 5 * 5];
+                    let ds = g14
+                        .new_dataset::<f32>()
+                        .shape([2, 5, 5])
+                        .create("coordinateX")
+                        .unwrap();
+                    ds.write_raw(&bad_cx).unwrap();
+                } else {
+                    let bad_cx = vec![102.1_f64; 5 * 5];
+                    let ds = g14
+                        .new_dataset::<f64>()
+                        .shape([1, 5, 5])
+                        .create("coordinateX")
+                        .unwrap();
+                    ds.write_raw(&bad_cx).unwrap();
+                }
+                h14.flush().unwrap();
+            }
+            let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+                input_paths: vec![f13, f14],
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                frame_numbers: vec![],
+                source_granule_ids: vec![],
+                aoi_bbox_wgs84: Some([102.0, 23.1, 102.35, 23.3]),
+                output_dir: out_dir.join(case),
+                output_filename: None,
+            })
+            .expect_err("incompatible contained geolocationGrid must fail cleanly");
+            assert!(
+                matches!(err, NisarRslcConcatError::IncompatibleSchema { .. }),
+                "case={case}: expected IncompatibleSchema, got {err:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_rejects_conflicting_phase_offsets_across_envelope_owners() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("conflicting-owner-phase");
+        let out_dir = dir.join("out");
+        let f13 = dir.join("F13.h5");
+        let f14 = dir.join("F14.h5");
+        let f15 = dir.join("F15.h5");
+        let dt = 0.001;
+        let dr = 10.0;
+        let sr0 = 1_000_000.0;
+
+        // Envelope owners: F13 [0, 100), F15 [80, 150) (seam cut at row 90).
+        // Contained frame: F14 [60, 100) wider [0, 32) overlapping F13 on [60, 90) and F15 on [90, 100).
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 100,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.0, 102.2, 23.2],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 60.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 32,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.06, 102.35, 23.1],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 32],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.060000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f15.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_015_2005_DHDH_A_20261209T223210_20261209T223245_P05036_N_F_J_001",
+            frame_number: 15,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 80.0 * dt,
+            az_len: 70,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.08, 102.2, 23.35],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.080000",
+            ident_end_utc: "2026-12-09T00:01:40.150000",
+        });
+        // Rotate F14's local rows [30..40) (global [90..100), owned by F15) by +0.5 rad so F14
+        // agrees with F13 (0 rad) and coherently disagrees with F15 (+0.5 rad) while F13-F15 agrees.
+        {
+            let h14 = H5File::open_rw(&f14).unwrap();
+            let ds = h14
+                .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+                .unwrap();
+            let (_, mut raw, kind) = read_dataset_raw_bytes(&ds).unwrap();
+            let (cos_v, sin_v) = (0.5_f64.cos(), 0.5_f64.sin());
+            for r in 30..40 {
+                for c in 0..32 {
+                    let idx = r * 32 + c;
+                    if let Some((re, im)) = read_complex_elem(&raw, idx, kind) {
+                        write_complex_elem_rotated(&mut raw, idx, kind, re, im, cos_v, sin_v);
+                    }
+                }
+            }
+            let _h5_lock = hdf5_sys::LOCK.lock();
+            unsafe {
+                hdf5_sys::h5d::H5Dwrite(
+                    ds.id(),
+                    ds.dtype().unwrap().id(),
+                    hdf5_sys::h5s::H5S_ALL,
+                    hdf5_sys::h5s::H5S_ALL,
+                    hdf5_sys::h5p::H5P_DEFAULT,
+                    raw.as_ptr() as *const std::ffi::c_void,
+                );
+            }
+            h14.flush().unwrap();
+        }
+
+        let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14, f15],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.0, 102.35, 23.35]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect_err("conflicting phase offsets across owners must fail closed");
+        assert!(
+            matches!(&err, NisarRslcConcatError::IncompatibleSchema { reason } if reason.contains("phase mismatch")),
+            "expected phase mismatch error, got {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_exact_donor_mask_parity_two_contained_frames() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("donor-mask-parity");
+        let out_dir = dir.join("out");
+        let f13 = dir.join("F13.h5");
+        let f14 = dir.join("F14.h5");
+        let f15 = dir.join("F15.h5");
+        let dt = 0.001;
+        let dr = 10.0;
+        let sr0 = 1_000_000.0;
+
+        // Owner F13: rows [0, 80), cols [0, 24).
+        // First donor F14: rows [20, 60), cols [0, 32), validSamples=[0, 28] (cols [28, 32) invalid mask=0!).
+        // Second donor F15: rows [20, 60), cols [0, 40), validSamples=[0, 40] (all valid mask=11!).
+        // F14 donates SLC cols [24, 32); F15 donates ONLY [32, 40).
+        // F15 MUST NOT mark F14's invalid [28, 32) mask cells valid or bridge validSamples past 28!
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 80,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.0, 102.2, 23.2],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.080000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 20.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 32,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.02, 102.3, 23.06],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 28],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.020000",
+            ident_end_utc: "2026-12-09T00:01:40.060000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f15.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_015_2005_DHDH_A_20261209T223210_20261209T223245_P05036_N_F_J_001",
+            frame_number: 15,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 20.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 40,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.02, 102.4, 23.06],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 40],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.020000",
+            ident_end_utc: "2026-12-09T00:01:40.060000",
+        });
+
+        // Stamp distinct uint8 mask values on F14 (cols [24..28) -> 7, cols [28..32) -> 0)
+        // and F15 (cols [0..40) -> 11) and keep geolocation times inside F13.
+        for (p, rows, cols, mode) in [
+            (&f13, 80, 24, 1u8),
+            (&f14, 40, 32, 2u8),
+            (&f15, 40, 40, 3u8),
+        ] {
+            let h = H5File::open_rw(p).unwrap();
+            let fg = h.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            let mut mdata = vec![1u8; rows * cols];
+            if mode == 2 {
+                for r in 0..rows {
+                    for c in 24..28 {
+                        mdata[r * cols + c] = 7;
+                    }
+                    for c in 28..32 {
+                        mdata[r * cols + c] = 0;
+                    }
+                }
+            } else if mode == 3 {
+                mdata.fill(11);
+            }
+            let _ = fg.unlink("inputDataExceptionMask");
+            let mds = fg
+                .new_dataset::<u8>()
+                .shape([rows, cols])
+                .create("inputDataExceptionMask")
+                .unwrap();
+            mds.write_raw(&mdata).unwrap();
+            if mode != 1 {
+                let geo = h
+                    .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+                    .unwrap();
+                let inner_t: Vec<f64> = (0..5).map(|r| 100.2 + (r as f64) * 0.1).collect();
+                geo.dataset("zeroDopplerTime")
+                    .unwrap()
+                    .write_raw(&inner_t)
+                    .unwrap();
+            }
+            h.flush().unwrap();
+        }
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14, f15],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.0, 102.4, 23.2]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("donor mask parity concat must succeed");
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let fg = out_h5
+            .group("/science/LSAR/RSLC/swaths/frequencyA")
+            .unwrap();
+        let (_, mask_bytes, _) =
+            read_dataset_raw_bytes(&fg.dataset("inputDataExceptionMask").unwrap()).unwrap();
+        let (_, vs_bytes, vskind) =
+            read_dataset_raw_bytes(&fg.dataset("validSamplesSubSwath1").unwrap()).unwrap();
+        assert_eq!(vskind, ScalarKind::U32);
+        for r in 20..60 {
+            let base = r * 40;
+            // F14 donated [24, 32): [24, 28) is 7, [28, 32) MUST stay 0 (NOT 11 from F15!).
+            assert_eq!(mask_bytes[base + 24], 7, "row {r} col 24");
+            assert_eq!(mask_bytes[base + 27], 7, "row {r} col 27");
+            assert_eq!(mask_bytes[base + 28], 0, "row {r} col 28 must stay invalid");
+            assert_eq!(mask_bytes[base + 31], 0, "row {r} col 31 must stay invalid");
+            // F15 donated [32, 40): MUST be 11.
+            assert_eq!(mask_bytes[base + 32], 11, "row {r} col 32");
+            assert_eq!(mask_bytes[base + 39], 11, "row {r} col 39");
+            let v0 = u32::from_le_bytes(vs_bytes[r * 8..r * 8 + 4].try_into().unwrap());
+            let v1 = u32::from_le_bytes(vs_bytes[r * 8 + 4..r * 8 + 8].try_into().unwrap());
+            assert_eq!(
+                (v0, v1),
+                (0, 28),
+                "row {r} validSamplesSubSwath1 must NOT bridge across F14's invalid [28, 32)"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1718,13 +1718,14 @@ impl TaskStore {
     /// Persist a strictly sanitized multiframe synthesis outcome event (`nisar_multiframe_fallback`
     /// or `nisar_multiframe_completed`) without mutating `runtime.status`.
     ///
-    /// Only an allowlisted static diagnostic code (`^NISAR_(?:RSLC_CONCAT|L2_MOSAIC)_[A-Z0-9_]{1,48}$`)
-    /// is ever stored in `error_json.code`; raw error strings, paths, and tokens are rejected.
+    /// Only a fixed allowlisted static diagnostic code is ever stored in `error_json.code`;
+    /// raw error strings, paths, and tokens are rejected.
     pub fn record_multiframe_synthesis_event(
         &mut self,
         task_id: &str,
         mode: &str,
         status: &str,
+        group_id: Option<&str>,
         static_code: Option<&str>,
         occurred_at: &str,
     ) -> Result<bool, StoreError> {
@@ -1755,6 +1756,9 @@ impl TaskStore {
         let sanitized_code = static_code
             .map(str::trim)
             .filter(|code| is_allowlisted_multiframe_code(code));
+        let sanitized_group_id = group_id
+            .map(str::trim)
+            .filter(|gid| valid_multiframe_group_id(gid));
 
         let transaction = self
             .connection
@@ -1784,20 +1788,23 @@ impl TaskStore {
             return Err(StoreError::RevisionConflict);
         }
         let event_id = format!("{event_type}:{task_id}:{next_revision}");
-        let payload_json = serde_json::json!({
-            "mode": clean_mode,
-            "status": clean_status,
-        })
-        .to_string();
+        let mut payload_obj = serde_json::Map::new();
+        payload_obj.insert("mode".to_owned(), Value::String(clean_mode.to_owned()));
+        payload_obj.insert("status".to_owned(), Value::String(clean_status.to_owned()));
+        if let Some(gid) = sanitized_group_id {
+            payload_obj.insert("group_id".to_owned(), Value::String(gid.to_owned()));
+        }
+        let payload_json = Value::Object(payload_obj).to_string();
         let error_json = sanitized_code.map(|code| serde_json::json!({ "code": code }).to_string());
         transaction.execute(
-            "INSERT INTO task_events(event_id,task_id,sequence,occurred_at,event_type,item_id,payload_json,error_json) VALUES (?1,?2,?3,?4,?5,NULL,?6,?7)",
+            "INSERT INTO task_events(event_id,task_id,sequence,occurred_at,event_type,item_id,payload_json,error_json) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 event_id,
                 task_id,
                 revision_sql,
                 occurred_at,
                 event_type,
+                sanitized_group_id,
                 payload_json,
                 error_json,
             ],
@@ -2375,17 +2382,67 @@ fn valid_event_code(value: &str) -> bool {
         })
 }
 
-fn is_allowlisted_multiframe_code(code: &str) -> bool {
-    let rest = code
-        .strip_prefix("NISAR_RSLC_CONCAT_")
-        .or_else(|| code.strip_prefix("NISAR_L2_MOSAIC_"));
-    let Some(suffix) = rest else {
-        return false;
-    };
-    (1..=48).contains(&suffix.len())
-        && suffix
+fn valid_multiframe_group_id(value: &str) -> bool {
+    valid_bounded_scalar(value, 128)
+        && !value.contains("::ITEM::")
+        && value
             .bytes()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
+fn is_allowlisted_multiframe_code(code: &str) -> bool {
+    matches!(
+        code,
+        "NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS"
+            | "NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL"
+            | "NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL"
+            | "NISAR_RSLC_CONCAT_PASS_MISMATCH"
+            | "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE"
+            | "NISAR_RSLC_CONCAT_AZIMUTH_GAP"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA"
+            | "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT"
+            | "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE"
+            | "NISAR_RSLC_CONCAT_GRID_TOO_LARGE"
+            | "NISAR_RSLC_CONCAT_UNSAFE_PATH"
+            | "NISAR_RSLC_CONCAT_VERIFY_FAILED"
+            | "NISAR_RSLC_CONCAT_IO"
+            | "NISAR_RSLC_CONCAT_GRID_MISMATCH"
+            | "NISAR_RSLC_CONCAT_PHASE_MISMATCH"
+            | "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP"
+            | "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED"
+            | "NISAR_RSLC_CONCAT_FINALIZE_FAILED"
+            | "NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED"
+            | "NISAR_MOSAIC_INSUFFICIENT_INPUTS"
+            | "NISAR_MOSAIC_UNSUPPORTED_LEVEL"
+            | "NISAR_MOSAIC_MIXED_BAND_OR_LEVEL"
+            | "NISAR_MOSAIC_INCOMPATIBLE_CRS"
+            | "NISAR_MOSAIC_INCOMPATIBLE_SPACING"
+            | "NISAR_MOSAIC_INCOMPATIBLE_GRID_PHASE"
+            | "NISAR_MOSAIC_INVALID_AXIS"
+            | "NISAR_MOSAIC_GRID_TOO_LARGE"
+            | "NISAR_MOSAIC_UNSUPPORTED_DTYPE"
+            | "NISAR_MOSAIC_INSUFFICIENT_GUNW_TIE_POINTS"
+            | "NISAR_MOSAIC_MISSING_GUNW_QUALITY_LAYER"
+            | "NISAR_MOSAIC_DISCONNECTED_FRAME"
+            | "NISAR_MOSAIC_INCONSISTENT_RASTER_SCHEMA"
+            | "NISAR_MOSAIC_NO_COMMON_GRIDS"
+            | "NISAR_MOSAIC_UNSAFE_PATH"
+            | "NISAR_MOSAIC_IO_FAILED"
+            | "NISAR_L2_MOSAIC_GRID_MISMATCH"
+            | "NISAR_L2_MOSAIC_CROSS_UTM"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID"
+            | "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE"
+            | "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA"
+            | "NISAR_L2_MOSAIC_IO"
+            | "NISAR_L2_MOSAIC_VERIFY_FAILED"
+            | "NISAR_L2_MOSAIC_INCOMPLETE_GROUP"
+            | "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED"
+            | "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED"
+    )
 }
 
 fn public_item_label(value: String) -> Option<String> {

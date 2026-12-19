@@ -3888,13 +3888,16 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with static loca
       <TaskDetailView task={liveTask} onBack={() => {}} />
     </I18nProvider>,
   );
-  assert.ok(liveRow.getByTestId("stitch-badge") !== null);
+  // Completed task without canonical _CONCAT/_MOSAIC output MUST NOT falsely show stitch-badge
+  // while the persisted task_events lookup is still pending or after a failed lookup.
+  assert.ok(liveRow.queryByTestId("stitch-badge") === null);
   assert.ok(liveDetail.queryByTestId("detail-stitch-fallback-note") === null);
 
   emitLocalDesktopHostEvent("nisar:subset-mosaic-done", {
     ok: false,
     mode: "rslc_along_track_concat",
     fallback_separate: true,
+    group_id: "g1",
     code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
     task_id: "nisar-rslc-live-fallback-2",
     error: "Bearer leaked-token /data/private user/file.h5",
@@ -3908,4 +3911,34 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with static loca
   assert.match(liveNote.textContent ?? "", /相干性/);
   assert.equal((liveNote.textContent ?? "").includes("leaked-token"), false);
   assert.equal((liveNote.textContent ?? "").includes("private user"), false);
+
+  // Retry succeeding for g1 clears the stale fallback and reveals stitch-badge.
+  emitLocalDesktopHostEvent("nisar:subset-mosaic-done", {
+    ok: true,
+    mode: "rslc_along_track_concat",
+    fallback_separate: false,
+    group_id: "g1",
+    task_id: "nisar-rslc-live-fallback-2",
+  });
+
+  await waitFor(() => {
+    assert.ok(liveRow.getByTestId("stitch-badge") !== null);
+    assert.ok(liveDetail.queryByTestId("detail-stitch-fallback-note") === null);
+  });
+
+  // Mixed groups: g2 falls back while g1 stays succeeded -> BOTH stitch badge and fallback note show.
+  emitLocalDesktopHostEvent("nisar:subset-mosaic-done", {
+    ok: false,
+    mode: "rslc_along_track_concat",
+    fallback_separate: true,
+    group_id: "g2",
+    code: "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+    task_id: "nisar-rslc-live-fallback-2",
+  });
+
+  await waitFor(() => {
+    assert.ok(liveRow.getByTestId("stitch-badge") !== null);
+    assert.ok(liveDetail.queryByTestId("detail-stitch-fallback-note") !== null);
+    assert.ok(liveDetail.queryByTestId("detail-stitch-badge") !== null);
+  });
 });
