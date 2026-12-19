@@ -168,32 +168,11 @@ export function resolveSceneFocusBbox(scene: {
   const validLat = (s: number, n: number) =>
     Number.isFinite(s) && Number.isFinite(n) && s >= -90 && n <= 90 && s <= n;
 
-  const raw = scene.footprint_bbox;
-  if (raw && Number.isFinite(raw.west) && Number.isFinite(raw.east) && validLat(raw.south, raw.north)) {
-    if (raw.west <= raw.east) {
-      if (raw.east - raw.west <= 180) {
-        return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
-      }
-      // Unusually wide bbox (> 180 deg): check if wrapping across +/-180 gives a smaller span.
-      const wrappedSpan = 360 - (raw.east - raw.west);
-      if (wrappedSpan < raw.east - raw.west) {
-        return { west: raw.east, south: raw.south, east: raw.west + 360, north: raw.north, crs: "EPSG:4326" };
-      }
-      return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
-    }
-    // Explicit antimeridian wrap (e.g. west: 179.0, east: -179.0 -> [179.0, 181.0]).
-    const normEast = raw.east + 360;
-    if (normEast - raw.west <= 360) {
-      return { west: raw.west, south: raw.south, east: normEast, north: raw.north, crs: "EPSG:4326" };
-    }
-  }
-
-  // Fallback: compute minimal continuous longitude span directly from GeoJSON vertices.
-  const geo = scene.footprint_geojson;
-  if (geo && typeof geo === "object") {
-    const rec = geo as { type?: string; coordinates?: unknown };
+  const resolveGeoJsonFocusBbox = (): (GeographicBbox & { crs: string }) | null => {
+    const geo = scene.footprint_geojson;
+    if (!geo || typeof geo !== "object") return null;
     const points: [number, number][] = [];
-    const visit = (node: unknown) => {
+    const visitCoords = (node: unknown) => {
       if (!Array.isArray(node)) return;
       if (
         node.length >= 2 &&
@@ -205,39 +184,96 @@ export function resolveSceneFocusBbox(scene: {
         points.push([node[0], node[1]]);
         return;
       }
-      for (const child of node) visit(child);
+      for (const child of node) visitCoords(child);
     };
-    if (rec.type === "Point" || rec.type === "LineString" || rec.type === "Polygon" || rec.type === "MultiPolygon" || rec.type === "MultiLineString" || rec.type === "MultiPoint") {
-      visit(rec.coordinates);
-    }
-    if (points.length > 0) {
-      let minLat = Infinity;
-      let maxLat = -Infinity;
-      let minLon = Infinity;
-      let maxLon = -Infinity;
-      let minWrappedLon = Infinity;
-      let maxWrappedLon = -Infinity;
-      for (const [lon, lat] of points) {
-        if (!validLat(lat, lat)) continue;
-        minLat = Math.min(minLat, lat);
-        maxLat = Math.max(maxLat, lat);
-        minLon = Math.min(minLon, lon);
-        maxLon = Math.max(maxLon, lon);
-        const w = lon < 0 ? lon + 360 : lon;
-        minWrappedLon = Math.min(minWrappedLon, w);
-        maxWrappedLon = Math.max(maxWrappedLon, w);
+    const visitGeo = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const rec = node as {
+        type?: string;
+        coordinates?: unknown;
+        geometry?: unknown;
+        geometries?: unknown[];
+        features?: unknown[];
+      };
+      if (rec.type === "Feature") {
+        visitGeo(rec.geometry);
+        return;
       }
-      if (Number.isFinite(minLat) && Number.isFinite(minLon)) {
-        const directSpan = maxLon - minLon;
-        const wrappedSpan = maxWrappedLon - minWrappedLon;
-        if (wrappedSpan < directSpan) {
-          return { west: minWrappedLon, south: minLat, east: maxWrappedLon, north: maxLat, crs: "EPSG:4326" };
-        }
-        return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };
+      if (rec.type === "FeatureCollection" && Array.isArray(rec.features)) {
+        for (const f of rec.features) visitGeo(f);
+        return;
+      }
+      if (rec.type === "GeometryCollection" && Array.isArray(rec.geometries)) {
+        for (const g of rec.geometries) visitGeo(g);
+        return;
+      }
+      if (
+        rec.type === "Point" ||
+        rec.type === "LineString" ||
+        rec.type === "Polygon" ||
+        rec.type === "MultiPolygon" ||
+        rec.type === "MultiLineString" ||
+        rec.type === "MultiPoint"
+      ) {
+        visitCoords(rec.coordinates);
+      }
+    };
+    visitGeo(geo);
+    if (points.length === 0) return null;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLon = Infinity;
+    let maxLon = -Infinity;
+    let minWrappedLon = Infinity;
+    let maxWrappedLon = -Infinity;
+    for (const [lon, lat] of points) {
+      if (!validLat(lat, lat)) continue;
+      minLat = Math.min(minLat, lat);
+      maxLat = Math.max(maxLat, lat);
+      minLon = Math.min(minLon, lon);
+      maxLon = Math.max(maxLon, lon);
+      const w = lon < 0 ? lon + 360 : lon;
+      minWrappedLon = Math.min(minWrappedLon, w);
+      maxWrappedLon = Math.max(maxWrappedLon, w);
+    }
+    if (!Number.isFinite(minLat) || !Number.isFinite(minLon)) return null;
+    const directSpan = maxLon - minLon;
+    const wrappedSpan = maxWrappedLon - minWrappedLon;
+    if (wrappedSpan < directSpan) {
+      return { west: minWrappedLon, south: minLat, east: maxWrappedLon, north: maxLat, crs: "EPSG:4326" };
+    }
+    return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };
+  };
+
+  const raw = scene.footprint_bbox;
+  if (raw && Number.isFinite(raw.west) && Number.isFinite(raw.east) && validLat(raw.south, raw.north)) {
+    if (raw.west < raw.east) {
+      const span = raw.east - raw.west;
+      if (span <= 180) {
+        return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
+      }
+      // Split/wide bbox (> 180 deg, including [-180, 180]): prefer actual
+      // GeoJSON footprint coordinates first so a split dateline bbox never
+      // collapses to [180, 180] or discards real footprint extent.
+      const fromGeo = resolveGeoJsonFocusBbox();
+      if (fromGeo) return fromGeo;
+      const wrappedSpan = 360 - span;
+      if (wrappedSpan > 0 && wrappedSpan < span) {
+        return { west: raw.east, south: raw.south, east: raw.west + 360, north: raw.north, crs: "EPSG:4326" };
+      }
+      return { west: raw.west, south: raw.south, east: raw.east, north: raw.north, crs: "EPSG:4326" };
+    }
+    if (raw.west > raw.east) {
+      // Explicit antimeridian wrap (e.g. west: 179.0, east: -179.0 -> [179.0, 181.0]).
+      const normEast = raw.east + 360;
+      const wrappedSpan = normEast - raw.west;
+      if (wrappedSpan > 0 && wrappedSpan <= 360) {
+        return { west: raw.west, south: raw.south, east: normEast, north: raw.north, crs: "EPSG:4326" };
       }
     }
   }
-  return null;
+
+  return resolveGeoJsonFocusBbox();
 }
 
 export function computeNisarPolarizationScale(

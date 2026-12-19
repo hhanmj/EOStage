@@ -3025,6 +3025,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ): Promise<{ ok: boolean; retired: boolean; persisted?: boolean; errorMessage?: string }> => {
       if (mappedScenes.length > 0) {
         const persistReadRevision = ++sourceViewReadRevisionRef.current;
+        const priorKnownView =
+          agentKnownSourceViewsRef.current.find((v) => v.resource_id === resourceId) ??
+          sourceViewsRef.current.find((v) => v.resource_id === resourceId) ??
+          null;
+        const priorBatchId = priorKnownView?.batch_id ?? null;
+        const submittedCount = Math.min(mappedScenes.length, 2000);
         try {
           const savedView = await recordSourceViewBatch({
             resource_id: resourceId,
@@ -3041,7 +3047,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             expected_batch_id: options.expectedBatchId ?? null,
             cutoff_at: options.cutoffAt ?? null,
           });
+          if (savedView && savedView.pending_request_id) {
+            return { ok: true, retired: false, persisted: false };
+          }
           if (savedView && savedView.batch_id) {
+            const declined =
+              (Boolean(options.expectedBatchId) && savedView.batch_id === options.expectedBatchId) ||
+              (Boolean(priorBatchId) && savedView.batch_id === priorBatchId) ||
+              (typeof savedView.item_count === "number" && savedView.item_count > submittedCount);
+            if (declined) {
+              return { ok: true, retired: false, persisted: false };
+            }
             if (persistReadRevision === sourceViewReadRevisionRef.current) {
               clearedSourceBatchesRef.current.delete(resourceId);
               const upsert = (views: SourceView[]): SourceView[] => {

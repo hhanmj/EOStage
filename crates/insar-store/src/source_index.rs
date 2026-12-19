@@ -888,29 +888,37 @@ impl TaskStore {
             let decline_reason = if cur.pending_request_id.is_some() {
                 true
             } else if let Some(expected) = expected_batch_id {
-                cur.batch_id
-                    .as_deref()
-                    .is_some_and(|existing| existing != expected)
+                // Never treat a retired/cleared `batch_id = NULL` as matching an
+                // older `expected_batch_id` from before retirement.
+                cur.batch_id.as_deref() != Some(expected)
             } else {
                 false
             };
+            // When `searched_at` was cleared by retirement, `updated_at` holds
+            // the retirement watermark so stale saves with an older `cutoff_at`
+            // cannot resurrect the retired view.
+            let watermark_at = cur
+                .searched_at
+                .as_deref()
+                .unwrap_or(cur.updated_at.as_str());
             let newer_than_cutoff = cutoff_at.is_some_and(|cutoff| {
-                cur.searched_at.as_deref().is_some_and(|existing| {
-                    crate::history::parse_rfc3339_utc_nanos(existing)
-                        .zip(crate::history::parse_rfc3339_utc_nanos(cutoff))
-                        .is_some_and(|(existing_ns, cutoff_ns)| existing_ns > cutoff_ns)
-                })
+                crate::history::parse_rfc3339_utc_nanos(watermark_at)
+                    .zip(crate::history::parse_rfc3339_utc_nanos(cutoff))
+                    .is_some_and(|(watermark_ns, cutoff_ns)| watermark_ns > cutoff_ns)
             });
-            let not_newer_than_existing = matches!(
-                (cur.batch_id.as_deref(), cur.searched_at.as_deref()),
-                (Some(old_batch), Some(old_searched_at))
-                    if !batch_timestamp_is_newer(
+            let not_newer_than_existing =
+                match (cur.batch_id.as_deref(), cur.searched_at.as_deref()) {
+                    (Some(old_batch), Some(old_searched_at)) => !batch_timestamp_is_newer(
                         &batch.created_at,
                         &batch.batch_id,
                         old_searched_at,
                         old_batch,
-                    )
-            );
+                    ),
+                    (None, None) => crate::history::parse_rfc3339_utc_nanos(&batch.created_at)
+                        .zip(crate::history::parse_rfc3339_utc_nanos(&cur.updated_at))
+                        .is_some_and(|(batch_ns, updated_ns)| batch_ns <= updated_ns),
+                    _ => false,
+                };
             if decline_reason || newer_than_cutoff || not_newer_than_existing {
                 let last_error = cur
                     .last_error_json

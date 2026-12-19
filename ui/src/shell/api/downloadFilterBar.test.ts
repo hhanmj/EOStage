@@ -1759,4 +1759,55 @@ test("Round-1 Finding 3: resolveSceneFocusBbox normalizes antimeridian/dateline 
     resolveSceneFocusBbox({ footprint_bbox: { west: 10, south: -95, east: 12, north: 10 } }),
     null,
   );
+
+  // Round-2 Finding 5: split dateline bbox [-180, 180] with antimeridian GeoJSON
+  // MUST resolve to [179, 181] from GeoJSON instead of collapsing to [180, 180].
+  const splitWithGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, 10.0], [-179.0, 10.0], [-179.0, 15.0], [179.0, 15.0], [179.0, 10.0]]],
+    },
+  });
+  assert.ok(splitWithGeo !== null);
+  assert.equal(splitWithGeo.west, 179.0);
+  assert.equal(splitWithGeo.east, 181.0);
+  assert.equal(splitWithGeo.south, 10.0);
+  assert.equal(splitWithGeo.north, 15.0);
+
+  // Split dateline bbox [-180, 180] inside a Feature wrapper also resolves properly.
+  const splitWithFeature = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[178.5, 10.0], [-178.5, 10.0], [-178.5, 14.0], [178.5, 14.0], [178.5, 10.0]]],
+      },
+    },
+  });
+  assert.ok(splitWithFeature !== null);
+  assert.equal(splitWithFeature.west, 178.5);
+  assert.equal(splitWithFeature.east, 181.5);
+
+  // Split dateline bbox [-180, 180] without GeoJSON must NOT collapse to [180, 180].
+  const splitNoGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+  });
+  assert.ok(splitNoGeo !== null);
+  assert.equal(splitNoGeo.west, -180.0);
+  assert.equal(splitNoGeo.east, 180.0);
+
+  // Collapsed [180, 180] bbox falls through to GeoJSON when available.
+  const collapsedWithGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: 180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, 10.0], [-179.0, 10.0], [-179.0, 15.0], [179.0, 15.0], [179.0, 10.0]]],
+    },
+  });
+  assert.ok(collapsedWithGeo !== null);
+  assert.equal(collapsedWithGeo.west, 179.0);
+  assert.equal(collapsedWithGeo.east, 181.0);
 });

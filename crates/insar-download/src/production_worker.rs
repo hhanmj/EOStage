@@ -499,21 +499,23 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     /// `planned_total_bytes`. Never flush uncommitted in-flight response body
     /// bytes so a subsequent resume never regresses below what pause showed.
     fn publish_committed_only(&mut self) {
-        if self.suppress_pre_seed_emit {
-            return;
-        }
         let committed = self
             .planning_bytes
             .saturating_add(self.committed_science_bytes);
-        if committed == 0 {
-            return;
-        }
         let clamped = match self.planned_total_bytes {
             Some(total) if total > 0 => committed.min(total),
             _ => committed,
         };
         self.observed_bytes = clamped;
         self.last_rate_sample_bytes = clamped;
+        self.smoothed_bps = None;
+        if self.suppress_pre_seed_emit {
+            self.last_published_bytes = clamped;
+            return;
+        }
+        if clamped == 0 && self.last_published_bytes == 0 {
+            return;
+        }
         self.publish_with(Some(0.0));
     }
 
@@ -775,6 +777,62 @@ mod planned_bytes_tests {
                 last.bytes_completed,
                 100_000 + verified_checkpoint + 100_000_000
             );
+            assert_eq!(last.bytes_per_second, 0.0);
+            assert_eq!(reporter.observed_bytes(), last.bytes_completed);
+        }
+    }
+
+    #[test]
+    fn publish_committed_only_resets_zero_commit_inflight_bytes() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 1_000_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-zero-commit",
+                "item-zero-commit",
+                true,
+                &mut sink,
+            );
+            reporter.seed_resumed_bytes(0, planned_execution);
+            // Uncommitted in-flight bytes cross emit threshold and get published.
+            reporter.observe(NISAR_SUBSET_PROGRESS_EMIT_BYTES + 12_345);
+            assert!(reporter.observed_bytes() > 0);
+            let emitted_before_pause = rows.borrow().last().unwrap().bytes_completed;
+            assert!(emitted_before_pause > 0);
+
+            // Pause/error before ANY range commits must drop observed bytes back to 0
+            // and publish 0 B at 0 B/s so resume never appears to regress.
+            reporter.publish_committed_only();
+            assert_eq!(reporter.observed_bytes(), 0);
+            let last = rows.borrow().last().unwrap().clone();
+            assert_eq!(last.bytes_completed, 0);
+            assert_eq!(last.bytes_per_second, 0.0);
+        }
+
+        // Also cover coalesced Committed event arriving before pause/error.
+        let rows2 = std::cell::RefCell::new(Vec::new());
+        let mut sink2 = |row| rows2.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-coalesced-commit",
+                "item-coalesced-commit",
+                true,
+                &mut sink2,
+            );
+            reporter.seed_resumed_bytes(0, 500_000);
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Bytes(400_000),
+            );
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(
+                    250_000,
+                ),
+            );
+            reporter.publish_committed_only();
+            assert_eq!(reporter.observed_bytes(), 250_000);
+            let last = rows2.borrow().last().unwrap().clone();
+            assert_eq!(last.bytes_completed, 250_000);
             assert_eq!(last.bytes_per_second, 0.0);
         }
     }

@@ -1599,3 +1599,166 @@ test("Round-1 Finding 2: dedicated search failure clears stale previous foregrou
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
 });
+
+test("Round-2 Finding 2: declined recordSourceViewBatch keeps retained view state without falsely marking persisted", async () => {
+  cleanup();
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const retainedBatchId = "batch-retained-nisar";
+  const priorSceneId =
+    "NISAR_L1_PR_RSLC_037_155_A_012_2005_DHDH_A_20261201T223104_20261201T223138_P05036_N_F_J_001";
+  const freshSceneId =
+    "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001";
+  const aoi = {
+    type: "Polygon",
+    coordinates: [
+      [
+        [100.0, 30.0],
+        [101.0, 30.0],
+        [101.0, 31.0],
+        [100.0, 31.0],
+        [100.0, 30.0],
+      ],
+    ],
+  };
+  let recordCalls = 0;
+  let retireCalls = 0;
+  let sourceViewsCalls = 0;
+  let openGeodataCalled = false;
+  let capturedExpectedBatchId: string | null | undefined;
+  const base = createWorkbenchTestDesktopShellBridge();
+  try {
+    window.localStorage.clear();
+    window.localStorage.setItem("eostage.workbench.activeResourceId", nisarResourceId);
+    updateWorkbenchToolOptions({
+      nisarProductLevel: "RSLC",
+      nisarReleaseTiers: ["validated"],
+      selectedProviders: { [nisarResourceId]: "asf.nasa.earthdata" },
+    });
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        desktopActiveResourceGet: async () => nisarResourceId,
+        getWorkingAoi: async () => ({
+          source_kind: "drawn",
+          geometry: aoi,
+          bbox: { west: 100.0, south: 30.0, east: 101.0, north: 31.0 },
+          crs: "EPSG:4326",
+          display_name: "Test AOI",
+        }),
+        openGeodataQuery: async () => {
+          openGeodataCalled = true;
+          return {
+            ok: true,
+            total: 1,
+            items: [
+              {
+                id: freshSceneId,
+                name: freshSceneId,
+                provider: "ASF",
+                dataset: "NISAR_L1_RSLC",
+                acquisition_time: "2026-12-09T22:31:04Z",
+                geometry: aoi,
+                native_metadata: { platform: "NISAR", product_type: "RSLC", release_tier: "validated" },
+              },
+            ],
+          };
+        },
+        unified: {
+          ...base.application.unified,
+          listSources: async () => [
+            {
+              resource_id: nisarResourceId,
+              group_id: "sar",
+              display_name_zh: "NISAR L波段 RSLC",
+              family: "sar",
+              search_mode: "sar",
+              filter_schema_id: null,
+              filter_schema_revision: null,
+              result_cap: 250,
+              accounts: ["earthdata"],
+              network_default: "direct",
+              availability: "available",
+              availability_reason_zh: null,
+            },
+          ],
+          sourceViews: async () => {
+            sourceViewsCalls += 1;
+            return [
+              {
+                resource_id: nisarResourceId,
+                batch_id: retainedBatchId,
+                revision: 0,
+                item_count: 1,
+                searched_at: new Date().toISOString(),
+                pending_request_id: null,
+                last_error: null,
+              },
+            ];
+          },
+          batchPage: async (batchId: string, revision: number, page: number, pageSize: number) => ({
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 1,
+            loaded_count: 1,
+            state: "complete",
+            items: [
+              {
+                item_id: priorSceneId,
+                provider_id: "asf.nasa.earthdata",
+                display_name: priorSceneId,
+                acquisition_datetime: "2026-12-01T22:31:04Z",
+                footprint_geojson: aoi,
+                metadata: { platform: "NISAR", product_type: "RSLC", release_tier: "validated" },
+                payload: {},
+              },
+            ],
+            rows: [],
+          }),
+          retireSourceView: async () => {
+            retireCalls += 1;
+            return true;
+          },
+          // Simulate backend declining the write and returning the retained batch unchanged.
+          recordSourceViewBatch: async (req: { expected_batch_id?: string | null }) => {
+            recordCalls += 1;
+            capturedExpectedBatchId = req.expected_batch_id;
+            return {
+              resource_id: nisarResourceId,
+              batch_id: retainedBatchId,
+              revision: 0,
+              item_count: 1,
+              searched_at: "2026-12-19T08:00:00Z",
+              pending_request_id: null,
+              last_error: null,
+            };
+          },
+        },
+      },
+    } as never);
+
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${priorSceneId}"]`) !== null),
+    );
+    assert.ok(sourceViewsCalls >= 1);
+
+    fireEvent.click(rendered.getByTestId("btn-start-search") as HTMLButtonElement);
+    await waitFor(() => {
+      assert.equal(openGeodataCalled, true);
+      assert.equal(recordCalls, 1);
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${freshSceneId}"]`) !== null);
+    });
+    assert.equal(capturedExpectedBatchId, retainedBatchId);
+    // Declined save must NOT trigger fallback retirement of the retained batch.
+    assert.equal(retireCalls, 0);
+  } finally {
+    updateWorkbenchToolOptions({ selectedProviders: {} });
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});

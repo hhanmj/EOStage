@@ -3169,6 +3169,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                         &part_identity_sha256,
                         &budget,
                     )?;
+                    transfer_progress(NisarScienceTransferProgressV2::Committed(
+                        checkpoint.committed_science_response_body_bytes,
+                    ));
                     continue;
                 }
             }

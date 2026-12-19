@@ -978,3 +978,117 @@ fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards(
         Some("req-live")
     );
 }
+
+#[test]
+fn save_source_view_batch_rejects_late_saves_after_retirement() {
+    let db = Temp::new();
+    let mut store = TaskStore::open(&db.0).unwrap();
+    let resource_id = "science.nisar.l.rslc.provisional.v1";
+    let make_batch = |batch_id: &str, created_at: &str| FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: batch_id.to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        created_at: created_at.to_owned(),
+        aoi_name: "Test AOI".to_owned(),
+        aoi_geojson: None,
+        query: json!({
+            "resource_id": resource_id,
+            "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+            "native_collection_id": "C2853145197-ASF"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        search_stats: None,
+        candidates: vec![SnapshotItem {
+            item_id: "NISAR_L1_PR_RSLC_RETIRE_1".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_RETIRE_1.h5".to_owned(),
+            acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+            footprint_geojson: None,
+            metadata: Map::new(),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }],
+    };
+
+    // Initial save succeeds at 08:00.
+    let saved = store
+        .save_source_view_batch(
+            resource_id,
+            &make_batch("batch-old", "2026-12-19T08:00:00Z"),
+            "2026-12-19T08:00:00Z",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(saved.batch_id.as_deref(), Some("batch-old"));
+
+    // Retire clears batch_id and searched_at and stamps updated_at = 08:05.
+    assert!(store
+        .retire_source_view(
+            resource_id,
+            Some("batch-old"),
+            &[],
+            "2026-12-19T08:05:00Z",
+            "2026-12-19T08:05:00Z",
+        )
+        .unwrap());
+    let retired = store
+        .load_source_views()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.resource_id == resource_id)
+        .unwrap();
+    assert_eq!(retired.batch_id, None);
+    assert_eq!(retired.searched_at, None);
+
+    // 1) Late save referencing the removed expected_batch_id must be declined.
+    let declined_removed_expected = store
+        .save_source_view_batch(
+            resource_id,
+            &make_batch("batch-late-expected", "2026-12-19T08:10:00Z"),
+            "2026-12-19T08:10:00Z",
+            Some("batch-old"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(declined_removed_expected.batch_id, None);
+
+    // 2) Late save with cutoff_at predating retirement updated_at must be declined.
+    let declined_old_cutoff = store
+        .save_source_view_batch(
+            resource_id,
+            &make_batch("batch-late-cutoff", "2026-12-19T08:10:00Z"),
+            "2026-12-19T08:10:00Z",
+            None,
+            Some("2026-12-19T08:04:00Z"),
+        )
+        .unwrap();
+    assert_eq!(declined_old_cutoff.batch_id, None);
+
+    // 3) Late save whose created_at <= retirement updated_at must be declined even without cutoff/expected.
+    let declined_old_created = store
+        .save_source_view_batch(
+            resource_id,
+            &make_batch("batch-late-created", "2026-12-19T08:05:00Z"),
+            "2026-12-19T08:05:00Z",
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(declined_old_created.batch_id, None);
+
+    // 4) Genuine fresh save created strictly after retirement succeeds.
+    let accepted = store
+        .save_source_view_batch(
+            resource_id,
+            &make_batch("batch-fresh", "2026-12-19T08:06:00Z"),
+            "2026-12-19T08:06:00Z",
+            None,
+            Some("2026-12-19T08:05:00Z"),
+        )
+        .unwrap();
+    assert_eq!(accepted.batch_id.as_deref(), Some("batch-fresh"));
+}

@@ -1061,12 +1061,20 @@ export function DownloadTaskRow({
   }, [task.task_id]);
 
   // After restart, always verify persisted task_events once for completed
-  // stitch-flagged tasks (even when a canonical _CONCAT/_MOSAIC filename is
-  // present, because a mixed-group task can have both a stitched output and a
-  // separate fallback_separate group).
+  // stitch-flagged tasks, tasks with canonical _CONCAT/_MOSAIC filenames (a
+  // mixed-group task can have both a stitched output and a separate
+  // fallback_separate group), and completed multi-scene NISAR tasks whose
+  // stitch completion may exist only as a persisted task event.
+  const isMultiSceneTask =
+    (task.items_count ?? 0) >= 2 ||
+    (task.completed_items_count ?? 0) >= 2 ||
+    (task.scene_ids?.length ?? 0) >= 2 ||
+    currentNisarItems.length >= 2;
   const shouldCheckPersistedFallback =
     task.status === "completed" &&
-    stitchMeta !== null &&
+    (stitchMeta !== null ||
+      hasCanonicalStitchedOutput ||
+      (isNisarTask && isMultiSceneTask)) &&
     (persistedSynthesisEvents?.taskId !== task.task_id ||
       persistedSynthesisEvents.revision !== task.revision);
   useEffect(() => {
@@ -1118,12 +1126,18 @@ export function DownloadTaskRow({
     task.status === "completed" ||
     task.status === "failed" ||
     task.status === "cancelled";
+  const hasFallbackOnly = synthesisSummary.hasAnyFallback && !synthesisSummary.hasAnyCompleted;
+  // Fail closed for canonical stitched filenames on completed tasks: never show
+  // the stitch icon while fallback verification is pending/failed or if
+  // fallback_separate is present without a confirmed stitch completion event.
   const showStitchBadge =
     stitchMeta !== null &&
-    (hasCanonicalStitchedOutput ||
-      synthesisSummary.hasAnyCompleted ||
-      !isTerminalStitchTask ||
-      persistedLookupResolved);
+    (task.status === "completed"
+      ? (synthesisSummary.hasAnyCompleted && !hasFallbackOnly) ||
+        (hasCanonicalStitchedOutput &&
+          persistedLookupResolved &&
+          !synthesisSummary.hasAnyFallback)
+      : !isTerminalStitchTask);
   const stitchTooltip = stitchMeta
     ? stitchMeta.mode === "rslc_concat"
       ? t("downloads.row.stitchRslcConcatTooltip")
