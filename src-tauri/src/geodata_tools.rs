@@ -29297,7 +29297,14 @@ pub fn submit_nisar_subset_download_batch_background(
                     insar_download::nisar_multilevel_subset::compute_nisar_multilevel_cache_key(
                         request,
                     )
-                    .ok(),
+                    .ok()
+                    .map(|base| {
+                        if mosaic_adjacent_frames {
+                            format!("{base}|multiframe=1")
+                        } else {
+                            format!("{base}|multiframe=0")
+                        }
+                    }),
             },
         )
         .collect::<Vec<_>>();
@@ -29331,7 +29338,7 @@ pub fn submit_nisar_subset_download_batch_background(
             let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
             insar_core::group_same_pass_adjacent_frames(&all_ids)
                 .into_iter()
-                .filter(|g| g.can_seamless_mosaic)
+                .filter(|g| g.can_seamless_mosaic || g.can_along_track_concat)
                 .flat_map(|g| g.member_ids)
                 .collect()
         } else {
@@ -29676,6 +29683,107 @@ fn prepare_nisar_batch_multiframe(
                     members,
                 });
             }
+        } else if group.can_along_track_concat && mosaic_adjacent_frames {
+            if all_completed {
+                let inputs: Vec<std::path::PathBuf> = member_paths
+                    .iter()
+                    .filter_map(|p| p.map(|pb| (*pb).clone()))
+                    .collect();
+                let concat_req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+                    input_paths: inputs.clone(),
+                    product_level: group.product_level.clone(),
+                    band: group.band.clone(),
+                    frame_numbers: group.frames.clone(),
+                    source_granule_ids: group.member_ids.clone(),
+                    aoi_bbox_wgs84: Some(requests[0].bbox_wgs84),
+                    output_dir: output_dir.clone(),
+                    output_filename: Some(group.canonical_concat_filename.clone()),
+                };
+                match insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&concat_req) {
+                    Ok(concat_res) => {
+                        for gid in &group.member_ids {
+                            mosaic_dest_by_granule
+                                .insert(gid.clone(), concat_res.output_path.clone());
+                        }
+                        pending_cleanup.push((
+                            concat_res.output_path.clone(),
+                            inputs,
+                            concat_res.output_bytes,
+                        ));
+                        mosaic_events.push(serde_json::json!({
+                            "ok": true,
+                            "mode": "rslc_along_track_concat",
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": concat_res.output_path.to_string_lossy(),
+                            "output_filename": concat_res.output_filename,
+                            "output_bytes": concat_res.output_bytes,
+                            "collision_renamed": concat_res.collision_renamed,
+                            "frame_span": concat_res.frame_span_token,
+                            "primary_anchor_frame": concat_res.primary_anchor_frame,
+                            "anchor_selection_reason": concat_res.anchor_selection_reason,
+                            "total_azimuth_lines": concat_res.total_azimuth_lines,
+                            "seam_stats": concat_res.seam_stats,
+                            "warnings": concat_res.warnings,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "rslc_concat_completed".to_owned(),
+                            mosaic_output_file: Some(concat_res.output_filename),
+                            diagnostic: if concat_res.warnings.is_empty() {
+                                None
+                            } else {
+                                Some(concat_res.warnings.join("; "))
+                            },
+                            members,
+                        });
+                    }
+                    Err(err) => {
+                        let diag = err.to_string();
+                        mosaic_events.push(serde_json::json!({
+                            "ok": false,
+                            "mode": "rslc_along_track_concat",
+                            "fallback_separate": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "error": diag,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
+                }
+            } else {
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id,
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames,
+                    frame_span_token: group.frame_span_token,
+                    pass_date: group.pass_date,
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some("incomplete_group_frames".to_owned()),
+                    members,
+                });
+            }
         } else {
             manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                 group_id: group.group_id,
@@ -29721,11 +29829,17 @@ pub fn write_nisar_multiframe_manifest_for_granules(
     band: &str,
     bbox_wgs84: [f64; 4],
     granule_ids: &[String],
+    concat_adjacent_frames: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     let groups = insar_core::group_same_pass_adjacent_frames(granule_ids);
     if groups.is_empty() {
         return Ok(serde_json::json!({ "ok": true, "written": false, "group_count": 0 }));
     }
+    let diagnostic_note = match concat_adjacent_frames {
+        Some(true) => Some("rslc_concat_requested".to_owned()),
+        Some(false) => Some("separate_requested".to_owned()),
+        None => None,
+    };
     let manifest_groups = groups
         .into_iter()
         .map(|g| {
@@ -29749,7 +29863,11 @@ pub fn write_nisar_multiframe_manifest_for_granules(
                 pass_date: g.pass_date,
                 status: "pass_grouped_separate".to_owned(),
                 mosaic_output_file: None,
-                diagnostic: None,
+                diagnostic: if g.can_along_track_concat {
+                    diagnostic_note.clone()
+                } else {
+                    None
+                },
                 members,
             }
         })
@@ -29772,6 +29890,31 @@ pub fn write_nisar_multiframe_manifest_for_granules(
         "group_count": group_count,
         "path": path.to_string_lossy(),
     }))
+}
+
+/// Concatenates completed same-pass adjacent NISAR L1 `RSLC` subset HDF5 files along track.
+pub fn concat_nisar_rslc_subsets(
+    input_paths: Vec<std::path::PathBuf>,
+    band: String,
+    frame_numbers: Vec<u32>,
+    source_granule_ids: Vec<String>,
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    output_dir: std::path::PathBuf,
+    output_filename: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let req = insar_download::nisar_rslc_concat::NisarRslcConcatRequest {
+        input_paths,
+        product_level: "RSLC".to_owned(),
+        band,
+        frame_numbers,
+        source_granule_ids,
+        aoi_bbox_wgs84,
+        output_dir,
+        output_filename,
+    };
+    let res = insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&req)
+        .map_err(|err| err.to_string())?;
+    serde_json::to_value(res).map_err(|err| format!("serialize rslc concat result: {err}"))
 }
 
 pub fn maybe_record_geodata_download_task(

@@ -1818,6 +1818,7 @@ export type DesktopApplicationBridge = {
   nisarSubsetSubmitBackground?(request: any): Promise<any>;
   nisarSubsetSubmitBackgroundBatch?(request: any): Promise<any>;
   nisarWriteMultiframeManifest?(request: any): Promise<any>;
+  nisarConcatRslcSubsets?(request: any): Promise<any>;
   fetchGeodataPreviewDataUrl?(url: string): Promise<{ ok: boolean; data_url?: string; error?: string }>;
   inspectLocalPmTiles?(path: string): Promise<LocalPmTilesInfo>;
   readLocalPmTilesTile?(

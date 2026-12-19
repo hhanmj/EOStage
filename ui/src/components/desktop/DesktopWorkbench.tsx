@@ -14602,7 +14602,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 }
               : undefined
           }
-          onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds }) => {
+          onSubmitRslcBatch={async ({ frequencies: subFreqs, polarizations: subPols, aoiGeometry, outputRoot: cleanOut, estimatedSubsetBytes, targetSceneIds, concatAdjacentFrames }) => {
             const session = nisarMultiLevelModalSession;
             if (!session) throw new Error("NISAR 裁剪会话已失效，请重新打开。");
             const confirmSearchToken = searchRunTokenRef.current;
@@ -14690,6 +14690,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
                 ],
                 granule_ids: targetSceneIds,
+                concat_adjacent_frames: concatAdjacentFrames === true,
               }).catch(() => undefined);
             }
             if (

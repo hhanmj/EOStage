@@ -75,6 +75,7 @@ export interface NisarMultiLevelSubsetModalProps {
     outputRoot: string;
     estimatedSubsetBytes: number;
     targetSceneIds: string[];
+    concatAdjacentFrames?: boolean;
   }) => Promise<void>;
   /**
    * Non-RSLC levels (GSLC/GCOV/...) have no V2 Store task path: submit each
@@ -449,6 +450,10 @@ export function NisarMultiLevelSubsetModal({
     () => adjacentFrameGroups.some((group) => group.canSeamlessMosaic),
     [adjacentFrameGroups],
   );
+  const hasRslcConcatGroups = useMemo(
+    () => adjacentFrameGroups.some((group) => group.canAlongTrackConcat),
+    [adjacentFrameGroups],
+  );
   const isL1Level = useMemo(
     () => ["RSLC", "RIFG", "RUNW", "ROFF"].includes(level),
     [level],
@@ -777,6 +782,7 @@ export function NisarMultiLevelSubsetModal({
           outputRoot: cleanOut,
           estimatedSubsetBytes: totalEst,
           targetSceneIds: scenes.map((sc) => sc.scene_id),
+          concatAdjacentFrames: hasRslcConcatGroups && mosaicAdjacentFrames,
         });
         await Promise.resolve(onSubmitted());
         onClose();
@@ -1187,7 +1193,37 @@ export function NisarMultiLevelSubsetModal({
                 </label>
               </div>
             )}
-            {hasAdjacentGroups && !hasL2MosaicGroups && isL1Level && (
+            {hasAdjacentGroups && !hasL2MosaicGroups && hasRslcConcatGroups && (
+              <div
+                data-testid="nisar-multiframe-rslc-card"
+                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex flex-col gap-1.5"
+              >
+                <label className="flex items-start gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="nisar-multiframe-rslc-concat-toggle"
+                    checked={mosaicAdjacentFrames}
+                    onChange={(e) => setMosaicAdjacentFrames(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="flex flex-col gap-0.5 min-w-0">
+                    <span className="font-semibold text-sp-text">
+                      同过境相邻 RSLC Frame 沿轨拼接为单个 HDF5
+                    </span>
+                    <span className="text-sp-text-muted">
+                      已检测到 {adjacentFrameGroups.length} 组相邻帧（
+                      <span className="font-mono text-sp-text-secondary">
+                        {adjacentGroupSummaryLabel}
+                      </span>
+                      ）。{mosaicAdjacentFrames
+                        ? "将合并斜距/方位时间轴与轨道/姿态/多普勒/地理查找表并输出 *_CONCAT_SUBSET.h5（网格或相位不一致时自动回退为分景 _SUBSET.h5 并附带清单）。"
+                        : "已选择保留各自独立的分景 _SUBSET.h5 文件。"}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            )}
+            {hasAdjacentGroups && !hasL2MosaicGroups && !hasRslcConcatGroups && isL1Level && (
               <div
                 data-testid="nisar-multiframe-l1-banner"
                 className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex items-start gap-2 text-xs"
@@ -1258,6 +1294,10 @@ export function NisarMultiLevelSubsetModal({
             {hasL2MosaicGroups && mosaicAdjacentFrames ? (
               <>
                 输出独立自包含 <span className="font-mono text-sp-text">*_MOSAIC_SUBSET.h5</span>，完整保留轨道、Identification 与合并坐标维度。
+              </>
+            ) : hasRslcConcatGroups && mosaicAdjacentFrames ? (
+              <>
+                输出独立自包含 <span className="font-mono text-sp-text">*_CONCAT_SUBSET.h5</span>，完整保留复数相位、轨道、姿态、多普勒与地理查找表。
               </>
             ) : (
               <>

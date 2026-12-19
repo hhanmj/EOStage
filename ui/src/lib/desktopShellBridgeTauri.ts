@@ -783,6 +783,7 @@ type ApplicationCommand =
   | "application_nisar_subset_submit_background"
   | "application_nisar_subset_submit_background_batch"
   | "application_nisar_write_multiframe_manifest"
+  | "application_nisar_concat_rslc_subsets"
   | "geodata_fetch_preview_data_url"
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -4258,6 +4259,11 @@ export function createTauriDesktopShellBridge(
       },
       nisarWriteMultiframeManifest: async (request: any): Promise<any> => {
         return dependencies.invoke("application_nisar_write_multiframe_manifest", {
+          request,
+        });
+      },
+      nisarConcatRslcSubsets: async (request: any): Promise<any> => {
+        return dependencies.invoke("application_nisar_concat_rslc_subsets", {
           request,
         });
       },

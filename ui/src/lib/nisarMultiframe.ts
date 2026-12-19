@@ -48,6 +48,8 @@ export interface NisarAdjacentFrameGroup {
   memberIds: string[];
   canonicalMosaicFilename: string;
   canSeamlessMosaic: boolean;
+  canonicalConcatFilename: string;
+  canAlongTrackConcat: boolean;
 }
 
 const L1_LEVELS = new Set(["RSLC", "RIFG", "RUNW", "ROFF"]);
@@ -69,7 +71,7 @@ function isCridToken(token: string): boolean {
 function stripNisarStem(raw: string): string {
   const base = (raw.split(/[/\\]/).pop() ?? raw).trim();
   const withoutExt = base.replace(/\.(h5|H5)$/, "");
-  return withoutExt.replace(/(_MOSAIC_SUBSET|_SUBSET)$/, "");
+  return withoutExt.replace(/(_MOSAIC_SUBSET|_CONCAT_SUBSET|_SUBSET)$/, "");
 }
 
 function productClassFromLevel(level: string): NisarProductClass | null {
@@ -213,6 +215,22 @@ export function canonicalNisarMosaicFilename(
   return `${stripNisarStem(leadGranuleId)}_${span}_MOSAIC_SUBSET.h5`;
 }
 
+export function canonicalNisarConcatFilename(
+  leadGranuleId: string,
+  frames: readonly number[],
+): string {
+  const span = formatNisarFrameSpanToken(frames);
+  const parsed = parseNisarGranuleTokens(leadGranuleId);
+  if (parsed) {
+    const parts = parsed.cleanStem.split("_");
+    if (parsed.frameTokenIndex < parts.length) {
+      parts[parsed.frameTokenIndex] = span;
+    }
+    return `${parts.join("_")}_CONCAT_SUBSET.h5`;
+  }
+  return `${stripNisarStem(leadGranuleId)}_${span}_CONCAT_SUBSET.h5`;
+}
+
 export function groupSamePassAdjacentFrames(
   granuleIds: readonly string[],
 ): NisarAdjacentFrameGroup[] {
@@ -310,6 +328,8 @@ export function groupSamePassAdjacentFrames(
         memberIds,
         canonicalMosaicFilename: canonicalNisarMosaicFilename(lead.id, frames),
         canSeamlessMosaic: lead.tokens.productClass === "L2",
+        canonicalConcatFilename: canonicalNisarConcatFilename(lead.id, frames),
+        canAlongTrackConcat: bucket.meta.productLevel.toUpperCase() === "RSLC",
       });
       run = [];
     };

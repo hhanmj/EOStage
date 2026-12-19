@@ -106,6 +106,7 @@ fn strip_nisar_stem(raw: &str) -> &str {
         .unwrap_or(base);
     without_ext
         .strip_suffix("_MOSAIC_SUBSET")
+        .or_else(|| without_ext.strip_suffix("_CONCAT_SUBSET"))
         .or_else(|| without_ext.strip_suffix("_SUBSET"))
         .unwrap_or(without_ext)
 }
@@ -289,6 +290,40 @@ pub fn canonical_nisar_mosaic_stem(lead_granule_id: &str, frames: &[u32]) -> Str
     }
 }
 
+/// Builds the canonical NISAR L1 RSLC along-track concatenation HDF5 filename.
+///
+/// Replaces the single frame token (e.g. `_073_`) with a span token (e.g. `_F073-074_`)
+/// and appends `_CONCAT_SUBSET.h5`.
+pub fn canonical_nisar_concat_filename(lead_granule_id: &str, frames: &[u32]) -> String {
+    let stem = canonical_nisar_concat_stem(lead_granule_id, frames);
+    format!("{stem}.h5")
+}
+
+/// Builds the canonical NISAR L1 RSLC along-track concatenation stem (without `.h5`).
+pub fn canonical_nisar_concat_stem(lead_granule_id: &str, frames: &[u32]) -> String {
+    let span = format_nisar_frame_span_token(frames);
+    if let Some(tokens) = parse_nisar_granule_tokens(lead_granule_id) {
+        let mut parts: Vec<String> = tokens
+            .clean_stem
+            .split('_')
+            .map(ToOwned::to_owned)
+            .collect();
+        if tokens.frame_token_index < parts.len() {
+            parts[tokens.frame_token_index] = span;
+        }
+        format!("{}_CONCAT_SUBSET", parts.join("_"))
+    } else {
+        let clean = strip_nisar_stem(lead_granule_id);
+        format!("{clean}_{span}_CONCAT_SUBSET")
+    }
+}
+
+/// Builds a collision-safe variant filename `<stem>-<suffix_hex>.h5` when another
+/// distinct subset already occupies the canonical path.
+pub fn collision_safe_nisar_filename(canonical_stem: &str, suffix_hex: &str) -> String {
+    format!("{canonical_stem}-{suffix_hex}.h5")
+}
+
 /// A contiguous group of same-pass adjacent NISAR frames (e.g., F073 + F074).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NisarAdjacentFrameGroup {
@@ -311,6 +346,10 @@ pub struct NisarAdjacentFrameGroup {
     pub canonical_mosaic_filename: String,
     /// True when `product_class == L2` and the group contains at least 2 adjacent frames.
     pub can_seamless_mosaic: bool,
+    pub canonical_concat_stem: String,
+    pub canonical_concat_filename: String,
+    /// True when `product_level == "RSLC"` and the group contains at least 2 adjacent frames.
+    pub can_along_track_concat: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -408,8 +447,11 @@ fn push_group_if_multi(
     };
     let canonical_mosaic_stem = canonical_nisar_mosaic_stem(&lead.1, &frames);
     let canonical_mosaic_filename = canonical_nisar_mosaic_filename(&lead.1, &frames);
+    let canonical_concat_stem = canonical_nisar_concat_stem(&lead.1, &frames);
+    let canonical_concat_filename = canonical_nisar_concat_filename(&lead.1, &frames);
     let product_class = lead.2.product_class;
     let can_seamless_mosaic = product_class == NisarProductClass::L2;
+    let can_along_track_concat = key.product_level.eq_ignore_ascii_case("RSLC");
 
     out.push(NisarAdjacentFrameGroup {
         group_id,
@@ -429,6 +471,9 @@ fn push_group_if_multi(
         canonical_mosaic_stem,
         canonical_mosaic_filename,
         can_seamless_mosaic,
+        canonical_concat_stem,
+        canonical_concat_filename,
+        can_along_track_concat,
     });
 }
 
@@ -536,7 +581,7 @@ pub struct NisarMultiframeManifestGroup {
     pub frames: Vec<u32>,
     pub frame_span_token: String,
     pub pass_date: String,
-    /// `"pass_grouped_separate"`, `"l2_mosaic_completed"`, or `"fallback_separate"`.
+    /// `"pass_grouped_separate"`, `"l2_mosaic_completed"`, `"rslc_concat_completed"`, or `"fallback_separate"`.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mosaic_output_file: Option<String>,
@@ -665,13 +710,41 @@ mod tests {
     }
 
     #[test]
-    fn l1_group_marks_can_seamless_mosaic_false() {
+    fn l1_rslc_group_enables_along_track_concat_only() {
         let f16 = "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001";
         let f17 = "NISAR_L1_PR_RSLC_037_112_A_017_4005_DHDH_A_20261206T225818_P05036_N_P_J_001";
         let groups = group_same_pass_adjacent_frames(&[f16.to_owned(), f17.to_owned()]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].product_class, NisarProductClass::L1);
         assert!(!groups[0].can_seamless_mosaic);
+        assert!(groups[0].can_along_track_concat);
+        assert_eq!(
+            groups[0].canonical_concat_filename,
+            "NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT_SUBSET.h5"
+        );
+        // Strip `_CONCAT_SUBSET` round-trip
+        let tok = parse_nisar_granule_tokens(&groups[0].canonical_concat_filename);
+        assert!(tok.is_none(), "span token F016-017 is not a single frame");
+        let single_concat = format!("{f16}_CONCAT_SUBSET.h5");
+        let tok_single = parse_nisar_granule_tokens(&single_concat).expect("strip CONCAT_SUBSET");
+        assert_eq!(tok_single.frame, 16);
+
+        // Non-RSLC L1 products remain pass-grouped only
+        let r1 = "NISAR_L1_PR_RIFG_037_163_D_073_038_2005_SH_A_20261206T225743_20261206T225818_20261218T225743_20261218T225818_P05036_N_F_J_001";
+        let r2 = "NISAR_L1_PR_RIFG_037_163_D_074_038_2005_SH_A_20261206T225818_20261206T225853_20261218T225818_20261218T225853_P05036_N_F_J_001";
+        let rgroups = group_same_pass_adjacent_frames(&[r1.to_owned(), r2.to_owned()]);
+        assert_eq!(rgroups.len(), 1);
+        assert!(!rgroups[0].can_seamless_mosaic);
+        assert!(!rgroups[0].can_along_track_concat);
+    }
+
+    #[test]
+    fn collision_safe_filename_appends_hex_suffix() {
+        let lead = "NISAR_L1_PR_RSLC_037_163_D_073_4005_DHDH_A_20261210T122428_20261210T122457_P05036_N_F_J_001";
+        let stem = canonical_nisar_concat_stem(lead, &[73, 74]);
+        let col = collision_safe_nisar_filename(&stem, "a1b2c3d4");
+        assert!(col.ends_with("_CONCAT_SUBSET-a1b2c3d4.h5"));
+        assert!(col.contains("_F073-074_"));
     }
 
     #[test]

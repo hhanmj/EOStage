@@ -6113,6 +6113,23 @@ pub struct NisarWriteMultiframeManifestRequest {
     pub band: String,
     pub bbox_wgs84: [f64; 4],
     pub granule_ids: Vec<String>,
+    #[serde(default)]
+    pub concat_adjacent_frames: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarConcatRslcSubsetsRequest {
+    pub input_paths: Vec<std::path::PathBuf>,
+    pub band: String,
+    #[serde(default)]
+    pub frame_numbers: Vec<u32>,
+    #[serde(default)]
+    pub source_granule_ids: Vec<String>,
+    #[serde(default)]
+    pub aoi_bbox_wgs84: Option<[f64; 4]>,
+    pub output_dir: std::path::PathBuf,
+    #[serde(default)]
+    pub output_filename: Option<String>,
 }
 
 #[tauri::command]
@@ -6128,9 +6145,34 @@ pub async fn application_nisar_write_multiframe_manifest(
             &request.band,
             request.bbox_wgs84,
             &request.granule_ids,
+            request.concat_adjacent_frames,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_NISAR_MULTIFRAME_MANIFEST_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_nisar_concat_rslc_subsets(
+    window: tauri::WebviewWindow,
+    request: NisarConcatRslcSubsetsRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::geodata_tools::concat_nisar_rslc_subsets(
+            request.input_paths,
+            request.band,
+            request.frame_numbers,
+            request.source_granule_ids,
+            request.aoi_bbox_wgs84,
+            request.output_dir,
+            request.output_filename,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_RSLC_CONCAT_FAILED", err)
         })
     })
     .await

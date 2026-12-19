@@ -11876,11 +11876,30 @@ export async function writeNisarMultiframeManifest(request: {
   band: string;
   bbox_wgs84: [number, number, number, number];
   granule_ids: string[];
+  concat_adjacent_frames?: boolean;
 }): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (typeof (bridge?.application as any)?.nisarWriteMultiframeManifest === "function") {
       return await (bridge.application as any).nisarWriteMultiframeManifest(request);
+    }
+  }
+  return null;
+}
+
+export async function concatNisarRslcSubsets(request: {
+  input_paths: string[];
+  band: string;
+  frame_numbers?: number[];
+  source_granule_ids?: string[];
+  aoi_bbox_wgs84?: [number, number, number, number];
+  output_dir: string;
+  output_filename?: string;
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarConcatRslcSubsets === "function") {
+      return await (bridge.application as any).nisarConcatRslcSubsets(request);
     }
   }
   return null;

@@ -2404,6 +2404,7 @@ fn run_desktop_with_application_service(
             commands::application_nisar_subset_submit_background,
             commands::application_nisar_subset_submit_background_batch,
             commands::application_nisar_write_multiframe_manifest,
+            commands::application_nisar_concat_rslc_subsets,
             commands::geodata_fetch_preview_data_url,
             commands::inspect_local_pmtiles,
             commands::read_local_pmtiles_tile,

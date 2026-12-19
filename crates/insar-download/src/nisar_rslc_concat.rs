@@ -1,0 +1,5712 @@
+//! True along-track concatenation engine for consecutive same-pass NISAR L1 `RSLC` frames.
+//!
+//! Combines two or more consecutive same-pass NISAR L1 `RSLC` HDF5 files (`LSAR` or `SSAR`)
+//! into a single self-contained, `isce3`/`GAMMA`/`GMTSAR`-compatible HDF5 file:
+//! - Enforces strict fail-closed admission gates BEFORE creating any staging file:
+//!   * uniform science band (`LSAR`/`SSAR`) and `RSLC` product level
+//!   * consistent pass identity (`track`, `direction`, `lookDirection`, `cycle` when present,
+//!     contiguous frame numbers without gaps or duplicates)
+//!   * parseable `seconds since <UTC>` epochs with exact `i128` nanosecond epoch conversion
+//!   * identical `zeroDopplerTimeSpacing` (`dt`, rel diff <= 1e-7)
+//!   * sub-threshold azimuth sample-phase alignment (`|delta| <= 1e-2` lines)
+//!   * contiguous or overlapping azimuth coverage (no gaps)
+//!   * identical frequency set and polarization sets (order-insensitive, matching real NISAR)
+//!   * identical `slantRangeSpacing` (`dr`, rel diff <= 1e-7) and integer range-start offset
+//!     (`<= 1e-3` samples; zero-pads union range grid if subset windows differ)
+//!   * consistent `processedCenterFrequency` and `processedRangeBandwidth` (rel diff <= 1e-7)
+//!   * matching native complex storage dtype (`complex64` or `complex32` half-float `CFloat16`)
+//!   * consistent `geolocationGrid` EPSG / heights and `orbit` state vector parity
+//! - Deterministic primary-anchor ordering (`(aoi_overlap_area_desc, valid_lines_desc,
+//!   frame_number_asc, granule_id_asc)`), anchoring phase & reference epoch to the primary frame.
+//! - Overlap seam complex cross-correlation check (`coherence` & `phase_diff_rad`) with exact
+//!   deterministic midpoint cut (ZERO linear feathering; preserves exact speckle statistics and
+//!   interferometric phase variance; bit-exact copy when `|phase_diff| <= 1e-3 rad`).
+//! - Bounded-memory row-strip streaming (512-row strips matching native chunk height) so multi-GB
+//!   real RSLC frames concatenate cleanly without loading entire rasters into memory.
+//! - Complete NISAR L1 RSLC metadata LUT merging:
+//!   * `swaths/zeroDopplerTime`, `swaths/frequency{A,B}/slantRange`, `inputDataExceptionMask`,
+//!     `validSamplesSubSwath{1..N}` (shifted by range column offset)
+//!   * `metadata/orbit/*` (deduplicated strictly sorted, optional `acceleration`)
+//!   * `metadata/attitude/*` (deduplicated strictly sorted, quaternion sign continuity
+//!     `q_i . q_{i-1} >= 0`, optional `eulerAngles`/`angularVelocity`)
+//!   * `metadata/processingInformation/parameters/*` (incl. `referenceTerrainHeight` and
+//!     per-frequency `dopplerCentroid`, `fmRate`, `azimuthFMRate`)
+//!   * `metadata/geolocationGrid/*` (3D `height x zeroDopplerTime x slantRange` cubes,
+//!     handling slight real-data `slantRange` jitter via 1D linear resampling onto primary axis
+//!     and strictly monotonic seam-midpoint `zeroDopplerTime` concatenation)
+//!   * `metadata/calibrationInformation/*` (`geometry`, `elevationAntennaPattern`,
+//!     `noiseEquivalentBackscatter`, `crosstalk`, scalar calibration terms)
+//!   * `identification/*` (merged `boundingPolygon`, `zeroDopplerStartTime`/`EndTime`,
+//!     `granuleId`, `frameNumber` + provenance arrays, `hasInputDataException` OR,
+//!     `listOfFrequencies`, `mosaicConcatFingerprint`)
+//!   * HDF5 Dimension Scales rebuilt for `swaths` and `geolocationGrid`
+//! - Collision-safe canonical naming (`*_F073-074_..._CONCAT_SUBSET.h5` or
+//!   `*_CONCAT_SUBSET-<8hex>.h5` if another distinct file occupies the path), `H5F_ACC_EXCL`
+//!   staging, deep readback verification, and atomic rename.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::CString;
+use std::fs;
+use std::os::raw::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hdf5::types::VarLenUnicode;
+use hdf5::{File as H5File, Group as H5Group};
+use hdf5_sys::h5d::{H5Dclose, H5Dcreate2, H5Dget_space, H5Dget_type, H5Dread, H5Dwrite};
+use hdf5_sys::h5f::{H5Fclose, H5Fcreate, H5F_ACC_EXCL};
+use hdf5_sys::h5i::hid_t;
+use hdf5_sys::h5p::{
+    H5Pclose, H5Pcreate, H5Pset_chunk, H5Pset_deflate, H5P_CLS_DATASET_CREATE, H5P_DEFAULT,
+};
+use hdf5_sys::h5s::{H5S_seloper_t, H5Sclose, H5Screate_simple, H5Sselect_hyperslab};
+use hdf5_sys::h5t::{H5Tclose, H5Tcopy};
+use insar_core::{
+    canonical_nisar_concat_filename, canonical_nisar_concat_stem, collision_safe_nisar_filename,
+    format_nisar_frame_span_token, order_nisar_mosaic_anchors, parse_nisar_granule_tokens,
+    NisarFrameAnchorMetrics,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::nisar_l2_mosaic::{
+    check_target_not_symlink, classify_dataset_scalar_kind, default_buffer_init_bytes,
+    detect_product_level_in_file, ensure_real_dir, f16_bits_to_f32, read_dataset_raw_bytes,
+    read_explicit_fill_bytes, read_f32_elem, read_f64_1d, read_f64_elem,
+    read_frame_identification_frame_number, read_frame_identification_granule_id, unique_nonce_hex,
+    validate_safe_filename, validate_safe_output_dir, verify_regular_non_symlink,
+    write_dataset_raw_bytes, write_f32_elem, write_f64_1d_with_source, write_f64_elem,
+    write_str_attr, write_u32_attr, write_u8_attr, PartGuard, ScalarKind,
+};
+use crate::nisar_multilevel_subset::{
+    copy_metadata_group_recursive, copy_object_attributes, detect_science_band, ensure_group_path,
+    read_scalar_string, read_string_list, write_fixed_ascii_list_with_source,
+    write_scalar_string_preserving_kind,
+};
+
+const MAX_CONCAT_GRID_PIXELS: usize = 500_000_000;
+const DT_REL_TOL: f64 = 1e-7;
+const DR_REL_TOL: f64 = 1e-7;
+const FREQ_BW_REL_TOL: f64 = 1e-7;
+const AZ_PHASE_SAMPLES_TOL: f64 = 1e-2;
+const RG_START_SAMPLES_TOL: f64 = 1e-3;
+const EMPIRICAL_SPACING_REL_TOL: f64 = 1e-5;
+const ORBIT_DEDUP_DT_S: f64 = 1e-6;
+const ORBIT_MAX_POS_DIFF_M: f64 = 1.0;
+const ORBIT_MAX_VEL_DIFF_MPS: f64 = 0.1;
+const ATTITUDE_DEDUP_DT_S: f64 = 1e-6;
+const LUT_DEDUP_DT_S: f64 = 1e-4;
+const GEO_SR_RESAMPLE_JITTER_M: f64 = 1.0;
+const OVERLAP_MIN_COHERENCE: f64 = 0.8;
+const OVERLAP_PHASE_WARN_RAD: f64 = 1e-3;
+const OVERLAP_MAX_SAMPLE_BANDS: usize = 16;
+const OVERLAP_SAMPLE_BAND_ROWS: usize = 64;
+const OVERLAP_FULL_CHECK_MAX_PIXELS: usize = 2_000_000;
+const STREAM_STRIP_ROWS: usize = 512;
+
+static CONCAT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Typed errors returned when L1 RSLC frames cannot be concatenated safely.
+#[derive(Clone, Debug, Error, PartialEq)]
+pub enum NisarRslcConcatError {
+    #[error("NISAR_RSLC_CONCAT_INSUFFICIENT_INPUTS: need at least 2 RSLC HDF5 files, got {count}")]
+    InsufficientInputs { count: usize },
+    #[error("NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL: expected RSLC, got '{level}'")]
+    UnsupportedLevel { level: String },
+    #[error("NISAR_RSLC_CONCAT_MIXED_BAND_OR_LEVEL: expected {expected_band}/{expected_level}, got {actual_band}/{actual_level} in {path}")]
+    MixedBandOrLevel {
+        expected_band: String,
+        expected_level: String,
+        actual_band: String,
+        actual_level: String,
+        path: String,
+    },
+    #[error("NISAR_RSLC_CONCAT_PASS_MISMATCH: {reason}")]
+    PassMismatch { reason: String },
+    #[error("NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES: {reason}")]
+    NonContiguousFrames { reason: String },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH: {reason}")]
+    IncompatibleEpoch { reason: String },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING: dt {primary_dt} vs {secondary_dt} (rel diff {rel_diff:.3e})")]
+    IncompatibleAzimuthSpacing {
+        primary_dt: f64,
+        secondary_dt: f64,
+        rel_diff: f64,
+    },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE: frame {frame} phase offset {phase_samples:.5} samples exceeds {tol}")]
+    IncompatibleAzimuthPhase {
+        frame: u32,
+        phase_samples: f64,
+        tol: f64,
+    },
+    #[error("NISAR_RSLC_CONCAT_AZIMUTH_GAP: gap between frame {prev_frame} end ({prev_end:.6} s) and frame {next_frame} start ({next_start:.6} s)")]
+    AzimuthGap {
+        prev_frame: u32,
+        prev_end: f64,
+        next_frame: u32,
+        next_start: f64,
+    },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID: frequency '{frequency}': {reason}")]
+    IncompatibleRangeGrid { frequency: String, reason: String },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA: {reason}")]
+    IncompatibleSchema { reason: String },
+    #[error("NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT: {reason}")]
+    IncompatibleOrbit { reason: String },
+    #[error("NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: seam F{left_frame}-F{right_frame} freq {frequency} pol {polarization} coherence {coherence:.4} < {min_coherence}")]
+    LowOverlapCoherence {
+        left_frame: u32,
+        right_frame: u32,
+        frequency: String,
+        polarization: String,
+        coherence: f64,
+        min_coherence: f64,
+    },
+    #[error("NISAR_RSLC_CONCAT_GRID_TOO_LARGE: frequency '{frequency}' shape ({rows}, {cols}) exceeds cap {cap}")]
+    GridTooLarge {
+        frequency: String,
+        rows: usize,
+        cols: usize,
+        cap: usize,
+    },
+    #[error("NISAR_RSLC_CONCAT_UNSAFE_PATH: {0}")]
+    UnsafePath(String),
+    #[error("NISAR_RSLC_CONCAT_VERIFY_FAILED: {0}")]
+    VerificationFailed(String),
+    #[error("NISAR_RSLC_CONCAT_IO: {0}")]
+    Io(String),
+}
+
+/// Request to concatenate consecutive same-pass NISAR L1 `RSLC` HDF5 files along track.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NisarRslcConcatRequest {
+    pub input_paths: Vec<PathBuf>,
+    #[serde(default = "default_rslc_level")]
+    pub product_level: String,
+    pub band: String,
+    #[serde(default)]
+    pub frame_numbers: Vec<u32>,
+    #[serde(default)]
+    pub source_granule_ids: Vec<String>,
+    /// Optional AOI bounding box `[west, south, east, north]` in WGS84 degrees for
+    /// deterministic primary-frame anchor selection (`area_desc, valid_lines_desc, frame_asc, granule_asc`).
+    #[serde(default)]
+    pub aoi_bbox_wgs84: Option<[f64; 4]>,
+    pub output_dir: PathBuf,
+    /// Optional explicit output filename (validated as single normal component).
+    #[serde(default)]
+    pub output_filename: Option<String>,
+}
+
+fn default_rslc_level() -> String {
+    "RSLC".to_owned()
+}
+
+/// Measured complex coherence & seam continuity across one adjacent frame boundary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NisarRslcSeamStats {
+    pub left_frame: u32,
+    pub right_frame: u32,
+    pub frequency: String,
+    pub polarization: String,
+    pub overlap_lines: usize,
+    pub sampled_pixels: usize,
+    pub complex_coherence: f64,
+    pub phase_diff_rad: f64,
+    pub amp_ratio_right_over_left: f64,
+    pub cut_row_global: usize,
+    pub phase_correction_applied_rad: f64,
+    pub warning: Option<String>,
+}
+
+/// Result of a completed, readback-verified L1 RSLC along-track concatenation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NisarRslcConcatResult {
+    pub output_path: PathBuf,
+    pub output_filename: String,
+    pub output_bytes: u64,
+    pub collision_renamed: bool,
+    pub concat_fingerprint: String,
+    pub band: String,
+    pub product_level: String,
+    pub frame_numbers: Vec<u32>,
+    pub frame_span_token: String,
+    pub primary_anchor_frame: u32,
+    pub primary_anchor_granule_id: String,
+    pub anchor_selection_reason: String,
+    pub reference_epoch_units: String,
+    pub total_azimuth_lines: usize,
+    pub frequency_shapes: BTreeMap<String, [usize; 2]>,
+    pub bounding_polygon_wkt: String,
+    pub orbit_epochs: usize,
+    pub attitude_epochs: usize,
+    pub geolocation_grid_shape: Option<[usize; 3]>,
+    pub datasets_concatenated: Vec<String>,
+    pub seam_stats: Vec<NisarRslcSeamStats>,
+    pub warnings: Vec<String>,
+}
+
+// ============================================================================
+// Pure UTC epoch parsing & exact i128 nanosecond offset helpers
+// ============================================================================
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01 UTC).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses `"seconds since YYYY-MM-DD[T ]HH:MM:SS[.frac][Z]"` into exact nanoseconds
+/// since the Unix epoch (`1970-01-01T00:00:00Z`).
+pub(crate) fn parse_seconds_since_epoch_ns(units: &str) -> Option<i128> {
+    let trimmed = units.trim();
+    let rest = trimmed
+        .strip_prefix("seconds since ")
+        .or_else(|| trimmed.strip_prefix("Seconds since "))?;
+    let ts = rest.trim().trim_end_matches('Z').trim_end_matches('z');
+    let bytes = ts.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = ts[0..4].parse().ok()?;
+    let month: u32 = ts[5..7].parse().ok()?;
+    let day: u32 = ts[8..10].parse().ok()?;
+    let hour: i64 = ts[11..13].parse().ok()?;
+    let min: i64 = ts[14..16].parse().ok()?;
+    let sec: i64 = ts[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let dim = days_in_month(year, month);
+    if day == 0
+        || day > dim
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return None;
+    }
+
+    let frac_ns: i128 = if ts.len() > 19 {
+        let after = &ts[19..];
+        let digits = after.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut buf = [b'0'; 9];
+        for (i, b) in digits.bytes().take(9).enumerate() {
+            buf[i] = b;
+        }
+        let s = std::str::from_utf8(&buf).ok()?;
+        s.parse::<i128>().ok()?
+    } else {
+        0
+    };
+
+    let days = days_from_civil(year, month, day) as i128;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i128) * 3_600 + (min as i128) * 60 + (sec as i128))?;
+    total_secs.checked_mul(1_000_000_000)?.checked_add(frac_ns)
+}
+
+fn read_dataset_units(group: &H5Group, ds_name: &str) -> Option<String> {
+    let ds = group.dataset(ds_name).ok()?;
+    read_attr_string(&ds, "units")
+}
+
+fn read_attr_string(obj: &hdf5::Location, attr_name: &str) -> Option<String> {
+    let attr = obj.attr(attr_name).ok()?;
+    if let Ok(s) = attr.read_scalar::<VarLenUnicode>() {
+        return Some(s.as_str().trim().to_owned());
+    }
+    if let Ok(s) = attr.read_scalar::<hdf5::types::VarLenAscii>() {
+        return Some(s.as_str().trim().to_owned());
+    }
+    if let Ok(s) = attr.read_scalar::<hdf5::types::FixedAscii<256>>() {
+        return Some(s.as_str().trim().to_owned());
+    }
+    if let Ok(s) = attr.read_scalar::<hdf5::types::FixedUnicode<256>>() {
+        return Some(s.as_str().trim().to_owned());
+    }
+    // Fallback for arbitrary-length fixed-size ASCII attributes
+    let cname = CString::new(attr_name).ok()?;
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        if hdf5_sys::h5a::H5Aexists(obj.id(), cname.as_ptr()) <= 0 {
+            return None;
+        }
+        let aid = hdf5_sys::h5a::H5Aopen(obj.id(), cname.as_ptr(), H5P_DEFAULT);
+        if aid < 0 {
+            return None;
+        }
+        let tid = hdf5_sys::h5a::H5Aget_type(aid);
+        let cls = hdf5_sys::h5t::H5Tget_class(tid);
+        let is_var = hdf5_sys::h5t::H5Tis_variable_str(tid) > 0;
+        let out = if cls == hdf5_sys::h5t::H5T_class_t::H5T_STRING && !is_var {
+            let sz = hdf5_sys::h5t::H5Tget_size(tid);
+            if sz > 0 && sz <= 4096 {
+                let mut buf = vec![0u8; sz];
+                let rc = hdf5_sys::h5a::H5Aread(aid, tid, buf.as_mut_ptr() as *mut c_void);
+                if rc >= 0 {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    Some(String::from_utf8_lossy(&buf[..end]).trim().to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        hdf5_sys::h5t::H5Tclose(tid);
+        hdf5_sys::h5a::H5Aclose(aid);
+        out
+    }
+}
+
+fn read_scalar_f64(group: &H5Group, name: &str) -> Option<f64> {
+    let ds = group.dataset(name).ok()?;
+    ds.read_scalar::<f64>().ok()
+}
+
+fn read_scalar_i64(group: &H5Group, name: &str) -> Option<i64> {
+    let ds = group.dataset(name).ok()?;
+    if let Ok(v) = ds.read_scalar::<i64>() {
+        return Some(v);
+    }
+    if let Ok(v) = ds.read_scalar::<i32>() {
+        return Some(v as i64);
+    }
+    if let Ok(v) = ds.read_scalar::<u32>() {
+        return Some(v as i64);
+    }
+    if let Ok(v) = ds.read_scalar::<u16>() {
+        return Some(v as i64);
+    }
+    ds.read_scalar::<u8>().ok().map(|v| v as i64)
+}
+
+fn read_ident_string(file: &H5File, band: &str, name: &str) -> Option<String> {
+    let grp = file
+        .group(&format!("/science/{band}/identification"))
+        .ok()?;
+    let ds = grp.dataset(name).ok()?;
+    read_scalar_string(&ds).ok().map(|s| s.trim().to_owned())
+}
+
+fn read_ident_i64(file: &H5File, band: &str, name: &str) -> Option<i64> {
+    let grp = file
+        .group(&format!("/science/{band}/identification"))
+        .ok()?;
+    read_scalar_i64(&grp, name)
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(0.5 * (values[mid - 1] + values[mid]))
+    }
+}
+
+fn validate_strict_monotonic_axis(vals: &[f64], label: &str) -> Result<f64, String> {
+    if vals.len() < 2 {
+        return Err(format!("{label}: need >= 2 samples, got {}", vals.len()));
+    }
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(format!("{label}: contains non-finite values"));
+    }
+    let mut diffs = Vec::with_capacity(vals.len() - 1);
+    for w in vals.windows(2) {
+        let d = w[1] - w[0];
+        if d <= 0.0 {
+            return Err(format!(
+                "{label}: not strictly increasing ({} -> {})",
+                w[0], w[1]
+            ));
+        }
+        diffs.push(d);
+    }
+    median_f64(&mut diffs).ok_or_else(|| format!("{label}: empty diffs"))
+}
+
+// ============================================================================
+// Half-float f16 encoding for optional constant phase rotation on complex32
+// ============================================================================
+
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let b = val.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = b & 0x007f_ffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (1 - exp);
+        sign | (((m + 0x0000_1000) >> 13) as u16)
+    } else if exp >= 31 {
+        if (b & 0x7f80_0000) == 0x7f80_0000 && mant != 0 {
+            sign | 0x7e00
+        } else {
+            sign | 0x7c00
+        }
+    } else {
+        sign | ((exp as u16) << 10) | (((mant + 0x0000_1000) >> 13) as u16)
+    }
+}
+
+fn read_complex_elem(buf: &[u8], idx: usize, kind: ScalarKind) -> Option<(f64, f64)> {
+    match kind {
+        ScalarKind::Complex32 => {
+            let off = idx * 4;
+            let re = f16_bits_to_f32(u16::from_le_bytes([buf[off], buf[off + 1]])) as f64;
+            let im = f16_bits_to_f32(u16::from_le_bytes([buf[off + 2], buf[off + 3]])) as f64;
+            if re.is_finite() && im.is_finite() {
+                Some((re, im))
+            } else {
+                None
+            }
+        }
+        ScalarKind::Complex64 => {
+            let off = idx * 8;
+            let re =
+                f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as f64;
+            let im =
+                f32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as f64;
+            if re.is_finite() && im.is_finite() {
+                Some((re, im))
+            } else {
+                None
+            }
+        }
+        ScalarKind::Complex128 => {
+            let off = idx * 16;
+            let re = f64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
+            let im = f64::from_le_bytes(buf[off + 8..off + 16].try_into().ok()?);
+            if re.is_finite() && im.is_finite() {
+                Some((re, im))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn write_complex_elem_rotated(
+    buf: &mut [u8],
+    idx: usize,
+    kind: ScalarKind,
+    re: f64,
+    im: f64,
+    cos_p: f64,
+    sin_p: f64,
+) {
+    let nr = re * cos_p - im * sin_p;
+    let ni = re * sin_p + im * cos_p;
+    match kind {
+        ScalarKind::Complex32 => {
+            let off = idx * 4;
+            let r16 = f32_to_f16_bits(nr as f32).to_le_bytes();
+            let i16 = f32_to_f16_bits(ni as f32).to_le_bytes();
+            buf[off..off + 2].copy_from_slice(&r16);
+            buf[off + 2..off + 4].copy_from_slice(&i16);
+        }
+        ScalarKind::Complex64 => {
+            let off = idx * 8;
+            buf[off..off + 4].copy_from_slice(&(nr as f32).to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&(ni as f32).to_le_bytes());
+        }
+        ScalarKind::Complex128 => {
+            let off = idx * 16;
+            buf[off..off + 8].copy_from_slice(&nr.to_le_bytes());
+            buf[off + 8..off + 16].copy_from_slice(&ni.to_le_bytes());
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Hyperslab raw HDF5 read/write helpers (strictly synchronized with hdf5_sys::LOCK)
+// ============================================================================
+
+fn read_2d_rows_raw(
+    ds: &hdf5::Dataset,
+    start_row: usize,
+    num_rows: usize,
+    start_col: usize,
+    num_cols: usize,
+    elem_size: usize,
+) -> Result<Vec<u8>, String> {
+    let total_elems = num_rows
+        .checked_mul(num_cols)
+        .ok_or_else(|| "hyperslab element overflow".to_owned())?;
+    let total_bytes = total_elems
+        .checked_mul(elem_size)
+        .ok_or_else(|| "hyperslab byte overflow".to_owned())?;
+    let mut buf = vec![0u8; total_bytes];
+    if total_elems == 0 {
+        return Ok(buf);
+    }
+
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        let tid = H5Dget_type(ds.id());
+        if tid < 0 {
+            return Err("H5Dget_type failed on read_2d_rows_raw".to_owned());
+        }
+        let file_space = H5Dget_space(ds.id());
+        if file_space < 0 {
+            H5Tclose(tid);
+            return Err("H5Dget_space failed on read_2d_rows_raw".to_owned());
+        }
+        let offset = [start_row as u64, start_col as u64];
+        let count = [num_rows as u64, num_cols as u64];
+        let sel_rc = H5Sselect_hyperslab(
+            file_space,
+            H5S_seloper_t::H5S_SELECT_SET,
+            offset.as_ptr(),
+            std::ptr::null(),
+            count.as_ptr(),
+            std::ptr::null(),
+        );
+        let mem_space = H5Screate_simple(2, count.as_ptr(), count.as_ptr());
+        let rc = if sel_rc >= 0 && mem_space >= 0 {
+            H5Dread(
+                ds.id(),
+                tid,
+                mem_space,
+                file_space,
+                H5P_DEFAULT,
+                buf.as_mut_ptr() as *mut c_void,
+            )
+        } else {
+            -1
+        };
+        if mem_space >= 0 {
+            H5Sclose(mem_space);
+        }
+        H5Sclose(file_space);
+        H5Tclose(tid);
+        if rc < 0 {
+            return Err(format!(
+                "H5Dread hyperslab failed (start=[{start_row},{start_col}], count=[{num_rows},{num_cols}])"
+            ));
+        }
+    }
+    Ok(buf)
+}
+
+fn create_2d_dataset_matching(
+    src_ds: &hdf5::Dataset,
+    dst_parent: &H5Group,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    deflate_level: u32,
+) -> Result<hid_t, String> {
+    let cname = CString::new(name).map_err(|_| format!("invalid dataset name '{name}'"))?;
+    let dims = [rows as u64, cols as u64];
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        let src_tid = H5Dget_type(src_ds.id());
+        if src_tid < 0 {
+            return Err(format!("H5Dget_type failed ({name})"));
+        }
+        let dst_tid = H5Tcopy(src_tid);
+        H5Tclose(src_tid);
+        if dst_tid < 0 {
+            return Err(format!("H5Tcopy failed ({name})"));
+        }
+        let space_id = H5Screate_simple(2, dims.as_ptr(), dims.as_ptr());
+        if space_id < 0 {
+            H5Tclose(dst_tid);
+            return Err(format!("H5Screate_simple failed ({name})"));
+        }
+        let dcpl = H5Pcreate(*H5P_CLS_DATASET_CREATE);
+        if dcpl >= 0 && rows > 0 && cols > 0 {
+            let chunk = [dims[0].min(512), dims[1].min(512)];
+            let _ = H5Pset_chunk(dcpl, 2, chunk.as_ptr());
+            if deflate_level > 0 {
+                let _ = H5Pset_deflate(dcpl, deflate_level);
+            }
+        }
+        let did = H5Dcreate2(
+            dst_parent.id(),
+            cname.as_ptr(),
+            dst_tid,
+            space_id,
+            H5P_DEFAULT,
+            if dcpl >= 0 { dcpl } else { H5P_DEFAULT },
+            H5P_DEFAULT,
+        );
+        if dcpl >= 0 {
+            H5Pclose(dcpl);
+        }
+        H5Sclose(space_id);
+        H5Tclose(dst_tid);
+        if did < 0 {
+            return Err(format!("H5Dcreate2 failed ({name})"));
+        }
+        Ok(did)
+    }
+}
+
+fn write_2d_rows_raw(
+    dst_did: hid_t,
+    start_row: usize,
+    num_rows: usize,
+    num_cols: usize,
+    buf: &[u8],
+) -> Result<(), String> {
+    if num_rows == 0 || num_cols == 0 {
+        return Ok(());
+    }
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        let tid = H5Dget_type(dst_did);
+        if tid < 0 {
+            return Err("H5Dget_type failed on write_2d_rows_raw".to_owned());
+        }
+        let file_space = H5Dget_space(dst_did);
+        if file_space < 0 {
+            H5Tclose(tid);
+            return Err("H5Dget_space failed on write_2d_rows_raw".to_owned());
+        }
+        let offset = [start_row as u64, 0u64];
+        let count = [num_rows as u64, num_cols as u64];
+        let sel_rc = H5Sselect_hyperslab(
+            file_space,
+            H5S_seloper_t::H5S_SELECT_SET,
+            offset.as_ptr(),
+            std::ptr::null(),
+            count.as_ptr(),
+            std::ptr::null(),
+        );
+        let mem_space = H5Screate_simple(2, count.as_ptr(), count.as_ptr());
+        let rc = if sel_rc >= 0 && mem_space >= 0 {
+            H5Dwrite(
+                dst_did,
+                tid,
+                mem_space,
+                file_space,
+                H5P_DEFAULT,
+                buf.as_ptr() as *const c_void,
+            )
+        } else {
+            -1
+        };
+        if mem_space >= 0 {
+            H5Sclose(mem_space);
+        }
+        H5Sclose(file_space);
+        H5Tclose(tid);
+        if rc < 0 {
+            return Err(format!(
+                "H5Dwrite hyperslab failed (start_row={start_row}, count=[{num_rows},{num_cols}])"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_f64_attr(obj_id: hid_t, name: &str, value: f64) -> Result<(), String> {
+    let cname = CString::new(name).map_err(|_| "invalid attr name".to_owned())?;
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        if hdf5_sys::h5a::H5Aexists(obj_id, cname.as_ptr()) > 0 {
+            let _ = hdf5_sys::h5a::H5Adelete(obj_id, cname.as_ptr());
+        }
+        let sid = hdf5_sys::h5s::H5Screate(hdf5_sys::h5s::H5S_class_t::H5S_SCALAR);
+        if sid < 0 {
+            return Err(format!("H5Screate scalar attr failed ({name})"));
+        }
+        let aid = hdf5_sys::h5a::H5Acreate2(
+            obj_id,
+            cname.as_ptr(),
+            *hdf5_sys::h5t::H5T_NATIVE_DOUBLE,
+            sid,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+        );
+        let rc = if aid >= 0 {
+            hdf5_sys::h5a::H5Awrite(
+                aid,
+                *hdf5_sys::h5t::H5T_NATIVE_DOUBLE,
+                &value as *const f64 as *const c_void,
+            )
+        } else {
+            -1
+        };
+        if aid >= 0 {
+            hdf5_sys::h5a::H5Aclose(aid);
+        }
+        H5Sclose(sid);
+        if rc < 0 {
+            return Err(format!("H5Awrite f64 attr failed ({name})"));
+        }
+    }
+    Ok(())
+}
+
+fn write_i64_attr(obj_id: hid_t, name: &str, value: i64) -> Result<(), String> {
+    let cname = CString::new(name).map_err(|_| "invalid attr name".to_owned())?;
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        if hdf5_sys::h5a::H5Aexists(obj_id, cname.as_ptr()) > 0 {
+            let _ = hdf5_sys::h5a::H5Adelete(obj_id, cname.as_ptr());
+        }
+        let sid = hdf5_sys::h5s::H5Screate(hdf5_sys::h5s::H5S_class_t::H5S_SCALAR);
+        if sid < 0 {
+            return Err(format!("H5Screate scalar attr failed ({name})"));
+        }
+        let aid = hdf5_sys::h5a::H5Acreate2(
+            obj_id,
+            cname.as_ptr(),
+            *hdf5_sys::h5t::H5T_NATIVE_INT64,
+            sid,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+        );
+        let rc = if aid >= 0 {
+            hdf5_sys::h5a::H5Awrite(
+                aid,
+                *hdf5_sys::h5t::H5T_NATIVE_INT64,
+                &value as *const i64 as *const c_void,
+            )
+        } else {
+            -1
+        };
+        if aid >= 0 {
+            hdf5_sys::h5a::H5Aclose(aid);
+        }
+        H5Sclose(sid);
+        if rc < 0 {
+            return Err(format!("H5Awrite i64 attr failed ({name})"));
+        }
+    }
+    Ok(())
+}
+
+fn set_dataset_as_dim_scale(ds: &hdf5::Dataset, name: &str) -> Result<(), String> {
+    crate::nisar_hdf5_dimension_scales::set_scale(ds, name)
+        .map_err(|_| format!("H5DSset_scale failed ({name})"))
+}
+
+fn attach_dim_scale(
+    file: &H5File,
+    ds: &hdf5::Dataset,
+    scale_path: &str,
+    dim_idx: usize,
+) -> Result<(), String> {
+    crate::nisar_hdf5_dimension_scales::attach_scale(file, ds, scale_path, dim_idx)
+        .map_err(|_| format!("H5DSattach_scale failed ({scale_path}, dim={dim_idx})"))
+}
+
+fn create_hdf5_staging_excl(dir: &Path, label: &str) -> Result<(PathBuf, H5File), String> {
+    ensure_real_dir(dir)?;
+    for _ in 0..32 {
+        let seq = CONCAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = unique_nonce_hex(label, seq);
+        let candidate = dir.join(format!(
+            ".{label}.{}.{seq}.{nonce}.part",
+            std::process::id()
+        ));
+        let Some(cpath) = candidate.to_str().and_then(|s| CString::new(s).ok()) else {
+            return Err("staging path contains invalid UTF-8 or NUL".to_owned());
+        };
+        let fid = {
+            let _h5_lock = hdf5_sys::LOCK.lock();
+            unsafe { H5Fcreate(cpath.as_ptr(), H5F_ACC_EXCL, H5P_DEFAULT, H5P_DEFAULT) }
+        };
+        if fid >= 0 {
+            {
+                let _h5_lock = hdf5_sys::LOCK.lock();
+                unsafe {
+                    H5Fclose(fid);
+                }
+            }
+            let h5 = H5File::open_rw(&candidate)
+                .map_err(|err| format!("reopen H5F_ACC_EXCL staging failed: {err}"))?;
+            return Ok((candidate, h5));
+        }
+        if candidate.exists() {
+            continue;
+        }
+        return Err(format!(
+            "HDF5 H5F_ACC_EXCL create failed for {}",
+            candidate.display()
+        ));
+    }
+    Err("exhausted unique H5F_ACC_EXCL staging filenames".to_owned())
+}
+
+// ============================================================================
+// Online Welford statistics for complex SLC summary attributes
+// ============================================================================
+
+#[derive(Default)]
+struct WelfordStats {
+    count: u64,
+    mean: f64,
+    m2: f64,
+    min: f64,
+    max: f64,
+}
+
+impl WelfordStats {
+    fn push(&mut self, x: f64) {
+        if !x.is_finite() {
+            return;
+        }
+        if self.count == 0 {
+            self.min = x;
+            self.max = x;
+        } else {
+            if x < self.min {
+                self.min = x;
+            }
+            if x > self.max {
+                self.max = x;
+            }
+        }
+        self.count += 1;
+        let delta = x - self.mean;
+        self.mean += delta / (self.count as f64);
+        let delta2 = x - self.mean;
+        self.m2 += delta * delta2;
+    }
+
+    fn stddev(&self) -> f64 {
+        if self.count > 1 {
+            (self.m2 / ((self.count - 1) as f64)).sqrt()
+        } else {
+            0.0
+        }
+    }
+}
+
+// ============================================================================
+// Overlap complex cross-correlation & seam calculation
+// ============================================================================
+
+type RawDatasetTriple = (Vec<usize>, Vec<u8>, ScalarKind);
+type AlignedTimeAxis = (Vec<f64>, Option<String>, Option<i128>);
+type GeolocationMergeOutput = (Option<[usize; 3]>, Option<String>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn compute_overlap_coherence(
+    left_ds: &hdf5::Dataset,
+    right_ds: &hdf5::Dataset,
+    kind: ScalarKind,
+    left_row_start: usize,
+    overlap_lines: usize,
+    left_col_start: usize,
+    right_col_start: usize,
+    overlap_cols: usize,
+) -> Result<(usize, f64, f64, f64), String> {
+    if overlap_lines == 0 || overlap_cols == 0 {
+        return Ok((0, 0.0, 0.0, 1.0));
+    }
+    let elem_size = kind.elem_size();
+    let total_px = overlap_lines.saturating_mul(overlap_cols);
+    let bands: Vec<(usize, usize)> = if total_px <= OVERLAP_FULL_CHECK_MAX_PIXELS {
+        // Read in chunks of up to 256 rows
+        let mut out = Vec::new();
+        let mut r = 0;
+        while r < overlap_lines {
+            let n = (overlap_lines - r).min(256);
+            out.push((r, n));
+            r += n;
+        }
+        out
+    } else {
+        let mut out = Vec::new();
+        let band_h = OVERLAP_SAMPLE_BAND_ROWS.min(overlap_lines);
+        let n_bands = OVERLAP_MAX_SAMPLE_BANDS.min(overlap_lines.div_ceil(band_h));
+        for b in 0..n_bands {
+            let start = if n_bands == 1 {
+                0
+            } else {
+                (b * (overlap_lines - band_h)) / (n_bands - 1)
+            };
+            out.push((start, band_h));
+        }
+        out
+    };
+
+    let col_stride = if total_px <= OVERLAP_FULL_CHECK_MAX_PIXELS {
+        1usize
+    } else {
+        overlap_cols.div_ceil(4096).max(1)
+    };
+
+    let mut sum_re = 0.0_f64;
+    let mut sum_im = 0.0_f64;
+    let mut sum_l2 = 0.0_f64;
+    let mut sum_r2 = 0.0_f64;
+    let mut sum_amp_l = 0.0_f64;
+    let mut sum_amp_r = 0.0_f64;
+    let mut sampled = 0usize;
+
+    for (rel_r, n_rows) in bands {
+        let lbuf = read_2d_rows_raw(
+            left_ds,
+            left_row_start + rel_r,
+            n_rows,
+            left_col_start,
+            overlap_cols,
+            elem_size,
+        )?;
+        let rbuf = read_2d_rows_raw(
+            right_ds,
+            rel_r,
+            n_rows,
+            right_col_start,
+            overlap_cols,
+            elem_size,
+        )?;
+        for r in 0..n_rows {
+            let row_base = r * overlap_cols;
+            let mut c = 0;
+            while c < overlap_cols {
+                let idx = row_base + c;
+                if let (Some((lr, li)), Some((rr, ri))) = (
+                    read_complex_elem(&lbuf, idx, kind),
+                    read_complex_elem(&rbuf, idx, kind),
+                ) {
+                    let l2 = lr * lr + li * li;
+                    let r2 = rr * rr + ri * ri;
+                    if l2 > 0.0 && r2 > 0.0 {
+                        // z_left * conj(z_right)
+                        sum_re += lr * rr + li * ri;
+                        sum_im += li * rr - lr * ri;
+                        sum_l2 += l2;
+                        sum_r2 += r2;
+                        sum_amp_l += l2.sqrt();
+                        sum_amp_r += r2.sqrt();
+                        sampled += 1;
+                    }
+                }
+                c += col_stride;
+            }
+        }
+    }
+
+    if sampled == 0 || sum_l2 <= 0.0 || sum_r2 <= 0.0 {
+        return Ok((0, 0.0, 0.0, 1.0));
+    }
+    let cross_mag = (sum_re * sum_re + sum_im * sum_im).sqrt();
+    let coherence = (cross_mag / (sum_l2 * sum_r2).sqrt()).clamp(0.0, 1.0);
+    let phase_diff = sum_im.atan2(sum_re);
+    let amp_ratio = if sum_amp_l > 0.0 {
+        sum_amp_r / sum_amp_l
+    } else {
+        1.0
+    };
+    Ok((sampled, coherence, phase_diff, amp_ratio))
+}
+
+// ============================================================================
+// WKT bounding polygon parsing & generation
+// ============================================================================
+
+fn parse_wkt_bbox(wkt: &str) -> Option<[f64; 4]> {
+    let start = wkt.find("((")?;
+    let end = wkt[start..].find("))")? + start;
+    let body = &wkt[start + 2..end];
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut found = false;
+    for pair in body.split(',') {
+        let mut toks = pair.split_whitespace();
+        let lon: f64 = toks.next()?.parse().ok()?;
+        let lat: f64 = toks.next()?.parse().ok()?;
+        if !lon.is_finite() || !lat.is_finite() {
+            return None;
+        }
+        west = west.min(lon);
+        east = east.max(lon);
+        south = south.min(lat);
+        north = north.max(lat);
+        found = true;
+    }
+    if found {
+        Some([west, south, east, north])
+    } else {
+        None
+    }
+}
+
+fn bbox_intersection_area(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let dx = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let dy = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    dx * dy
+}
+
+fn build_wkt_from_geolocation_grid(
+    heights: &[f64],
+    cx: &[u8],
+    cy: &[u8],
+    ny: usize,
+    nx: usize,
+) -> Option<String> {
+    if heights.is_empty() || ny < 2 || nx < 2 {
+        return None;
+    }
+    let h_idx = heights
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+        .map(|(i, _)| i)?;
+    let z = heights[h_idx];
+    let base = h_idx * ny * nx;
+    let pt = |r: usize, c: usize| -> Option<(f64, f64)> {
+        let idx = base + r * nx + c;
+        let x = read_f64_elem(cx, idx);
+        let y = read_f64_elem(cy, idx);
+        if x.is_finite() && y.is_finite() {
+            Some((x, y))
+        } else {
+            None
+        }
+    };
+    let step_y = ((ny - 1) / 16).max(1);
+    let step_x = ((nx - 1) / 16).max(1);
+    let mut ring: Vec<(f64, f64)> = Vec::new();
+    let mut r = 0;
+    while r < ny - 1 {
+        if let Some(p) = pt(r, 0) {
+            ring.push(p);
+        }
+        r += step_y;
+    }
+    let mut c = 0;
+    while c < nx - 1 {
+        if let Some(p) = pt(ny - 1, c) {
+            ring.push(p);
+        }
+        c += step_x;
+    }
+    let mut r = ny - 1;
+    while r > 0 {
+        if let Some(p) = pt(r, nx - 1) {
+            ring.push(p);
+        }
+        r = r.saturating_sub(step_y);
+    }
+    let mut c = nx - 1;
+    while c > 0 {
+        if let Some(p) = pt(0, c) {
+            ring.push(p);
+        }
+        c = c.saturating_sub(step_x);
+    }
+    if ring.len() < 3 {
+        return None;
+    }
+    ring.push(ring[0]);
+    let coords: Vec<String> = ring
+        .iter()
+        .map(|(lon, lat)| format!("{lon:.10} {lat:.10} {z:.3}"))
+        .collect();
+    Some(format!("POLYGON (({}))", coords.join(",")))
+}
+
+fn build_wkt_from_union_bbox(b: [f64; 4]) -> String {
+    format!(
+        "POLYGON (({:.10} {:.10} 0,{:.10} {:.10} 0,{:.10} {:.10} 0,{:.10} {:.10} 0,{:.10} {:.10} 0))",
+        b[0], b[1], b[2], b[1], b[2], b[3], b[0], b[3], b[0], b[1]
+    )
+}
+
+// ============================================================================
+// LUT merging helpers (orbit, attitude, doppler/fmRate, calibration, geolocationGrid)
+// ============================================================================
+
+struct FrameTimeRows {
+    frame_pos: usize,
+    is_anchor: bool,
+    time: Vec<f64>,
+    start_t: f64,
+    end_t: f64,
+}
+
+/// Builds a strictly sorted, deduplicated list of `(source_frame_pos, source_row_idx, time_val)`
+/// choosing the primary anchor frame whenever two frames share a timestamp within `dedup_dt_s`.
+fn merge_monotonic_time_index(
+    sources: &[FrameTimeRows],
+    dedup_dt_s: f64,
+) -> Vec<(usize, usize, f64)> {
+    let mut all: Vec<(f64, bool, usize, usize)> = Vec::new();
+    for src in sources {
+        for (row_idx, &t) in src.time.iter().enumerate() {
+            if t.is_finite() {
+                all.push((t, !src.is_anchor, src.frame_pos, row_idx));
+            }
+        }
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut out: Vec<(usize, usize, f64)> = Vec::with_capacity(all.len());
+    for (t, is_non_anchor, frame_pos, row_idx) in all {
+        if let Some(last) = out.last_mut() {
+            if (t - last.2).abs() <= dedup_dt_s {
+                // Keep whichever entry is already there (anchor sorted first).
+                let _ = is_non_anchor;
+                continue;
+            }
+        }
+        out.push((frame_pos, row_idx, t));
+    }
+    out
+}
+
+/// Builds a strictly monotonic time index using deterministic midpoint cuts across consecutive
+/// frames (ideal for `geolocationGrid` whose sample times can have slight cross-frame phase jitter).
+fn merge_seam_cut_time_index(
+    sources: &[FrameTimeRows],
+    min_sep_s: f64,
+) -> Vec<(usize, usize, f64)> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut cuts: Vec<f64> = Vec::with_capacity(sources.len().saturating_sub(1));
+    for w in sources.windows(2) {
+        let overlap_s = w[0].end_t.min(w[1].end_t);
+        let overlap_start = w[0].start_t.max(w[1].start_t);
+        if overlap_s > overlap_start {
+            cuts.push(0.5 * (overlap_start + overlap_s));
+        } else {
+            cuts.push(0.5 * (w[0].end_t + w[1].start_t));
+        }
+    }
+    let mut out: Vec<(usize, usize, f64)> = Vec::new();
+    for (idx, src) in sources.iter().enumerate() {
+        let lo = if idx == 0 {
+            f64::NEG_INFINITY
+        } else {
+            cuts[idx - 1]
+        };
+        let hi = if idx + 1 == sources.len() {
+            f64::INFINITY
+        } else {
+            cuts[idx]
+        };
+        for (row_idx, &t) in src.time.iter().enumerate() {
+            if !t.is_finite() {
+                continue;
+            }
+            if t < lo || (idx + 1 < sources.len() && t >= hi) {
+                continue;
+            }
+            if let Some(last) = out.last() {
+                if t <= last.2 + min_sep_s {
+                    continue;
+                }
+            }
+            out.push((src.frame_pos, row_idx, t));
+        }
+    }
+    out
+}
+
+/// Linearly interpolates a 1D row of values from `src_x` onto `dst_x`, returning `NaN` outside
+/// `src_x`'s domain (when `allow_extrap == false`) or clamping tiny edge jitter `<= 1.0 m`.
+fn interp_1d_linear_f64(src_x: &[f64], src_y: &[f64], x: f64, clamp_edge_m: f64) -> f64 {
+    if src_x.is_empty() || src_y.len() != src_x.len() {
+        return f64::NAN;
+    }
+    if x < src_x[0] {
+        return if src_x[0] - x <= clamp_edge_m {
+            src_y[0]
+        } else {
+            f64::NAN
+        };
+    }
+    let last = src_x.len() - 1;
+    if x > src_x[last] {
+        return if x - src_x[last] <= clamp_edge_m {
+            src_y[last]
+        } else {
+            f64::NAN
+        };
+    }
+    match src_x.binary_search_by(|v| v.total_cmp(&x)) {
+        Ok(i) => src_y[i],
+        Err(hi) => {
+            let lo = hi - 1;
+            let dx = src_x[hi] - src_x[lo];
+            if dx <= 0.0 {
+                return src_y[lo];
+            }
+            let frac = (x - src_x[lo]) / dx;
+            let y0 = src_y[lo];
+            let y1 = src_y[hi];
+            if !y0.is_finite() || !y1.is_finite() {
+                if frac < 0.5 {
+                    y0
+                } else {
+                    y1
+                }
+            } else {
+                y0 + frac * (y1 - y0)
+            }
+        }
+    }
+}
+
+/// Builds a merged `slantRange` axis across frames for coarse LUTs (geolocationGrid, dopplerCentroid, etc.).
+/// If all frames have matching length and max difference `<= GEO_SR_RESAMPLE_JITTER_M`, preserves the
+/// primary anchor's exact `slantRange` vector. Otherwise builds a sorted union grid.
+fn build_coarse_slant_range_axis(axes: &[Vec<f64>], anchor_pos: usize) -> (Vec<f64>, bool) {
+    let anchor = &axes[anchor_pos];
+    let exact_same = axes.iter().all(|a| {
+        a.len() == anchor.len()
+            && a.iter()
+                .zip(anchor.iter())
+                .all(|(x, y)| (x - y).abs() <= 1e-9)
+    });
+    if exact_same {
+        return (anchor.clone(), true);
+    }
+    let jitter_only = axes.iter().all(|a| {
+        a.len() == anchor.len()
+            && a.iter()
+                .zip(anchor.iter())
+                .all(|(x, y)| (x - y).abs() <= GEO_SR_RESAMPLE_JITTER_M)
+    });
+    if jitter_only {
+        return (anchor.clone(), false);
+    }
+    let mut all: Vec<f64> = axes
+        .iter()
+        .flat_map(|a| a.iter().copied())
+        .filter(|v| v.is_finite())
+        .collect();
+    all.sort_by(|a, b| a.total_cmp(b));
+    let mut union: Vec<f64> = Vec::with_capacity(all.len());
+    for v in all {
+        if let Some(&last) = union.last() {
+            if (v - last).abs() <= GEO_SR_RESAMPLE_JITTER_M {
+                continue;
+            }
+        }
+        union.push(v);
+    }
+    (union, false)
+}
+
+fn copy_1d_row_from_kind(
+    src_buf: &[u8],
+    dst_buf: &mut [u8],
+    src_idx: usize,
+    dst_idx: usize,
+    cols: usize,
+    kind: ScalarKind,
+) {
+    let row_bytes = cols * kind.elem_size();
+    let s = src_idx * row_bytes;
+    let d = dst_idx * row_bytes;
+    dst_buf[d..d + row_bytes].copy_from_slice(&src_buf[s..s + row_bytes]);
+}
+
+/// Resamples a single 2D/3D LUT row along `slantRange` into `dst_buf` when coarse axes differ.
+#[allow(clippy::too_many_arguments)]
+fn write_resampled_row_from_kind(
+    src_buf: &[u8],
+    src_row_base: usize,
+    src_sr: &[f64],
+    dst_buf: &mut [u8],
+    dst_row_base: usize,
+    dst_sr: &[f64],
+    kind: ScalarKind,
+    clamp_edge_m: f64,
+) {
+    match kind {
+        ScalarKind::F64 => {
+            let row_vals: Vec<f64> = (0..src_sr.len())
+                .map(|c| read_f64_elem(src_buf, src_row_base + c))
+                .collect();
+            for (c, &x) in dst_sr.iter().enumerate() {
+                let v = interp_1d_linear_f64(src_sr, &row_vals, x, clamp_edge_m);
+                write_f64_elem(dst_buf, dst_row_base + c, v);
+            }
+        }
+        ScalarKind::F32 => {
+            let row_vals: Vec<f64> = (0..src_sr.len())
+                .map(|c| read_f32_elem(src_buf, src_row_base + c) as f64)
+                .collect();
+            for (c, &x) in dst_sr.iter().enumerate() {
+                let v = interp_1d_linear_f64(src_sr, &row_vals, x, clamp_edge_m);
+                write_f32_elem(dst_buf, dst_row_base + c, v as f32);
+            }
+        }
+        ScalarKind::Complex64 => {
+            let row_re: Vec<f64> = (0..src_sr.len())
+                .map(|c| {
+                    read_complex_elem(src_buf, src_row_base + c, kind)
+                        .map(|(r, _)| r)
+                        .unwrap_or(f64::NAN)
+                })
+                .collect();
+            let row_im: Vec<f64> = (0..src_sr.len())
+                .map(|c| {
+                    read_complex_elem(src_buf, src_row_base + c, kind)
+                        .map(|(_, i)| i)
+                        .unwrap_or(f64::NAN)
+                })
+                .collect();
+            for (c, &x) in dst_sr.iter().enumerate() {
+                let re = interp_1d_linear_f64(src_sr, &row_re, x, clamp_edge_m) as f32;
+                let im = interp_1d_linear_f64(src_sr, &row_im, x, clamp_edge_m) as f32;
+                let off = (dst_row_base + c) * 8;
+                dst_buf[off..off + 4].copy_from_slice(&re.to_le_bytes());
+                dst_buf[off + 4..off + 8].copy_from_slice(&im.to_le_bytes());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_time_axis_aligned(
+    group: &H5Group,
+    ds_name: &str,
+    ref_epoch_ns: Option<i128>,
+) -> Result<AlignedTimeAxis, String> {
+    let raw = read_f64_1d(group, ds_name)?;
+    let units = read_dataset_units(group, ds_name);
+    let epoch_ns = units.as_deref().and_then(parse_seconds_since_epoch_ns);
+    let delta_ns = match (epoch_ns, ref_epoch_ns) {
+        (Some(e), Some(r)) => e - r,
+        _ => 0,
+    };
+    let aligned = if delta_ns == 0 {
+        raw
+    } else {
+        let delta_s = (delta_ns as f64) * 1e-9;
+        raw.into_iter().map(|t| t + delta_s).collect()
+    };
+    Ok((aligned, units, epoch_ns))
+}
+
+fn merge_orbit_group(
+    files: &[H5File],
+    band: &str,
+    dst_file: &H5File,
+    anchor_pos: usize,
+    ref_epoch_ns: i128,
+    ref_epoch_units: &str,
+) -> Result<(usize, Vec<String>), String> {
+    let orbit_rel = format!("science/{band}/RSLC/metadata/orbit");
+    let present: Vec<(usize, H5Group)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.group(&format!("/{orbit_rel}")).ok().map(|g| (i, g)))
+        .collect();
+    if present.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let mut time_sources = Vec::with_capacity(present.len());
+    let mut aligned_times: Vec<Vec<f64>> = Vec::with_capacity(present.len());
+    let mut src_pos_map: Vec<usize> = Vec::with_capacity(present.len());
+    for (frame_pos, grp) in &present {
+        let (t, _, _) = read_time_axis_aligned(grp, "time", Some(ref_epoch_ns))?;
+        let start_t = *t.first().ok_or_else(|| "empty orbit/time".to_owned())?;
+        let end_t = *t.last().ok_or_else(|| "empty orbit/time".to_owned())?;
+        time_sources.push(FrameTimeRows {
+            frame_pos: aligned_times.len(),
+            is_anchor: *frame_pos == anchor_pos,
+            time: t.clone(),
+            start_t,
+            end_t,
+        });
+        aligned_times.push(t);
+        src_pos_map.push(*frame_pos);
+    }
+
+    let merged_idx = merge_monotonic_time_index(&time_sources, ORBIT_DEDUP_DT_S);
+    if merged_idx.is_empty() {
+        return Err("merged orbit/time is empty".to_owned());
+    }
+    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
+
+    let dst_root = dst_file
+        .group(".")
+        .map_err(|e| format!("root group: {e}"))?;
+    let dst_grp = ensure_group_path(&dst_root, &orbit_rel)?;
+    let anchor_src = present
+        .iter()
+        .find(|(fp, _)| *fp == anchor_pos)
+        .map(|(_, g)| g)
+        .unwrap_or(&present[0].1);
+
+    let mut written = Vec::new();
+    let time_src_ds = anchor_src
+        .dataset("time")
+        .map_err(|e| format!("orbit/time missing on anchor: {e}"))?;
+    write_f64_1d_with_source(&time_src_ds, &dst_grp, "time", &merged_time)?;
+    if let Ok(ds) = dst_grp.dataset("time") {
+        write_str_attr(ds.id(), "units", ref_epoch_units)?;
+    }
+    written.push(format!("/{orbit_rel}/time"));
+
+    // Merge position, velocity, and optional acceleration (all shape (N, 3) f64).
+    for vec_name in ["position", "velocity", "acceleration"] {
+        if anchor_src.dataset(vec_name).is_err() {
+            continue;
+        }
+        let mut frame_bufs: Vec<(Vec<usize>, Vec<u8>, ScalarKind)> =
+            Vec::with_capacity(present.len());
+        let mut all_have = true;
+        for (_, grp) in &present {
+            match grp.dataset(vec_name) {
+                Ok(ds) => frame_bufs.push(read_dataset_raw_bytes(&ds)?),
+                Err(_) => {
+                    all_have = false;
+                    break;
+                }
+            }
+        }
+        if !all_have {
+            continue;
+        }
+        let (shape0, _, kind0) = &frame_bufs[0];
+        if shape0.len() != 2 {
+            continue;
+        }
+        let cols = shape0[1];
+        let mut out_buf = vec![0u8; merged_idx.len() * cols * kind0.elem_size()];
+        for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+            copy_1d_row_from_kind(
+                &frame_bufs[local_pos].1,
+                &mut out_buf,
+                src_r,
+                dst_r,
+                cols,
+                *kind0,
+            );
+        }
+        let src_ds = anchor_src
+            .dataset(vec_name)
+            .map_err(|e| format!("orbit/{vec_name}: {e}"))?;
+        write_dataset_raw_bytes(
+            &src_ds,
+            &dst_grp,
+            vec_name,
+            &[merged_idx.len(), cols],
+            &out_buf,
+            None,
+        )?;
+        written.push(format!("/{orbit_rel}/{vec_name}"));
+    }
+
+    // Copy remaining non-array metadata datasets (orbitType, interpMethod, etc.).
+    if let Ok(members) = anchor_src.member_names() {
+        for name in members {
+            if matches!(
+                name.as_str(),
+                "time" | "position" | "velocity" | "acceleration"
+            ) {
+                continue;
+            }
+            if let Ok(ds) = anchor_src.dataset(&name) {
+                if let Ok((shape, bytes, _)) = read_dataset_raw_bytes(&ds) {
+                    let _ = write_dataset_raw_bytes(&ds, &dst_grp, &name, &shape, &bytes, None);
+                    written.push(format!("/{orbit_rel}/{name}"));
+                } else if let Ok(s) = read_scalar_string(&ds) {
+                    let _ = write_scalar_string_preserving_kind(&dst_grp, &name, &s);
+                    written.push(format!("/{orbit_rel}/{name}"));
+                }
+            }
+        }
+    }
+    if let Ok(attrs) = anchor_src.attr_names() {
+        let _ = copy_object_attributes(anchor_src.id(), dst_grp.id(), &attrs, false);
+    }
+
+    Ok((merged_time.len(), written))
+}
+
+fn merge_attitude_group(
+    files: &[H5File],
+    band: &str,
+    dst_file: &H5File,
+    anchor_pos: usize,
+    ref_epoch_ns: i128,
+    ref_epoch_units: &str,
+) -> Result<(usize, Vec<String>), String> {
+    let att_rel = format!("science/{band}/RSLC/metadata/attitude");
+    let present: Vec<(usize, H5Group)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.group(&format!("/{att_rel}")).ok().map(|g| (i, g)))
+        .collect();
+    if present.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let mut time_sources = Vec::with_capacity(present.len());
+    for (local_i, (frame_pos, grp)) in present.iter().enumerate() {
+        let (t, _, _) = read_time_axis_aligned(grp, "time", Some(ref_epoch_ns))?;
+        let start_t = *t.first().ok_or_else(|| "empty attitude/time".to_owned())?;
+        let end_t = *t.last().ok_or_else(|| "empty attitude/time".to_owned())?;
+        time_sources.push(FrameTimeRows {
+            frame_pos: local_i,
+            is_anchor: *frame_pos == anchor_pos,
+            time: t,
+            start_t,
+            end_t,
+        });
+    }
+
+    let merged_idx = merge_monotonic_time_index(&time_sources, ATTITUDE_DEDUP_DT_S);
+    if merged_idx.is_empty() {
+        return Err("merged attitude/time is empty".to_owned());
+    }
+    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
+
+    let dst_root = dst_file
+        .group(".")
+        .map_err(|e| format!("root group: {e}"))?;
+    let dst_grp = ensure_group_path(&dst_root, &att_rel)?;
+    let anchor_src = present
+        .iter()
+        .find(|(fp, _)| *fp == anchor_pos)
+        .map(|(_, g)| g)
+        .unwrap_or(&present[0].1);
+
+    let mut written = Vec::new();
+    let time_src_ds = anchor_src
+        .dataset("time")
+        .map_err(|e| format!("attitude/time missing on anchor: {e}"))?;
+    write_f64_1d_with_source(&time_src_ds, &dst_grp, "time", &merged_time)?;
+    if let Ok(ds) = dst_grp.dataset("time") {
+        write_str_attr(ds.id(), "units", ref_epoch_units)?;
+    }
+    written.push(format!("/{att_rel}/time"));
+
+    // Quaternions (N, 4) f64 with hemisphere sign continuity enforcement (q_i . q_{i-1} >= 0).
+    if anchor_src.dataset("quaternions").is_ok() {
+        let mut frame_bufs: Vec<(Vec<usize>, Vec<u8>, ScalarKind)> =
+            Vec::with_capacity(present.len());
+        let mut all_have = true;
+        for (_, grp) in &present {
+            match grp.dataset("quaternions") {
+                Ok(ds) => frame_bufs.push(read_dataset_raw_bytes(&ds)?),
+                Err(_) => {
+                    all_have = false;
+                    break;
+                }
+            }
+        }
+        if all_have {
+            let (shape0, _, kind0) = &frame_bufs[0];
+            if shape0.len() == 2 && shape0[1] == 4 && *kind0 == ScalarKind::F64 {
+                let mut out_buf = vec![0u8; merged_idx.len() * 4 * 8];
+                let mut prev_q: Option<[f64; 4]> = None;
+                for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+                    let src_b = &frame_bufs[local_pos].1;
+                    let mut q = [
+                        read_f64_elem(src_b, src_r * 4),
+                        read_f64_elem(src_b, src_r * 4 + 1),
+                        read_f64_elem(src_b, src_r * 4 + 2),
+                        read_f64_elem(src_b, src_r * 4 + 3),
+                    ];
+                    if let Some(pq) = prev_q {
+                        let dot = q[0] * pq[0] + q[1] * pq[1] + q[2] * pq[2] + q[3] * pq[3];
+                        if dot < 0.0 {
+                            q = [-q[0], -q[1], -q[2], -q[3]];
+                        }
+                    }
+                    prev_q = Some(q);
+                    for (c, &qv) in q.iter().enumerate() {
+                        write_f64_elem(&mut out_buf, dst_r * 4 + c, qv);
+                    }
+                }
+                let src_ds = anchor_src
+                    .dataset("quaternions")
+                    .map_err(|e| format!("attitude/quaternions: {e}"))?;
+                write_dataset_raw_bytes(
+                    &src_ds,
+                    &dst_grp,
+                    "quaternions",
+                    &[merged_idx.len(), 4],
+                    &out_buf,
+                    None,
+                )?;
+                written.push(format!("/{att_rel}/quaternions"));
+            }
+        }
+    }
+
+    // Optional eulerAngles (N, 3) and angularVelocity (N, 3).
+    for vec_name in ["eulerAngles", "angularVelocity"] {
+        if anchor_src.dataset(vec_name).is_err() {
+            continue;
+        }
+        let mut frame_bufs: Vec<(Vec<usize>, Vec<u8>, ScalarKind)> =
+            Vec::with_capacity(present.len());
+        let mut all_have = true;
+        for (_, grp) in &present {
+            match grp.dataset(vec_name) {
+                Ok(ds) => frame_bufs.push(read_dataset_raw_bytes(&ds)?),
+                Err(_) => {
+                    all_have = false;
+                    break;
+                }
+            }
+        }
+        if !all_have {
+            continue;
+        }
+        let (shape0, _, kind0) = &frame_bufs[0];
+        if shape0.len() != 2 {
+            continue;
+        }
+        let cols = shape0[1];
+        let mut out_buf = vec![0u8; merged_idx.len() * cols * kind0.elem_size()];
+        for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+            copy_1d_row_from_kind(
+                &frame_bufs[local_pos].1,
+                &mut out_buf,
+                src_r,
+                dst_r,
+                cols,
+                *kind0,
+            );
+        }
+        let src_ds = anchor_src
+            .dataset(vec_name)
+            .map_err(|e| format!("attitude/{vec_name}: {e}"))?;
+        write_dataset_raw_bytes(
+            &src_ds,
+            &dst_grp,
+            vec_name,
+            &[merged_idx.len(), cols],
+            &out_buf,
+            None,
+        )?;
+        written.push(format!("/{att_rel}/{vec_name}"));
+    }
+
+    if let Ok(members) = anchor_src.member_names() {
+        for name in members {
+            if matches!(
+                name.as_str(),
+                "time" | "quaternions" | "eulerAngles" | "angularVelocity"
+            ) {
+                continue;
+            }
+            if let Ok(ds) = anchor_src.dataset(&name) {
+                if let Ok((shape, bytes, _)) = read_dataset_raw_bytes(&ds) {
+                    let _ = write_dataset_raw_bytes(&ds, &dst_grp, &name, &shape, &bytes, None);
+                    written.push(format!("/{att_rel}/{name}"));
+                } else if let Ok(s) = read_scalar_string(&ds) {
+                    let _ = write_scalar_string_preserving_kind(&dst_grp, &name, &s);
+                    written.push(format!("/{att_rel}/{name}"));
+                }
+            }
+        }
+    }
+    if let Ok(attrs) = anchor_src.attr_names() {
+        let _ = copy_object_attributes(anchor_src.id(), dst_grp.id(), &attrs, false);
+    }
+
+    Ok((merged_time.len(), written))
+}
+
+/// Generic merger for a group containing `zeroDopplerTime`, optional `slantRange`, and
+/// 1D `(nz,)` or 2D `(nz, nr)` LUT datasets (used for `processingInformation/parameters/*`
+/// and `calibrationInformation/{geometry,frequency*/elevationAntennaPattern,noiseEquivalentBackscatter}`).
+fn merge_2d_lut_group(
+    files: &[H5File],
+    group_rel: &str,
+    dst_file: &H5File,
+    anchor_pos: usize,
+    ref_epoch_ns: i128,
+    ref_epoch_units: &str,
+    skip_members: &[&str],
+) -> Result<Vec<String>, String> {
+    let present: Vec<(usize, H5Group)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.group(&format!("/{group_rel}")).ok().map(|g| (i, g)))
+        .collect();
+    if present.is_empty() {
+        return Ok(Vec::new());
+    }
+    let anchor_local = present
+        .iter()
+        .position(|(fp, _)| *fp == anchor_pos)
+        .unwrap_or(0);
+    let anchor_src = &present[anchor_local].1;
+
+    if anchor_src.dataset("zeroDopplerTime").is_err() {
+        // Fallback: plain recursive metadata copy from anchor.
+        let src_root = present[anchor_local]
+            .1
+            .group("/")
+            .map_err(|e| format!("src root group: {e}"))?;
+        let dst_root = dst_file
+            .group(".")
+            .map_err(|e| format!("root group: {e}"))?;
+        let mut written = Vec::new();
+        let mut seen = HashSet::new();
+        copy_metadata_group_recursive(
+            &src_root,
+            &dst_root,
+            group_rel,
+            "",
+            &mut written,
+            &mut seen,
+        )?;
+        return Ok(written);
+    }
+
+    let mut time_sources = Vec::with_capacity(present.len());
+    for (local_i, (frame_pos, grp)) in present.iter().enumerate() {
+        let (t, _, _) = read_time_axis_aligned(grp, "zeroDopplerTime", Some(ref_epoch_ns))?;
+        let start_t = *t
+            .first()
+            .ok_or_else(|| format!("empty {group_rel}/zeroDopplerTime"))?;
+        let end_t = *t
+            .last()
+            .ok_or_else(|| format!("empty {group_rel}/zeroDopplerTime"))?;
+        time_sources.push(FrameTimeRows {
+            frame_pos: local_i,
+            is_anchor: *frame_pos == anchor_pos,
+            time: t,
+            start_t,
+            end_t,
+        });
+    }
+    let merged_idx = merge_monotonic_time_index(&time_sources, LUT_DEDUP_DT_S);
+    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
+
+    let has_sr = present.iter().all(|(_, g)| g.dataset("slantRange").is_ok());
+    let (sr_axes, merged_sr, exact_sr) = if has_sr {
+        let mut axes = Vec::with_capacity(present.len());
+        for (_, g) in &present {
+            axes.push(read_f64_1d(g, "slantRange")?);
+        }
+        let (ms, exact) = build_coarse_slant_range_axis(&axes, anchor_local);
+        (axes, Some(ms), exact)
+    } else {
+        (Vec::new(), None, true)
+    };
+
+    let dst_root = dst_file
+        .group(".")
+        .map_err(|e| format!("root group: {e}"))?;
+    let dst_grp = ensure_group_path(&dst_root, group_rel)?;
+    let mut written = Vec::new();
+
+    let zt_src = anchor_src
+        .dataset("zeroDopplerTime")
+        .map_err(|e| format!("{group_rel}/zeroDopplerTime: {e}"))?;
+    write_f64_1d_with_source(&zt_src, &dst_grp, "zeroDopplerTime", &merged_time)?;
+    if let Ok(ds) = dst_grp.dataset("zeroDopplerTime") {
+        write_str_attr(ds.id(), "units", ref_epoch_units)?;
+    }
+    written.push(format!("/{group_rel}/zeroDopplerTime"));
+
+    if let Some(ref ms) = merged_sr {
+        let sr_src = anchor_src
+            .dataset("slantRange")
+            .map_err(|e| format!("{group_rel}/slantRange: {e}"))?;
+        write_f64_1d_with_source(&sr_src, &dst_grp, "slantRange", ms)?;
+        written.push(format!("/{group_rel}/slantRange"));
+    }
+
+    if let Ok(members) = anchor_src.member_names() {
+        for name in members {
+            if name == "zeroDopplerTime"
+                || name == "slantRange"
+                || skip_members.contains(&name.as_str())
+            {
+                continue;
+            }
+            if let Ok(src_ds) = anchor_src.dataset(&name) {
+                let shape = src_ds.shape();
+                let anchor_nz = time_sources[anchor_local].time.len();
+                if shape.len() == 2 && shape[0] == anchor_nz {
+                    let Some(ref ms) = merged_sr else {
+                        continue;
+                    };
+                    let mut frame_bufs = Vec::with_capacity(present.len());
+                    let mut all_ok = true;
+                    for (_, grp) in &present {
+                        match grp
+                            .dataset(&name)
+                            .and_then(|d| read_dataset_raw_bytes(&d).map_err(hdf5::Error::Internal))
+                        {
+                            Ok(triple) => frame_bufs.push(triple),
+                            Err(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                    let kind = frame_bufs[anchor_local].2;
+                    let fill_bytes = read_explicit_fill_bytes(&src_ds, kind);
+                    let init = default_buffer_init_bytes(kind, fill_bytes.as_deref());
+                    let cols = ms.len();
+                    let mut out_buf =
+                        Vec::with_capacity(merged_idx.len() * cols * kind.elem_size());
+                    for _ in 0..(merged_idx.len() * cols) {
+                        out_buf.extend_from_slice(&init);
+                    }
+                    for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+                        let (ref fshape, ref fbuf, _) = frame_bufs[local_pos];
+                        if exact_sr && fshape[1] == cols {
+                            copy_1d_row_from_kind(fbuf, &mut out_buf, src_r, dst_r, cols, kind);
+                        } else if !sr_axes.is_empty() {
+                            write_resampled_row_from_kind(
+                                fbuf,
+                                src_r * fshape[1],
+                                &sr_axes[local_pos],
+                                &mut out_buf,
+                                dst_r * cols,
+                                ms,
+                                kind,
+                                GEO_SR_RESAMPLE_JITTER_M,
+                            );
+                        }
+                    }
+                    write_dataset_raw_bytes(
+                        &src_ds,
+                        &dst_grp,
+                        &name,
+                        &[merged_idx.len(), cols],
+                        &out_buf,
+                        fill_bytes.as_deref(),
+                    )?;
+                    written.push(format!("/{group_rel}/{name}"));
+                } else if shape.len() == 1 && shape[0] == anchor_nz {
+                    let mut frame_bufs = Vec::with_capacity(present.len());
+                    let mut all_ok = true;
+                    for (_, grp) in &present {
+                        match grp.dataset(&name) {
+                            Ok(ds) => match read_dataset_raw_bytes(&ds) {
+                                Ok(triple) => frame_bufs.push(triple),
+                                Err(_) => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            },
+                            Err(_) => {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                    let kind = frame_bufs[anchor_local].2;
+                    let elem = kind.elem_size();
+                    let mut out_buf = vec![0u8; merged_idx.len() * elem];
+                    for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+                        let fbuf = &frame_bufs[local_pos].1;
+                        out_buf[dst_r * elem..(dst_r + 1) * elem]
+                            .copy_from_slice(&fbuf[src_r * elem..(src_r + 1) * elem]);
+                    }
+                    write_dataset_raw_bytes(
+                        &src_ds,
+                        &dst_grp,
+                        &name,
+                        &[merged_idx.len()],
+                        &out_buf,
+                        None,
+                    )?;
+                    written.push(format!("/{group_rel}/{name}"));
+                } else if let Ok((s, bytes, _)) = read_dataset_raw_bytes(&src_ds) {
+                    let _ = write_dataset_raw_bytes(&src_ds, &dst_grp, &name, &s, &bytes, None);
+                    written.push(format!("/{group_rel}/{name}"));
+                } else if let Ok(s) = read_scalar_string(&src_ds) {
+                    let _ = write_scalar_string_preserving_kind(&dst_grp, &name, &s);
+                    written.push(format!("/{group_rel}/{name}"));
+                }
+            }
+        }
+    }
+    if let Ok(attrs) = anchor_src.attr_names() {
+        let _ = copy_object_attributes(anchor_src.id(), dst_grp.id(), &attrs, false);
+    }
+    Ok(written)
+}
+
+fn merge_geolocation_grid(
+    files: &[H5File],
+    band: &str,
+    dst_file: &H5File,
+    anchor_pos: usize,
+    ref_epoch_ns: i128,
+    ref_epoch_units: &str,
+) -> Result<GeolocationMergeOutput, String> {
+    let geo_rel = format!("science/{band}/RSLC/metadata/geolocationGrid");
+    let present: Vec<(usize, H5Group)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| f.group(&format!("/{geo_rel}")).ok().map(|g| (i, g)))
+        .collect();
+    if present.is_empty() {
+        return Ok((None, None, Vec::new()));
+    }
+    let anchor_local = present
+        .iter()
+        .position(|(fp, _)| *fp == anchor_pos)
+        .unwrap_or(0);
+    let anchor_src = &present[anchor_local].1;
+
+    let heights = read_f64_1d(anchor_src, "heightAboveEllipsoid")?;
+    let nh = heights.len();
+
+    let mut time_sources = Vec::with_capacity(present.len());
+    let mut sr_axes = Vec::with_capacity(present.len());
+    for (local_i, (frame_pos, grp)) in present.iter().enumerate() {
+        let (t, _, _) = read_time_axis_aligned(grp, "zeroDopplerTime", Some(ref_epoch_ns))?;
+        let start_t = *t
+            .first()
+            .ok_or_else(|| "empty geolocationGrid/zeroDopplerTime".to_owned())?;
+        let end_t = *t
+            .last()
+            .ok_or_else(|| "empty geolocationGrid/zeroDopplerTime".to_owned())?;
+        time_sources.push(FrameTimeRows {
+            frame_pos: local_i,
+            is_anchor: *frame_pos == anchor_pos,
+            time: t,
+            start_t,
+            end_t,
+        });
+        sr_axes.push(read_f64_1d(grp, "slantRange")?);
+    }
+
+    let merged_idx = merge_seam_cut_time_index(&time_sources, 1e-6);
+    if merged_idx.is_empty() {
+        return Err("merged geolocationGrid/zeroDopplerTime is empty".to_owned());
+    }
+    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
+    let ny = merged_time.len();
+    let (merged_sr, exact_sr) = build_coarse_slant_range_axis(&sr_axes, anchor_local);
+    let nx = merged_sr.len();
+
+    let dst_root = dst_file
+        .group(".")
+        .map_err(|e| format!("root group: {e}"))?;
+    let dst_grp = ensure_group_path(&dst_root, &geo_rel)?;
+    let mut written = Vec::new();
+
+    // Write dimension-scale axes first and keep their IDs to attach DIMENSION_LIST.
+    let h_src = anchor_src
+        .dataset("heightAboveEllipsoid")
+        .map_err(|e| format!("geo height: {e}"))?;
+    write_f64_1d_with_source(&h_src, &dst_grp, "heightAboveEllipsoid", &heights)?;
+    let zt_src = anchor_src
+        .dataset("zeroDopplerTime")
+        .map_err(|e| format!("geo zt: {e}"))?;
+    write_f64_1d_with_source(&zt_src, &dst_grp, "zeroDopplerTime", &merged_time)?;
+    if let Ok(ds) = dst_grp.dataset("zeroDopplerTime") {
+        write_str_attr(ds.id(), "units", ref_epoch_units)?;
+    }
+    let sr_src = anchor_src
+        .dataset("slantRange")
+        .map_err(|e| format!("geo sr: {e}"))?;
+    write_f64_1d_with_source(&sr_src, &dst_grp, "slantRange", &merged_sr)?;
+
+    let h_ds = dst_grp
+        .dataset("heightAboveEllipsoid")
+        .map_err(|e| format!("geo h reopen: {e}"))?;
+    let zt_ds = dst_grp
+        .dataset("zeroDopplerTime")
+        .map_err(|e| format!("geo zt reopen: {e}"))?;
+    let sr_ds = dst_grp
+        .dataset("slantRange")
+        .map_err(|e| format!("geo sr reopen: {e}"))?;
+    let _ = set_dataset_as_dim_scale(&h_ds, "heightAboveEllipsoid");
+    let _ = set_dataset_as_dim_scale(&zt_ds, "zeroDopplerTime");
+    let _ = set_dataset_as_dim_scale(&sr_ds, "slantRange");
+    written.push(format!("/{geo_rel}/heightAboveEllipsoid"));
+    written.push(format!("/{geo_rel}/zeroDopplerTime"));
+    written.push(format!("/{geo_rel}/slantRange"));
+
+    // Preserve epsg scalar.
+    if let Ok(epsg_src) = anchor_src.dataset("epsg") {
+        if let Ok((s, b, _)) = read_dataset_raw_bytes(&epsg_src) {
+            write_dataset_raw_bytes(&epsg_src, &dst_grp, "epsg", &s, &b, None)?;
+            written.push(format!("/{geo_rel}/epsg"));
+        }
+    }
+
+    let mut cx_out: Option<Vec<u8>> = None;
+    let mut cy_out: Option<Vec<u8>> = None;
+
+    if let Ok(members) = anchor_src.member_names() {
+        for name in members {
+            if matches!(
+                name.as_str(),
+                "heightAboveEllipsoid" | "zeroDopplerTime" | "slantRange" | "epsg"
+            ) {
+                continue;
+            }
+            let Ok(src_ds) = anchor_src.dataset(&name) else {
+                continue;
+            };
+            let shape = src_ds.shape();
+            if shape.len() != 3 || shape[0] != nh {
+                continue;
+            }
+            let mut frame_bufs = Vec::with_capacity(present.len());
+            let mut all_ok = true;
+            for (_, grp) in &present {
+                match grp
+                    .dataset(&name)
+                    .and_then(|d| read_dataset_raw_bytes(&d).map_err(hdf5::Error::Internal))
+                {
+                    Ok(triple) => frame_bufs.push(triple),
+                    Err(_) => {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            let kind = frame_bufs[anchor_local].2;
+            let fill_bytes = read_explicit_fill_bytes(&src_ds, kind);
+            let init = default_buffer_init_bytes(kind, fill_bytes.as_deref());
+            let total_elems = nh
+                .checked_mul(ny)
+                .and_then(|v| v.checked_mul(nx))
+                .ok_or_else(|| "geolocationGrid 3D overflow".to_owned())?;
+            let mut out_buf = Vec::with_capacity(total_elems * kind.elem_size());
+            for _ in 0..total_elems {
+                out_buf.extend_from_slice(&init);
+            }
+            for h in 0..nh {
+                for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
+                    let (ref fshape, ref fbuf, _) = frame_bufs[local_pos];
+                    let src_ny = fshape[1];
+                    let src_nx = fshape[2];
+                    let src_base = (h * src_ny + src_r) * src_nx;
+                    let dst_base = (h * ny + dst_r) * nx;
+                    if exact_sr && src_nx == nx {
+                        let rb = nx * kind.elem_size();
+                        out_buf[dst_base * kind.elem_size()..dst_base * kind.elem_size() + rb]
+                            .copy_from_slice(
+                                &fbuf
+                                    [src_base * kind.elem_size()..src_base * kind.elem_size() + rb],
+                            );
+                    } else {
+                        write_resampled_row_from_kind(
+                            fbuf,
+                            src_base,
+                            &sr_axes[local_pos],
+                            &mut out_buf,
+                            dst_base,
+                            &merged_sr,
+                            kind,
+                            GEO_SR_RESAMPLE_JITTER_M,
+                        );
+                    }
+                }
+            }
+            write_dataset_raw_bytes(
+                &src_ds,
+                &dst_grp,
+                &name,
+                &[nh, ny, nx],
+                &out_buf,
+                fill_bytes.as_deref(),
+            )?;
+            if let Ok(dst_ds) = dst_grp.dataset(&name) {
+                let _ = attach_dim_scale(
+                    dst_file,
+                    &dst_ds,
+                    &format!("/{geo_rel}/heightAboveEllipsoid"),
+                    0,
+                );
+                let _ =
+                    attach_dim_scale(dst_file, &dst_ds, &format!("/{geo_rel}/zeroDopplerTime"), 1);
+                let _ = attach_dim_scale(dst_file, &dst_ds, &format!("/{geo_rel}/slantRange"), 2);
+            }
+            if name == "coordinateX" && kind == ScalarKind::F64 {
+                cx_out = Some(out_buf);
+            } else if name == "coordinateY" && kind == ScalarKind::F64 {
+                cy_out = Some(out_buf);
+            }
+            written.push(format!("/{geo_rel}/{name}"));
+        }
+    }
+
+    if let Ok(attrs) = anchor_src.attr_names() {
+        let _ = copy_object_attributes(anchor_src.id(), dst_grp.id(), &attrs, false);
+    }
+
+    let poly_wkt = match (cx_out.as_deref(), cy_out.as_deref()) {
+        (Some(cx), Some(cy)) => build_wkt_from_geolocation_grid(&heights, cx, cy, ny, nx),
+        _ => None,
+    };
+
+    Ok((Some([nh, ny, nx]), poly_wkt, written))
+}
+
+// ============================================================================
+// Collision-safe canonical output path resolution
+// ============================================================================
+
+fn resolve_collision_safe_concat_path(
+    output_dir: &Path,
+    canonical_stem: &str,
+    explicit_filename: Option<&str>,
+    fingerprint: &str,
+) -> Result<(PathBuf, String, bool), NisarRslcConcatError> {
+    if let Some(name) = explicit_filename {
+        validate_safe_filename(name).map_err(NisarRslcConcatError::UnsafePath)?;
+        let candidate = output_dir.join(name);
+        if candidate.exists() || candidate.symlink_metadata().is_ok() {
+            check_target_not_symlink(&candidate).map_err(NisarRslcConcatError::UnsafePath)?;
+            // If an explicit filename already holds a DIFFERENT concat subset, append 8hex suffix.
+            if existing_file_matches_fingerprint(&candidate, fingerprint) {
+                return Ok((candidate, name.to_owned(), false));
+            }
+            let stem = name
+                .strip_suffix(".h5")
+                .or_else(|| name.strip_suffix(".H5"))
+                .unwrap_or(name);
+            let short = &fingerprint[..8.min(fingerprint.len())];
+            let alt_name = collision_safe_nisar_filename(stem, short);
+            let alt_path = output_dir.join(&alt_name);
+            check_target_not_symlink(&alt_path).map_err(NisarRslcConcatError::UnsafePath)?;
+            return Ok((alt_path, alt_name, true));
+        }
+        return Ok((candidate, name.to_owned(), false));
+    }
+
+    let base_name = format!("{canonical_stem}.h5");
+    let base_path = output_dir.join(&base_name);
+    if !base_path.exists() && base_path.symlink_metadata().is_err() {
+        return Ok((base_path, base_name, false));
+    }
+    check_target_not_symlink(&base_path).map_err(NisarRslcConcatError::UnsafePath)?;
+    if existing_file_matches_fingerprint(&base_path, fingerprint) {
+        return Ok((base_path, base_name, false));
+    }
+    // Occupied by a DIFFERENT subset -> collision-safe canonical suffix!
+    for len in [8usize, 12, 16] {
+        let short = &fingerprint[..len.min(fingerprint.len())];
+        let alt_name = collision_safe_nisar_filename(canonical_stem, short);
+        let alt_path = output_dir.join(&alt_name);
+        if !alt_path.exists() && alt_path.symlink_metadata().is_err() {
+            return Ok((alt_path, alt_name, true));
+        }
+        check_target_not_symlink(&alt_path).map_err(NisarRslcConcatError::UnsafePath)?;
+        if existing_file_matches_fingerprint(&alt_path, fingerprint) {
+            return Ok((alt_path, alt_name, true));
+        }
+    }
+    let nonce = unique_nonce_hex("concat", CONCAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed));
+    let alt_name = collision_safe_nisar_filename(canonical_stem, &nonce[..8]);
+    let alt_path = output_dir.join(&alt_name);
+    Ok((alt_path, alt_name, true))
+}
+
+fn existing_file_matches_fingerprint(path: &Path, expected_fp: &str) -> bool {
+    let Ok(f) = H5File::open(path) else {
+        return false;
+    };
+    for band in ["LSAR", "SSAR"] {
+        if let Some(fp) = read_ident_string(&f, band, "mosaicConcatFingerprint") {
+            if fp == expected_fp {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_concat_fingerprint(
+    band: &str,
+    source_ids: &[String],
+    frames: &[u32],
+    ref_epoch_units: &str,
+    total_az: usize,
+    freq_schemas: &BTreeMap<String, (f64, f64, usize, Vec<String>)>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"eostage-nisar-rslc-concat-v1\0");
+    hasher.update(band.as_bytes());
+    hasher.update(b"\0");
+    for (id, f) in source_ids.iter().zip(frames.iter()) {
+        hasher.update(format!("{f}:{id};").as_bytes());
+    }
+    hasher.update(format!("epoch={ref_epoch_units};az={total_az};").as_bytes());
+    for (freq, (sr0, dr, cols, pols)) in freq_schemas {
+        hasher
+            .update(format!("freq={freq}:{sr0:.6}:{dr:.9}:{cols}:{};", pols.join(",")).as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!("{digest:x}")
+}
+
+// ============================================================================
+// Main public entry point
+// ============================================================================
+
+struct ValidatedFrame {
+    frame_number: u32,
+    granule_id: String,
+    zt_aligned: Vec<f64>,
+    zt_start: f64,
+    zt_end: f64,
+    az_row_start: usize,
+    ident_start_utc: Option<String>,
+    ident_end_utc: Option<String>,
+    has_input_exception: u8,
+    is_full_frame: bool,
+    bbox_wgs84: Option<[f64; 4]>,
+}
+
+struct FreqPlan {
+    name: String,
+    pols: Vec<String>,
+    pol_kinds: BTreeMap<String, ScalarKind>,
+    merged_sr: Vec<f64>,
+    frame_col_starts: Vec<usize>,
+    frame_col_lens: Vec<usize>,
+}
+
+/// Concatenates two or more consecutive same-pass NISAR L1 `RSLC` HDF5 files along track.
+///
+/// Validates ALL preconditions before creating any staging file (zero side effects on failure).
+/// Writes to an exclusively created `H5F_ACC_EXCL` staging file, runs deep readback
+/// verification, and atomically promotes to a collision-safe canonical `*_CONCAT_SUBSET.h5`.
+pub fn execute_nisar_rslc_concat(
+    req: &NisarRslcConcatRequest,
+) -> Result<NisarRslcConcatResult, NisarRslcConcatError> {
+    if req.input_paths.len() < 2 {
+        return Err(NisarRslcConcatError::InsufficientInputs {
+            count: req.input_paths.len(),
+        });
+    }
+    let req_level = req.product_level.trim().to_ascii_uppercase();
+    if req_level != "RSLC" {
+        return Err(NisarRslcConcatError::UnsupportedLevel { level: req_level });
+    }
+    validate_safe_output_dir(&req.output_dir).map_err(NisarRslcConcatError::UnsafePath)?;
+    if let Some(ref explicit) = req.output_filename {
+        validate_safe_filename(explicit).map_err(NisarRslcConcatError::UnsafePath)?;
+    }
+
+    // Open all source files read-only.
+    let mut raw_files: Vec<H5File> = Vec::with_capacity(req.input_paths.len());
+    for p in &req.input_paths {
+        let f = H5File::open(p).map_err(|err| {
+            NisarRslcConcatError::Io(format!("open failed for {}: {err}", p.display()))
+        })?;
+        raw_files.push(f);
+    }
+
+    // 1. Uniform band & level check across all inputs.
+    let primary_band =
+        detect_science_band(&raw_files[0], &req.band).map_err(NisarRslcConcatError::Io)?;
+    let primary_level = detect_product_level_in_file(&raw_files[0], &primary_band, "RSLC");
+    if primary_level != "RSLC" {
+        return Err(NisarRslcConcatError::UnsupportedLevel {
+            level: primary_level,
+        });
+    }
+    for (i, f) in raw_files.iter().enumerate().skip(1) {
+        let band = detect_science_band(f, &primary_band).map_err(NisarRslcConcatError::Io)?;
+        let level = detect_product_level_in_file(f, &band, "RSLC");
+        if band != primary_band || level != "RSLC" {
+            return Err(NisarRslcConcatError::MixedBandOrLevel {
+                expected_band: primary_band,
+                expected_level: "RSLC".to_owned(),
+                actual_band: band,
+                actual_level: level,
+                path: req.input_paths[i].display().to_string(),
+            });
+        }
+    }
+
+    // 2. Identification pass check & chronological ordering by ascending frame number.
+    let mut entries: Vec<(usize, u32, String)> = Vec::with_capacity(raw_files.len());
+    for (i, f) in raw_files.iter().enumerate() {
+        let gid = req
+            .source_granule_ids
+            .get(i)
+            .cloned()
+            .filter(|s| !s.is_empty())
+            .or_else(|| read_frame_identification_granule_id(f, &primary_band))
+            .unwrap_or_else(|| {
+                req.input_paths[i]
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("NISAR_RSLC")
+                    .to_owned()
+            });
+        let fnum = req
+            .frame_numbers
+            .get(i)
+            .copied()
+            .or_else(|| read_frame_identification_frame_number(f, &primary_band))
+            .or_else(|| parse_nisar_granule_tokens(&gid).map(|t| t.frame))
+            .ok_or_else(|| NisarRslcConcatError::PassMismatch {
+                reason: format!("missing frameNumber for {gid}"),
+            })?;
+        entries.push((i, fnum, gid));
+    }
+    entries.sort_by_key(|&(_, fnum, ref gid)| (fnum, gid.clone()));
+
+    // Check contiguous frame numbers (no duplicates, no gaps).
+    for w in entries.windows(2) {
+        if w[1].1 == w[0].1 {
+            return Err(NisarRslcConcatError::NonContiguousFrames {
+                reason: format!("duplicate frame number {}", w[0].1),
+            });
+        }
+        if w[1].1 != w[0].1.saturating_add(1) {
+            return Err(NisarRslcConcatError::NonContiguousFrames {
+                reason: format!("gap between frame {} and frame {}", w[0].1, w[1].1),
+            });
+        }
+    }
+
+    // Reorder file handles chronologically.
+    let ordered_files: Vec<&H5File> = entries.iter().map(|(i, _, _)| &raw_files[*i]).collect();
+
+    // Check pass identity attributes across all frames.
+    let ref_track = read_ident_i64(ordered_files[0], &primary_band, "trackNumber");
+    let ref_pass = read_ident_string(ordered_files[0], &primary_band, "orbitPassDirection");
+    let ref_look = read_ident_string(ordered_files[0], &primary_band, "lookDirection");
+    let ref_cycle = read_ident_i64(ordered_files[0], &primary_band, "cycleNumber");
+    let ref_tok = parse_nisar_granule_tokens(&entries[0].2);
+    for (pos, f) in ordered_files.iter().enumerate().skip(1) {
+        let trk = read_ident_i64(f, &primary_band, "trackNumber");
+        if ref_track.is_some() && trk.is_some() && ref_track != trk {
+            return Err(NisarRslcConcatError::PassMismatch {
+                reason: format!("trackNumber mismatch {:?} vs {:?}", ref_track, trk),
+            });
+        }
+        let pass = read_ident_string(f, &primary_band, "orbitPassDirection");
+        if ref_pass.is_some() && pass.is_some() && ref_pass != pass {
+            return Err(NisarRslcConcatError::PassMismatch {
+                reason: format!("orbitPassDirection mismatch {:?} vs {:?}", ref_pass, pass),
+            });
+        }
+        let look = read_ident_string(f, &primary_band, "lookDirection");
+        if ref_look.is_some() && look.is_some() && ref_look != look {
+            return Err(NisarRslcConcatError::PassMismatch {
+                reason: format!("lookDirection mismatch {:?} vs {:?}", ref_look, look),
+            });
+        }
+        let cyc = read_ident_i64(f, &primary_band, "cycleNumber");
+        if ref_cycle.is_some() && cyc.is_some() && ref_cycle != cyc {
+            return Err(NisarRslcConcatError::PassMismatch {
+                reason: format!("cycleNumber mismatch {:?} vs {:?}", ref_cycle, cyc),
+            });
+        }
+        if let (Some(rt), Some(ct)) = (&ref_tok, parse_nisar_granule_tokens(&entries[pos].2)) {
+            if rt.band != ct.band
+                || rt.cycle != ct.cycle
+                || rt.track != ct.track
+                || rt.direction != ct.direction
+                || rt.product_level != ct.product_level
+            {
+                return Err(NisarRslcConcatError::PassMismatch {
+                    reason: format!(
+                        "granule token mismatch: {} vs {}",
+                        entries[0].2, entries[pos].2
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. Read & validate swaths/zeroDopplerTime, epochs, spacing, and anchor metrics.
+    let mut raw_zt_list: Vec<Vec<f64>> = Vec::with_capacity(ordered_files.len());
+    let mut epoch_units_list: Vec<String> = Vec::with_capacity(ordered_files.len());
+    let mut epoch_ns_list: Vec<i128> = Vec::with_capacity(ordered_files.len());
+    let mut dt_list: Vec<f64> = Vec::with_capacity(ordered_files.len());
+    let mut anchor_candidates: Vec<NisarFrameAnchorMetrics> =
+        Vec::with_capacity(ordered_files.len());
+    let mut bbox_list: Vec<Option<[f64; 4]>> = Vec::with_capacity(ordered_files.len());
+
+    for (pos, f) in ordered_files.iter().enumerate() {
+        let swaths_path = format!("/science/{primary_band}/RSLC/swaths");
+        let swaths_grp =
+            f.group(&swaths_path)
+                .map_err(|err| NisarRslcConcatError::IncompatibleSchema {
+                    reason: format!("missing {swaths_path} in {}: {err}", entries[pos].2),
+                })?;
+        let zt = read_f64_1d(&swaths_grp, "zeroDopplerTime")
+            .map_err(|e| NisarRslcConcatError::IncompatibleSchema { reason: e })?;
+        let emp_dt = validate_strict_monotonic_axis(&zt, "swaths/zeroDopplerTime")
+            .map_err(|e| NisarRslcConcatError::IncompatibleEpoch { reason: e })?;
+        let dt_attr = read_scalar_f64(&swaths_grp, "zeroDopplerTimeSpacing").unwrap_or(emp_dt);
+        if !dt_attr.is_finite() || dt_attr <= 0.0 {
+            return Err(NisarRslcConcatError::IncompatibleAzimuthSpacing {
+                primary_dt: emp_dt,
+                secondary_dt: dt_attr,
+                rel_diff: f64::INFINITY,
+            });
+        }
+        let emp_rel = (emp_dt - dt_attr).abs() / dt_attr;
+        if emp_rel > EMPIRICAL_SPACING_REL_TOL {
+            return Err(NisarRslcConcatError::IncompatibleAzimuthSpacing {
+                primary_dt: dt_attr,
+                secondary_dt: emp_dt,
+                rel_diff: emp_rel,
+            });
+        }
+        let units = read_dataset_units(&swaths_grp, "zeroDopplerTime").ok_or_else(|| {
+            NisarRslcConcatError::IncompatibleEpoch {
+                reason: format!("missing zeroDopplerTime units in {}", entries[pos].2),
+            }
+        })?;
+        let epoch_ns = parse_seconds_since_epoch_ns(&units).ok_or_else(|| {
+            NisarRslcConcatError::IncompatibleEpoch {
+                reason: format!(
+                    "unparseable zeroDopplerTime units '{units}' in {}",
+                    entries[pos].2
+                ),
+            }
+        })?;
+
+        let poly_bbox =
+            read_ident_string(f, &primary_band, "boundingPolygon").and_then(|w| parse_wkt_bbox(&w));
+        let aoi_area = match (req.aoi_bbox_wgs84, poly_bbox) {
+            (Some(aoi), Some(pb)) => bbox_intersection_area(aoi, pb),
+            _ => 0.0,
+        };
+        anchor_candidates.push(NisarFrameAnchorMetrics {
+            frame_index: pos,
+            frame_number: entries[pos].1,
+            granule_id: entries[pos].2.clone(),
+            aoi_overlap_area: aoi_area,
+            valid_pixel_count: zt.len(),
+        });
+        bbox_list.push(poly_bbox);
+        raw_zt_list.push(zt);
+        epoch_units_list.push(units);
+        epoch_ns_list.push(epoch_ns);
+        dt_list.push(dt_attr);
+    }
+
+    // Owner-mandated deterministic primary anchor selection.
+    let anchor_order = order_nisar_mosaic_anchors(&anchor_candidates);
+    let anchor_pos = anchor_order.ordered_indices[0];
+    let ref_epoch_ns = epoch_ns_list[anchor_pos];
+    let ref_epoch_units = epoch_units_list[anchor_pos].clone();
+    let ref_dt = dt_list[anchor_pos];
+
+    // Validate azimuth spacing parity, align all times to reference epoch, check phase & gaps.
+    let mut frames: Vec<ValidatedFrame> = Vec::with_capacity(ordered_files.len());
+    for pos in 0..ordered_files.len() {
+        let rel_diff = (dt_list[pos] - ref_dt).abs() / ref_dt;
+        if rel_diff > DT_REL_TOL {
+            return Err(NisarRslcConcatError::IncompatibleAzimuthSpacing {
+                primary_dt: ref_dt,
+                secondary_dt: dt_list[pos],
+                rel_diff,
+            });
+        }
+        let delta_ns = epoch_ns_list[pos] - ref_epoch_ns;
+        let zt_aligned: Vec<f64> = if delta_ns == 0 {
+            raw_zt_list[pos].clone()
+        } else {
+            let delta_s = (delta_ns as f64) * 1e-9;
+            raw_zt_list[pos].iter().map(|&t| t + delta_s).collect()
+        };
+        let zt_start = zt_aligned[0];
+        let zt_end = *zt_aligned.last().unwrap_or(&zt_start);
+        let has_exc = read_ident_i64(ordered_files[pos], &primary_band, "hasInputDataException")
+            .unwrap_or(0) as u8;
+        let is_full = read_ident_string(ordered_files[pos], &primary_band, "isFullFrame")
+            .map(|s| s.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+        frames.push(ValidatedFrame {
+            frame_number: entries[pos].1,
+            granule_id: entries[pos].2.clone(),
+            zt_aligned,
+            zt_start,
+            zt_end,
+            az_row_start: 0,
+            ident_start_utc: read_ident_string(
+                ordered_files[pos],
+                &primary_band,
+                "zeroDopplerStartTime",
+            ),
+            ident_end_utc: read_ident_string(
+                ordered_files[pos],
+                &primary_band,
+                "zeroDopplerEndTime",
+            ),
+            has_input_exception: has_exc,
+            is_full_frame: is_full,
+            bbox_wgs84: bbox_list[pos],
+        });
+    }
+
+    let t0 = frames[0].zt_start;
+    for pos in 0..frames.len() {
+        let offset_lines = (frames[pos].zt_start - t0) / ref_dt;
+        let nearest = offset_lines.round();
+        let phase_err = (offset_lines - nearest).abs();
+        if phase_err > AZ_PHASE_SAMPLES_TOL {
+            return Err(NisarRslcConcatError::IncompatibleAzimuthPhase {
+                frame: frames[pos].frame_number,
+                phase_samples: offset_lines - nearest,
+                tol: AZ_PHASE_SAMPLES_TOL,
+            });
+        }
+        if nearest < 0.0 {
+            return Err(NisarRslcConcatError::NonContiguousFrames {
+                reason: format!(
+                    "frame {} starts before frame {}",
+                    frames[pos].frame_number, frames[0].frame_number
+                ),
+            });
+        }
+        frames[pos].az_row_start = nearest as usize;
+        if pos > 0 {
+            let prev = &frames[pos - 1];
+            if frames[pos].zt_start > prev.zt_end + ref_dt * 1.01 {
+                return Err(NisarRslcConcatError::AzimuthGap {
+                    prev_frame: prev.frame_number,
+                    prev_end: prev.zt_end,
+                    next_frame: frames[pos].frame_number,
+                    next_start: frames[pos].zt_start,
+                });
+            }
+        }
+    }
+
+    let total_az = frames
+        .iter()
+        .map(|f| f.az_row_start + f.zt_aligned.len())
+        .max()
+        .unwrap_or(0);
+    if total_az < 2 {
+        return Err(NisarRslcConcatError::IncompatibleSchema {
+            reason: "merged azimuth length < 2".to_owned(),
+        });
+    }
+
+    // 4. Validate identical frequency set, polarization sets, range grids, center freq/bw, dtypes.
+    let mut freq_sets: Vec<BTreeSet<String>> = Vec::with_capacity(ordered_files.len());
+    for f in &ordered_files {
+        let sw_grp = f
+            .group(&format!("/science/{primary_band}/RSLC/swaths"))
+            .map_err(|e| NisarRslcConcatError::IncompatibleSchema {
+                reason: format!("swaths missing: {e}"),
+            })?;
+        let mut s = BTreeSet::new();
+        for m in sw_grp.member_names().unwrap_or_default() {
+            if m.starts_with("frequency") && sw_grp.group(&m).is_ok() {
+                s.insert(m);
+            }
+        }
+        if s.is_empty() {
+            return Err(NisarRslcConcatError::IncompatibleSchema {
+                reason: "no frequency groups under swaths".to_owned(),
+            });
+        }
+        freq_sets.push(s);
+    }
+    for (pos, s) in freq_sets.iter().enumerate().skip(1) {
+        if s != &freq_sets[0] {
+            return Err(NisarRslcConcatError::IncompatibleSchema {
+                reason: format!(
+                    "frequency mismatch: {:?} vs {:?} in {}",
+                    freq_sets[0], s, frames[pos].granule_id
+                ),
+            });
+        }
+    }
+
+    let mut freq_plans: Vec<FreqPlan> = Vec::new();
+    let mut freq_schema_fp: BTreeMap<String, (f64, f64, usize, Vec<String>)> = BTreeMap::new();
+    for freq_name in &freq_sets[0] {
+        let mut sr_lists: Vec<Vec<f64>> = Vec::with_capacity(ordered_files.len());
+        let mut dr_list: Vec<f64> = Vec::with_capacity(ordered_files.len());
+        let mut pol_sets: Vec<BTreeSet<String>> = Vec::with_capacity(ordered_files.len());
+        let mut ref_cf: Option<f64> = None;
+        let mut ref_bw: Option<f64> = None;
+
+        for (pos, f) in ordered_files.iter().enumerate() {
+            let fg_path = format!("/science/{primary_band}/RSLC/swaths/{freq_name}");
+            let fg = f
+                .group(&fg_path)
+                .map_err(|e| NisarRslcConcatError::IncompatibleSchema {
+                    reason: format!("missing {fg_path}: {e}"),
+                })?;
+            let sr = read_f64_1d(&fg, "slantRange").map_err(|e| {
+                NisarRslcConcatError::IncompatibleRangeGrid {
+                    frequency: freq_name.clone(),
+                    reason: e,
+                }
+            })?;
+            let emp_dr = validate_strict_monotonic_axis(&sr, "slantRange").map_err(|e| {
+                NisarRslcConcatError::IncompatibleRangeGrid {
+                    frequency: freq_name.clone(),
+                    reason: e,
+                }
+            })?;
+            let dr_attr = read_scalar_f64(&fg, "slantRangeSpacing").unwrap_or(emp_dr);
+            if !dr_attr.is_finite() || dr_attr <= 0.0 {
+                return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                    frequency: freq_name.clone(),
+                    reason: format!("invalid slantRangeSpacing {dr_attr}"),
+                });
+            }
+            if let Some(cf) = read_scalar_f64(&fg, "processedCenterFrequency") {
+                if let Some(rcf) = ref_cf {
+                    if (cf - rcf).abs() / rcf.max(1.0) > FREQ_BW_REL_TOL {
+                        return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                            frequency: freq_name.clone(),
+                            reason: format!(
+                                "processedCenterFrequency mismatch {rcf} vs {cf} in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_cf = Some(cf);
+                }
+            }
+            if let Some(bw) = read_scalar_f64(&fg, "processedRangeBandwidth") {
+                if let Some(rbw) = ref_bw {
+                    if (bw - rbw).abs() / rbw.max(1.0) > FREQ_BW_REL_TOL {
+                        return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                            frequency: freq_name.clone(),
+                            reason: format!(
+                                "processedRangeBandwidth mismatch {rbw} vs {bw} in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_bw = Some(bw);
+                }
+            }
+
+            let pols: BTreeSet<String> = if let Ok(ds) = fg.dataset("listOfPolarizations") {
+                read_string_list(&ds)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| p.trim().to_ascii_uppercase())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            } else {
+                fg.member_names()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| {
+                        matches!(
+                            m.as_str(),
+                            "HH" | "HV" | "VH" | "VV" | "RH" | "RV" | "LH" | "LV"
+                        )
+                    })
+                    .collect()
+            };
+            if pols.is_empty() {
+                return Err(NisarRslcConcatError::IncompatibleSchema {
+                    reason: format!(
+                        "empty polarization list for {freq_name} in {}",
+                        frames[pos].granule_id
+                    ),
+                });
+            }
+            sr_lists.push(sr);
+            dr_list.push(dr_attr);
+            pol_sets.push(pols);
+        }
+
+        // Check polarization set parity (order-insensitive!)
+        for (pos, ps) in pol_sets.iter().enumerate().skip(1) {
+            if ps != &pol_sets[0] {
+                return Err(NisarRslcConcatError::IncompatibleSchema {
+                    reason: format!(
+                        "polarization mismatch for {freq_name}: {:?} vs {:?} in {}",
+                        pol_sets[0], ps, frames[pos].granule_id
+                    ),
+                });
+            }
+        }
+        let pols: Vec<String> = pol_sets[0].iter().cloned().collect();
+
+        // Check slantRange spacing parity & integer start offset
+        let ref_dr = dr_list[anchor_pos];
+        for (pos, &dr) in dr_list.iter().enumerate() {
+            if (dr - ref_dr).abs() / ref_dr > DR_REL_TOL {
+                return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                    frequency: freq_name.clone(),
+                    reason: format!(
+                        "slantRangeSpacing mismatch {ref_dr} vs {dr} in {}",
+                        frames[pos].granule_id
+                    ),
+                });
+            }
+        }
+        let min_sr = sr_lists.iter().map(|s| s[0]).fold(f64::INFINITY, f64::min);
+        let max_sr = sr_lists
+            .iter()
+            .map(|s| *s.last().unwrap_or(&s[0]))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut frame_col_starts = Vec::with_capacity(sr_lists.len());
+        let mut frame_col_lens = Vec::with_capacity(sr_lists.len());
+        for (pos, sr) in sr_lists.iter().enumerate() {
+            let offset_samples = (sr[0] - min_sr) / ref_dr;
+            let nearest = offset_samples.round();
+            if (offset_samples - nearest).abs() > RG_START_SAMPLES_TOL {
+                return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                    frequency: freq_name.clone(),
+                    reason: format!(
+                        "slantRange start phase offset {:.5} samples in {} exceeds {}",
+                        offset_samples - nearest,
+                        frames[pos].granule_id,
+                        RG_START_SAMPLES_TOL
+                    ),
+                });
+            }
+            frame_col_starts.push(nearest as usize);
+            frame_col_lens.push(sr.len());
+        }
+        let total_cols = ((max_sr - min_sr) / ref_dr).round() as usize + 1;
+        let max_end_col = frame_col_starts
+            .iter()
+            .zip(frame_col_lens.iter())
+            .map(|(s, l)| s + l)
+            .max()
+            .unwrap_or(total_cols);
+        let out_cols = total_cols.max(max_end_col);
+
+        let total_pixels =
+            total_az
+                .checked_mul(out_cols)
+                .ok_or_else(|| NisarRslcConcatError::GridTooLarge {
+                    frequency: freq_name.clone(),
+                    rows: total_az,
+                    cols: out_cols,
+                    cap: MAX_CONCAT_GRID_PIXELS,
+                })?;
+        if total_pixels > MAX_CONCAT_GRID_PIXELS {
+            return Err(NisarRslcConcatError::GridTooLarge {
+                frequency: freq_name.clone(),
+                rows: total_az,
+                cols: out_cols,
+                cap: MAX_CONCAT_GRID_PIXELS,
+            });
+        }
+
+        // Exact merged slantRange vector (preserve bit-exact source if all identical).
+        let all_identical_sr = sr_lists.iter().all(|s| {
+            s.len() == sr_lists[anchor_pos].len()
+                && s.iter()
+                    .zip(sr_lists[anchor_pos].iter())
+                    .all(|(a, b)| (a - b).abs() <= 1e-12)
+        });
+        let merged_sr = if all_identical_sr {
+            sr_lists[anchor_pos].clone()
+        } else {
+            let mut v: Vec<f64> = (0..out_cols)
+                .map(|c| min_sr + (c as f64) * ref_dr)
+                .collect();
+            for (pos, sr) in sr_lists.iter().enumerate() {
+                let cs = frame_col_starts[pos];
+                for (j, &val) in sr.iter().enumerate() {
+                    if cs + j < v.len() {
+                        v[cs + j] = val;
+                    }
+                }
+            }
+            v
+        };
+
+        // Check every polarization exists with matching complex64/complex32 dtype and valid shape.
+        let mut pol_kinds: BTreeMap<String, ScalarKind> = BTreeMap::new();
+        for pol in &pols {
+            let mut ref_kind: Option<ScalarKind> = None;
+            for (pos, f) in ordered_files.iter().enumerate() {
+                let ds_path = format!("/science/{primary_band}/RSLC/swaths/{freq_name}/{pol}");
+                let ds =
+                    f.dataset(&ds_path)
+                        .map_err(|e| NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!("missing {ds_path} in {}: {e}", frames[pos].granule_id),
+                        })?;
+                let shape = ds.shape();
+                if shape.len() != 2
+                    || shape[0] != frames[pos].zt_aligned.len()
+                    || shape[1] != frame_col_lens[pos]
+                {
+                    return Err(NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!(
+                            "unexpected shape {shape:?} for {ds_path} in {} (expected [{}, {}])",
+                            frames[pos].granule_id,
+                            frames[pos].zt_aligned.len(),
+                            frame_col_lens[pos]
+                        ),
+                    });
+                }
+                let kind = classify_dataset_scalar_kind(&ds).ok_or_else(|| {
+                    NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!(
+                            "unsupported dtype for {ds_path} in {}",
+                            frames[pos].granule_id
+                        ),
+                    }
+                })?;
+                if !kind.is_complex() {
+                    return Err(NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!("expected complex dtype for {ds_path}, got {kind:?}"),
+                    });
+                }
+                if let Some(rk) = ref_kind {
+                    if rk != kind {
+                        return Err(NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!(
+                                "dtype mismatch for {ds_path}: {rk:?} vs {kind:?} in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_kind = Some(kind);
+                }
+            }
+            pol_kinds.insert(pol.clone(), ref_kind.unwrap());
+        }
+
+        freq_schema_fp.insert(
+            freq_name.clone(),
+            (merged_sr[0], ref_dr, out_cols, pols.clone()),
+        );
+        freq_plans.push(FreqPlan {
+            name: freq_name.clone(),
+            pols,
+            pol_kinds,
+            merged_sr,
+            frame_col_starts,
+            frame_col_lens,
+        });
+    }
+
+    // 5. Geolocation EPSG / heights & Orbit state vector parity check BEFORE staging!
+    let mut ref_epsg: Option<i64> = None;
+    let mut ref_heights: Option<Vec<f64>> = None;
+    for (pos, f) in ordered_files.iter().enumerate() {
+        let geo_path = format!("/science/{primary_band}/RSLC/metadata/geolocationGrid");
+        if let Ok(geo) = f.group(&geo_path) {
+            if let Some(epsg) = read_scalar_i64(&geo, "epsg") {
+                if let Some(re) = ref_epsg {
+                    if re != epsg {
+                        return Err(NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!(
+                                "geolocationGrid EPSG mismatch {re} vs {epsg} in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_epsg = Some(epsg);
+                }
+            }
+            if let Ok(heights) = read_f64_1d(&geo, "heightAboveEllipsoid") {
+                if let Some(ref rh) = ref_heights {
+                    if rh.len() != heights.len()
+                        || rh
+                            .iter()
+                            .zip(heights.iter())
+                            .any(|(a, b)| (a - b).abs() > 1e-6)
+                    {
+                        return Err(NisarRslcConcatError::IncompatibleSchema {
+                            reason: format!(
+                                "geolocationGrid heightAboveEllipsoid mismatch in {}",
+                                frames[pos].granule_id
+                            ),
+                        });
+                    }
+                } else {
+                    ref_heights = Some(heights);
+                }
+            }
+        }
+    }
+
+    // Check orbit epoch parity across overlapping state vectors.
+    if let Ok(anchor_orb) =
+        ordered_files[anchor_pos].group(&format!("/science/{primary_band}/RSLC/metadata/orbit"))
+    {
+        if let (Ok((anchor_t, _, _)), Ok(anchor_pos_ds), Ok(anchor_vel_ds)) = (
+            read_time_axis_aligned(&anchor_orb, "time", Some(ref_epoch_ns)),
+            anchor_orb.dataset("position"),
+            anchor_orb.dataset("velocity"),
+        ) {
+            if let (Ok((_, ap_bytes, ScalarKind::F64)), Ok((_, av_bytes, ScalarKind::F64))) = (
+                read_dataset_raw_bytes(&anchor_pos_ds),
+                read_dataset_raw_bytes(&anchor_vel_ds),
+            ) {
+                for (pos, f) in ordered_files.iter().enumerate() {
+                    if pos == anchor_pos {
+                        continue;
+                    }
+                    let Ok(orb) = f.group(&format!("/science/{primary_band}/RSLC/metadata/orbit"))
+                    else {
+                        continue;
+                    };
+                    let Ok((ot, _, _)) = read_time_axis_aligned(&orb, "time", Some(ref_epoch_ns))
+                    else {
+                        continue;
+                    };
+                    let (Ok(p_ds), Ok(v_ds)) = (orb.dataset("position"), orb.dataset("velocity"))
+                    else {
+                        continue;
+                    };
+                    let (Ok((_, fp_bytes, ScalarKind::F64)), Ok((_, fv_bytes, ScalarKind::F64))) =
+                        (read_dataset_raw_bytes(&p_ds), read_dataset_raw_bytes(&v_ds))
+                    else {
+                        continue;
+                    };
+                    for (ai, &ta) in anchor_t.iter().enumerate() {
+                        for (bi, &tb) in ot.iter().enumerate() {
+                            if (ta - tb).abs() <= ORBIT_DEDUP_DT_S {
+                                let dp2 = (0..3)
+                                    .map(|c| {
+                                        let d = read_f64_elem(&ap_bytes, ai * 3 + c)
+                                            - read_f64_elem(&fp_bytes, bi * 3 + c);
+                                        d * d
+                                    })
+                                    .sum::<f64>();
+                                let dp = dp2.sqrt();
+                                if dp > ORBIT_MAX_POS_DIFF_M {
+                                    return Err(NisarRslcConcatError::IncompatibleOrbit {
+                                        reason: format!(
+                                            "orbit position diff {dp:.3} m > {ORBIT_MAX_POS_DIFF_M} m at t={ta:.3} s in {}",
+                                            frames[pos].granule_id
+                                        ),
+                                    });
+                                }
+                                let dv2 = (0..3)
+                                    .map(|c| {
+                                        let d = read_f64_elem(&av_bytes, ai * 3 + c)
+                                            - read_f64_elem(&fv_bytes, bi * 3 + c);
+                                        d * d
+                                    })
+                                    .sum::<f64>();
+                                let dv = dv2.sqrt();
+                                if dv > ORBIT_MAX_VEL_DIFF_MPS {
+                                    return Err(NisarRslcConcatError::IncompatibleOrbit {
+                                        reason: format!(
+                                            "orbit velocity diff {dv:.4} m/s > {ORBIT_MAX_VEL_DIFF_MPS} m/s at t={ta:.3} s in {}",
+                                            frames[pos].granule_id
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Pre-compute overlap seam cuts and complex coherence / phase corrections BEFORE staging!
+    let mut seam_cuts: Vec<usize> = Vec::with_capacity(frames.len().saturating_sub(1));
+    for w in frames.windows(2) {
+        let prev_end = w[0].az_row_start + w[0].zt_aligned.len();
+        let next_start = w[1].az_row_start;
+        if prev_end > next_start {
+            let ov = prev_end - next_start;
+            seam_cuts.push(next_start + ov / 2);
+        } else {
+            seam_cuts.push(next_start);
+        }
+    }
+
+    let mut seam_stats: Vec<NisarRslcSeamStats> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    // Per-(freq, pol, frame_pos) constant phase rotation to apply (0.0 for anchor & real NISAR).
+    let mut frame_phase_rot: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+
+    for fp in &freq_plans {
+        for pol in &fp.pols {
+            let kind = fp.pol_kinds[pol];
+            let mut pair_dphi: Vec<f64> = vec![0.0; frames.len().saturating_sub(1)];
+            for seam_i in 0..frames.len().saturating_sub(1) {
+                let left_end = frames[seam_i].az_row_start + frames[seam_i].zt_aligned.len();
+                let right_start = frames[seam_i + 1].az_row_start;
+                if left_end <= right_start {
+                    continue;
+                }
+                let ov_lines = left_end - right_start;
+                let left_col_end = fp.frame_col_starts[seam_i] + fp.frame_col_lens[seam_i];
+                let right_col_end = fp.frame_col_starts[seam_i + 1] + fp.frame_col_lens[seam_i + 1];
+                let ov_col_start = fp.frame_col_starts[seam_i].max(fp.frame_col_starts[seam_i + 1]);
+                let ov_col_end = left_col_end.min(right_col_end);
+                if ov_col_end <= ov_col_start {
+                    continue;
+                }
+                let ds_path = format!("/science/{primary_band}/RSLC/swaths/{}/{pol}", fp.name);
+                let left_ds = ordered_files[seam_i]
+                    .dataset(&ds_path)
+                    .map_err(|e| NisarRslcConcatError::Io(format!("{ds_path}: {e}")))?;
+                let right_ds = ordered_files[seam_i + 1]
+                    .dataset(&ds_path)
+                    .map_err(|e| NisarRslcConcatError::Io(format!("{ds_path}: {e}")))?;
+                let (sampled, coh, phase_diff, amp_ratio) = compute_overlap_coherence(
+                    &left_ds,
+                    &right_ds,
+                    kind,
+                    right_start - frames[seam_i].az_row_start,
+                    ov_lines,
+                    ov_col_start - fp.frame_col_starts[seam_i],
+                    ov_col_start - fp.frame_col_starts[seam_i + 1],
+                    ov_col_end - ov_col_start,
+                )
+                .map_err(NisarRslcConcatError::Io)?;
+
+                let mut warn_msg = None;
+                let mut applied_corr = 0.0;
+                if sampled > 0 {
+                    if coh < OVERLAP_MIN_COHERENCE {
+                        return Err(NisarRslcConcatError::LowOverlapCoherence {
+                            left_frame: frames[seam_i].frame_number,
+                            right_frame: frames[seam_i + 1].frame_number,
+                            frequency: fp.name.clone(),
+                            polarization: pol.clone(),
+                            coherence: coh,
+                            min_coherence: OVERLAP_MIN_COHERENCE,
+                        });
+                    }
+                    if phase_diff.abs() > OVERLAP_PHASE_WARN_RAD {
+                        let msg = format!(
+                            "seam F{}-F{} {}/{pol}: |phase_diff|={:.4e} rad > {OVERLAP_PHASE_WARN_RAD} (coh={coh:.5}); applying constant phase offset",
+                            frames[seam_i].frame_number, frames[seam_i + 1].frame_number, fp.name, phase_diff
+                        );
+                        warnings.push(msg.clone());
+                        warn_msg = Some(msg);
+                        applied_corr = phase_diff;
+                        // phase_diff = arg(left * conj(right)), so multiplying right by e^{+i*phase_diff} aligns right to left
+                        pair_dphi[seam_i] = phase_diff;
+                    }
+                }
+                seam_stats.push(NisarRslcSeamStats {
+                    left_frame: frames[seam_i].frame_number,
+                    right_frame: frames[seam_i + 1].frame_number,
+                    frequency: fp.name.clone(),
+                    polarization: pol.clone(),
+                    overlap_lines: ov_lines,
+                    sampled_pixels: sampled,
+                    complex_coherence: coh,
+                    phase_diff_rad: phase_diff,
+                    amp_ratio_right_over_left: amp_ratio,
+                    cut_row_global: seam_cuts[seam_i],
+                    phase_correction_applied_rad: applied_corr,
+                    warning: warn_msg,
+                });
+            }
+
+            // Propagate cumulative phase offset anchored strictly at `anchor_pos` (0.0 for anchor!).
+            let mut rots = vec![0.0_f64; frames.len()];
+            for i in (anchor_pos + 1)..frames.len() {
+                rots[i] = rots[i - 1] + pair_dphi[i - 1];
+            }
+            for i in (0..anchor_pos).rev() {
+                rots[i] = rots[i + 1] - pair_dphi[i];
+            }
+            frame_phase_rot.insert((fp.name.clone(), pol.clone()), rots);
+        }
+    }
+
+    // Build global row ownership map: for each global row r in 0..total_az -> owning frame index.
+    let mut row_owner: Vec<usize> = vec![0; total_az];
+    for (r, slot) in row_owner.iter_mut().enumerate() {
+        let mut chosen = 0usize;
+        for (pos, &cut) in seam_cuts.iter().enumerate() {
+            if r >= cut {
+                chosen = pos + 1;
+            }
+        }
+        *slot = chosen;
+    }
+
+    // Check canonical naming & collision safety (NEVER silently overwrite a different subset!).
+    let sorted_frames: Vec<u32> = frames.iter().map(|f| f.frame_number).collect();
+    let frame_span_token = format_nisar_frame_span_token(&sorted_frames);
+    let source_ids_sorted: Vec<String> = frames.iter().map(|f| f.granule_id.clone()).collect();
+    let canonical_stem = canonical_nisar_concat_stem(&frames[0].granule_id, &sorted_frames);
+    let default_filename = canonical_nisar_concat_filename(&frames[0].granule_id, &sorted_frames);
+    let _ = default_filename;
+    let concat_fp = compute_concat_fingerprint(
+        &primary_band,
+        &source_ids_sorted,
+        &sorted_frames,
+        &ref_epoch_units,
+        total_az,
+        &freq_schema_fp,
+    );
+    let (target_path, output_filename, collision_renamed) = resolve_collision_safe_concat_path(
+        &req.output_dir,
+        &canonical_stem,
+        req.output_filename.as_deref(),
+        &concat_fp,
+    )?;
+
+    // ========================================================================
+    // ALL validation passed! Now allocate H5F_ACC_EXCL staging file.
+    // ========================================================================
+    let (tmp_path, dst_file) = create_hdf5_staging_excl(&req.output_dir, "nisar_rslc_concat")
+        .map_err(NisarRslcConcatError::Io)?;
+    let mut guard = PartGuard::new(tmp_path.clone());
+    let mut datasets_concatenated: Vec<String> = Vec::new();
+    let mut freq_shapes_out: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+
+    // 7. Write merged /science/{B}/RSLC/swaths/zeroDopplerTime + zeroDopplerTimeSpacing
+    let mut merged_zt: Vec<f64> = Vec::with_capacity(total_az);
+    for (r, &pos) in row_owner.iter().enumerate() {
+        let local = r.saturating_sub(frames[pos].az_row_start);
+        if local < frames[pos].zt_aligned.len() {
+            merged_zt.push(frames[pos].zt_aligned[local]);
+        } else {
+            merged_zt.push(t0 + (r as f64) * ref_dt);
+        }
+    }
+    let dst_root = dst_file
+        .group(".")
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    let swaths_rel = format!("science/{primary_band}/RSLC/swaths");
+    let dst_swaths = ensure_group_path(&dst_root, &swaths_rel).map_err(NisarRslcConcatError::Io)?;
+    let anchor_swaths = ordered_files[anchor_pos]
+        .group(&format!("/{swaths_rel}"))
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    let zt_src_ds = anchor_swaths
+        .dataset("zeroDopplerTime")
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    write_f64_1d_with_source(&zt_src_ds, &dst_swaths, "zeroDopplerTime", &merged_zt)
+        .map_err(NisarRslcConcatError::Io)?;
+    let dst_zt_ds = dst_swaths
+        .dataset("zeroDopplerTime")
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    write_str_attr(dst_zt_ds.id(), "units", &ref_epoch_units).map_err(NisarRslcConcatError::Io)?;
+    let _ = set_dataset_as_dim_scale(&dst_zt_ds, "zeroDopplerTime");
+    datasets_concatenated.push(format!("/{swaths_rel}/zeroDopplerTime"));
+
+    if let Ok(dts_src) = anchor_swaths.dataset("zeroDopplerTimeSpacing") {
+        let (_, b, _) = read_dataset_raw_bytes(&dts_src).map_err(NisarRslcConcatError::Io)?;
+        write_dataset_raw_bytes(
+            &dts_src,
+            &dst_swaths,
+            "zeroDopplerTimeSpacing",
+            &[],
+            &b,
+            None,
+        )
+        .map_err(NisarRslcConcatError::Io)?;
+    }
+
+    // 8. Stream complex SLC layers, exception masks, validSamplesSubSwath{1..N}, and frequency metadata.
+    for fp in &freq_plans {
+        let freq_rel = format!("{swaths_rel}/{}", fp.name);
+        let dst_fg = ensure_group_path(&dst_root, &freq_rel).map_err(NisarRslcConcatError::Io)?;
+        let anchor_fg = ordered_files[anchor_pos]
+            .group(&format!("/{freq_rel}"))
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        let out_cols = fp.merged_sr.len();
+        freq_shapes_out.insert(fp.name.clone(), [total_az, out_cols]);
+
+        // slantRange dimension scale
+        let sr_src_ds = anchor_fg
+            .dataset("slantRange")
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        write_f64_1d_with_source(&sr_src_ds, &dst_fg, "slantRange", &fp.merged_sr)
+            .map_err(NisarRslcConcatError::Io)?;
+        let dst_sr_ds = dst_fg
+            .dataset("slantRange")
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        let _ = set_dataset_as_dim_scale(&dst_sr_ds, "slantRange");
+        datasets_concatenated.push(format!("/{freq_rel}/slantRange"));
+
+        // Stream each polarization in bounded 512-row strips
+        for pol in &fp.pols {
+            let kind = fp.pol_kinds[pol];
+            let elem_size = kind.elem_size();
+            let rots = &frame_phase_rot[&(fp.name.clone(), pol.clone())];
+            let src_anchor_pol = anchor_fg
+                .dataset(pol)
+                .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+            let dst_pol_did =
+                create_2d_dataset_matching(&src_anchor_pol, &dst_fg, pol, total_az, out_cols, 4)
+                    .map_err(NisarRslcConcatError::Io)?;
+
+            let mut re_stats = WelfordStats::default();
+            let mut im_stats = WelfordStats::default();
+
+            // Write contiguous runs belonging to each owning frame
+            let mut r = 0usize;
+            while r < total_az {
+                let owner = row_owner[r];
+                let mut run_end = r + 1;
+                while run_end < total_az && row_owner[run_end] == owner {
+                    run_end += 1;
+                }
+                let src_pol = ordered_files[owner]
+                    .dataset(&format!("/{freq_rel}/{pol}"))
+                    .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+                let col_start = fp.frame_col_starts[owner];
+                let col_len = fp.frame_col_lens[owner];
+                let dphi = rots[owner];
+                let apply_rot = dphi.abs() > 1e-12;
+                let (cos_p, sin_p) = (dphi.cos(), dphi.sin());
+
+                let mut cur = r;
+                while cur < run_end {
+                    let n_rows = (run_end - cur).min(STREAM_STRIP_ROWS);
+                    let local_start = cur.saturating_sub(frames[owner].az_row_start);
+                    let strip_src =
+                        read_2d_rows_raw(&src_pol, local_start, n_rows, 0, col_len, elem_size)
+                            .map_err(NisarRslcConcatError::Io)?;
+
+                    let out_buf = if col_start == 0 && col_len == out_cols && !apply_rot {
+                        strip_src
+                    } else {
+                        let mut buf = vec![0u8; n_rows * out_cols * elem_size];
+                        for rr in 0..n_rows {
+                            let s_off = rr * col_len * elem_size;
+                            let d_off = (rr * out_cols + col_start) * elem_size;
+                            buf[d_off..d_off + col_len * elem_size]
+                                .copy_from_slice(&strip_src[s_off..s_off + col_len * elem_size]);
+                            if apply_rot {
+                                for c in 0..col_len {
+                                    let idx = rr * out_cols + col_start + c;
+                                    if let Some((re, im)) = read_complex_elem(&buf, idx, kind) {
+                                        write_complex_elem_rotated(
+                                            &mut buf, idx, kind, re, im, cos_p, sin_p,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        buf
+                    };
+
+                    // Sample Welford statistics (stride for huge real frames so stats stay fast)
+                    let stat_stride = if total_az * out_cols > 10_000_000 {
+                        64
+                    } else {
+                        1
+                    };
+                    let n_elems = n_rows * out_cols;
+                    let mut idx = 0;
+                    while idx < n_elems {
+                        if let Some((re, im)) = read_complex_elem(&out_buf, idx, kind) {
+                            re_stats.push(re);
+                            im_stats.push(im);
+                        }
+                        idx += stat_stride;
+                    }
+
+                    if let Err(e) = write_2d_rows_raw(dst_pol_did, cur, n_rows, out_cols, &out_buf)
+                    {
+                        let _h5_lock = hdf5_sys::LOCK.lock();
+                        unsafe {
+                            H5Dclose(dst_pol_did);
+                        }
+                        return Err(NisarRslcConcatError::Io(e));
+                    }
+                    cur += n_rows;
+                }
+                r = run_end;
+            }
+
+            // Copy attributes outside LOCK, update stats, attach dim scales, close dataset.
+            let attrs = src_anchor_pol.attr_names().unwrap_or_default();
+            if !attrs.is_empty() {
+                let _ = copy_object_attributes(src_anchor_pol.id(), dst_pol_did, &attrs, true);
+            }
+            if re_stats.count > 0 {
+                let _ = write_f64_attr(dst_pol_did, "min_real_value", re_stats.min);
+                let _ = write_f64_attr(dst_pol_did, "max_real_value", re_stats.max);
+                let _ = write_f64_attr(dst_pol_did, "mean_real_value", re_stats.mean);
+                let _ = write_f64_attr(dst_pol_did, "sample_stddev_real", re_stats.stddev());
+                let _ = write_f64_attr(dst_pol_did, "min_imag_value", im_stats.min);
+                let _ = write_f64_attr(dst_pol_did, "max_imag_value", im_stats.max);
+                let _ = write_f64_attr(dst_pol_did, "mean_imag_value", im_stats.mean);
+                let _ = write_f64_attr(dst_pol_did, "sample_stddev_imag", im_stats.stddev());
+            }
+            {
+                let _h5_lock = hdf5_sys::LOCK.lock();
+                unsafe {
+                    H5Dclose(dst_pol_did);
+                }
+            }
+            if let Ok(dst_pol_ds) = dst_fg.dataset(pol) {
+                let _ = attach_dim_scale(
+                    &dst_file,
+                    &dst_pol_ds,
+                    &format!("/{swaths_rel}/zeroDopplerTime"),
+                    0,
+                );
+                let _ = attach_dim_scale(
+                    &dst_file,
+                    &dst_pol_ds,
+                    &format!("/{freq_rel}/slantRange"),
+                    1,
+                );
+            }
+            datasets_concatenated.push(format!("/{freq_rel}/{pol}"));
+        }
+
+        // Stream inputDataExceptionMask (uint16) if present in all frames.
+        if ordered_files.iter().all(|f| {
+            f.dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
+                .is_ok()
+        }) {
+            let src_anchor_m = anchor_fg
+                .dataset("inputDataExceptionMask")
+                .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+            let dst_m_did = create_2d_dataset_matching(
+                &src_anchor_m,
+                &dst_fg,
+                "inputDataExceptionMask",
+                total_az,
+                out_cols,
+                4,
+            )
+            .map_err(NisarRslcConcatError::Io)?;
+            let mut r = 0usize;
+            while r < total_az {
+                let owner = row_owner[r];
+                let mut run_end = r + 1;
+                while run_end < total_az && row_owner[run_end] == owner {
+                    run_end += 1;
+                }
+                let src_m = ordered_files[owner]
+                    .dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
+                    .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+                let col_start = fp.frame_col_starts[owner];
+                let col_len = fp.frame_col_lens[owner];
+                let mut cur = r;
+                while cur < run_end {
+                    let n_rows = (run_end - cur).min(STREAM_STRIP_ROWS);
+                    let local_start = cur.saturating_sub(frames[owner].az_row_start);
+                    let strip_src = read_2d_rows_raw(&src_m, local_start, n_rows, 0, col_len, 2)
+                        .map_err(NisarRslcConcatError::Io)?;
+                    let out_buf = if col_start == 0 && col_len == out_cols {
+                        strip_src
+                    } else {
+                        let mut buf = vec![0u8; n_rows * out_cols * 2];
+                        for rr in 0..n_rows {
+                            let s_off = rr * col_len * 2;
+                            let d_off = (rr * out_cols + col_start) * 2;
+                            buf[d_off..d_off + col_len * 2]
+                                .copy_from_slice(&strip_src[s_off..s_off + col_len * 2]);
+                        }
+                        buf
+                    };
+                    if let Err(e) = write_2d_rows_raw(dst_m_did, cur, n_rows, out_cols, &out_buf) {
+                        let _h5_lock = hdf5_sys::LOCK.lock();
+                        unsafe {
+                            H5Dclose(dst_m_did);
+                        }
+                        return Err(NisarRslcConcatError::Io(e));
+                    }
+                    cur += n_rows;
+                }
+                r = run_end;
+            }
+            let attrs = src_anchor_m.attr_names().unwrap_or_default();
+            if !attrs.is_empty() {
+                let _ = copy_object_attributes(src_anchor_m.id(), dst_m_did, &attrs, true);
+            }
+            {
+                let _h5_lock = hdf5_sys::LOCK.lock();
+                unsafe {
+                    H5Dclose(dst_m_did);
+                }
+            }
+            if let Ok(dst_m_ds) = dst_fg.dataset("inputDataExceptionMask") {
+                let _ = attach_dim_scale(
+                    &dst_file,
+                    &dst_m_ds,
+                    &format!("/{swaths_rel}/zeroDopplerTime"),
+                    0,
+                );
+                let _ =
+                    attach_dim_scale(&dst_file, &dst_m_ds, &format!("/{freq_rel}/slantRange"), 1);
+            }
+            datasets_concatenated.push(format!("/{freq_rel}/inputDataExceptionMask"));
+        }
+
+        // Merge validSamplesSubSwath{1..N}, shifting valid column indices by col_start.
+        let max_subswaths = ordered_files
+            .iter()
+            .filter_map(|f| {
+                f.group(&format!("/{freq_rel}"))
+                    .ok()
+                    .and_then(|g| read_scalar_i64(&g, "numberOfSubSwaths"))
+            })
+            .max()
+            .unwrap_or(0)
+            .max(0) as usize;
+        for s_idx in 1..=max_subswaths.max(1) {
+            let name = format!("validSamplesSubSwath{s_idx}");
+            if anchor_fg.dataset(&name).is_err() {
+                continue;
+            }
+            let mut per_frame: Vec<Option<RawDatasetTriple>> =
+                Vec::with_capacity(ordered_files.len());
+            for f in &ordered_files {
+                let item = f
+                    .dataset(&format!("/{freq_rel}/{name}"))
+                    .ok()
+                    .and_then(|ds| read_dataset_raw_bytes(&ds).ok());
+                per_frame.push(item);
+            }
+            let src_anchor_vs = anchor_fg
+                .dataset(&name)
+                .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+            let kind = classify_dataset_scalar_kind(&src_anchor_vs).unwrap_or(ScalarKind::U32);
+            let elem = kind.elem_size();
+            let mut out_buf = vec![0u8; total_az * 2 * elem];
+            for (r, &owner) in row_owner.iter().enumerate() {
+                let local = r.saturating_sub(frames[owner].az_row_start);
+                let shift = fp.frame_col_starts[owner] as u64;
+                if let Some((ref sh, ref buf, fkind)) = per_frame[owner] {
+                    if sh.len() == 2 && sh[1] == 2 && local < sh[0] {
+                        let read_val = |col: usize| -> i64 {
+                            let off = (local * 2 + col) * fkind.elem_size();
+                            match fkind {
+                                ScalarKind::U32 => u32::from_le_bytes(
+                                    buf[off..off + 4].try_into().unwrap_or([0; 4]),
+                                ) as i64,
+                                ScalarKind::I32 => i32::from_le_bytes(
+                                    buf[off..off + 4].try_into().unwrap_or([0; 4]),
+                                ) as i64,
+                                ScalarKind::U64 => u64::from_le_bytes(
+                                    buf[off..off + 8].try_into().unwrap_or([0; 8]),
+                                ) as i64,
+                                ScalarKind::I64 => i64::from_le_bytes(
+                                    buf[off..off + 8].try_into().unwrap_or([0; 8]),
+                                ),
+                                _ => 0,
+                            }
+                        };
+                        let mut v0 = read_val(0);
+                        let mut v1 = read_val(1);
+                        if v0 >= 0 && v1 > v0 {
+                            v0 = v0.saturating_add(shift as i64);
+                            v1 = v1.saturating_add(shift as i64);
+                        }
+                        let write_val = |dst: &mut [u8], col: usize, val: i64| {
+                            let off = (r * 2 + col) * elem;
+                            match kind {
+                                ScalarKind::U32 => dst[off..off + 4]
+                                    .copy_from_slice(&(val.max(0) as u32).to_le_bytes()),
+                                ScalarKind::I32 => {
+                                    dst[off..off + 4].copy_from_slice(&(val as i32).to_le_bytes())
+                                }
+                                ScalarKind::U64 => dst[off..off + 8]
+                                    .copy_from_slice(&(val.max(0) as u64).to_le_bytes()),
+                                ScalarKind::I64 => {
+                                    dst[off..off + 8].copy_from_slice(&val.to_le_bytes())
+                                }
+                                _ => {}
+                            }
+                        };
+                        write_val(&mut out_buf, 0, v0);
+                        write_val(&mut out_buf, 1, v1);
+                    }
+                }
+            }
+            write_dataset_raw_bytes(
+                &src_anchor_vs,
+                &dst_fg,
+                &name,
+                &[total_az, 2],
+                &out_buf,
+                None,
+            )
+            .map_err(NisarRslcConcatError::Io)?;
+            datasets_concatenated.push(format!("/{freq_rel}/{name}"));
+        }
+
+        // Copy scalar frequency metadata & listOfPolarizations from anchor.
+        for name in anchor_fg.member_names().unwrap_or_default() {
+            if name == "slantRange"
+                || name == "inputDataExceptionMask"
+                || name.starts_with("validSamplesSubSwath")
+                || fp.pols.iter().any(|p| p == &name)
+            {
+                continue;
+            }
+            if let Ok(ds) = anchor_fg.dataset(&name) {
+                if name == "listOfPolarizations" {
+                    let _ = write_fixed_ascii_list_with_source(&dst_fg, &name, &fp.pols, Some(&ds));
+                } else if let Ok((s, b, _)) = read_dataset_raw_bytes(&ds) {
+                    let _ = write_dataset_raw_bytes(&ds, &dst_fg, &name, &s, &b, None);
+                } else if let Ok(s) = read_scalar_string(&ds) {
+                    let _ = write_scalar_string_preserving_kind(&dst_fg, &name, &s);
+                }
+            }
+        }
+    }
+
+    // 9. Merge metadata/orbit, metadata/attitude, geolocationGrid, processingInformation, calibrationInformation.
+    let owned_files: Vec<H5File> = ordered_files.iter().map(|f| (*f).clone()).collect();
+    let (orbit_epochs, orb_w) = merge_orbit_group(
+        &owned_files,
+        &primary_band,
+        &dst_file,
+        anchor_pos,
+        ref_epoch_ns,
+        &ref_epoch_units,
+    )
+    .map_err(NisarRslcConcatError::Io)?;
+    datasets_concatenated.extend(orb_w);
+
+    let (attitude_epochs, att_w) = merge_attitude_group(
+        &owned_files,
+        &primary_band,
+        &dst_file,
+        anchor_pos,
+        ref_epoch_ns,
+        &ref_epoch_units,
+    )
+    .map_err(NisarRslcConcatError::Io)?;
+    datasets_concatenated.extend(att_w);
+
+    let (geo_shape, geo_poly_wkt, geo_w) = merge_geolocation_grid(
+        &owned_files,
+        &primary_band,
+        &dst_file,
+        anchor_pos,
+        ref_epoch_ns,
+        &ref_epoch_units,
+    )
+    .map_err(NisarRslcConcatError::Io)?;
+    datasets_concatenated.extend(geo_w);
+
+    let anchor_src_root = ordered_files[anchor_pos]
+        .group(".")
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    let mut seen_meta_paths: HashSet<String> = HashSet::new();
+
+    // processingInformation/algorithms & inputs from anchor
+    for sub in ["algorithms", "inputs"] {
+        let rel = format!("science/{primary_band}/RSLC/metadata/processingInformation/{sub}");
+        let _ = copy_metadata_group_recursive(
+            &anchor_src_root,
+            &dst_root,
+            &rel,
+            "",
+            &mut datasets_concatenated,
+            &mut seen_meta_paths,
+        );
+    }
+    // processingInformation/parameters (top-level + per-frequency LUTs)
+    let param_rel =
+        format!("science/{primary_band}/RSLC/metadata/processingInformation/parameters");
+    let skip_freqs: Vec<&str> = freq_plans.iter().map(|f| f.name.as_str()).collect();
+    let param_w = merge_2d_lut_group(
+        &owned_files,
+        &param_rel,
+        &dst_file,
+        anchor_pos,
+        ref_epoch_ns,
+        &ref_epoch_units,
+        &skip_freqs,
+    )
+    .map_err(NisarRslcConcatError::Io)?;
+    datasets_concatenated.extend(param_w);
+    for fp in &freq_plans {
+        let fp_rel = format!("{param_rel}/{}", fp.name);
+        let fw = merge_2d_lut_group(
+            &owned_files,
+            &fp_rel,
+            &dst_file,
+            anchor_pos,
+            ref_epoch_ns,
+            &ref_epoch_units,
+            &[],
+        )
+        .map_err(NisarRslcConcatError::Io)?;
+        datasets_concatenated.extend(fw);
+    }
+
+    // calibrationInformation
+    let cal_root_rel = format!("science/{primary_band}/RSLC/metadata/calibrationInformation");
+    if let Ok(src_cal) = ordered_files[anchor_pos].group(&format!("/{cal_root_rel}")) {
+        let dst_cal =
+            ensure_group_path(&dst_root, &cal_root_rel).map_err(NisarRslcConcatError::Io)?;
+        // Copy crosstalk from anchor
+        if src_cal.group("crosstalk").is_ok() {
+            let ct_rel = format!("{cal_root_rel}/crosstalk");
+            let _ = copy_metadata_group_recursive(
+                &anchor_src_root,
+                &dst_root,
+                &ct_rel,
+                "",
+                &mut datasets_concatenated,
+                &mut seen_meta_paths,
+            );
+        }
+        // Merge geometry 2D LUTs
+        if src_cal.group("geometry").is_ok() {
+            let gw = merge_2d_lut_group(
+                &owned_files,
+                &format!("{cal_root_rel}/geometry"),
+                &dst_file,
+                anchor_pos,
+                ref_epoch_ns,
+                &ref_epoch_units,
+                &[],
+            )
+            .map_err(NisarRslcConcatError::Io)?;
+            datasets_concatenated.extend(gw);
+        }
+        // Per-frequency calibration scalars + elevationAntennaPattern + noiseEquivalentBackscatter
+        for fp in &freq_plans {
+            let cf_rel = format!("{cal_root_rel}/{}", fp.name);
+            let Ok(src_cf) = src_cal.group(&fp.name) else {
+                continue;
+            };
+            let dst_cf = ensure_group_path(&dst_root, &cf_rel).map_err(NisarRslcConcatError::Io)?;
+            for m in src_cf.member_names().unwrap_or_default() {
+                if m == "elevationAntennaPattern" || m == "noiseEquivalentBackscatter" {
+                    let mw = merge_2d_lut_group(
+                        &owned_files,
+                        &format!("{cf_rel}/{m}"),
+                        &dst_file,
+                        anchor_pos,
+                        ref_epoch_ns,
+                        &ref_epoch_units,
+                        &[],
+                    )
+                    .map_err(NisarRslcConcatError::Io)?;
+                    datasets_concatenated.extend(mw);
+                } else if src_cf.group(&m).is_ok() {
+                    let sub_rel = format!("{cf_rel}/{m}");
+                    let _ = copy_metadata_group_recursive(
+                        &anchor_src_root,
+                        &dst_root,
+                        &sub_rel,
+                        "",
+                        &mut datasets_concatenated,
+                        &mut seen_meta_paths,
+                    );
+                } else if let Ok(ds) = src_cf.dataset(&m) {
+                    if let Ok((s, b, _)) = read_dataset_raw_bytes(&ds) {
+                        let _ = write_dataset_raw_bytes(&ds, &dst_cf, &m, &s, &b, None);
+                    }
+                }
+            }
+        }
+        if let Ok(attrs) = src_cal.attr_names() {
+            let _ = copy_object_attributes(src_cal.id(), dst_cal.id(), &attrs, false);
+        }
+    }
+
+    // Optional RFI metadata from anchor
+    let rfi_rel = format!("science/{primary_band}/RSLC/metadata/RFI");
+    if ordered_files[anchor_pos]
+        .group(&format!("/{rfi_rel}"))
+        .is_ok()
+    {
+        let _ = copy_metadata_group_recursive(
+            &anchor_src_root,
+            &dst_root,
+            &rfi_rel,
+            "",
+            &mut datasets_concatenated,
+            &mut seen_meta_paths,
+        );
+    }
+
+    // 10. Write merged /science/{B}/identification
+    let ident_rel = format!("science/{primary_band}/identification");
+    let src_ident = ordered_files[anchor_pos]
+        .group(&format!("/{ident_rel}"))
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    let dst_ident = ensure_group_path(&dst_root, &ident_rel).map_err(NisarRslcConcatError::Io)?;
+    let _ = copy_metadata_group_recursive(
+        &anchor_src_root,
+        &dst_root,
+        &ident_rel,
+        "",
+        &mut Vec::new(),
+        &mut seen_meta_paths,
+    );
+
+    let union_bbox = {
+        let mut w = f64::INFINITY;
+        let mut s = f64::INFINITY;
+        let mut e = f64::NEG_INFINITY;
+        let mut n = f64::NEG_INFINITY;
+        let mut found = false;
+        for f in &frames {
+            if let Some(b) = f.bbox_wgs84 {
+                w = w.min(b[0]);
+                s = s.min(b[1]);
+                e = e.max(b[2]);
+                n = n.max(b[3]);
+                found = true;
+            }
+        }
+        if found {
+            Some([w, s, e, n])
+        } else {
+            None
+        }
+    };
+    let bounding_polygon_wkt = geo_poly_wkt
+        .or_else(|| union_bbox.map(build_wkt_from_union_bbox))
+        .unwrap_or_else(|| "POLYGON ((0 0 0,1 0 0,1 1 0,0 1 0,0 0 0))".to_owned());
+
+    let min_start_utc = frames
+        .iter()
+        .filter_map(|f| f.ident_start_utc.as_deref())
+        .min()
+        .map(ToOwned::to_owned);
+    let max_end_utc = frames
+        .iter()
+        .filter_map(|f| f.ident_end_utc.as_deref())
+        .max()
+        .map(ToOwned::to_owned);
+    let has_exc_or = frames
+        .iter()
+        .fold(0u8, |acc, f| acc | f.has_input_exception);
+    let all_full = frames.iter().all(|f| f.is_full_frame);
+    let freq_letters: Vec<String> = freq_plans
+        .iter()
+        .map(|fp| {
+            fp.name
+                .strip_prefix("frequency")
+                .unwrap_or(&fp.name)
+                .to_owned()
+        })
+        .collect();
+
+    // Overwrite updated identification datasets safely (preserving original kind & attrs!).
+    let replace_str_ds = |name: &str, val: &str, epsg_attr: Option<i64>| -> Result<(), String> {
+        if dst_ident.dataset(name).is_ok() {
+            write_scalar_string_preserving_kind(&dst_ident, name, val)?;
+        } else {
+            let ds = dst_ident
+                .new_dataset::<VarLenUnicode>()
+                .create(name)
+                .map_err(|e| format!("create ident/{name}: {e}"))?;
+            let vu: VarLenUnicode = val
+                .parse()
+                .map_err(|e| format!("varlen ident/{name}: {e}"))?;
+            ds.write_scalar(&vu)
+                .map_err(|e| format!("write ident/{name}: {e}"))?;
+        }
+        if let (Some(epsg), Ok(ds)) = (epsg_attr, dst_ident.dataset(name)) {
+            let _ = write_i64_attr(ds.id(), "epsg", epsg);
+        }
+        Ok(())
+    };
+    replace_str_ds("granuleId", &canonical_stem, None).map_err(NisarRslcConcatError::Io)?;
+    replace_str_ds("boundingPolygon", &bounding_polygon_wkt, Some(4326))
+        .map_err(NisarRslcConcatError::Io)?;
+    if let Some(ref s) = min_start_utc {
+        replace_str_ds("zeroDopplerStartTime", s, None).map_err(NisarRslcConcatError::Io)?;
+    }
+    if let Some(ref e) = max_end_utc {
+        replace_str_ds("zeroDopplerEndTime", e, None).map_err(NisarRslcConcatError::Io)?;
+    }
+    replace_str_ds("isFullFrame", if all_full { "True" } else { "False" }, None)
+        .map_err(NisarRslcConcatError::Io)?;
+    if dst_ident.dataset("hasInputDataException").is_ok() {
+        let _ = dst_ident.unlink("hasInputDataException");
+        let ds = dst_ident
+            .new_dataset::<u8>()
+            .create("hasInputDataException")
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        ds.write_scalar(&has_exc_or)
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    }
+    if let Ok(src_lf) = src_ident.dataset("listOfFrequencies") {
+        let _ = dst_ident.unlink("listOfFrequencies");
+        let _ = write_fixed_ascii_list_with_source(
+            &dst_ident,
+            "listOfFrequencies",
+            &freq_letters,
+            Some(&src_lf),
+        );
+    }
+
+    // Write mosaic/concat provenance datasets inside identification.
+    let write_u32_vec = |name: &str, vals: &[u32]| -> Result<(), String> {
+        let _ = dst_ident.unlink(name);
+        let ds = dst_ident
+            .new_dataset::<u32>()
+            .shape([vals.len()])
+            .create(name)
+            .map_err(|e| format!("create {name}: {e}"))?;
+        ds.write_raw(vals).map_err(|e| format!("write {name}: {e}"))
+    };
+    write_u32_vec("mosaicFrameNumbers", &sorted_frames).map_err(NisarRslcConcatError::Io)?;
+    replace_str_ds("mosaicFrameSpan", &frame_span_token, None).map_err(NisarRslcConcatError::Io)?;
+    replace_str_ds(
+        "mosaicAnchorSelectionReason",
+        &anchor_order.selection_reason,
+        None,
+    )
+    .map_err(NisarRslcConcatError::Io)?;
+    replace_str_ds("mosaicConcatFingerprint", &concat_fp, None)
+        .map_err(NisarRslcConcatError::Io)?;
+    {
+        let _ = dst_ident.unlink("mosaicPrimaryAnchorFrame");
+        let ds = dst_ident
+            .new_dataset::<u32>()
+            .create("mosaicPrimaryAnchorFrame")
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        ds.write_scalar(&frames[anchor_pos].frame_number)
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    }
+    {
+        let _ = dst_ident.unlink("mosaicSourceGranuleIds");
+        let ds = dst_ident
+            .new_dataset::<VarLenUnicode>()
+            .shape([source_ids_sorted.len()])
+            .create("mosaicSourceGranuleIds")
+            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        let vals: Vec<VarLenUnicode> = source_ids_sorted
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        if vals.len() == source_ids_sorted.len() {
+            ds.write_raw(&vals)
+                .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+        }
+    }
+    let _ = write_u8_attr(dst_ident.id(), "eostageConcatSchemaVersion", 1);
+    let _ = write_u32_attr(
+        dst_ident.id(),
+        "eostageConcatFrameCount",
+        frames.len() as u32,
+    );
+
+    // Flush & close staging file completely before deep readback verification.
+    dst_file
+        .flush()
+        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+    drop(dst_zt_ds);
+    drop(dst_swaths);
+    drop(dst_ident);
+    drop(dst_root);
+    drop(dst_file);
+
+    // 11. Deep readback verification on the closed staging file.
+    verify_concat_output(
+        &tmp_path,
+        &primary_band,
+        total_az,
+        &freq_plans,
+        orbit_epochs,
+        attitude_epochs,
+        geo_shape,
+    )?;
+
+    // 12. Atomic promotion to canonical (or collision-safe) target path.
+    check_target_not_symlink(&target_path).map_err(NisarRslcConcatError::UnsafePath)?;
+    let meta = verify_regular_non_symlink(&tmp_path).map_err(NisarRslcConcatError::Io)?;
+    let output_bytes = meta.len();
+    if output_bytes == 0 {
+        return Err(NisarRslcConcatError::VerificationFailed(
+            "staging output file is empty".to_owned(),
+        ));
+    }
+    fs::rename(&tmp_path, &target_path).map_err(|e| {
+        NisarRslcConcatError::Io(format!(
+            "atomic rename {} -> {} failed: {e}",
+            tmp_path.display(),
+            target_path.display()
+        ))
+    })?;
+    guard.disarm();
+
+    Ok(NisarRslcConcatResult {
+        output_path: target_path,
+        output_filename,
+        output_bytes,
+        collision_renamed,
+        concat_fingerprint: concat_fp,
+        band: primary_band,
+        product_level: "RSLC".to_owned(),
+        frame_numbers: sorted_frames,
+        frame_span_token,
+        primary_anchor_frame: frames[anchor_pos].frame_number,
+        primary_anchor_granule_id: frames[anchor_pos].granule_id.clone(),
+        anchor_selection_reason: anchor_order.selection_reason,
+        reference_epoch_units: ref_epoch_units,
+        total_azimuth_lines: total_az,
+        frequency_shapes: freq_shapes_out,
+        bounding_polygon_wkt,
+        orbit_epochs,
+        attitude_epochs,
+        geolocation_grid_shape: geo_shape,
+        datasets_concatenated,
+        seam_stats,
+        warnings,
+    })
+}
+
+fn verify_concat_output(
+    path: &Path,
+    band: &str,
+    expected_az: usize,
+    freq_plans: &[FreqPlan],
+    expected_orbit_epochs: usize,
+    expected_attitude_epochs: usize,
+    expected_geo_shape: Option<[usize; 3]>,
+) -> Result<(), NisarRslcConcatError> {
+    let f = H5File::open(path).map_err(|e| {
+        NisarRslcConcatError::VerificationFailed(format!("reopen staging failed: {e}"))
+    })?;
+
+    // Identification checks
+    for required in [
+        "granuleId",
+        "zeroDopplerStartTime",
+        "zeroDopplerEndTime",
+        "boundingPolygon",
+        "productType",
+        "listOfFrequencies",
+    ] {
+        let v = read_ident_string(&f, band, required).unwrap_or_default();
+        if v.is_empty() && required != "listOfFrequencies" {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "missing or empty identification/{required}"
+            )));
+        }
+    }
+
+    // Swaths zeroDopplerTime monotonic check
+    let sw_grp = f
+        .group(&format!("/science/{band}/RSLC/swaths"))
+        .map_err(|e| NisarRslcConcatError::VerificationFailed(format!("swaths missing: {e}")))?;
+    let zt = read_f64_1d(&sw_grp, "zeroDopplerTime")
+        .map_err(NisarRslcConcatError::VerificationFailed)?;
+    if zt.len() != expected_az {
+        return Err(NisarRslcConcatError::VerificationFailed(format!(
+            "zeroDopplerTime length {} != expected {expected_az}",
+            zt.len()
+        )));
+    }
+    validate_strict_monotonic_axis(&zt, "verify zeroDopplerTime")
+        .map_err(NisarRslcConcatError::VerificationFailed)?;
+    let zt_units = read_dataset_units(&sw_grp, "zeroDopplerTime").unwrap_or_default();
+    if parse_seconds_since_epoch_ns(&zt_units).is_none() {
+        return Err(NisarRslcConcatError::VerificationFailed(format!(
+            "invalid or missing zeroDopplerTime units '{zt_units}'"
+        )));
+    }
+
+    // Each frequency slantRange + complex polarization shapes & exact native dtype
+    for fp in freq_plans {
+        let fg = sw_grp
+            .group(&fp.name)
+            .map_err(|e| NisarRslcConcatError::VerificationFailed(format!("{}: {e}", fp.name)))?;
+        let sr =
+            read_f64_1d(&fg, "slantRange").map_err(NisarRslcConcatError::VerificationFailed)?;
+        if sr.len() != fp.merged_sr.len() {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "{}/slantRange len {} != {}",
+                fp.name,
+                sr.len(),
+                fp.merged_sr.len()
+            )));
+        }
+        validate_strict_monotonic_axis(&sr, "verify slantRange")
+            .map_err(NisarRslcConcatError::VerificationFailed)?;
+        for pol in &fp.pols {
+            let ds = fg.dataset(pol).map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!("{}/{pol}: {e}", fp.name))
+            })?;
+            let sh = ds.shape();
+            if sh != [expected_az, fp.merged_sr.len()] {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "{}/{pol} shape {sh:?} != [{expected_az}, {}]",
+                    fp.name,
+                    fp.merged_sr.len()
+                )));
+            }
+            let actual_kind = classify_dataset_scalar_kind(&ds);
+            if actual_kind != Some(fp.pol_kinds[pol]) {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "{}/{pol} dtype {actual_kind:?} != {:?}",
+                    fp.name, fp.pol_kinds[pol]
+                )));
+            }
+        }
+    }
+
+    // Orbit monotonic check
+    if expected_orbit_epochs > 0 {
+        let orb = f
+            .group(&format!("/science/{band}/RSLC/metadata/orbit"))
+            .map_err(|e| NisarRslcConcatError::VerificationFailed(format!("orbit missing: {e}")))?;
+        let ot = read_f64_1d(&orb, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
+        if ot.len() != expected_orbit_epochs {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "orbit/time len {} != {expected_orbit_epochs}",
+                ot.len()
+            )));
+        }
+        if ot.len() >= 2 {
+            validate_strict_monotonic_axis(&ot, "verify orbit/time")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+        for vec_name in ["position", "velocity"] {
+            if let Ok(ds) = orb.dataset(vec_name) {
+                if ds.shape().first().copied() != Some(expected_orbit_epochs) {
+                    return Err(NisarRslcConcatError::VerificationFailed(format!(
+                        "orbit/{vec_name} shape {:?} != [{expected_orbit_epochs}, 3]",
+                        ds.shape()
+                    )));
+                }
+            }
+        }
+    }
+
+    // Attitude monotonic & quaternion continuity check
+    if expected_attitude_epochs > 0 {
+        let att = f
+            .group(&format!("/science/{band}/RSLC/metadata/attitude"))
+            .map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!("attitude missing: {e}"))
+            })?;
+        let at = read_f64_1d(&att, "time").map_err(NisarRslcConcatError::VerificationFailed)?;
+        if at.len() != expected_attitude_epochs {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "attitude/time len {} != {expected_attitude_epochs}",
+                at.len()
+            )));
+        }
+        if at.len() >= 2 {
+            validate_strict_monotonic_axis(&at, "verify attitude/time")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+        if let Ok(qds) = att.dataset("quaternions") {
+            let (sh, qbytes, kind) =
+                read_dataset_raw_bytes(&qds).map_err(NisarRslcConcatError::VerificationFailed)?;
+            if sh.first().copied() != Some(expected_attitude_epochs) {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "attitude/quaternions shape {sh:?} != [{expected_attitude_epochs}, 4]"
+                )));
+            }
+            if kind == ScalarKind::F64 && sh.len() == 2 && sh[1] == 4 {
+                for r in 1..sh[0] {
+                    let dot = (0..4)
+                        .map(|c| {
+                            read_f64_elem(&qbytes, (r - 1) * 4 + c)
+                                * read_f64_elem(&qbytes, r * 4 + c)
+                        })
+                        .sum::<f64>();
+                    if dot < -1e-6 {
+                        return Err(NisarRslcConcatError::VerificationFailed(format!(
+                            "quaternion hemisphere flip at row {r}: dot={dot:.6}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // GeolocationGrid monotonic & 3D shape check
+    if let Some([nh, ny, nx]) = expected_geo_shape {
+        let geo = f
+            .group(&format!("/science/{band}/RSLC/metadata/geolocationGrid"))
+            .map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!("geolocationGrid missing: {e}"))
+            })?;
+        let gt = read_f64_1d(&geo, "zeroDopplerTime")
+            .map_err(NisarRslcConcatError::VerificationFailed)?;
+        if gt.len() != ny {
+            return Err(NisarRslcConcatError::VerificationFailed(format!(
+                "geolocationGrid/zeroDopplerTime len {} != {ny}",
+                gt.len()
+            )));
+        }
+        if gt.len() >= 2 {
+            validate_strict_monotonic_axis(&gt, "verify geolocationGrid/zeroDopplerTime")
+                .map_err(NisarRslcConcatError::VerificationFailed)?;
+        }
+        if let Ok(cx) = geo.dataset("coordinateX") {
+            if cx.shape() != [nh, ny, nx] {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "geolocationGrid/coordinateX shape {:?} != [{nh}, {ny}, {nx}]",
+                    cx.shape()
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdf5_sys::h5t::{
+        H5T_class_t, H5Tcreate, H5Tinsert, H5Tset_ebias, H5Tset_fields, H5Tset_precision,
+        H5Tset_size, H5T_IEEE_F32LE, H5T_NATIVE_FLOAT,
+    };
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let seq = CONCAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = unique_nonce_hex(label, seq);
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_nisar_rslc_concat_{label}_{}_{seq}_{nonce}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn lock_hdf5_test() -> crate::Hdf5TestLockGuard {
+        crate::HDF5_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    struct SynthFrameSpec<'a> {
+        path: PathBuf,
+        band: &'a str,
+        granule_id: &'a str,
+        frame_number: u32,
+        track: u32,
+        pass_dir: &'a str,
+        epoch_units: &'a str,
+        az_start_s: f64,
+        az_len: usize,
+        dt: f64,
+        sr_start_m: f64,
+        sr_len: usize,
+        dr: f64,
+        freqs: &'a [&'a str],
+        pols: &'a [&'a str],
+        use_complex32: bool,
+        phase_shift_rad: f64,
+        noise_amp: f64,
+        flip_quats: bool,
+        orbit_pos_offset_m: f64,
+        geo_sr_jitter_m: f64,
+        geo_bbox: [f64; 4],
+        center_freq_hz: f64,
+        range_bw_hz: f64,
+        valid_sample_range: [u32; 2],
+        has_exc_flag: u8,
+        ident_start_utc: &'a str,
+        ident_end_utc: &'a str,
+    }
+
+    fn write_complex_2d_raw(
+        group: &H5Group,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        use_complex32: bool,
+        data: &[u8],
+    ) {
+        let cname = CString::new(name).unwrap();
+        let dims = [rows as u64, cols as u64];
+        let _h5_lock = hdf5_sys::LOCK.lock();
+        unsafe {
+            let (tid, extra_f16) = if use_complex32 {
+                let f16_tid = H5Tcopy(*H5T_IEEE_F32LE);
+                assert!(f16_tid >= 0);
+                assert!(H5Tset_fields(f16_tid, 15, 10, 5, 0, 10) >= 0);
+                assert!(H5Tset_precision(f16_tid, 16) >= 0);
+                assert!(H5Tset_size(f16_tid, 2) >= 0);
+                assert!(H5Tset_ebias(f16_tid, 15) >= 0);
+                let t = H5Tcreate(H5T_class_t::H5T_COMPOUND, 4);
+                let r_name = CString::new("r").unwrap();
+                let i_name = CString::new("i").unwrap();
+                assert!(H5Tinsert(t, r_name.as_ptr(), 0, f16_tid) >= 0);
+                assert!(H5Tinsert(t, i_name.as_ptr(), 2, f16_tid) >= 0);
+                (t, Some(f16_tid))
+            } else {
+                let t = H5Tcreate(H5T_class_t::H5T_COMPOUND, 8);
+                let r_name = CString::new("r").unwrap();
+                let i_name = CString::new("i").unwrap();
+                assert!(H5Tinsert(t, r_name.as_ptr(), 0, *H5T_NATIVE_FLOAT) >= 0);
+                assert!(H5Tinsert(t, i_name.as_ptr(), 4, *H5T_NATIVE_FLOAT) >= 0);
+                (t, None)
+            };
+            let sid = H5Screate_simple(2, dims.as_ptr(), dims.as_ptr());
+            let did = H5Dcreate2(
+                group.id(),
+                cname.as_ptr(),
+                tid,
+                sid,
+                H5P_DEFAULT,
+                H5P_DEFAULT,
+                H5P_DEFAULT,
+            );
+            assert!(did >= 0, "create {name} failed");
+            let rc = H5Dwrite(
+                did,
+                tid,
+                hdf5_sys::h5s::H5S_ALL,
+                hdf5_sys::h5s::H5S_ALL,
+                H5P_DEFAULT,
+                data.as_ptr() as *const c_void,
+            );
+            assert!(rc >= 0, "write {name} failed");
+            H5Dclose(did);
+            H5Sclose(sid);
+            H5Tclose(tid);
+            if let Some(f16) = extra_f16 {
+                H5Tclose(f16);
+            }
+        }
+    }
+
+    fn write_synth_rslc(spec: &SynthFrameSpec<'_>) {
+        let f = H5File::create(&spec.path).unwrap();
+        let root = f.group(".").unwrap();
+
+        // /science/{band}/identification
+        let ident =
+            ensure_group_path(&root, &format!("science/{}/identification", spec.band)).unwrap();
+        for (k, v) in [
+            ("productType", "RSLC"),
+            ("granuleId", spec.granule_id),
+            ("orbitPassDirection", spec.pass_dir),
+            ("lookDirection", "Left"),
+            ("zeroDopplerStartTime", spec.ident_start_utc),
+            ("zeroDopplerEndTime", spec.ident_end_utc),
+            ("isFullFrame", "True"),
+            ("isGeocoded", "False"),
+            ("boundingPolygon", &build_wkt_from_union_bbox(spec.geo_bbox)),
+        ] {
+            let ds = ident.new_dataset::<VarLenUnicode>().create(k).unwrap();
+            ds.write_scalar(&v.parse::<VarLenUnicode>().unwrap())
+                .unwrap();
+        }
+        ident
+            .new_dataset::<u32>()
+            .create("trackNumber")
+            .unwrap()
+            .write_scalar(&spec.track)
+            .unwrap();
+        ident
+            .new_dataset::<u16>()
+            .create("frameNumber")
+            .unwrap()
+            .write_scalar(&(spec.frame_number as u16))
+            .unwrap();
+        ident
+            .new_dataset::<u8>()
+            .create("hasInputDataException")
+            .unwrap()
+            .write_scalar(&spec.has_exc_flag)
+            .unwrap();
+        let freq_letters: Vec<VarLenUnicode> = spec
+            .freqs
+            .iter()
+            .map(|fr| fr.strip_prefix("frequency").unwrap_or(fr).parse().unwrap())
+            .collect();
+        ident
+            .new_dataset::<VarLenUnicode>()
+            .shape([freq_letters.len()])
+            .create("listOfFrequencies")
+            .unwrap()
+            .write_raw(&freq_letters)
+            .unwrap();
+
+        // /science/{band}/RSLC/swaths
+        let sw_rel = format!("science/{}/RSLC/swaths", spec.band);
+        let sw = ensure_group_path(&root, &sw_rel).unwrap();
+        let zt: Vec<f64> = (0..spec.az_len)
+            .map(|i| spec.az_start_s + (i as f64) * spec.dt)
+            .collect();
+        let zt_ds = sw
+            .new_dataset::<f64>()
+            .shape([zt.len()])
+            .create("zeroDopplerTime")
+            .unwrap();
+        zt_ds.write_raw(&zt).unwrap();
+        write_str_attr(zt_ds.id(), "units", spec.epoch_units).unwrap();
+        sw.new_dataset::<f64>()
+            .create("zeroDopplerTimeSpacing")
+            .unwrap()
+            .write_scalar(&spec.dt)
+            .unwrap();
+
+        // Common synthetic global scene signal keyed by absolute (t_abs, sr_m) so overlapping
+        // frames share exact physical complex phase!
+        let epoch_ns = parse_seconds_since_epoch_ns(spec.epoch_units).unwrap();
+        let base_epoch_s = (epoch_ns as f64) * 1e-9;
+
+        for &fr in spec.freqs {
+            let fg = ensure_group_path(&root, &format!("{sw_rel}/{fr}")).unwrap();
+            let sr: Vec<f64> = (0..spec.sr_len)
+                .map(|c| spec.sr_start_m + (c as f64) * spec.dr)
+                .collect();
+            let sr_ds = fg
+                .new_dataset::<f64>()
+                .shape([sr.len()])
+                .create("slantRange")
+                .unwrap();
+            sr_ds.write_raw(&sr).unwrap();
+            write_str_attr(sr_ds.id(), "units", "meters").unwrap();
+            fg.new_dataset::<f64>()
+                .create("slantRangeSpacing")
+                .unwrap()
+                .write_scalar(&spec.dr)
+                .unwrap();
+            fg.new_dataset::<f64>()
+                .create("processedCenterFrequency")
+                .unwrap()
+                .write_scalar(&spec.center_freq_hz)
+                .unwrap();
+            fg.new_dataset::<f64>()
+                .create("processedRangeBandwidth")
+                .unwrap()
+                .write_scalar(&spec.range_bw_hz)
+                .unwrap();
+            fg.new_dataset::<u8>()
+                .create("numberOfSubSwaths")
+                .unwrap()
+                .write_scalar(&1u8)
+                .unwrap();
+
+            let pol_vals: Vec<VarLenUnicode> =
+                spec.pols.iter().map(|p| p.parse().unwrap()).collect();
+            fg.new_dataset::<VarLenUnicode>()
+                .shape([pol_vals.len()])
+                .create("listOfPolarizations")
+                .unwrap()
+                .write_raw(&pol_vals)
+                .unwrap();
+
+            // validSamplesSubSwath1
+            let mut vs = vec![0u32; spec.az_len * 2];
+            for r in 0..spec.az_len {
+                vs[r * 2] = spec.valid_sample_range[0];
+                vs[r * 2 + 1] = spec.valid_sample_range[1];
+            }
+            fg.new_dataset::<u32>()
+                .shape([spec.az_len, 2])
+                .create("validSamplesSubSwath1")
+                .unwrap()
+                .write_raw(&vs)
+                .unwrap();
+
+            // inputDataExceptionMask
+            let mask =
+                vec![if spec.has_exc_flag != 0 { 2u16 } else { 0u16 }; spec.az_len * spec.sr_len];
+            fg.new_dataset::<u16>()
+                .shape([spec.az_len, spec.sr_len])
+                .create("inputDataExceptionMask")
+                .unwrap()
+                .write_raw(&mask)
+                .unwrap();
+
+            for &pol in spec.pols {
+                let pol_bias = if pol == "HV" { 0.37 } else { 0.0 };
+                let elem_sz = if spec.use_complex32 { 4 } else { 8 };
+                let mut raw = vec![0u8; spec.az_len * spec.sr_len * elem_sz];
+                for r in 0..spec.az_len {
+                    let t_abs = base_epoch_s + zt[r];
+                    for c in 0..spec.sr_len {
+                        let sr_m = sr[c];
+                        // Deterministic smooth interferometric phase surface + localized bright scatterer
+                        let phase =
+                            0.4 * (t_abs * 17.3 + sr_m * 0.0013) + pol_bias - spec.phase_shift_rad;
+                        let amp = 1.0 + 0.25 * (sr_m * 0.01).sin().abs();
+                        let noise = spec.noise_amp
+                            * (((r * 131 + c * 17 + spec.frame_number as usize * 7) % 19) as f64
+                                - 9.0)
+                            / 9.0;
+                        let re = (amp + noise) * phase.cos();
+                        let im = (amp + noise) * phase.sin();
+                        let idx = r * spec.sr_len + c;
+                        if spec.use_complex32 {
+                            let off = idx * 4;
+                            raw[off..off + 2]
+                                .copy_from_slice(&f32_to_f16_bits(re as f32).to_le_bytes());
+                            raw[off + 2..off + 4]
+                                .copy_from_slice(&f32_to_f16_bits(im as f32).to_le_bytes());
+                        } else {
+                            let off = idx * 8;
+                            raw[off..off + 4].copy_from_slice(&(re as f32).to_le_bytes());
+                            raw[off + 4..off + 8].copy_from_slice(&(im as f32).to_le_bytes());
+                        }
+                    }
+                }
+                write_complex_2d_raw(&fg, pol, spec.az_len, spec.sr_len, spec.use_complex32, &raw);
+            }
+        }
+
+        // /science/{band}/RSLC/metadata/orbit (snapped to 10 s UTC grid like real NISAR)
+        let orb_rel = format!("science/{}/RSLC/metadata/orbit", spec.band);
+        let orb = ensure_group_path(&root, &orb_rel).unwrap();
+        let orb_t0 = (spec.az_start_s / 10.0).floor() * 10.0 - 10.0;
+        let orb_t: Vec<f64> = (0..5).map(|i| orb_t0 + (i as f64) * 10.0).collect();
+        let ot_ds = orb
+            .new_dataset::<f64>()
+            .shape([orb_t.len()])
+            .create("time")
+            .unwrap();
+        ot_ds.write_raw(&orb_t).unwrap();
+        write_str_attr(ot_ds.id(), "units", spec.epoch_units).unwrap();
+        let mut pos = vec![0.0_f64; orb_t.len() * 3];
+        let mut vel = vec![0.0_f64; orb_t.len() * 3];
+        for (i, &ti) in orb_t.iter().enumerate() {
+            let tabs = base_epoch_s + ti;
+            pos[i * 3] = 7_000_000.0 + spec.orbit_pos_offset_m + (tabs * 1e-3).sin() * 100.0;
+            pos[i * 3 + 1] = (tabs * 1e-2).cos() * 500.0;
+            pos[i * 3 + 2] = tabs * 0.5;
+            vel[i * 3] = 0.0;
+            vel[i * 3 + 1] = 7500.0;
+            vel[i * 3 + 2] = 100.0;
+        }
+        orb.new_dataset::<f64>()
+            .shape([orb_t.len(), 3])
+            .create("position")
+            .unwrap()
+            .write_raw(&pos)
+            .unwrap();
+        orb.new_dataset::<f64>()
+            .shape([orb_t.len(), 3])
+            .create("velocity")
+            .unwrap()
+            .write_raw(&vel)
+            .unwrap();
+        orb.new_dataset::<VarLenUnicode>()
+            .create("orbitType")
+            .unwrap()
+            .write_scalar(&"MOE".parse::<VarLenUnicode>().unwrap())
+            .unwrap();
+
+        // /science/{band}/RSLC/metadata/attitude (optionally negate quaternions to test continuity fix)
+        let att_rel = format!("science/{}/RSLC/metadata/attitude", spec.band);
+        let att = ensure_group_path(&root, &att_rel).unwrap();
+        let att_t: Vec<f64> = (0..6)
+            .map(|i| spec.az_start_s - 5.0 + (i as f64) * 5.0)
+            .collect();
+        let at_ds = att
+            .new_dataset::<f64>()
+            .shape([att_t.len()])
+            .create("time")
+            .unwrap();
+        at_ds.write_raw(&att_t).unwrap();
+        write_str_attr(at_ds.id(), "units", spec.epoch_units).unwrap();
+        let sign = if spec.flip_quats { -1.0 } else { 1.0 };
+        let mut quats = vec![0.0_f64; att_t.len() * 4];
+        let mut euler = vec![0.0_f64; att_t.len() * 3];
+        for i in 0..att_t.len() {
+            quats[i * 4] = sign * 0.99;
+            quats[i * 4 + 1] = sign * 0.1;
+            quats[i * 4 + 2] = sign * 0.05;
+            quats[i * 4 + 3] = sign * 0.02;
+            euler[i * 3] = 0.1;
+            euler[i * 3 + 1] = 0.2;
+            euler[i * 3 + 2] = 0.3;
+        }
+        att.new_dataset::<f64>()
+            .shape([att_t.len(), 4])
+            .create("quaternions")
+            .unwrap()
+            .write_raw(&quats)
+            .unwrap();
+        att.new_dataset::<f64>()
+            .shape([att_t.len(), 3])
+            .create("eulerAngles")
+            .unwrap()
+            .write_raw(&euler)
+            .unwrap();
+
+        // /science/{band}/RSLC/metadata/processingInformation/parameters
+        let p_rel = format!(
+            "science/{}/RSLC/metadata/processingInformation/parameters",
+            spec.band
+        );
+        let pg = ensure_group_path(&root, &p_rel).unwrap();
+        let pt: Vec<f64> = (0..4).map(|i| spec.az_start_s + (i as f64) * 1.0).collect();
+        let psr: Vec<f64> = (0..4)
+            .map(|c| spec.sr_start_m + (c as f64) * 100.0)
+            .collect();
+        let pt_ds = pg
+            .new_dataset::<f64>()
+            .shape([pt.len()])
+            .create("zeroDopplerTime")
+            .unwrap();
+        pt_ds.write_raw(&pt).unwrap();
+        write_str_attr(pt_ds.id(), "units", spec.epoch_units).unwrap();
+        pg.new_dataset::<f64>()
+            .shape([psr.len()])
+            .create("slantRange")
+            .unwrap()
+            .write_raw(&psr)
+            .unwrap();
+        pg.new_dataset::<f32>()
+            .shape([pt.len()])
+            .create("referenceTerrainHeight")
+            .unwrap()
+            .write_raw(&vec![1500.0_f32; pt.len()])
+            .unwrap();
+        for &fr in spec.freqs {
+            let pf = ensure_group_path(&root, &format!("{p_rel}/{fr}")).unwrap();
+            let pft = pf
+                .new_dataset::<f64>()
+                .shape([pt.len()])
+                .create("zeroDopplerTime")
+                .unwrap();
+            pft.write_raw(&pt).unwrap();
+            write_str_attr(pft.id(), "units", spec.epoch_units).unwrap();
+            pf.new_dataset::<f64>()
+                .shape([psr.len()])
+                .create("slantRange")
+                .unwrap()
+                .write_raw(&psr)
+                .unwrap();
+            pf.new_dataset::<f64>()
+                .shape([pt.len(), psr.len()])
+                .create("dopplerCentroid")
+                .unwrap()
+                .write_raw(&vec![945.0_f64; pt.len() * psr.len()])
+                .unwrap();
+            pf.new_dataset::<f64>()
+                .shape([pt.len(), psr.len()])
+                .create("fmRate")
+                .unwrap()
+                .write_raw(&vec![-1500.0_f64; pt.len() * psr.len()])
+                .unwrap();
+        }
+
+        // /science/{band}/RSLC/metadata/geolocationGrid
+        let geo_rel = format!("science/{}/RSLC/metadata/geolocationGrid", spec.band);
+        let geo = ensure_group_path(&root, &geo_rel).unwrap();
+        let heights = vec![0.0_f64, 1000.0_f64];
+        let gny = 5usize;
+        let gnx = 5usize;
+        let gzt: Vec<f64> = (0..gny)
+            .map(|i| spec.az_start_s + (i as f64) * 0.5)
+            .collect();
+        let gsr: Vec<f64> = (0..gnx)
+            .map(|c| spec.sr_start_m + spec.geo_sr_jitter_m + (c as f64) * 500.0)
+            .collect();
+        geo.new_dataset::<f64>()
+            .shape([heights.len()])
+            .create("heightAboveEllipsoid")
+            .unwrap()
+            .write_raw(&heights)
+            .unwrap();
+        let gzt_ds = geo
+            .new_dataset::<f64>()
+            .shape([gny])
+            .create("zeroDopplerTime")
+            .unwrap();
+        gzt_ds.write_raw(&gzt).unwrap();
+        write_str_attr(gzt_ds.id(), "units", spec.epoch_units).unwrap();
+        geo.new_dataset::<f64>()
+            .shape([gnx])
+            .create("slantRange")
+            .unwrap()
+            .write_raw(&gsr)
+            .unwrap();
+        geo.new_dataset::<i32>()
+            .create("epsg")
+            .unwrap()
+            .write_scalar(&4326i32)
+            .unwrap();
+        let mut cx = vec![0.0_f64; heights.len() * gny * gnx];
+        let mut cy = vec![0.0_f64; heights.len() * gny * gnx];
+        for h in 0..heights.len() {
+            for r in 0..gny {
+                for c in 0..gnx {
+                    let idx = (h * gny + r) * gnx + c;
+                    cx[idx] = spec.geo_bbox[0]
+                        + (c as f64) / ((gnx - 1) as f64) * (spec.geo_bbox[2] - spec.geo_bbox[0]);
+                    cy[idx] = spec.geo_bbox[1]
+                        + (r as f64) / ((gny - 1) as f64) * (spec.geo_bbox[3] - spec.geo_bbox[1]);
+                }
+            }
+        }
+        geo.new_dataset::<f64>()
+            .shape([heights.len(), gny, gnx])
+            .create("coordinateX")
+            .unwrap()
+            .write_raw(&cx)
+            .unwrap();
+        geo.new_dataset::<f64>()
+            .shape([heights.len(), gny, gnx])
+            .create("coordinateY")
+            .unwrap()
+            .write_raw(&cy)
+            .unwrap();
+        geo.new_dataset::<f32>()
+            .shape([heights.len(), gny, gnx])
+            .create("incidenceAngle")
+            .unwrap()
+            .write_raw(&vec![38.0_f32; heights.len() * gny * gnx])
+            .unwrap();
+
+        // /science/{band}/RSLC/metadata/calibrationInformation/geometry
+        let cal_geo_rel = format!(
+            "science/{}/RSLC/metadata/calibrationInformation/geometry",
+            spec.band
+        );
+        let cg = ensure_group_path(&root, &cal_geo_rel).unwrap();
+        let ct_ds = cg
+            .new_dataset::<f64>()
+            .shape([pt.len()])
+            .create("zeroDopplerTime")
+            .unwrap();
+        ct_ds.write_raw(&pt).unwrap();
+        write_str_attr(ct_ds.id(), "units", spec.epoch_units).unwrap();
+        cg.new_dataset::<f64>()
+            .shape([psr.len()])
+            .create("slantRange")
+            .unwrap()
+            .write_raw(&psr)
+            .unwrap();
+        cg.new_dataset::<f32>()
+            .shape([pt.len(), psr.len()])
+            .create("beta0")
+            .unwrap()
+            .write_raw(&vec![1.0_f32; pt.len() * psr.len()])
+            .unwrap();
+        cg.new_dataset::<f32>()
+            .shape([pt.len(), psr.len()])
+            .create("sigma0")
+            .unwrap()
+            .write_raw(&vec![0.8_f32; pt.len() * psr.len()])
+            .unwrap();
+        cg.new_dataset::<f32>()
+            .shape([pt.len(), psr.len()])
+            .create("gamma0")
+            .unwrap()
+            .write_raw(&vec![0.9_f32; pt.len() * psr.len()])
+            .unwrap();
+
+        f.flush().unwrap();
+    }
+
+    fn gid_73() -> &'static str {
+        "NISAR_L1_PR_RSLC_037_163_D_073_4005_DHDH_A_20261210T235950_20261211T000010_P05036_N_F_J_001"
+    }
+    fn gid_74() -> &'static str {
+        "NISAR_L1_PR_RSLC_037_163_D_074_4005_DHDH_A_20261211T000005_20261211T000025_P05036_N_F_J_001"
+    }
+    fn gid_75() -> &'static str {
+        "NISAR_L1_PR_RSLC_037_163_D_075_4005_DHDH_A_20261211T000020_20261211T000040_P05036_N_F_J_001"
+    }
+
+    #[test]
+    fn epoch_parser_handles_fractional_seconds_and_rejects_bad_units() {
+        let a = parse_seconds_since_epoch_ns("seconds since 2026-12-10T00:00:00").unwrap();
+        let b =
+            parse_seconds_since_epoch_ns("seconds since 2026-12-11T00:00:00.000000000").unwrap();
+        assert_eq!(b - a, 86_400_i128 * 1_000_000_000);
+        let c = parse_seconds_since_epoch_ns("seconds since 2026-12-10 00:00:00.5Z").unwrap();
+        assert_eq!(c - a, 500_000_000);
+        assert!(parse_seconds_since_epoch_ns("milliseconds since 2026-12-10T00:00:00").is_none());
+        assert!(parse_seconds_since_epoch_ns("seconds since 2026-13-01T00:00:00").is_none());
+        assert!(parse_seconds_since_epoch_ns("meters").is_none());
+    }
+
+    #[test]
+    fn two_frame_complex64_concat_merges_luts_flips_quats_and_handles_reversed_pols() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("two_frame_c64");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let dt = 0.05;
+        // F73 starts at 23:59:59.0 (86399.0 s since 2026-12-10) with 40 lines -> ends 86400.95 (overlap 10 lines)
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: "seconds since 2026-12-10T00:00:00",
+            az_start_s: 86399.0,
+            az_len: 40,
+            dt,
+            sr_start_m: 880_000.0,
+            sr_len: 32,
+            dr: 6.25,
+            freqs: &["frequencyA", "frequencyB"],
+            pols: &["HH", "HV"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.7, 29.7, 95.1, 30.1],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [2, 30],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T23:59:59.000000000",
+            ident_end_utc: "2026-12-11T00:00:00.950000000",
+        });
+        // F74 uses next-day epoch (seconds since 2026-12-11T00:00:00), starts at 0.50s = 86400.50s -> 10 lines overlap
+        // Also reversed polarization order ["HV", "HH"], flipped-sign quaternions, and 0.18m geolocation slantRange jitter!
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: "seconds since 2026-12-11T00:00:00",
+            az_start_s: 0.50,
+            az_len: 40,
+            dt,
+            sr_start_m: 880_000.0,
+            sr_len: 32,
+            dr: 6.25,
+            freqs: &["frequencyA", "frequencyB"],
+            pols: &["HV", "HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: true,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.18,
+            geo_bbox: [94.7, 29.3, 95.1, 29.8],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [3, 29],
+            has_exc_flag: 2,
+            ident_start_utc: "2026-12-11T00:00:00.500000000",
+            ident_end_utc: "2026-12-11T00:00:02.450000000",
+        });
+
+        let out_dir = dir.join("out");
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f74.clone(), f73.clone()], // intentionally unsorted
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            // Asymmetric 70/30 AOI favoring F74!
+            aoi_bbox_wgs84: Some([94.7, 29.3, 95.1, 29.75]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("2-frame concat should succeed");
+
+        assert_eq!(res.frame_numbers, vec![73, 74]);
+        assert_eq!(res.frame_span_token, "F073-074");
+        assert_eq!(res.primary_anchor_frame, 74);
+        assert_eq!(res.anchor_selection_reason, "largest_aoi_overlap");
+        assert_eq!(res.total_azimuth_lines, 70);
+        assert!(!res.collision_renamed);
+        assert!(res.output_filename.contains("_F073-074_"));
+        assert!(res.output_filename.ends_with("_CONCAT_SUBSET.h5"));
+        assert!(
+            res.warnings.is_empty(),
+            "exact aligned frames should emit no phase warnings"
+        );
+        assert!(res.seam_stats.iter().all(|s| s.complex_coherence > 0.9999));
+        assert!(res.seam_stats.iter().all(|s| s.phase_diff_rad.abs() < 1e-5));
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let ident = out_h5.group("/science/LSAR/identification").unwrap();
+        assert_eq!(
+            read_ident_i64(&out_h5, "LSAR", "hasInputDataException"),
+            Some(2)
+        );
+        assert_eq!(
+            read_ident_string(&out_h5, "LSAR", "zeroDopplerStartTime").as_deref(),
+            Some("2026-12-10T23:59:59.000000000")
+        );
+        assert_eq!(
+            read_ident_string(&out_h5, "LSAR", "zeroDopplerEndTime").as_deref(),
+            Some("2026-12-11T00:00:02.450000000")
+        );
+        assert!(ident.dataset("mosaicFrameNumbers").is_ok());
+
+        // Check merged attitude quaternions have strictly non-negative dot products!
+        let att = out_h5
+            .group("/science/LSAR/RSLC/metadata/attitude")
+            .unwrap();
+        let (_, qb, _) = read_dataset_raw_bytes(&att.dataset("quaternions").unwrap()).unwrap();
+        let att_len = att.dataset("time").unwrap().shape()[0];
+        for r in 1..att_len {
+            let dot: f64 = (0..4)
+                .map(|c| read_f64_elem(&qb, (r - 1) * 4 + c) * read_f64_elem(&qb, r * 4 + c))
+                .sum();
+            assert!(
+                dot >= 0.9,
+                "quaternion flip not corrected at row {r}: dot={dot}"
+            );
+        }
+
+        // Check dopplerCentroid, fmRate, geolocationGrid, calibrationInformation merged
+        let dop = out_h5
+            .dataset("/science/LSAR/RSLC/metadata/processingInformation/parameters/frequencyA/dopplerCentroid")
+            .unwrap();
+        assert!(dop.shape()[0] >= 5);
+        let fm = out_h5
+            .dataset(
+                "/science/LSAR/RSLC/metadata/processingInformation/parameters/frequencyA/fmRate",
+            )
+            .unwrap();
+        assert_eq!(fm.shape(), dop.shape());
+        let geo_cx = out_h5
+            .dataset("/science/LSAR/RSLC/metadata/geolocationGrid/coordinateX")
+            .unwrap();
+        assert_eq!(geo_cx.shape()[0], 2);
+        assert_eq!(geo_cx.shape()[2], 5);
+        assert!(geo_cx.shape()[1] >= 6);
+        let beta0 = out_h5
+            .dataset("/science/LSAR/RSLC/metadata/calibrationInformation/geometry/beta0")
+            .unwrap();
+        assert!(beta0.shape()[0] >= 5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn three_frame_complex32_phase_correction_and_range_union() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("three_frame_c32");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let f75 = dir.join("f75.h5");
+        let dt = 0.05;
+        let epoch = "seconds since 2026-12-10T00:00:00";
+
+        // 3 frames: F73 (rows 0..30), F74 (rows 20..50, phase shifted by 0.25 rad), F75 (rows 40..70, range shifted +4 cols)
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 30,
+            dt,
+            sr_start_m: 880_000.0,
+            sr_len: 28,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: true,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.7, 29.8, 95.1, 30.2],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [2, 26],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 101.0,
+            az_len: 30,
+            dt,
+            sr_start_m: 880_000.0,
+            sr_len: 28,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: true,
+            phase_shift_rad: 0.25,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.7, 29.5, 95.1, 29.9],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [2, 26],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:41.000000000",
+            ident_end_utc: "2026-12-10T00:01:42.450000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f75.clone(),
+            band: "LSAR",
+            granule_id: gid_75(),
+            frame_number: 75,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 102.0,
+            az_len: 30,
+            dt,
+            sr_start_m: 880_025.0,
+            sr_len: 28,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: true,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.7, 29.2, 95.1, 29.6],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [2, 26],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:42.000000000",
+            ident_end_utc: "2026-12-10T00:01:43.450000000",
+        });
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74, f75],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            // Exact 50/50 tie across F73 & F75 (and F74) -> deterministic frame_asc tie-breaker chooses F73!
+            aoi_bbox_wgs84: None,
+            output_dir: dir.join("out"),
+            output_filename: None,
+        })
+        .expect("3-frame complex32 concat should succeed");
+
+        assert_eq!(res.frame_numbers, vec![73, 74, 75]);
+        assert_eq!(res.frame_span_token, "F073-075");
+        assert_eq!(res.primary_anchor_frame, 73);
+        assert_eq!(res.total_azimuth_lines, 70);
+        assert_eq!(res.frequency_shapes["frequencyA"], [70, 32]); // union 28 + 4 col shift
+        assert!(!res.warnings.is_empty(), "phase shift should emit warning");
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let hh = out_h5
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+            .unwrap();
+        assert_eq!(
+            classify_dataset_scalar_kind(&hh),
+            Some(ScalarKind::Complex32),
+            "must preserve native complex32"
+        );
+        let vs = out_h5
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/validSamplesSubSwath1")
+            .unwrap();
+        let vs_raw = vs.read_raw::<u32>().unwrap();
+        // Last row belongs to F75 (col_shift = 4) -> [2+4, 26+4] = [6, 30]
+        assert_eq!(vs_raw[69 * 2], 6);
+        assert_eq!(vs_raw[69 * 2 + 1], 30);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_50_50_tie_breaks_deterministically_by_frame_asc() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("tie_50_50");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.500000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+
+        // Symmetrical 50/50 AOI around lat 29.5, passed in reverse order [f74, f73]
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f74, f73],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([94.2, 29.25, 94.8, 29.75]),
+            output_dir: dir.join("out"),
+            output_filename: None,
+        })
+        .expect("50/50 tie concat succeeds");
+        assert_eq!(res.primary_anchor_frame, 73);
+        assert_eq!(res.anchor_selection_reason, "tie_frame_number");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_on_incompatible_range_dt_phase_gap_orbit_and_zero_side_effects() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("fail_closed");
+        let base = dir.join("base.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: base.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+
+        let cases: Vec<(&str, SynthFrameSpec<'_>, &str)> = vec![
+            (
+                "bad_dr",
+                SynthFrameSpec {
+                    path: dir.join("bad_dr.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.5,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.50,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.500000000",
+                    ident_end_utc: "2026-12-10T00:01:41.450000000",
+                },
+                "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID",
+            ),
+            (
+                "bad_dt",
+                SynthFrameSpec {
+                    path: dir.join("bad_dt.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.5,
+                    az_len: 20,
+                    dt: 0.0501,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.500000000",
+                    ident_end_utc: "2026-12-10T00:01:41.450000000",
+                },
+                "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING",
+            ),
+            (
+                "bad_phase",
+                SynthFrameSpec {
+                    path: dir.join("bad_phase.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.515,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.515000000",
+                    ident_end_utc: "2026-12-10T00:01:41.465000000",
+                },
+                "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE",
+            ),
+            (
+                "az_gap",
+                SynthFrameSpec {
+                    path: dir.join("az_gap.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 105.0,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:45.000000000",
+                    ident_end_utc: "2026-12-10T00:01:45.950000000",
+                },
+                "NISAR_RSLC_CONCAT_AZIMUTH_GAP",
+            ),
+            (
+                "bad_orbit",
+                SynthFrameSpec {
+                    path: dir.join("bad_orbit.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.5,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 50.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.500000000",
+                    ident_end_utc: "2026-12-10T00:01:41.450000000",
+                },
+                "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT",
+            ),
+            (
+                "frame_gap",
+                SynthFrameSpec {
+                    path: dir.join("frame_gap.h5"),
+                    band: "LSAR",
+                    granule_id: gid_75(),
+                    frame_number: 75,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.5,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: false,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.500000000",
+                    ident_end_utc: "2026-12-10T00:01:41.450000000",
+                },
+                "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES",
+            ),
+            (
+                "dtype_mismatch",
+                SynthFrameSpec {
+                    path: dir.join("dtype_mismatch.h5"),
+                    band: "LSAR",
+                    granule_id: gid_74(),
+                    frame_number: 74,
+                    track: 163,
+                    pass_dir: "Descending",
+                    epoch_units: epoch,
+                    az_start_s: 100.5,
+                    az_len: 20,
+                    dt: 0.05,
+                    sr_start_m: 880_000.0,
+                    sr_len: 16,
+                    dr: 6.25,
+                    freqs: &["frequencyA"],
+                    pols: &["HH"],
+                    use_complex32: true,
+                    phase_shift_rad: 0.0,
+                    noise_amp: 0.0,
+                    flip_quats: false,
+                    orbit_pos_offset_m: 0.0,
+                    geo_sr_jitter_m: 0.0,
+                    geo_bbox: [94.0, 29.0, 95.0, 29.5],
+                    center_freq_hz: 1.257e9,
+                    range_bw_hz: 20e6,
+                    valid_sample_range: [0, 16],
+                    has_exc_flag: 0,
+                    ident_start_utc: "2026-12-10T00:01:40.500000000",
+                    ident_end_utc: "2026-12-10T00:01:41.450000000",
+                },
+                "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA",
+            ),
+        ];
+
+        for (label, spec, expected_code) in cases {
+            write_synth_rslc(&spec);
+            let out_dir = dir.join(format!("out_{label}"));
+            let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+                input_paths: vec![base.clone(), spec.path.clone()],
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                frame_numbers: vec![],
+                source_granule_ids: vec![],
+                aoi_bbox_wgs84: None,
+                output_dir: out_dir.clone(),
+                output_filename: None,
+            })
+            .expect_err(&format!("{label} must fail closed"));
+            assert!(
+                err.to_string().contains(expected_code),
+                "{label}: expected {expected_code}, got {err}"
+            );
+            assert!(
+                !out_dir.exists(),
+                "{label}: zero side effects required before rejection, but output_dir was created!"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collision_safe_naming_never_overwrites_existing_different_subset() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("collision_safe");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:40.950000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.5,
+            az_len: 20,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 16,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 16],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.500000000",
+            ident_end_utc: "2026-12-10T00:01:41.450000000",
+        });
+
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let canonical = canonical_nisar_concat_filename(gid_73(), &[73, 74]);
+        let sentinel_bytes = b"EXISTING-DIFFERENT-SUBSET-SENTINEL";
+        fs::write(out_dir.join(&canonical), sentinel_bytes).unwrap();
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("collision-safe concat should emit suffixed file");
+
+        assert!(res.collision_renamed);
+        assert!(res.output_filename.contains("_CONCAT_SUBSET-"));
+        assert!(res.output_filename.ends_with(".h5"));
+        assert_eq!(
+            fs::read(out_dir.join(&canonical)).unwrap(),
+            sentinel_bytes,
+            "must NEVER overwrite existing different subset"
+        );
+        assert!(res.output_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fail_closed_on_low_overlap_coherence_and_non_rslc_level() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("low_coh");
+        let f73 = dir.join("f73.h5");
+        let f74 = dir.join("f74.h5");
+        let epoch = "seconds since 2026-12-10T00:00:00";
+        write_synth_rslc(&SynthFrameSpec {
+            path: f73.clone(),
+            band: "LSAR",
+            granule_id: gid_73(),
+            frame_number: 73,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.0,
+            az_len: 24,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 24,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.5, 95.0, 30.0],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.000000000",
+            ident_end_utc: "2026-12-10T00:01:41.150000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: f74.clone(),
+            band: "LSAR",
+            granule_id: gid_74(),
+            frame_number: 74,
+            track: 163,
+            pass_dir: "Descending",
+            epoch_units: epoch,
+            az_start_s: 100.6,
+            az_len: 24,
+            dt: 0.05,
+            sr_start_m: 880_000.0,
+            sr_len: 24,
+            dr: 6.25,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [94.0, 29.0, 95.0, 29.5],
+            center_freq_hz: 1.257e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-10T00:01:40.600000000",
+            ident_end_utc: "2026-12-10T00:01:41.750000000",
+        });
+        // Corrupt f74 HH pixels with pseudo-random uncorrelated complex phases
+        {
+            let h5 = H5File::open_rw(&f74).unwrap();
+            let fg = h5.group("/science/LSAR/RSLC/swaths/frequencyA").unwrap();
+            fg.unlink("HH").unwrap();
+            let mut raw = vec![0u8; 24 * 24 * 8];
+            for i in 0..(24 * 24) {
+                let ph = ((i * 2654435761usize) % 6283) as f64 / 1000.0;
+                raw[i * 8..i * 8 + 4].copy_from_slice(&(ph.cos() as f32).to_le_bytes());
+                raw[i * 8 + 4..i * 8 + 8].copy_from_slice(&(ph.sin() as f32).to_le_bytes());
+            }
+            write_complex_2d_raw(&fg, "HH", 24, 24, false, &raw);
+            h5.flush().unwrap();
+        }
+        let out_dir = dir.join("out_low_coh");
+        let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect_err("uncorrelated overlap must fail closed");
+        assert!(
+            err.to_string()
+                .contains("NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE"),
+            "got {err}"
+        );
+        assert!(!out_dir.exists());
+
+        // Non-RSLC level refusal
+        let err2 = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "GSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: None,
+            output_dir: dir.join("out_gslc"),
+            output_filename: None,
+        })
+        .expect_err("non-RSLC level must fail closed");
+        assert!(err2
+            .to_string()
+            .contains("NISAR_RSLC_CONCAT_UNSUPPORTED_LEVEL"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires caller-supplied local RSLC HDF5 files via env vars"]
+    fn run_rslc_concat_from_env() {
+        let _lock = lock_hdf5_test();
+        let inputs_raw = std::env::var("EOSTAGE_RSLC_CONCAT_INPUTS")
+            .expect("set EOSTAGE_RSLC_CONCAT_INPUTS=path1,path2,...");
+        let out_dir = PathBuf::from(
+            std::env::var("EOSTAGE_RSLC_CONCAT_OUT_DIR")
+                .expect("set EOSTAGE_RSLC_CONCAT_OUT_DIR=..."),
+        );
+        let band = std::env::var("EOSTAGE_RSLC_CONCAT_BAND").unwrap_or_else(|_| "L".to_owned());
+        let aoi_bbox = std::env::var("EOSTAGE_RSLC_CONCAT_AOI_BBOX")
+            .ok()
+            .and_then(|s| {
+                let parts: Vec<f64> = s.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                if parts.len() == 4 {
+                    Some([parts[0], parts[1], parts[2], parts[3]])
+                } else {
+                    None
+                }
+            });
+        let input_paths: Vec<PathBuf> = inputs_raw
+            .split(',')
+            .map(|p| PathBuf::from(p.trim()))
+            .collect();
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths,
+            product_level: "RSLC".to_owned(),
+            band,
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi_bbox,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("env-driven RSLC concat failed");
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+    }
+}
