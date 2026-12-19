@@ -166,7 +166,7 @@ function installBridge(options: { deferSearch?: boolean; freshSearchAt?: string 
         organize_by_product: true,
         default_output_root: "D:\\ScenePort\\default",
       }),
-      unified: {
+      unified: { searchStart: async (req) => { console.log("SEARCH_START", JSON.stringify(req)); throw new Error("should not hit searchStart"); },
         ...base.application.unified,
         listSources: async () => [source()],
         sourceViews: async () => {
@@ -1101,6 +1101,396 @@ test("declined retirement during pending search reconciles via guarded fresh rea
     assert.ok(rendered.container.querySelector('[data-scene-id="NISAR_L1_PR_RSLC_RACE_001"]'));
     assert.equal(rendered.queryByTestId("stale-batch-banner"), null);
   } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+test("source switch during pending retireSourceView discards late dedicated-geodata row states and raster overlay", async () => {
+  const nisarResourceId = "science.nisar.l.rslc.provisional.v1";
+  const targetResourceId = RESOURCE_ID;
+  const sharedSceneId = "SHARED_RACE_SCENE_DEDICATED";
+  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const freshAt = new Date().toISOString();
+  const sampleDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const base = createWorkbenchTestDesktopShellBridge();
+  const retireDeferred = deferred<boolean>();
+  let retireStarted = false;
+  let dedicatedCalled = false;
+
+  window.localStorage.setItem("eostage.workbench.activeResourceId", nisarResourceId);
+  updateWorkbenchToolOptions({
+    nisarProductLevel: "RSLC",
+    nisarReleaseTiers: ["validated"],
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      desktopActiveResourceGet: async () => nisarResourceId,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[94.8, 29.4], [95.0, 29.4], [95.0, 29.6], [94.8, 29.6], [94.8, 29.4]]],
+        },
+        bbox: { west: 94.8, south: 29.4, east: 95.0, north: 29.6 },
+        crs: "EPSG:4326",
+        display_name: "派镇, 米林市, 林芝市",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset !== "nisar_products") {
+          return base.application.openGeodataQuery(req as never);
+        }
+        dedicatedCalled = true;
+        return {
+          ok: true,
+          dataset: "nisar_products",
+          count: 1,
+          preview_data_url: sampleDataUrl,
+          bbox: [94.8, 29.4, 95.0, 29.6],
+          items: [
+            {
+              id: sharedSceneId,
+              title: sharedSceneId,
+              datetime: "2026-12-10T00:00:00Z",
+              product_level: "RSLC",
+              product_type: "NISAR_RSLC",
+              release_tier: "validated",
+              short_name: "NISAR_L1_RSLC_V1",
+              collection_concept_id: "C3622236985-ASF",
+              href: "https://nisar.asf.earthdatacloud.nasa.gov/NISAR/SHARED_RACE_SCENE_DEDICATED.h5",
+              size_bytes: 26_000_000_000,
+              bbox: [94.8, 29.4, 95.0, 29.6],
+              already_downloaded: true,
+              task_recorded: true,
+              task_id: "task-nisar-late",
+            },
+          ],
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: nisarResourceId,
+            group_id: "nisar",
+            display_name_zh: "NISAR L 波段 SAR",
+            family: "sar",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 250,
+            accounts: ["earthdata"],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+          source(),
+        ],
+        sourceViews: async () => [
+          {
+            resource_id: nisarResourceId,
+            batch_id: "batch-nisar-14d",
+            revision: 0,
+            item_count: 1,
+            searched_at: fourteenDaysAgo,
+            pending_request_id: null,
+            last_error: null,
+          },
+          view("batch-s1-fresh", freshAt),
+        ],
+        retireSourceView: async () => {
+          retireStarted = true;
+          return retireDeferred.promise;
+        },
+        batchPage: async (batchId, revision, page, pageSize) => {
+          if (batchId === "batch-s1-fresh") {
+            return {
+              batch_id: batchId,
+              revision,
+              page,
+              page_size: pageSize,
+              total_count: 1,
+              items: [
+                {
+                  ...storeItem(1),
+                  item_id: sharedSceneId,
+                  display_name: sharedSceneId,
+                },
+              ],
+              rows: [
+                {
+                  item_id: sharedSceneId,
+                  task_id: "task-s1-failed",
+                  task_status: "failed",
+                  item_status: "failed",
+                  actions: [],
+                },
+              ],
+            };
+          }
+          return {
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 1,
+            items: [
+              {
+                ...storeItem(1),
+                item_id: "nisar-old-14d-scene",
+                display_name: "nisar-old-14d-scene",
+              },
+            ],
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector('[data-scene-id="nisar-old-14d-scene"]')),
+    );
+
+    fireEvent.click(rendered.getByRole("button", { name: "检索", exact: true }));
+    await waitFor(() => {
+      assert.equal(dedicatedCalled, true);
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`));
+      assert.equal(retireStarted, true);
+    });
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+
+    // Switch source while retireSourceView is still pending.
+    fireEvent.change(rendered.getByLabelText("来源"), {
+      target: { value: targetResourceId },
+    });
+    await waitFor(() => {
+      const row = rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`) as HTMLElement | null;
+      assert.ok(row !== null);
+      assert.ok(within(row).queryByText("失败") !== null);
+    });
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+
+    // Late retirement resolves after source switch: must NOT overwrite row state or mount overlay.
+    await act(async () => {
+      retireDeferred.resolve(true);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+
+    const rowAfter = rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`) as HTMLElement | null;
+    assert.ok(rowAfter !== null);
+    assert.ok(within(rowAfter).queryByText("失败") !== null);
+    assert.equal(within(rowAfter).queryByText("已完成"), null);
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+  }
+});
+
+test("source switch during pending retireSourceView discards late GEE catalog row states and raster overlay", async () => {
+  const geeResourceId = "science.gee.catalog.v1";
+  const targetResourceId = RESOURCE_ID;
+  const sharedSceneId = "SHARED_RACE_SCENE_GEE";
+  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
+  const freshAt = new Date().toISOString();
+  const sampleDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const base = createWorkbenchTestDesktopShellBridge();
+  const retireDeferred = deferred<boolean>();
+  let retireStarted = false;
+  let geeCatalogCalled = false;
+
+  window.localStorage.setItem("eostage.workbench.activeResourceId", geeResourceId);
+  updateWorkbenchToolOptions({
+    geeAssetId: "COPERNICUS/DEM/GLO30",
+    geeSelectedPresetId: geeResourceId,
+  });
+
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      desktopActiveResourceGet: async () => geeResourceId,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[94.8, 29.4], [95.0, 29.4], [95.0, 29.6], [94.8, 29.6], [94.8, 29.4]]],
+        },
+        bbox: { west: 94.8, south: 29.4, east: 95.0, north: 29.6 },
+        crs: "EPSG:4326",
+        display_name: "派镇, 米林市, 林芝市",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 3,
+        organize_by_product: true,
+        default_output_root: "D:\\ScenePort\\default",
+      }),
+      openGeodataQuery: async (req: Record<string, unknown>) => {
+        if (req.dataset === "gee_account_status") {
+          return { ok: true, configured: true };
+        }
+        if (req.dataset !== "gee_catalog") {
+          return base.application.openGeodataQuery(req as never);
+        }
+        geeCatalogCalled = true;
+        return {
+          ok: true,
+          dataset: "gee_catalog",
+          count: 1,
+          preview_data_url: sampleDataUrl,
+          bbox: [94.8, 29.4, 95.0, 29.6],
+          items: [
+            {
+              id: sharedSceneId,
+              title: sharedSceneId,
+              datetime: "2026-12-10T00:00:00Z",
+              bbox: [94.8, 29.4, 95.0, 29.6],
+              already_downloaded: true,
+              task_recorded: true,
+              task_id: "task-gee-late",
+            },
+          ],
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [
+          {
+            resource_id: geeResourceId,
+            group_id: "gee",
+            display_name_zh: "Google Earth Engine",
+            family: "gee",
+            search_mode: "sar",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 100,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+          source(),
+        ],
+        sourceViews: async () => [
+          {
+            resource_id: geeResourceId,
+            batch_id: "batch-gee-14d",
+            revision: 0,
+            item_count: 1,
+            searched_at: fourteenDaysAgo,
+            pending_request_id: null,
+            last_error: null,
+          },
+          view("batch-s1-fresh", freshAt),
+        ],
+        retireSourceView: async () => {
+          retireStarted = true;
+          return retireDeferred.promise;
+        },
+        batchPage: async (batchId, revision, page, pageSize) => {
+          if (batchId === "batch-s1-fresh") {
+            return {
+              batch_id: batchId,
+              revision,
+              page,
+              page_size: pageSize,
+              total_count: 1,
+              items: [
+                {
+                  ...storeItem(1),
+                  item_id: sharedSceneId,
+                  display_name: sharedSceneId,
+                },
+              ],
+              rows: [
+                {
+                  item_id: sharedSceneId,
+                  task_id: "task-s1-failed",
+                  task_status: "failed",
+                  item_status: "failed",
+                  actions: [],
+                },
+              ],
+            };
+          }
+          return {
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: 1,
+            items: [
+              {
+                ...storeItem(1),
+                item_id: "gee-old-14d-scene",
+                display_name: "gee-old-14d-scene",
+              },
+            ],
+            rows: [],
+          };
+        },
+      },
+    },
+  });
+
+  const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    window.location.hash = "#/workbench";
+    const rendered = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+    await waitFor(() =>
+      assert.ok(rendered.container.querySelector('[data-scene-id="gee-old-14d-scene"]')),
+    );
+
+    const startBtn = rendered.getByTestId("btn-start-search") as HTMLButtonElement;
+    fireEvent.click(startBtn);
+    await waitFor(() => {
+      assert.equal(geeCatalogCalled, true);
+      assert.ok(rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`));
+      assert.equal(retireStarted, true);
+    });
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+
+    // Switch source while retireSourceView is still pending.
+    fireEvent.change(rendered.getByLabelText("来源"), {
+      target: { value: targetResourceId },
+    });
+    await waitFor(() => {
+      const row = rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`) as HTMLElement | null;
+      assert.ok(row !== null);
+      assert.ok(within(row).queryByText("失败") !== null);
+    });
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+
+    // Late retirement resolves after source switch: must NOT overwrite row state or mount overlay.
+    await act(async () => {
+      retireDeferred.resolve(true);
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+
+    const rowAfter = rendered.container.querySelector(`[data-scene-id="${sharedSceneId}"]`) as HTMLElement | null;
+    assert.ok(rowAfter !== null);
+    assert.ok(within(rowAfter).queryByText("失败") !== null);
+    assert.equal(within(rowAfter).queryByText("已完成"), null);
+    assert.equal(rendered.queryByTestId("btn-toggle-geodata-raster-overlay"), null);
+  } finally {
+    updateWorkbenchToolOptions({ selectedProviders: {} });
     HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
   }
 });

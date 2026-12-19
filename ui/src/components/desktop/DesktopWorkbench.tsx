@@ -5675,10 +5675,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              const postActivateResultVersion = geodataResultVersionRef.current;
               const retireOutcome = await retireStaleSourceViewForResource(
                 effectiveResourceId,
                 staleRetirementCtx,
               );
+              const isPostActivateCtx = () =>
+                canUpdateActiveView() &&
+                geodataResultVersionRef.current === postActivateResultVersion;
+              if (!isPostActivateCtx()) {
+                finishSearchBusy();
+                return false;
+              }
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -6305,10 +6313,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              const postActivateResultVersion = geodataResultVersionRef.current;
               const retireOutcome = await retireStaleSourceViewForResource(
                 effectiveResourceId,
                 staleRetirementCtx,
               );
+              const isPostActivateCtx = () =>
+                canUpdateActiveView() &&
+                geodataResultVersionRef.current === postActivateResultVersion;
+              if (!isPostActivateCtx()) {
+                finishSearchBusy();
+                return false;
+              }
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -6391,7 +6407,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       count: mapped.length,
                       hint: authHint,
                     });
-              if (isCurrentSearch() && isCurrentResultContext()) {
+              if (isPostActivateCtx()) {
                 setInlineToolResult({ ok: true, message: summaryMsg });
                 if (retireOutcome.ok) {
                   if (
