@@ -777,6 +777,20 @@ impl Drop for TempFileLifecycleGuard {
     }
 }
 
+fn abort_channel_and_wait<T>(
+    rx: mpsc::Receiver<T>,
+    attempt_cancelled: &AtomicBool,
+    temp_lifecycle: Option<&Arc<TempFileLifecycle>>,
+) {
+    attempt_cancelled.store(true, Ordering::SeqCst);
+    // Drop `rx` BEFORE waiting on `temp_lifecycle` so any unread `Ok(StagedDownload)`
+    // queued in the channel closes its handle, unlinks `.part`, and notifies Condvar.
+    drop(rx);
+    if let Some(lc) = temp_lifecycle {
+        lc.abort_and_wait();
+    }
+}
+
 fn run_with_hard_deadline_cancellable<T, E, F>(
     deadline: Instant,
     timeout_code: &str,
@@ -819,20 +833,14 @@ where
 
     loop {
         if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            attempt_cancelled.store(true, Ordering::SeqCst);
-            if let Some(lc) = temp_lifecycle {
-                lc.abort_and_wait();
-            }
+            abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
             return Err(E::from(format!(
                 "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
             )));
         }
         let now = Instant::now();
         if now >= deadline {
-            attempt_cancelled.store(true, Ordering::SeqCst);
-            if let Some(lc) = temp_lifecycle {
-                lc.abort_and_wait();
-            }
+            abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
             return Err(E::from(format!(
                 "{timeout_code}: 更新网络操作超出总时间预算"
             )));
@@ -844,18 +852,11 @@ where
             Ok(res) => return res,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                abort_channel_and_wait(rx, attempt_cancelled, temp_lifecycle);
                 if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                    attempt_cancelled.store(true, Ordering::SeqCst);
-                    if let Some(lc) = temp_lifecycle {
-                        lc.abort_and_wait();
-                    }
                     return Err(E::from(format!(
                         "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
                     )));
-                }
-                attempt_cancelled.store(true, Ordering::SeqCst);
-                if let Some(lc) = temp_lifecycle {
-                    lc.abort_and_wait();
                 }
                 return Err(E::from(format!(
                     "{timeout_code}: 更新网络操作超出总时间预算"
@@ -2455,8 +2456,12 @@ fn check_latest_release_from_url_inner(
 struct TempFileCleanupGuard(Option<PathBuf>);
 
 impl TempFileCleanupGuard {
-    fn new(path: PathBuf) -> Self {
-        Self(Some(path))
+    fn unarmed() -> Self {
+        Self(None)
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.0 = Some(path);
     }
 
     fn disarm(&mut self) {
@@ -4665,7 +4670,7 @@ fn download_and_apply_app_update_inner_with_controls(
                         std::process::id(),
                         unique_suffix
                     ));
-                    let cleanup = TempFileCleanupGuard::new(temp_path.clone());
+                    let mut cleanup = TempFileCleanupGuard::unarmed();
                     let mut temp_opts = OpenOptions::new();
                     temp_opts.read(true).write(true).create_new(true);
                     #[cfg(unix)]
@@ -4673,6 +4678,10 @@ fn download_and_apply_app_update_inner_with_controls(
                     let mut temp_file = temp_opts.open(&temp_path).map_err(|e| {
                         DirectFetchError::Terminal(format!("创建独占临时更新文件失败: {e}"))
                     })?;
+                    // Arm unlink ONLY after exclusive create_new succeeds so AlreadyExists
+                    // collisions never unlink a pre-existing file, while preserving
+                    // close-handle -> unlink -> notify drop order.
+                    cleanup.arm(temp_path.clone());
 
                     let mut hasher = Sha256::new();
                     let mut written: u64 = 0;
@@ -8234,35 +8243,62 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let tmp = TestTempDir::new("upd-lifecycle-condvar");
         let part_path = tmp.path().join(".part-sync-test.dmg");
 
-        // Case 1: Worker enters lifecycle before abort -> abort_and_wait blocks on Condvar until
-        // handle is closed and .part file is unlinked (even if worker holds it for >1s? Here 120ms).
+        // Case 1: Worker enters lifecycle before abort -> abort_and_wait blocks deterministically
+        // on Condvar until the release barrier allows handle close + .part unlink.
         let lc = Arc::new(TempFileLifecycle::default());
         let lc_worker = Arc::clone(&lc);
         let path_worker = part_path.clone();
         let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
         let worker = std::thread::spawn(move || {
             let _guard = lc_worker.try_enter().expect("enter before abort");
-            let _cleanup = TempFileCleanupGuard::new(path_worker.clone());
+            let mut cleanup = TempFileCleanupGuard::unarmed();
             let _f = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
                 .open(&path_worker)
                 .expect("create .part file");
+            cleanup.arm(path_worker);
             entered_tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(120));
-            // Reverse drop order: _f closes -> _cleanup unlinks -> _guard notifies Condvar.
+            release_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("release barrier");
+            // Reverse drop order: _f closes -> cleanup unlinks -> _guard notifies Condvar.
         });
 
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("worker must enter lifecycle");
         assert!(part_path.exists());
-        lc.abort_and_wait();
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let lc_waiter = Arc::clone(&lc);
+        let waiter = std::thread::spawn(move || {
+            lc_waiter.abort_and_wait();
+            done_tx.send(()).unwrap();
+        });
+
+        // While worker still holds the file inside the lifecycle guard, abort_and_wait must NOT return.
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "abort_and_wait must remain blocked until worker closes and unlinks .part"
+        );
+        assert!(part_path.exists());
+
+        // Release worker barrier -> waiter wakes immediately after unlink.
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("abort_and_wait must complete after unlink");
         assert!(
             !part_path.exists(),
             "abort_and_wait must NOT return before .part file is unlinked"
         );
+        waiter.join().unwrap();
         worker.join().unwrap();
 
         // Case 2: Cancel happens BEFORE worker enters lifecycle -> try_enter rejects without creating file.
@@ -8276,6 +8312,88 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .into_message()
             .contains(UPDATE_DOWNLOAD_CANCELLED_CODE));
         assert!(!part_path.exists());
+    }
+
+    #[test]
+    fn cancel_with_queued_staged_result_drops_rx_without_deadlock() {
+        let tmp = TestTempDir::new("upd-cancel-queued-rx");
+        let part_path = tmp.path().join(".part-queued-rx.dmg");
+        let lc = Arc::new(TempFileLifecycle::default());
+        let attempt_cancel = Arc::new(AtomicBool::new(false));
+
+        struct QueuedTemp {
+            _file: File,
+            _cleanup: TempFileCleanupGuard,
+            _lifecycle: TempFileLifecycleGuard,
+        }
+
+        // Deterministically enqueue an unread Ok(QueuedTemp) inside `tx`/`rx`
+        // BEFORE abort_channel_and_wait runs (without drop(rx), abort_and_wait would deadlock forever).
+        let (tx, rx) = mpsc::sync_channel::<Result<QueuedTemp, String>>(1);
+        let guard = lc.try_enter().expect("enter lifecycle");
+        let mut cleanup = TempFileCleanupGuard::unarmed();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .expect("create queued .part");
+        cleanup.arm(part_path.clone());
+        tx.try_send(Ok(QueuedTemp {
+            _file: file,
+            _cleanup: cleanup,
+            _lifecycle: guard,
+        }))
+        .expect("enqueue unread staged result");
+        assert!(part_path.exists());
+
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let lc_waiter = Arc::clone(&lc);
+        let attempt_cancel_waiter = Arc::clone(&attempt_cancel);
+        let waiter = std::thread::spawn(move || {
+            abort_channel_and_wait(rx, &attempt_cancel_waiter, Some(&lc_waiter));
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("drop(rx) must prevent self-deadlock on queued Ok(StagedDownload)");
+        waiter.join().unwrap();
+        assert!(attempt_cancel.load(Ordering::Acquire));
+        assert!(
+            !part_path.exists(),
+            "queued .part file must be unlinked immediately when rx is dropped"
+        );
+    }
+
+    #[test]
+    fn cleanup_guard_does_not_unlink_preexisting_file_on_create_new_collision() {
+        let tmp = TestTempDir::new("upd-cleanup-collision");
+        let existing_path = tmp.path().join(".part-existing.dmg");
+        fs::write(&existing_path, b"keep-me-intact").expect("seed preexisting file");
+
+        let open_res = (|| -> Result<File, std::io::Error> {
+            let mut cleanup = TempFileCleanupGuard::unarmed();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&existing_path)?;
+            cleanup.arm(existing_path.clone());
+            Ok(file)
+        })();
+        assert_eq!(
+            open_res.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(
+            existing_path.exists(),
+            "AlreadyExists collision must NEVER unlink a pre-existing file"
+        );
+        assert_eq!(
+            fs::read(&existing_path).expect("read preexisting file"),
+            b"keep-me-intact"
+        );
     }
 
     #[test]
