@@ -735,3 +735,32 @@ test("AdminRegionSearch late search, preview, and basket errors after dismiss or
   fireEvent.click(view.getByTestId("aoi-admin-error-dismiss"));
   await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") === null));
 });
+
+test("AdminRegionSearch clear catches rejected onReplaceAoi without unhandled rejection", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const view = render(
+      <AdminRegionSearch
+        workingAoi={oldBbox}
+        workingGeometry={oldGeometry}
+        aoiLabel="武汉市"
+        areaText=""
+        errorResetRevision={0}
+        onPreviewGeometry={() => {}}
+        onReplaceAoi={() => Promise.reject(new Error("清除工作范围失败"))}
+        services={{
+          search: async () => ok([]),
+          resolve: async () => candidate,
+        }}
+      />,
+    );
+    fireEvent.click(view.getByTestId("aoi-search-clear"));
+    await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+    assert.match(view.getByTestId("aoi-admin-error-banner").textContent || "", /清除工作范围失败/);
+    assert.equal(unhandled.length, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});

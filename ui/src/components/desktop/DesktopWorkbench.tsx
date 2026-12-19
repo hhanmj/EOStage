@@ -1024,6 +1024,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // 2. 空间范围 (AOI) 核心状态
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [aoiErrorResetRevision, setAoiErrorResetRevision] = useState(0);
+  const aoiSelectionVersionRef = useRef(0);
   const [runtimeComponentPrompt, setRuntimeComponentPrompt] = useState<{
     open: boolean;
     missingComponents: RequiredRuntimeComponentId[];
@@ -11002,8 +11003,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       return;
     }
     if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
+    const selectionVersion = ++aoiSelectionVersionRef.current;
     try {
       const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary");
+      if (selectionVersion !== aoiSelectionVersionRef.current) return;
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAdminFailed")));
       const authBbox =
         Array.isArray((res as any).bbox) && (res as any).bbox.length === 4
@@ -11029,6 +11032,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         authoritySource: "administrative_boundary",
       });
     } catch (err) {
+      if (selectionVersion !== aoiSelectionVersionRef.current) return;
       emitTopToast({
         text: formatAoiSaveError(err, translate("mapWorkbench.desktop.saveAdminException")),
         tone: "danger",
@@ -13640,6 +13644,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 return handleSelectAdminBoundary(geojson, displayName, bboxTuple, { fromInline: true });
               }}
               onImportVectorSuccess={(geometry, bbox, label) => {
+                aoiSelectionVersionRef.current += 1;
                 setWorkingGeometry(geometry);
                 setWorkingAoiState(bbox);
                 setAoiLabel(label);

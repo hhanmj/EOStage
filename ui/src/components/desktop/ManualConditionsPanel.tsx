@@ -1049,18 +1049,24 @@ export function ManualConditionsPanel({
   const showSearchElapsed = searching && searchElapsedSeconds >= 1;
   const [vectorError, setVectorError] = useState<string | null>(null);
   const vectorImportVersionRef = useRef(0);
+  const vectorImportOwnerRef = useRef(0);
   const lastAoiErrorResetRef = useRef(aoiErrorResetRevision);
   const clearVectorError = useCallback(() => {
     vectorImportVersionRef.current += 1;
     setVectorError(null);
   }, []);
+  const cancelVectorImportAndError = useCallback(() => {
+    vectorImportVersionRef.current += 1;
+    vectorImportOwnerRef.current += 1;
+    setVectorError(null);
+    setVectorBusy(false);
+  }, []);
   useEffect(() => {
     if (aoiErrorResetRevision !== lastAoiErrorResetRef.current) {
       lastAoiErrorResetRef.current = aoiErrorResetRevision;
-      clearVectorError();
-      setVectorBusy(false);
+      cancelVectorImportAndError();
     }
-  }, [aoiErrorResetRevision, clearVectorError]);
+  }, [aoiErrorResetRevision, cancelVectorImportAndError]);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [vectorInputRevision, setVectorInputRevision] = useState(0);
@@ -1762,11 +1768,15 @@ export function ManualConditionsPanel({
     displayField: string,
     displayName: string,
     existingVersion?: number,
+    existingOwner?: number,
   ) => {
     const reqVersion = existingVersion ?? ++vectorImportVersionRef.current;
+    const importOwner = existingOwner ?? ++vectorImportOwnerRef.current;
     if (!preview.geojson) {
       if (reqVersion === vectorImportVersionRef.current) {
         setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
+      }
+      if (importOwner === vectorImportOwnerRef.current) {
         setVectorBusy(false);
       }
       return;
@@ -1802,7 +1812,7 @@ export function ManualConditionsPanel({
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (importOwner === vectorImportOwnerRef.current) {
         setVectorBusy(false);
       }
     }
@@ -1810,6 +1820,7 @@ export function ManualConditionsPanel({
 
   const processVectorFiles = async (files: readonly File[]) => {
     const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
     if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
       setVectorBusy(false);
@@ -1845,7 +1856,7 @@ export function ManualConditionsPanel({
           )
         : [];
       const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
-      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion);
+      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion, importOwner);
     } catch (err) {
       if (reqVersion !== vectorImportVersionRef.current) return;
       setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
@@ -1856,7 +1867,7 @@ export function ManualConditionsPanel({
         }
       }
     } finally {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (importOwner === vectorImportOwnerRef.current) {
         setVectorBusy(false);
       }
     }
@@ -1873,6 +1884,7 @@ export function ManualConditionsPanel({
 
   const importDroppedPaths = async (paths: readonly string[]) => {
     const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
@@ -1899,7 +1911,7 @@ export function ManualConditionsPanel({
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (importOwner === vectorImportOwnerRef.current) {
         setVectorBusy(false);
       }
     }
@@ -1920,6 +1932,7 @@ export function ManualConditionsPanel({
       return;
     }
     const reqVersion = ++vectorImportVersionRef.current;
+    const importOwner = ++vectorImportOwnerRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
@@ -1935,7 +1948,7 @@ export function ManualConditionsPanel({
         setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       }
     } finally {
-      if (reqVersion === vectorImportVersionRef.current) {
+      if (importOwner === vectorImportOwnerRef.current) {
         setVectorBusy(false);
       }
     }
@@ -2161,10 +2174,13 @@ export function ManualConditionsPanel({
             areaText={aoiAreaText}
             errorResetRevision={aoiErrorResetRevision}
             onReplaceAoi={async (geometry, displayName, bboxTuple) => {
-              clearVectorError();
-              setVectorBusy(false);
+              cancelVectorImportAndError();
+              const versionAfterStart = vectorImportVersionRef.current;
               await onReplaceAoi(geometry, displayName, bboxTuple);
-              clearVectorError();
+              // Do not cancel or clear a newer vector import that started while this save was in flight.
+              if (vectorImportVersionRef.current === versionAfterStart) {
+                clearVectorError();
+              }
             }}
             onPreviewGeometry={onPreviewAdminGeometry}
           />
@@ -2304,8 +2320,7 @@ export function ManualConditionsPanel({
           <button
             type="button"
             onClick={() => {
-              clearVectorError();
-              setVectorBusy(false);
+              cancelVectorImportAndError();
               onResetParams();
             }}
             className="inline-flex items-center gap-1 text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover rounded-sp-sm px-2 py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"

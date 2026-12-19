@@ -720,8 +720,9 @@ export function AdminRegionSearch({
                   title={t("mapWorkbench.admin.clearSpatialExtentAria")}
                   aria-label={t("mapWorkbench.admin.clearSpatialExtentAria")}
                   onClick={() => {
-                    applyVersionRef.current += 1;
+                    const clearVersion = ++applyVersionRef.current;
                     dismissError();
+                    const clearEpoch = errorEpochRef.current;
                     setDraft(null);
                     setCandidates([]);
                     setNotice(null);
@@ -730,7 +731,15 @@ export function AdminRegionSearch({
                     setBookmarksOpen(false);
                     onPreviewGeometry(null);
                     if (workingAoi !== null) {
-                      void onReplaceAoi(null, "", null);
+                      void onReplaceAoi(null, "", null).catch((reason) => {
+                        if (
+                          mounted.current &&
+                          applyVersionRef.current === clearVersion &&
+                          errorEpochRef.current === clearEpoch
+                        ) {
+                          setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+                        }
+                      });
                     }
                   }}
                   className="rounded p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"

@@ -414,3 +414,42 @@ test("bridge AOI preview, normalize, and vectorImportErrorMessage preserve genui
     Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__TAURI_INTERNALS__");
   }
 });
+
+test("overlapping admin save finishing during a newer vector import never leaves vectorBusy stuck", async () => {
+  let finishAdminSave!: () => void;
+  let resolveVectorPreview: ((value: unknown) => void) | null = null;
+  installApi(() => new Promise((resolve) => { resolveVectorPreview = resolve; }));
+
+  const view = render(
+    <ManualConditionsPanel
+      {...panelProps({
+        onReplaceAoi: () => new Promise<void>((resolve) => { finishAdminSave = resolve; }),
+      })}
+    />,
+  );
+  // Start an admin clear/replace save (stays pending).
+  fireEvent.click(view.getByTestId("aoi-search-clear"));
+  await waitFor(() => assert.equal(typeof finishAdminSave, "function"));
+
+  // While admin save is still in flight, start a newer vector import.
+  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["<kml/>"], "newer.kml")] } });
+  await waitFor(() => assert.equal(typeof resolveVectorPreview, "function"));
+  const importBtn = view.getByRole("button", { name: "导入矢量" }) as HTMLButtonElement;
+  assert.equal(importBtn.disabled, true);
+
+  // Earlier admin save resolves now — must NOT cancel or freeze vectorBusy on the newer import!
+  finishAdminSave();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  // Complete the newer vector import with a failure — vectorBusy MUST release cleanly and show its error.
+  resolveVectorPreview!({
+    ok: false,
+    code: "AOI_GEOMETRY_INVALID",
+    error: "矢量文件预览失败",
+    context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
+  });
+  await waitFor(() => assert.equal(importBtn.disabled, false));
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") !== null));
+  assert.match(view.getByTestId("aoi-vector-error-banner").textContent || "", /KML Polygon ring 点数不足/);
+});

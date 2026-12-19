@@ -3641,6 +3641,62 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn contains_unix_absolute_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b'/' {
+            continue;
+        }
+        let at_token_start = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'(' | b'[' | b'{' | b':' | b',' | b';' | b'"' | b'\'' | b'='
+            )
+            || text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| matches!(prev, '，' | '：' | '（' | '【' | '；'));
+        if at_token_start
+            && bytes.get(idx + 1).is_some_and(|next| {
+                next.is_ascii_alphanumeric() || matches!(*next, b'_' | b'-' | b'.')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_host_port(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b':' {
+            continue;
+        }
+        let digit_len = bytes[idx + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            continue;
+        }
+        let id_len = bytes[..idx]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'.' | b'-' | b'_'))
+            .count();
+        if id_len == 0 {
+            continue;
+        }
+        let ident_lower = text[idx - id_len..idx].to_ascii_lowercase();
+        if matches!(ident_lower.as_str(), "epsg" | "crs" | "ogc" | "urn") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
     let bounded = !trimmed.is_empty() && trimmed.chars().count() <= 240;
@@ -3680,35 +3736,45 @@ fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
                 ))
     });
     let lower = trimmed.to_ascii_lowercase();
-    let blocked_pattern = [
-        "password",
-        "token",
-        "secret",
-        "authorization",
-        "bearer",
-        "://",
-        ":\\",
-        "\\\\",
-        "/users/",
-        "/volumes/",
-        "/home/",
-        "/var/",
-        "/tmp/",
-        "/opt/",
-        "/etc/",
-        "/private/",
-        "/library/",
-        "select ",
-        "insert ",
-        "update ",
-        "delete ",
-        "drop ",
-        "union ",
-        "sqlite",
-        "stack backtrace",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
+    let blocked_pattern = contains_unix_absolute_path(trimmed)
+        || contains_host_port(trimmed)
+        || [
+            "password",
+            "token",
+            "secret",
+            "authorization",
+            "bearer",
+            "://",
+            ":\\",
+            "\\\\",
+            "/users/",
+            "/volumes/",
+            "/home/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/etc/",
+            "/private/",
+            "/library/",
+            "select ",
+            "insert ",
+            "update ",
+            "delete ",
+            "drop ",
+            "union ",
+            "alter table",
+            "create table",
+            "pragma ",
+            "attach ",
+            "truncate ",
+            "exec ",
+            "execute ",
+            "into outfile",
+            "sqlite",
+            "stack backtrace",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
     if bounded && safe && !blocked_pattern {
         trimmed.to_owned()
     } else {
@@ -3891,6 +3957,18 @@ mod tests {
         .concat();
         let mac_home_path = ["AOI /", "Use", "rs", "/example/bad.kml"].concat();
         let mac_vol_path = ["AOI /", "Vol", "umes", "/SampleDrive/bad.kml"].concat();
+        let valid_formats = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)".to_owned(),
+        });
+        assert_eq!(
+            valid_formats.context.as_deref(),
+            Some("AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)")
+        );
+        assert_eq!(
+            valid_formats.message_key,
+            "application_service.invalid_request"
+        );
+
         let blocked_reasons = [
             "AOI <script>alert(1)</script>",
             "AOI line1\nline2",
@@ -3900,9 +3978,21 @@ mod tests {
             "AOI INSERT INTO tasks VALUES (1)",
             "AOI DROP TABLE tasks",
             "AOI UNION SELECT secret FROM users",
+            "AOI ALTER TABLE tasks",
+            "AOI CREATE TABLE x (id INT)",
+            "AOI PRAGMA table_info(tasks)",
+            "AOI ATTACH foo AS bar",
+            "AOI TRUNCATE tasks",
+            "AOI EXEC sp_help",
+            "AOI EXECUTE sp_help",
+            "AOI INTO OUTFILE x",
             "AOI sqlite error: locked",
             "AOI https://example.com/bad.kml",
             "AOI ftp://host.internal/aoi.kml",
+            "AOI /srv/data/a.kml",
+            "AOI db.internal:5432",
+            "AOI localhost:8080",
+            "AOI 127.0.0.1:5432",
             win_path.as_str(),
             mac_home_path.as_str(),
             mac_vol_path.as_str(),
