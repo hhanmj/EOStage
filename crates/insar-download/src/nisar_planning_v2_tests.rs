@@ -16632,10 +16632,15 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
     assert!(result.complete());
     let _ = server.finish();
 
+    use crate::nisar_science_transfer_v2::NisarSubsetScienceAuthorityV2;
     let ws = bootstrap.science_workspace_v2();
+    let remote_source = authority.remote_source();
     let real_bytes =
         crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
-            ws, &work, physical,
+            ws,
+            &work,
+            physical,
+            remote_source,
         );
     assert!(
         real_bytes > 0,
@@ -16651,6 +16656,7 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
             ws,
             &wrong_work,
             physical,
+            remote_source,
         ),
         0
     );
@@ -16662,7 +16668,10 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
         .unwrap();
     assert_eq!(
         crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
-            ws, &work, physical,
+            ws,
+            &work,
+            physical,
+            remote_source,
         ),
         0
     );
@@ -16679,7 +16688,41 @@ fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() 
         .unwrap();
     assert_eq!(
         crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
-            ws, &work, physical,
+            ws,
+            &work,
+            physical,
+            remote_source,
+        ),
+        0
+    );
+
+    // 4) Untouched & valid checkpoint JSON, but 1 byte flipped inside ranges.part -> 0 bytes.
+    ws.persist_science_checkpoint_v2(&raw).unwrap();
+    let first_start = serde_json::from_str::<serde_json::Value>(&raw).unwrap()["completed_ranges"]
+        [0]["start"]
+        .as_u64()
+        .unwrap();
+    {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ws.part_path())
+            .unwrap();
+        let mut b = [0_u8; 1];
+        f.seek(SeekFrom::Start(first_start)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= 0xFF;
+        f.seek(SeekFrom::Start(first_start)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_all().unwrap();
+    }
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &work,
+            physical,
+            remote_source,
         ),
         0
     );

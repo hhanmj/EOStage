@@ -1357,24 +1357,20 @@ impl ProductionDownloadWorker {
         // recovery workspace must already exist; open it, never recreate it
         // (a removed old-path junction must not yield a fresh empty root).
         let anchored = stored_science_anchor.is_some();
-        let workspace_root = match try_nisar_subset_v2_recovery_workspace_root(&work) {
-            Ok(root) => root,
-            Err(_) => {
-                let failure =
-                    crate::nisar_workspace_rebinding_v2::recovery_workspace_failure_v2(anchored);
-                return failure_result(
-                    &work,
-                    destination,
-                    failure.code,
-                    &failure.reason_zh,
-                    failure.retryable,
-                );
+        let opened = match try_nisar_subset_v2_recovery_workspace_root_pinned(&work) {
+            Ok((workspace_root, pinned_staging)) => {
+                if anchored {
+                    drop(pinned_staging);
+                    Hdf5RangeWorkspaceV1::open_existing(workspace_root)
+                } else if let Some(pinned) = pinned_staging {
+                    let result = create_and_open_pinned_staging_workspace(&pinned, &workspace_root);
+                    drop(pinned);
+                    result
+                } else {
+                    Hdf5RangeWorkspaceV1::new(workspace_root)
+                }
             }
-        };
-        let opened = if anchored {
-            Hdf5RangeWorkspaceV1::open_existing(workspace_root)
-        } else {
-            Hdf5RangeWorkspaceV1::new(workspace_root)
+            Err(error) => Err(error),
         };
         let workspace = match opened {
             Ok(workspace) => workspace,
@@ -1727,12 +1723,25 @@ impl ProductionDownloadWorker {
             let planned_bytes = physical
                 .estimated_execution_transfer_response_bytes()
                 .unwrap_or(0);
-            let verified_completed_bytes =
-                crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
-                    bootstrap.science_workspace_v2(),
+            let verified_completed_bytes = match bootstrap.resolved_asset_v2().ok().and_then(|asset| {
+                crate::nisar_science_transfer_v2::NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
+                    asset.effective_url(),
                     &work,
+                    &completed,
                     &physical,
-                );
+                )
+                .ok()
+            }) {
+                Some(remote_source) => {
+                    crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+                        bootstrap.science_workspace_v2(),
+                        &work,
+                        &physical,
+                        &remote_source,
+                    )
+                }
+                None => 0,
+            };
             remaining_staging_transfer_bytes(
                 planned_bytes,
                 verified_completed_bytes,
@@ -5380,7 +5389,10 @@ fn mkdirat_and_open_child_non_symlink_dir(
 }
 
 #[cfg(unix)]
-fn remove_dir_contents_at(dir_fd: std::os::fd::RawFd) -> Result<(), Hdf5RangeTransferError> {
+fn remove_dir_contents_at(
+    dir_fd: std::os::fd::RawFd,
+    skip_top_level_name: Option<&std::ffi::CStr>,
+) -> Result<(), Hdf5RangeTransferError> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: duplicating a live directory descriptor gives `fdopendir` its own FD to close.
@@ -5419,6 +5431,9 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::RawFd) -> Result<(), Hdf5RangeTra
         if name.to_bytes() == b"." || name.to_bytes() == b".." {
             continue;
         }
+        if skip_top_level_name == Some(name) {
+            continue;
+        }
         // SAFETY: `entry` is non-null from `readdir`.
         let d_type = unsafe { (*entry).d_type };
         entries.push((name.to_owned(), d_type));
@@ -5454,7 +5469,7 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::RawFd) -> Result<(), Hdf5RangeTra
                 std::ffi::OsStr::from_bytes(name.as_bytes()),
             )
             .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
-            remove_dir_contents_at(child_fd.0.as_raw_fd())?;
+            remove_dir_contents_at(child_fd.0.as_raw_fd(), None)?;
             drop(child_fd);
             // SAFETY: `dir_fd` is pinned and `AT_REMOVEDIR` removes only an empty child directory.
             if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -5476,7 +5491,7 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::RawFd) -> Result<(), Hdf5RangeTra
 #[cfg(unix)]
 fn try_acquire_lock_at_dirfd(
     workspace_fd: std::os::fd::RawFd,
-) -> Result<Option<std::fs::File>, Hdf5RangeTransferError> {
+) -> Result<std::fs::File, Hdf5RangeTransferError> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::MetadataExt;
     let c_lock = c"range-workspace-v1.lock";
@@ -5484,10 +5499,6 @@ fn try_acquire_lock_at_dirfd(
     // SAFETY: `workspace_fd` is pinned and `O_NOFOLLOW` refuses symlinks.
     let fd = unsafe { libc::openat(workspace_fd, c_lock.as_ptr(), flags) };
     if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
         return Err(Hdf5RangeTransferError::WorkspaceInvalid);
     }
     // SAFETY: `fd` is a newly opened owned descriptor returned by `openat`.
@@ -5499,10 +5510,42 @@ fn try_acquire_lock_at_dirfd(
         return Err(Hdf5RangeTransferError::WorkspaceInvalid);
     }
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(Hdf5RangeTransferError::WorkspaceBusy),
         Err(std::fs::TryLockError::Error(_)) => Err(Hdf5RangeTransferError::WorkspaceInvalid),
     }
+}
+
+#[cfg(unix)]
+struct PinnedStagingParentGuard {
+    _base_fd: ProbeDirFd,
+    _output_key_fd: ProbeDirFd,
+    recovery_fd: ProbeDirFd,
+    item_hash_name: std::ffi::OsString,
+}
+
+#[cfg(not(unix))]
+struct PinnedStagingParentGuard;
+
+#[cfg(unix)]
+fn create_and_open_pinned_staging_workspace(
+    pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    use std::os::fd::AsRawFd;
+    let _ws_fd = mkdirat_and_open_child_non_symlink_dir(
+        pinned.recovery_fd.0.as_raw_fd(),
+        &pinned.item_hash_name,
+    )?;
+    Hdf5RangeWorkspaceV1::open_existing(workspace_root.to_path_buf())
+}
+
+#[cfg(not(unix))]
+fn create_and_open_pinned_staging_workspace(
+    _pinned: &PinnedStagingParentGuard,
+    workspace_root: &std::path::Path,
+) -> Result<Hdf5RangeWorkspaceV1, Hdf5RangeTransferError> {
+    Hdf5RangeWorkspaceV1::new(workspace_root.to_path_buf())
 }
 
 #[cfg(unix)]
@@ -5806,7 +5849,7 @@ fn ensure_and_pin_staging_workspace_path(
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
-) -> Result<PathBuf, Hdf5RangeTransferError> {
+) -> Result<(PathBuf, PinnedStagingParentGuard), Hdf5RangeTransferError> {
     let candidate = nisar_subset_v2_sparse_staging_workspace_root_for(
         staging_base,
         output_root,
@@ -5868,15 +5911,15 @@ fn ensure_and_pin_staging_workspace_path(
         };
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `recovery_fd` is live, `c_item` is NUL-terminated, `AT_SYMLINK_NOFOLLOW` never follows symlinks.
-        if unsafe {
+        let rc = unsafe {
             libc::fstatat(
                 recovery_fd.0.as_raw_fd(),
                 c_item.as_ptr(),
                 st.as_mut_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
             )
-        } == 0
-        {
+        };
+        if rc == 0 {
             // SAFETY: `fstatat` returned 0.
             let mode = unsafe { st.assume_init().st_mode };
             if (mode & libc::S_IFMT) != libc::S_IFDIR {
@@ -5885,8 +5928,19 @@ fn ensure_and_pin_staging_workspace_path(
             let _ws_fd =
                 open_pinned_child_non_symlink_dir(recovery_fd.0.as_raw_fd(), item_hash_name)
                     .ok_or(Hdf5RangeTransferError::WorkspaceInvalid)?;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+            }
         }
-        Ok(candidate)
+        let guard = PinnedStagingParentGuard {
+            _base_fd: base_fd,
+            _output_key_fd: output_key_fd,
+            recovery_fd,
+            item_hash_name: item_hash_name.to_os_string(),
+        };
+        Ok((candidate, guard))
     }
     #[cfg(not(unix))]
     {
@@ -5920,7 +5974,7 @@ fn ensure_and_pin_staging_workspace_path(
             return Err(Hdf5RangeTransferError::WorkspaceInvalid);
         }
         let _ = (output_key_name, item_hash_name);
-        Ok(candidate)
+        Ok((candidate, PinnedStagingParentGuard))
     }
 }
 
@@ -5946,13 +6000,36 @@ fn cleanup_off_volume_sparse_staging_if_unlocked(
         else {
             return Ok(false);
         };
-        let lock_file = try_acquire_lock_at_dirfd(workspace_fd.0.as_raw_fd())?;
-        // Delete strictly descriptor-relative inside `workspace_fd` (ZERO path-based reopens).
-        remove_dir_contents_at(workspace_fd.0.as_raw_fd())?;
-        drop(lock_file);
-        drop(workspace_fd);
+        // Hold an exclusive non-blocking flock on the pinned workspace directory fd
+        // AND on the required lock file fd across all child unlinks AND AT_REMOVEDIR.
+        // If either lock cannot be acquired, skip cleanup safely without deleting anything.
+        // SAFETY: `workspace_fd` is a valid pinned directory descriptor.
+        if unsafe { libc::flock(workspace_fd.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Ok(false);
+        }
+        let lock_file = match try_acquire_lock_at_dirfd(workspace_fd.0.as_raw_fd()) {
+            Ok(file) => file,
+            Err(_) => return Ok(false),
+        };
+        // Delete all children except `range-workspace-v1.lock`, keeping the lock file
+        // linked while contents are removed and while the workspace dir flock is held.
+        remove_dir_contents_at(workspace_fd.0.as_raw_fd(), Some(c"range-workspace-v1.lock"))?;
+        // Unlink the lock file immediately before AT_REMOVEDIR while holding both
+        // `lock_file` and the exclusive `flock` on `workspace_fd`.
+        // SAFETY: `workspace_fd` is pinned and exclusively flocked.
+        if unsafe {
+            libc::unlinkat(
+                workspace_fd.0.as_raw_fd(),
+                c"range-workspace-v1.lock".as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(Hdf5RangeTransferError::WorkspaceInvalid);
+        }
         // SAFETY: `recovery_fd`, `output_key_fd`, and `base_fd` are pinned non-symlink FDs;
-        // `AT_REMOVEDIR` removes only empty child directories.
+        // `AT_REMOVEDIR` removes only empty child directories. Keep `workspace_fd` (flocked)
+        // and `lock_file` alive strictly through `AT_REMOVEDIR`.
         unsafe {
             if libc::unlinkat(
                 recovery_fd.0.as_raw_fd(),
@@ -5962,6 +6039,8 @@ fn cleanup_off_volume_sparse_staging_if_unlocked(
             {
                 return Err(Hdf5RangeTransferError::WorkspaceInvalid);
             }
+            drop(lock_file);
+            drop(workspace_fd);
             drop(recovery_fd);
             libc::unlinkat(
                 output_key_fd.0.as_raw_fd(),
@@ -6007,18 +6086,18 @@ fn cleanup_off_volume_sparse_staging_if_unlocked(
     }
 }
 
-fn try_select_nisar_subset_v2_recovery_workspace_root_for(
+fn try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
     output_supports_sparse: bool,
     staging_base: Option<&std::path::Path>,
-) -> Result<PathBuf, Hdf5RangeTransferError> {
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
     let legacy_root =
         legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
     // Always honor an existing legacy workspace so preserved/resumed tasks are never orphaned.
     if std::fs::symlink_metadata(&legacy_root).is_ok() {
-        return Ok(legacy_root);
+        return Ok((legacy_root, None));
     }
     // Always honor an existing off-volume staged workspace BEFORE consulting
     // output_supports_sparse so temporarily disconnecting an external ExFAT drive
@@ -6027,16 +6106,36 @@ fn try_select_nisar_subset_v2_recovery_workspace_root_for(
         if let Some(existing_staged) =
             find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
         {
-            return Ok(existing_staged);
+            return Ok((existing_staged, None));
         }
     }
     if output_supports_sparse {
-        return Ok(legacy_root);
+        return Ok((legacy_root, None));
     }
     if let Some(base) = staging_base {
-        return ensure_and_pin_staging_workspace_path(base, output_root, task_id, item_id);
+        let (path, guard) =
+            ensure_and_pin_staging_workspace_path(base, output_root, task_id, item_id)?;
+        return Ok((path, Some(guard)));
     }
-    Ok(legacy_root)
+    Ok((legacy_root, None))
+}
+
+#[cfg(test)]
+fn try_select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> Result<PathBuf, Hdf5RangeTransferError> {
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
+        output_root,
+        task_id,
+        item_id,
+        output_supports_sparse,
+        staging_base,
+    )
+    .map(|(path, _)| path)
 }
 
 #[cfg(test)]
@@ -6059,26 +6158,26 @@ fn select_nisar_subset_v2_recovery_workspace_root_for(
     })
 }
 
-fn try_nisar_subset_v2_recovery_workspace_root_for(
+fn try_nisar_subset_v2_recovery_workspace_root_pinned_for(
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
-) -> Result<PathBuf, Hdf5RangeTransferError> {
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
     let legacy_root =
         legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
     if std::fs::symlink_metadata(&legacy_root).is_ok() {
-        return Ok(legacy_root);
+        return Ok((legacy_root, None));
     }
     let staging_base = default_sparse_recovery_staging_base();
     if let Some(base) = staging_base.as_deref() {
         if let Some(existing_staged) =
             find_existing_off_volume_sparse_staging_workspace(base, output_root, task_id, item_id)
         {
-            return Ok(existing_staged);
+            return Ok((existing_staged, None));
         }
     }
     let output_supports_sparse = directory_supports_sparse_files(output_root);
-    try_select_nisar_subset_v2_recovery_workspace_root_for(
+    try_select_nisar_subset_v2_recovery_workspace_root_pinned_for(
         output_root,
         task_id,
         item_id,
@@ -6088,10 +6187,10 @@ fn try_nisar_subset_v2_recovery_workspace_root_for(
 }
 
 #[cfg(feature = "nisar-subset-production")]
-fn try_nisar_subset_v2_recovery_workspace_root(
+fn try_nisar_subset_v2_recovery_workspace_root_pinned(
     work: &DownloadWork,
-) -> Result<PathBuf, Hdf5RangeTransferError> {
-    try_nisar_subset_v2_recovery_workspace_root_for(
+) -> Result<(PathBuf, Option<PinnedStagingParentGuard>), Hdf5RangeTransferError> {
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(
         &work.task.output_root,
         &work.task.task_id,
         &work.item.item_id,
@@ -6103,9 +6202,11 @@ pub fn nisar_subset_v2_recovery_workspace_root_for(
     task_id: &str,
     item_id: &str,
 ) -> PathBuf {
-    try_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id).unwrap_or_else(
-        |_| legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id),
-    )
+    try_nisar_subset_v2_recovery_workspace_root_pinned_for(output_root, task_id, item_id)
+        .map(|(path, _)| path)
+        .unwrap_or_else(|_| {
+            legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id)
+        })
 }
 
 pub(crate) fn nisar_subset_v2_off_volume_staging_dir(
@@ -10379,6 +10480,24 @@ mod tests {
         );
         let ws_a = crate::Hdf5RangeWorkspaceV1::new(staged_a.clone()).unwrap();
         std::fs::write(ws_a.part_path(), b"partial").unwrap();
+        // Missing lock file must safely skip cleanup without deleting anything.
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        // Create the workspace lock file (as production transfer does) and hold it: must skip.
+        let lock_a = ws_a.acquire_lock().unwrap();
+        assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
+            &staged_a,
+            &output_root,
+            &staging_base,
+        )
+        .unwrap());
+        assert!(staged_a.exists());
+        drop(lock_a);
         drop(ws_a);
         let ws_legacy = crate::Hdf5RangeWorkspaceV1::new(legacy_a.clone()).unwrap();
         std::fs::write(ws_legacy.part_path(), b"keep-on-volume").unwrap();
@@ -10601,9 +10720,11 @@ mod tests {
         let outside_secret = outside_target.join("must-survive.txt");
         std::fs::write(&outside_secret, b"keep").unwrap();
         let ws = crate::Hdf5RangeWorkspaceV1::new(expected_ws.clone()).unwrap();
+        let lock = ws.acquire_lock().unwrap();
         std::fs::create_dir_all(expected_ws.join("nested")).unwrap();
         std::fs::write(expected_ws.join("nested").join("chunk.bin"), b"data").unwrap();
         std::os::unix::fs::symlink(&outside_secret, expected_ws.join("escape-link")).unwrap();
+        drop(lock);
         drop(ws);
 
         assert!(super::cleanup_off_volume_sparse_staging_if_unlocked(

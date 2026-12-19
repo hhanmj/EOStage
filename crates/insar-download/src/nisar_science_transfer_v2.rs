@@ -1720,18 +1720,42 @@ impl NisarSubsetScienceAccountingV2 {
 }
 
 /// Verified completed science range bytes recorded in `science-checkpoint-v2.json`
-/// for the matching task, item, and physical plan, or `0` when absent,
-/// unparsable, tampered, or failing canonical digest / range-binding invariants.
-/// Never consults sparse `ranges.part` logical file length (`metadata().len()`).
+/// for the matching task, item, physical plan, live workspace/part/source
+/// execution bindings, canonical digest, range invariants, and actual SHA-256
+/// bytes read back from `ranges.part`. Returns `0` on any missing file,
+/// tampering, binding mismatch, or byte corruption (fail closed).
 pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
     workspace: &Hdf5RangeWorkspaceV1,
     work: &DownloadWork,
     physical_plan: &NisarSubsetPhysicalExecutionPlanV2,
+    remote_source: &NisarSubsetScienceRemoteSourceV2,
 ) -> u64 {
     let Ok(Some(raw)) = workspace.load_science_checkpoint_v2() else {
         return 0;
     };
     let Ok(checkpoint) = parse_checkpoint_canonical_json(&raw) else {
+        return 0;
+    };
+    let Ok((workspace_canonical_path, workspace_identity)) =
+        workspace.bound_workspace_identity_v2()
+    else {
+        return 0;
+    };
+    let Ok((mut part, part_identity_sha256, _mutation_marker)) =
+        workspace.reopen_science_part_for_writer_v2(physical_plan.source_size())
+    else {
+        return 0;
+    };
+    let Ok(lineage_key_sha256) = lineage_key_sha256(work, physical_plan) else {
+        return 0;
+    };
+    let Ok(execution_binding_sha256) = execution_binding_sha256(
+        &lineage_key_sha256,
+        physical_plan,
+        remote_source,
+        &workspace_canonical_path,
+        &workspace_identity,
+    ) else {
         return 0;
     };
     let Ok(planned_ranges) = physical_plan.execution_transfer_ranges() else {
@@ -1740,8 +1764,14 @@ pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
     let Ok(recomputed_sha256) = checkpoint.recompute_sha256() else {
         return 0;
     };
+    let budget = physical_plan.budget_projection();
     if checkpoint.checkpoint_contract != SCIENCE_CHECKPOINT_CONTRACT_V2
         || checkpoint.schema_version != SCIENCE_CHECKPOINT_SCHEMA_VERSION_V2
+        || checkpoint.workspace_canonical_path != workspace_canonical_path
+        || checkpoint.workspace_identity != workspace_identity
+        || checkpoint.lineage_key_sha256 != lineage_key_sha256
+        || checkpoint.execution_binding_sha256 != execution_binding_sha256
+        || checkpoint.part_identity_sha256 != part_identity_sha256
         || checkpoint.task_id != work.task.task_id
         || checkpoint.item_id != work.item.item_id
         || checkpoint.prepared_intent_sha256 != physical_plan.prepared_intent_sha256()
@@ -1756,6 +1786,9 @@ pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
         || checkpoint.source_validator_sha256 != physical_plan.source_validator_sha256()
         || checkpoint.source_size != physical_plan.source_size()
         || checkpoint.planned_ranges != planned_ranges
+        || checkpoint.committed_planning_request_count != budget.committed_planning_request_count()
+        || checkpoint.committed_planning_response_body_bytes
+            != budget.committed_planning_response_body_bytes()
         || !valid_sha256(&checkpoint.lineage_key_sha256)
         || !valid_sha256(&checkpoint.execution_binding_sha256)
         || !valid_sha256(&checkpoint.part_identity_sha256)
@@ -1803,6 +1836,9 @@ pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
             return 0;
         };
         completed_bytes = next_total;
+    }
+    if verify_completed_material_with_observer(&mut part, &checkpoint, |_| {}, &|| None).is_err() {
+        return 0;
     }
     completed_bytes
 }
