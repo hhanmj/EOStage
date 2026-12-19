@@ -1326,24 +1326,26 @@ fn nominatim_resolved_boundary_survives_restart_and_skips_resolve_network() {
 #[test]
 fn datav_resolve_refusal_keeps_its_code_and_names_the_china_selector() {
     let (service, _, resolves, _) = service();
-    let error = service
-        .admin_boundary_resolve(&AdminBoundaryResolveRequest {
-            provider: "datav".to_owned(),
-            provider_object_id: "810000".to_owned(),
-        })
-        .expect_err("DataV candidates are not resolved here");
-    // L4 r4: this reached the desktop as V3_PROVIDER_OPERATION_FAILED.
-    assert_eq!(error.code(), "BOUNDARY_PROVIDER_IDENTITY_INVALID");
-    match &error {
-        ApplicationServiceError::Provider(source) => {
-            assert_eq!(source.debug_context["fallback"], "china_selector");
-            assert!(
-                source.user_message.contains("中国行政区选择器"),
-                "{}",
-                source.user_message
-            );
+    for bad_datav_id in ["999999", "710100", "bad"] {
+        let error = service
+            .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+                provider: "datav".to_owned(),
+                provider_object_id: bad_datav_id.to_owned(),
+            })
+            .expect_err("non-allowlisted/invalid DataV code must fail closed");
+        // L4 r4: this reached the desktop as V3_PROVIDER_OPERATION_FAILED.
+        assert_eq!(error.code(), "BOUNDARY_PROVIDER_IDENTITY_INVALID");
+        match &error {
+            ApplicationServiceError::Provider(source) => {
+                assert_eq!(source.debug_context["fallback"], "china_selector");
+                assert!(
+                    source.user_message.contains("中国行政区选择器"),
+                    "{}",
+                    source.user_message
+                );
+            }
+            other => panic!("expected a provider error, got {other:?}"),
         }
-        other => panic!("expected a provider error, got {other:?}"),
     }
     assert_eq!(resolves.load(Ordering::Relaxed), 0);
 
@@ -1555,30 +1557,217 @@ fn free_text_admin_aliases_and_typos_preserve_original_query_and_keep_taiwan_dom
         Arc::new(EmptyGlobalProvider),
         Arc::new(StaticChinaProvider),
     );
-    for real_city in [
-        "日照",
-        "德阳",
-        "德州",
-        "韩城",
-        "英德",
-        "南宁市",
-        "长治市",
-        "淮安市",
-        "广安市",
-        "台州市",
-        "香港仔",
+    for (real_city, expected_adcode) in [
+        ("日照", "371100"),
+        ("德阳", "510600"),
+        ("德州", "371400"),
+        ("韩城", "610581"),
+        ("英德", "441881"),
+        ("南宁市", "450100"),
+        ("长治市", "140400"),
+        ("淮安市", "320800"),
+        ("广安市", "511600"),
+        ("台州市", "331000"),
     ] {
         let res = empty_global_service
             .admin_boundary_search(&AdminBoundarySearchRequest {
                 query: real_city.to_owned(),
                 ..Default::default()
             })
-            .expect("real Chinese city query should complete without error");
+            .expect("real Chinese city query should match exact local gazetteer");
         assert_eq!(res.query, real_city);
-        assert!(
-            res.results.is_empty(),
-            "real city {real_city} must NEVER falsely resolve to another region: {:?}",
-            res.results
+        assert_eq!(res.provider, "datav");
+        assert_eq!(
+            res.results[0].provider_object_id, expected_adcode,
+            "real city {real_city} must resolve to its exact DataV adcode: {:?}",
+            res.results[0]
         );
     }
+    // Sub-county Hong Kong locality is absent from the gazetteer and falls back to Nominatim.
+    let aberdeen = empty_global_service
+        .admin_boundary_search(&AdminBoundarySearchRequest {
+            query: "香港仔".to_owned(),
+            ..Default::default()
+        })
+        .expect("sub-county query falls back cleanly");
+    assert_eq!(aberdeen.query, "香港仔");
+    assert!(aberdeen.results.is_empty());
+}
+
+#[test]
+fn china_gazetteer_search_zero_network_single_datav_resolve_and_cache_hit() {
+    let database = TempDatabase::new("gazetteer-resolve");
+    let china_resolves = Arc::new(AtomicUsize::new(0));
+    let global_searches = Arc::new(AtomicUsize::new(0));
+
+    struct CountingProviders {
+        global_searches: Arc<AtomicUsize>,
+        china_resolves: Arc<AtomicUsize>,
+    }
+    impl GlobalBoundaryProvider for CountingProviders {
+        fn search(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> insar_core::ProviderResult<Vec<ProviderBoundaryFeature>> {
+            unreachable!("legacy global search unused")
+        }
+        fn discover(
+            &self,
+            query: &str,
+            _limit: usize,
+        ) -> insar_core::ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            self.global_searches.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                matches!(query, "派镇" | "Tokyo"),
+                "China gazetteer queries must never hit Nominatim: {query}"
+            );
+            Ok(vec![StaticGlobalProvider::candidate(
+                query,
+                "relation:99",
+                "JP",
+            )])
+        }
+        fn discover_china(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> insar_core::ProviderResult<Vec<ProviderBoundaryCandidate>> {
+            unreachable!("China gazetteer path never uses discover_china")
+        }
+        fn resolve(
+            &self,
+            _provider_object_id: &str,
+        ) -> insar_core::ProviderResult<ProviderBoundaryFeature> {
+            unreachable!("DataV candidate resolve must never call global provider")
+        }
+        fn search_taiwan(
+            &self,
+            _query: &str,
+            _limit: usize,
+        ) -> insar_core::ProviderResult<Vec<ProviderBoundaryFeature>> {
+            unreachable!("Taiwan path unused")
+        }
+    }
+    impl ChinaBoundaryProvider for CountingProviders {
+        fn options(
+            &self,
+            _province: &str,
+            _city: &str,
+        ) -> insar_core::ProviderResult<ChinaAdminOptions> {
+            unreachable!("options unused")
+        }
+        fn search(
+            &self,
+            _province: &str,
+            _city: &str,
+            _district: &str,
+            _query: &str,
+            _limit: usize,
+        ) -> insar_core::ProviderResult<Vec<ProviderBoundaryFeature>> {
+            unreachable!("gazetteer search and resolve must use exact adcode")
+        }
+        fn resolve_adcode_with_fallback(
+            &self,
+            adcode: &str,
+            parent_adcode: Option<&str>,
+        ) -> insar_core::ProviderResult<ProviderBoundaryFeature> {
+            self.china_resolves.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(adcode, "110108");
+            assert_eq!(parent_adcode, Some("110000"));
+            Ok(ProviderBoundaryFeature {
+                provider_object_id: "110108".to_owned(),
+                name: "海淀区".to_owned(),
+                display_name: "海淀区".to_owned(),
+                country_code: Some("CN".to_owned()),
+                admin_level: Some("district".to_owned()),
+                geometry: json!({
+                    "type": "Polygon",
+                    "coordinates": [[[116.05, 39.88], [116.38, 39.88], [116.38, 40.15], [116.05, 40.15], [116.05, 39.88]]]
+                }),
+                geometry_kind: "polygon".to_owned(),
+                bbox: [116.05, 39.88, 116.38, 40.15],
+                source: "datav_geoatlas".to_owned(),
+                attribution: None,
+            })
+        }
+    }
+
+    let provider = Arc::new(CountingProviders {
+        global_searches: global_searches.clone(),
+        china_resolves: china_resolves.clone(),
+    });
+    let app = ApplicationService::with_boundary_providers(
+        ApplicationServiceConfig::store(database.path()),
+        provider.clone(),
+        provider,
+    );
+
+    for (q, expected_adcode) in [
+        ("武汉", "420100"),
+        ("海淀区", "110108"),
+        ("成都", "510100"),
+        ("林芝", "540400"),
+        ("西藏 林芝", "540400"),
+    ] {
+        let search = app
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: q.to_owned(),
+                ..Default::default()
+            })
+            .expect("gazetteer search");
+        assert_eq!(search.provider, "datav", "{q}");
+        assert_eq!(search.results[0].provider_object_id, expected_adcode, "{q}");
+        assert!(search.results[0].geometry.is_none());
+        assert!(search.results[0].bbox.west < search.results[0].bbox.east);
+    }
+    assert_eq!(global_searches.load(Ordering::Relaxed), 0);
+    assert_eq!(china_resolves.load(Ordering::Relaxed), 0);
+
+    // Resolving 海淀区 performs one domestic DataV request and persists to SQLite.
+    let resolved = app
+        .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "110108".to_owned(),
+        })
+        .expect("resolve haidian via datav");
+    assert_eq!(resolved.provider, "datav");
+    assert_eq!(resolved.provider_object_id, "110108");
+    assert_eq!(resolved.parent.as_deref(), Some("北京市"));
+    assert!(resolved.geometry.is_some());
+    assert_eq!(china_resolves.load(Ordering::Relaxed), 1);
+
+    // Sub-county and international queries still fall back cleanly to Nominatim.
+    for non_gazetteer in ["派镇", "Tokyo"] {
+        let res = app
+            .admin_boundary_search(&AdminBoundarySearchRequest {
+                query: non_gazetteer.to_owned(),
+                ..Default::default()
+            })
+            .expect("fallback search");
+        assert_eq!(res.provider, "nominatim");
+    }
+    assert_eq!(global_searches.load(Ordering::Relaxed), 2);
+
+    // Reopen fresh ApplicationService on the same SQLite store -> cache hit with 0 network calls.
+    let reopened = ApplicationService::with_boundary_providers(
+        ApplicationServiceConfig::existing_store(database.path()),
+        Arc::new(CountingProviders {
+            global_searches: global_searches.clone(),
+            china_resolves: china_resolves.clone(),
+        }),
+        Arc::new(CountingProviders {
+            global_searches: global_searches.clone(),
+            china_resolves: china_resolves.clone(),
+        }),
+    );
+    let cached = reopened
+        .admin_boundary_resolve(&AdminBoundaryResolveRequest {
+            provider: "datav".to_owned(),
+            provider_object_id: "110108".to_owned(),
+        })
+        .expect("SQLite cache hit after reopen");
+    assert_eq!(cached.cache_status, "hit");
+    assert_eq!(cached.parent.as_deref(), Some("北京市"));
+    assert_eq!(china_resolves.load(Ordering::Relaxed), 1);
 }

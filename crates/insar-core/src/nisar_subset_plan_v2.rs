@@ -11,7 +11,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
-use geo::{Area, BooleanOps, Coord, LineString, MultiPolygon, Polygon, Relate};
+use geo::{
+    Area, BooleanOps, BoundingRect, Coord, Distance, Euclidean, InteriorPoint, LineString,
+    MultiPolygon, Point, Polygon, Relate,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
@@ -87,6 +90,131 @@ pub enum NisarSubsetPlanV2Error {
     ContractInvalid(String),
     #[error("NISAR_SUBSET_PLAN_V2_TOO_LARGE")]
     PlanTooLarge,
+}
+
+impl NisarSubsetPlanV2Error {
+    /// Returns a fixed static diagnostic code suitable for persisted logs
+    /// without interpolating dynamic paths, node names, or untrusted text.
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::GeometryInvalid { geometry, reason } => match (geometry, reason) {
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_source_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_source_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_source_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_source_empty",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_source_topology",
+                (
+                    NisarSubsetGeometryRoleV2::SourceFootprint,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_source_canonicalization",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_requested_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_requested_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_requested_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_requested_empty",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_requested_topology",
+                (
+                    NisarSubsetGeometryRoleV2::Requested,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_requested_canonicalization",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidGeoJson,
+                ) => "geometry_invalid_effective_geojson",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidCoordinate,
+                ) => "geometry_invalid_effective_coordinate",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::CoordinateOutOfRange,
+                ) => "geometry_invalid_effective_out_of_range",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::EmptyGeometry,
+                ) => "geometry_invalid_effective_empty",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::InvalidTopology,
+                ) => "geometry_invalid_effective_topology",
+                (
+                    NisarSubsetGeometryRoleV2::Effective,
+                    NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+                ) => "geometry_invalid_effective_canonicalization",
+            },
+            Self::AntimeridianUnsupported { geometry } => match geometry {
+                NisarSubsetGeometryRoleV2::SourceFootprint => "antimeridian_unsupported_source",
+                NisarSubsetGeometryRoleV2::Requested => "antimeridian_unsupported_requested",
+                NisarSubsetGeometryRoleV2::Effective => "antimeridian_unsupported_effective",
+            },
+            Self::EmptyEffectiveGeometry => "empty_effective_geometry",
+            Self::SourceIdentityInvalid(_) => "source_identity_invalid",
+            Self::SourceCapabilityInvalid(_) => "source_capability_invalid",
+            Self::PolarizationInvalid(_) => "polarization_invalid",
+            Self::DependencyClosureInvalid(_) => "dependency_closure_invalid",
+            Self::DependencyGraphInvalid(message) => {
+                if message.starts_with("unknown or unclassified source node:") {
+                    "unknown_dependency_node"
+                } else {
+                    "dependency_graph_invalid"
+                }
+            }
+            Self::EstimateInvalid(_) => "estimate_invalid",
+            Self::IdentityMismatch(message) => match message.as_str() {
+                "effective geometry extends outside the frozen source footprint" => {
+                    "effective_outside_source_footprint"
+                }
+                "effective geometry extends outside the requested geometry" => {
+                    "effective_outside_requested_geometry"
+                }
+                "effective geometry is not the source/request intersection" => {
+                    "effective_intersection_mismatch"
+                }
+                "stored geometry is not canonical" => "stored_geometry_not_canonical",
+                "source footprint digest" => "source_footprint_digest_mismatch",
+                "canonical geometry digest" => "canonical_geometry_digest_mismatch",
+                "prepared intent geometry authority" => "prepared_intent_geometry_mismatch",
+                "canonical prepared intent digest" => "prepared_intent_digest_mismatch",
+                "canonical semantic plan digest" => "semantic_plan_digest_mismatch",
+                "plan provenance binding" => "plan_provenance_mismatch",
+                _ if message.starts_with("prepared intent binding:") => {
+                    "prepared_intent_binding_mismatch"
+                }
+                _ => "identity_mismatch",
+            },
+            Self::ContractInvalid(_) => "contract_invalid",
+            Self::PlanTooLarge => "plan_too_large",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -840,12 +968,22 @@ impl NisarSubsetPlanV2 {
                 "source footprint digest".to_owned(),
             ));
         }
-        if !source.geometry.relate(&effective.geometry).is_covers() {
+        let containment_tolerance =
+            intersection_quantization_tolerance(&source.geometry, &requested.geometry);
+        if !geometry_covers_within_tolerance(
+            &source.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry extends outside the frozen source footprint".to_owned(),
             ));
         }
-        if !requested.geometry.relate(&effective.geometry).is_covers() {
+        if !geometry_covers_within_tolerance(
+            &requested.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry extends outside the requested geometry".to_owned(),
             ));
@@ -858,18 +996,20 @@ impl NisarSubsetPlanV2 {
             &expected.effective_geometry.canonical_geojson,
             NisarSubsetGeometryRoleV2::Effective,
         )?;
-        // Boolean intersection coordinates can vary at native floating-point
-        // boundaries. Require exact topological equality plus both containment
-        // invariants instead of making persisted validity platform-byte-specific.
-        if !expected_effective
-            .geometry
-            .relate(&effective.geometry)
-            .is_covers()
-            || !effective
-                .geometry
-                .relate(&expected_effective.geometry)
-                .is_covers()
-        {
+        // Boolean intersection coordinates can vary at native floating-point /
+        // overlay-grid quantization boundaries. Require bidirectional containment
+        // within that quantization bound instead of exact RobustKernel zero-slack
+        // predicates that fail when a rounded intersection vertex sits ~1e-9 deg
+        // outside a diagonal swath edge.
+        if !geometry_covers_within_tolerance(
+            &expected_effective.geometry,
+            &effective.geometry,
+            containment_tolerance,
+        )? || !geometry_covers_within_tolerance(
+            &effective.geometry,
+            &expected_effective.geometry,
+            containment_tolerance,
+        )? {
             return Err(NisarSubsetPlanV2Error::IdentityMismatch(
                 "effective geometry is not the source/request intersection".to_owned(),
             ));
@@ -1040,6 +1180,91 @@ pub fn derive_nisar_subset_geometry_authority_v2(
         effective_geometry: effective.contract,
         canonical_geometry_digest,
     })
+}
+
+fn intersection_quantization_tolerance(
+    source: &MultiPolygon<f64>,
+    requested: &MultiPolygon<f64>,
+) -> f64 {
+    // `geo::BooleanOps` (`i_overlay`) snaps coordinates to a 29-bit integer
+    // grid over the combined half-extent of both polygons, so diagonal edge
+    // intersections can round outward by ~1-2 grid steps. Bound the tolerance
+    // directly from that grid scale.
+    let Some(source_rect) = source.bounding_rect() else {
+        return 1e-12;
+    };
+    let Some(requested_rect) = requested.bounding_rect() else {
+        return 1e-12;
+    };
+    let min_x = source_rect.min().x.min(requested_rect.min().x);
+    let min_y = source_rect.min().y.min(requested_rect.min().y);
+    let max_x = source_rect.max().x.max(requested_rect.max().x);
+    let max_y = source_rect.max().y.max(requested_rect.max().y);
+    let max_half = ((max_x - min_x) * 0.5).max((max_y - min_y) * 0.5);
+    if !max_half.is_finite() || max_half <= 0.0 {
+        return 1e-12;
+    }
+    let exponent = 29 - (max_half.log2().trunc() as i32);
+    let grid_step = 2.0_f64.powi(-exponent);
+    (4.0 * grid_step).clamp(1e-12, 1e-6)
+}
+
+fn geometry_covers_within_tolerance(
+    container: &MultiPolygon<f64>,
+    candidate: &MultiPolygon<f64>,
+    tol: f64,
+) -> Result<bool, NisarSubsetPlanV2Error> {
+    if container.relate(candidate).is_covers() {
+        return Ok(true);
+    }
+    let excess = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        candidate.difference(container)
+    }))
+    .map_err(|_| {
+        geometry_error(
+            NisarSubsetGeometryRoleV2::Effective,
+            NisarSubsetGeometryInvalidReasonV2::CanonicalizationFailed,
+        )
+    })?;
+    if excess.0.is_empty() {
+        return Ok(true);
+    }
+    let candidate_perimeter: f64 = candidate
+        .0
+        .iter()
+        .flat_map(|polygon| std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()))
+        .flat_map(|ring| ring.0.windows(2))
+        .map(|edge| (edge[1].x - edge[0].x).hypot(edge[1].y - edge[0].y))
+        .sum();
+    let excess_area = excess.unsigned_area();
+    if !excess_area.is_finite()
+        || !candidate_perimeter.is_finite()
+        || excess_area > 2.0 * tol * candidate_perimeter
+    {
+        return Ok(false);
+    }
+    for polygon in &excess.0 {
+        for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors().iter()) {
+            for coord in &ring.0 {
+                if Euclidean::distance(container, &Point::from(*coord)) > tol {
+                    return Ok(false);
+                }
+            }
+            for edge in ring.0.windows(2) {
+                let midpoint =
+                    Point::new(0.5 * (edge[0].x + edge[1].x), 0.5 * (edge[0].y + edge[1].y));
+                if Euclidean::distance(container, &midpoint) > tol {
+                    return Ok(false);
+                }
+            }
+        }
+        if let Some(interior) = polygon.interior_point() {
+            if Euclidean::distance(container, &interior) > tol {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub fn canonicalize_nisar_subset_geojson_v2(

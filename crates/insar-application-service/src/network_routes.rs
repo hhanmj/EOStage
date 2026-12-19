@@ -46,6 +46,12 @@ pub(crate) fn global_policy_for_settings(
     insar_core::resolve_global_proxy(settings).to_provider_policy()
 }
 
+pub(crate) fn overseas_boundary_policy_for_settings(
+    settings: &crate::ApplicationNetworkSettings,
+) -> ProviderNetworkPolicy {
+    insar_core::resolve_overseas_boundary_proxy(settings).to_provider_policy()
+}
+
 pub(crate) fn channel_policies_for_settings(
     settings: &crate::ApplicationNetworkSettings,
 ) -> insar_core::ChannelProxyPolicies {
@@ -1524,5 +1530,37 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overseas_boundary_proxy_defaults_to_system_under_direct_and_respects_manual() {
+        let direct = crate::ApplicationNetworkSettings::default();
+        assert_eq!(
+            super::overseas_boundary_policy_for_settings(&direct).route(),
+            insar_core::ProxyPolicy::System
+        );
+
+        let system = crate::ApplicationNetworkSettings {
+            global_mode: Some(insar_core::GlobalProxyMode::System),
+            proxy_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::overseas_boundary_policy_for_settings(&system).route(),
+            insar_core::ProxyPolicy::System
+        );
+
+        let manual = crate::ApplicationNetworkSettings {
+            global_mode: Some(insar_core::GlobalProxyMode::Manual),
+            proxy_enabled: true,
+            proxy_url: "http://127.0.0.1:7897".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::overseas_boundary_policy_for_settings(&manual).route(),
+            insar_core::ProxyPolicy::Manual(
+                insar_core::ManualProxy::from_url("http://127.0.0.1:7897").unwrap()
+            )
+        );
     }
 }

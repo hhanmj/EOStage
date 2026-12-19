@@ -7711,6 +7711,15 @@ fn plan_and_freeze_nisar_subset_v2_with_transfer_progress(
         || statistics.science_request_count() != 0
         || statistics.science_response_body_bytes() != 0
     {
+        set_nisar_v2_planning_diagnostic(format!(
+            "final plan check failed (complete={} unknown_deps={} graph_evidence_match={} science_requests={} science_bytes={})",
+            proposed_plan.required_dependencies.complete,
+            proposed_plan.required_dependencies.unknown_dependency_count,
+            proposed_plan.source_dependency_graph.evidence_sha256
+                == output.inventory.evidence().evidence_sha256(),
+            statistics.science_request_count(),
+            statistics.science_response_body_bytes(),
+        ));
         return Err(NisarSubsetPlanningErrorV2::FinalPlanInvalid);
     }
     let identity = NisarSubsetVerifiedInventoryIdentityV2 {
@@ -7765,13 +7774,19 @@ fn build_proposed_plan_v2(
     prepared_intent: NisarSubsetPreparedIntentV2,
     inventory: &NisarSubsetVerifiedMetadataInventoryV2,
 ) -> Result<NisarSubsetPlanV2, NisarSubsetPlanningErrorV2> {
-    let graph = build_nisar_subset_source_dependency_graph_v2(inventory)
-        .map_err(|_| NisarSubsetPlanningErrorV2::DependencyGraphInvalid)?;
+    let graph = build_nisar_subset_source_dependency_graph_v2(inventory).map_err(|error| {
+        set_nisar_v2_planning_diagnostic(format!(
+            "dependency graph build failed ({})",
+            error.diagnostic_code()
+        ));
+        NisarSubsetPlanningErrorV2::DependencyGraphInvalid
+    })?;
     if graph
         .nodes
         .iter()
         .any(|node| node.kind == NisarSubsetSourceDependencyNodeKindV2::Unknown)
     {
+        set_nisar_v2_planning_diagnostic("dependency graph contains Unknown node");
         return Err(NisarSubsetPlanningErrorV2::DependencyGraphInvalid);
     }
     NisarSubsetPlanV2::build_from_prepared_intent(
@@ -7790,7 +7805,13 @@ fn build_proposed_plan_v2(
             ],
         },
     )
-    .map_err(|_| NisarSubsetPlanningErrorV2::FinalPlanInvalid)
+    .map_err(|error| {
+        set_nisar_v2_planning_diagnostic(format!(
+            "plan build failed ({})",
+            error.diagnostic_code()
+        ));
+        NisarSubsetPlanningErrorV2::FinalPlanInvalid
+    })
 }
 
 fn recover_prepared_checkpoint_plan_v2(
@@ -7867,20 +7888,52 @@ fn validate_plan_binding(
     plan: &NisarSubsetPlanV2,
     intent: &NisarSubsetPreparedIntentEnvelopeV2,
 ) -> Result<(), NisarSubsetPlanningErrorV2> {
-    plan.validate()
-        .map_err(|_| NisarSubsetPlanningErrorV2::FrozenPlanInvalid)?;
-    if plan.prepared_intent_sha256 != intent.canonical_intent_sha256
-        || plan.source_product_identity != intent.source_product_identity
-        || plan.source_asset_identity != intent.source_asset_identity
-        || plan.source_footprint_sha256 != intent.source_footprint_sha256
-        || plan.canonical_geometry_digest.requested_sha256 != intent.requested_geometry_sha256
-        || plan.canonical_geometry_digest.effective_sha256 != intent.effective_geometry_sha256
-        || plan.selected_frequency != intent.selected_frequency
-        || plan.selected_frequencies != intent.selected_frequencies
-        || plan.selected_polarizations != intent.selected_polarizations
-        || plan.transfer_mode != intent.transfer_mode
-        || plan.provenance.derived_identity_authority != intent.derived_identity_authority
-    {
+    plan.validate().map_err(|error| {
+        set_nisar_v2_planning_diagnostic(format!(
+            "plan validate failed ({})",
+            error.diagnostic_code()
+        ));
+        NisarSubsetPlanningErrorV2::FrozenPlanInvalid
+    })?;
+    let mut mismatches = Vec::new();
+    if plan.prepared_intent_sha256 != intent.canonical_intent_sha256 {
+        mismatches.push("prepared_intent_sha256");
+    }
+    if plan.source_product_identity != intent.source_product_identity {
+        mismatches.push("source_product_identity");
+    }
+    if plan.source_asset_identity != intent.source_asset_identity {
+        mismatches.push("source_asset_identity");
+    }
+    if plan.source_footprint_sha256 != intent.source_footprint_sha256 {
+        mismatches.push("source_footprint_sha256");
+    }
+    if plan.canonical_geometry_digest.requested_sha256 != intent.requested_geometry_sha256 {
+        mismatches.push("requested_geometry_sha256");
+    }
+    if plan.canonical_geometry_digest.effective_sha256 != intent.effective_geometry_sha256 {
+        mismatches.push("effective_geometry_sha256");
+    }
+    if plan.selected_frequency != intent.selected_frequency {
+        mismatches.push("selected_frequency");
+    }
+    if plan.selected_frequencies != intent.selected_frequencies {
+        mismatches.push("selected_frequencies");
+    }
+    if plan.selected_polarizations != intent.selected_polarizations {
+        mismatches.push("selected_polarizations");
+    }
+    if plan.transfer_mode != intent.transfer_mode {
+        mismatches.push("transfer_mode");
+    }
+    if plan.provenance.derived_identity_authority != intent.derived_identity_authority {
+        mismatches.push("derived_identity_authority");
+    }
+    if !mismatches.is_empty() {
+        set_nisar_v2_planning_diagnostic(format!(
+            "plan binding mismatch ({})",
+            mismatches.join(",")
+        ));
         return Err(NisarSubsetPlanningErrorV2::FrozenPlanInvalid);
     }
     Ok(())
