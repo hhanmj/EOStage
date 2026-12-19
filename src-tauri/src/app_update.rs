@@ -1093,6 +1093,7 @@ fn build_pinned_client_for_hop(
         application,
         hop,
         deadline,
+        deadline,
         timeout_code,
         HopRouteMode::UseConfiguredSettings,
         false,
@@ -1101,10 +1102,12 @@ fn build_pinned_client_for_hop(
     .map_err(DirectFetchError::into_message)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_pinned_client_for_hop_with_resolver(
     application: &AgentApplication,
     hop: &ParsedValidatedUrl,
-    deadline: Instant,
+    transfer_deadline: Instant,
+    connect_deadline: Instant,
     timeout_code: &str,
     route_mode: HopRouteMode,
     allow_loopback_proxy_in_test: bool,
@@ -1115,7 +1118,9 @@ fn build_pinned_client_for_hop_with_resolver(
         .get_network_settings()
         .map_err(|_| DirectFetchError::Terminal("网络配置不可用".to_owned()))?;
     let user_agent = format!("EOStage/{}", env!("CARGO_PKG_VERSION"));
-    let _ = remaining_budget(deadline, timeout_code)?;
+    let _ = remaining_budget(transfer_deadline, timeout_code)?;
+    let _ = remaining_budget(connect_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
 
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(Policy::none())
@@ -1169,7 +1174,7 @@ fn build_pinned_client_for_hop_with_resolver(
                 screen_proxy_target_ips_with_resolver(
                     lookup_host,
                     hop.port,
-                    deadline,
+                    connect_deadline,
                     timeout_code,
                     |h, p| (h.as_str(), p).to_socket_addrs().map(|it| it.collect()),
                 )?;
@@ -1177,19 +1182,22 @@ fn build_pinned_client_for_hop_with_resolver(
                 resolved_addrs = Some(resolve_host_with_deadline(
                     lookup_host,
                     hop.port,
-                    deadline,
+                    connect_deadline,
                     timeout_code,
                 )?);
             }
         }
     }
 
-    // Recompute the remaining budget AFTER DNS resolution / proxy discovery so
-    // the total DNS + connect + transfer operation obeys `deadline`.
-    let post_dns_budget = remaining_budget(deadline, timeout_code)?;
+    // Recompute remaining budgets AFTER DNS resolution / proxy discovery:
+    // keep the full transfer budget for response-body streaming while bounding
+    // connection establishment to the direct-probe deadline (capped at 15s).
+    let post_dns_transfer_budget = remaining_budget(transfer_deadline, timeout_code)?;
+    let post_dns_connect_budget = remaining_budget(connect_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
     builder = builder
-        .timeout(post_dns_budget)
-        .connect_timeout(post_dns_budget.min(Duration::from_secs(15)));
+        .timeout(post_dns_transfer_budget)
+        .connect_timeout(post_dns_connect_budget.min(Duration::from_secs(15)));
 
     if let Some(proxy) = proxy_override {
         builder = builder.proxy(proxy);
@@ -1203,11 +1211,54 @@ fn build_pinned_client_for_hop_with_resolver(
         .map_err(|e| DirectFetchError::Terminal(format!("创建 HTTP 客户端失败: {e}")))
 }
 
+fn send_request_with_header_deadline(
+    req: reqwest::blocking::RequestBuilder,
+    attempt_deadline: Instant,
+    transfer_deadline: Instant,
+    timeout_code: &str,
+) -> Result<reqwest::blocking::Response, DirectFetchError> {
+    let header_budget = remaining_budget(attempt_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
+    let _ = remaining_budget(transfer_deadline, timeout_code)
+        .map_err(DirectFetchError::RetryableTransport)?;
+    if attempt_deadline >= transfer_deadline {
+        let resp = req
+            .send()
+            .map_err(|e| classify_reqwest_direct_error(&e, attempt_deadline, timeout_code))?;
+        remaining_budget(transfer_deadline, timeout_code)
+            .map_err(DirectFetchError::RetryableTransport)?;
+        return Ok(resp);
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("app-update-probe".to_owned())
+        .spawn(move || {
+            let _ = tx.try_send(req.send());
+        })
+        .map_err(|e| DirectFetchError::Terminal(format!("启动更新连接探测线程失败: {e}")))?;
+    match rx.recv_timeout(header_budget) {
+        Ok(Ok(resp)) => {
+            remaining_budget(transfer_deadline, timeout_code)
+                .map_err(DirectFetchError::RetryableTransport)?;
+            Ok(resp)
+        }
+        Ok(Err(e)) => Err(classify_reqwest_direct_error(
+            &e,
+            attempt_deadline,
+            timeout_code,
+        )),
+        Err(_) => Err(DirectFetchError::RetryableTransport(format!(
+            "{timeout_code}: 更新网络请求超时"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_validated_hop_with_resolver(
     application: &AgentApplication,
     validated: &ParsedValidatedUrl,
     accept_header: Option<&str>,
+    transfer_deadline: Instant,
     attempt_deadline: Instant,
     timeout_code: &str,
     route_mode: HopRouteMode,
@@ -1217,24 +1268,18 @@ fn send_validated_hop_with_resolver(
     let client = build_pinned_client_for_hop_with_resolver(
         application,
         validated,
+        transfer_deadline,
         attempt_deadline,
         timeout_code,
         route_mode,
         allow_loopback_proxy_in_test,
         system_proxy_lookup,
     )?;
-    remaining_budget(attempt_deadline, timeout_code)
-        .map_err(DirectFetchError::RetryableTransport)?;
     let mut req = client.get(&validated.canonical_url);
     if let Some(accept) = accept_header {
         req = req.header("Accept", accept);
     }
-    let resp = req
-        .send()
-        .map_err(|e| classify_reqwest_direct_error(&e, attempt_deadline, timeout_code))?;
-    remaining_budget(attempt_deadline, timeout_code)
-        .map_err(DirectFetchError::RetryableTransport)?;
-    Ok(resp)
+    send_request_with_header_deadline(req, attempt_deadline, transfer_deadline, timeout_code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1251,6 +1296,41 @@ fn fetch_with_validated_redirects_with_resolver(
     allow_loopback_proxy_in_test: bool,
     system_proxy_lookup: &SystemProxyLookup,
     proxy_fallback_attempted: Option<&AtomicBool>,
+) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
+    fetch_with_validated_redirects_with_resolver_and_caps(
+        application,
+        initial_url,
+        initial_kind,
+        redirect_kind,
+        accept_header,
+        deadline,
+        timeout_code,
+        allow_test_loopback,
+        initial_force_system_proxy,
+        allow_loopback_proxy_in_test,
+        system_proxy_lookup,
+        proxy_fallback_attempted,
+        DIRECT_METADATA_FALLBACK_CAP,
+        DIRECT_DOWNLOAD_FALLBACK_CAP,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_with_validated_redirects_with_resolver_and_caps(
+    application: &AgentApplication,
+    initial_url: &str,
+    initial_kind: UrlAllowlistKind,
+    redirect_kind: UrlAllowlistKind,
+    accept_header: Option<&str>,
+    deadline: Instant,
+    timeout_code: &str,
+    allow_test_loopback: bool,
+    initial_force_system_proxy: bool,
+    allow_loopback_proxy_in_test: bool,
+    system_proxy_lookup: &SystemProxyLookup,
+    proxy_fallback_attempted: Option<&AtomicBool>,
+    direct_metadata_fallback_cap: Duration,
+    direct_download_fallback_cap: Duration,
 ) -> Result<(reqwest::blocking::Response, ParsedValidatedUrl, bool), DirectFetchError> {
     let initial_parsed =
         validate_url_against_allowlist(initial_url, initial_kind, allow_test_loopback)?;
@@ -1293,9 +1373,9 @@ fn fetch_with_validated_redirects_with_resolver(
         let attempt_deadline = if fallback_proxy.is_some() {
             let rem = remaining_budget(deadline, timeout_code)?;
             let cap = if matches!(initial_kind, UrlAllowlistKind::ReleaseCheck) {
-                DIRECT_METADATA_FALLBACK_CAP
+                direct_metadata_fallback_cap
             } else {
-                DIRECT_DOWNLOAD_FALLBACK_CAP
+                direct_download_fallback_cap
             };
             let direct_budget = (rem / 2).min(cap).max(rem.min(Duration::from_millis(500)));
             Instant::now() + direct_budget
@@ -1312,6 +1392,7 @@ fn fetch_with_validated_redirects_with_resolver(
             application,
             &validated,
             accept_header,
+            deadline,
             attempt_deadline,
             timeout_code,
             initial_route_mode,
@@ -1333,6 +1414,7 @@ fn fetch_with_validated_redirects_with_resolver(
                     application,
                     &validated,
                     accept_header,
+                    deadline,
                     deadline,
                     timeout_code,
                     HopRouteMode::ForceSystemProxy,
@@ -6874,5 +6956,189 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         .unwrap_err();
         assert_eq!(fatal.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(err_flags.len(), 1);
+    }
+
+    #[test]
+    fn direct_mode_preserves_full_transfer_timeout_after_headers_arrive() {
+        let tmp = TestTempDir::new("upd-direct-slow-body");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow body server");
+        let slow_port = slow_listener.local_addr().unwrap().port();
+        let slow_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let part1 = b"part1-";
+                let part2 = b"part2-done";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    part1.len() + part2.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(part1);
+                let _ = stream.flush();
+                // Sleep past the 500ms direct connect/header probe cap while staying
+                // well within the 5s full transfer deadline.
+                std::thread::sleep(Duration::from_millis(900));
+                let _ = stream.write_all(part2);
+                let _ = stream.flush();
+            }
+        });
+
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(1);
+        let url = format!("http://127.0.0.1:{slow_port}/EOStage_0.2.0_aarch64.dmg");
+        let start = Instant::now();
+        let fallback_flag = AtomicBool::new(false);
+        let (mut resp, _, used_proxy) = fetch_with_validated_redirects_with_resolver_and_caps(
+            &app,
+            &url,
+            UrlAllowlistKind::InstallerInitial,
+            UrlAllowlistKind::InstallerRedirect,
+            None,
+            start + Duration::from_secs(5),
+            "UPDATE_DOWNLOAD_TIMEOUT",
+            true,
+            false,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url)),
+            Some(&fallback_flag),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        )
+        .expect("healthy direct download streaming past probe budget must not abort");
+
+        assert!(!used_proxy, "direct download must not fall back to proxy");
+        let mut body = Vec::new();
+        resp.read_to_end(&mut body)
+            .expect("full body stream must succeed under transfer deadline");
+        let elapsed = start.elapsed();
+        assert_eq!(body, b"part1-part2-done");
+        assert!(
+            elapsed >= Duration::from_millis(800),
+            "body stream should have spanned past the 500ms probe cap, got {elapsed:?}"
+        );
+        assert_eq!(
+            proxy_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "system proxy must never be contacted for a healthy direct download"
+        );
+        assert!(!fallback_flag.load(Ordering::Acquire));
+        let _ = slow_handle.join();
+    }
+
+    #[test]
+    fn direct_mode_hanging_headers_and_unreachable_connect_fallback_fast_to_proxy() {
+        let tmp = TestTempDir::new("upd-direct-probe-fallback");
+        let app = test_application(tmp.path());
+        let mut direct_settings = app.0.get_network_settings().expect("get network settings");
+        direct_settings.global_mode = Some(insar_core::GlobalProxyMode::Direct);
+        direct_settings.proxy_enabled = false;
+        direct_settings.proxy_url.clear();
+        app.0
+            .save_network_settings(&direct_settings)
+            .expect("save direct mode");
+
+        // 1. Direct server accepts TCP and hangs before sending headers -> must time out fast
+        //    at the ~500ms probe budget and fall back to the system proxy cleanly.
+        let hang_listener = TcpListener::bind("127.0.0.1:0").expect("bind hanging header server");
+        let hang_port = hang_listener.local_addr().unwrap().port();
+        let stop_hang = Arc::new(AtomicBool::new(false));
+        let stop_hang_bg = Arc::clone(&stop_hang);
+        let hang_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = hang_listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !stop_hang_bg.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        });
+
+        let (proxy_url, proxy_hits) = spawn_counting_proxy_server(2);
+        let hang_url = format!("http://127.0.0.1:{hang_port}/EOStage_0.2.0_aarch64.dmg");
+        let start = Instant::now();
+        let fallback_flag = AtomicBool::new(false);
+        let (mut resp, _, used_proxy) = fetch_with_validated_redirects_with_resolver_and_caps(
+            &app,
+            &hang_url,
+            UrlAllowlistKind::InstallerInitial,
+            UrlAllowlistKind::InstallerRedirect,
+            None,
+            start + Duration::from_secs(5),
+            "UPDATE_DOWNLOAD_TIMEOUT",
+            true,
+            false,
+            true,
+            &SystemProxyLookup::Fixed(Some(proxy_url.clone())),
+            Some(&fallback_flag),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        )
+        .expect("hanging direct headers must fall back to system proxy");
+        let elapsed = start.elapsed();
+        let mut body = Vec::new();
+        resp.read_to_end(&mut body)
+            .expect("read proxy fallback body");
+        stop_hang.store(true, Ordering::Release);
+        let _ = hang_handle.join();
+
+        assert!(
+            used_proxy,
+            "must fall back to system proxy after header timeout"
+        );
+        assert_eq!(body, b"{}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "hanging direct headers must time out within short probe budget, got {elapsed:?}"
+        );
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(fallback_flag.load(Ordering::Acquire));
+
+        // 2. Unreachable direct connect -> fails immediately and falls back to system proxy.
+        let closed_port = reserve_closed_loopback_port();
+        let closed_url = format!("http://127.0.0.1:{closed_port}/EOStage_0.2.0_aarch64.dmg");
+        let start_closed = Instant::now();
+        let fallback_flag_closed = AtomicBool::new(false);
+        let (mut resp_closed, _, used_proxy_closed) =
+            fetch_with_validated_redirects_with_resolver_and_caps(
+                &app,
+                &closed_url,
+                UrlAllowlistKind::InstallerInitial,
+                UrlAllowlistKind::InstallerRedirect,
+                None,
+                start_closed + Duration::from_secs(5),
+                "UPDATE_DOWNLOAD_TIMEOUT",
+                true,
+                false,
+                true,
+                &SystemProxyLookup::Fixed(Some(proxy_url)),
+                Some(&fallback_flag_closed),
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            )
+            .expect("unreachable direct connect must fall back to system proxy");
+        let elapsed_closed = start_closed.elapsed();
+        let mut body_closed = Vec::new();
+        resp_closed
+            .read_to_end(&mut body_closed)
+            .expect("read proxy fallback body for closed port");
+
+        assert!(used_proxy_closed);
+        assert_eq!(body_closed, b"{}");
+        assert!(
+            elapsed_closed < Duration::from_millis(1500),
+            "unreachable direct connect must fall back fast, got {elapsed_closed:?}"
+        );
+        assert_eq!(proxy_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(fallback_flag_closed.load(Ordering::Acquire));
     }
 }
