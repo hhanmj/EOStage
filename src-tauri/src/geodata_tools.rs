@@ -29261,6 +29261,7 @@ pub fn submit_nisar_subset_download_batch_background(
     app: &tauri::AppHandle,
     service: &std::sync::Arc<insar_application_service::ApplicationService>,
     requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+    mosaic_adjacent_frames: bool,
 ) -> Result<serde_json::Value, String> {
     use tauri::Emitter;
     if requests.is_empty() || requests.len() > 250 {
@@ -29321,6 +29322,21 @@ pub fn submit_nisar_subset_download_batch_background(
         let service_for_cancel = service.clone();
         let mut results = Vec::with_capacity(requests.len());
         let mut completed_paths = Vec::new();
+        let mut completed_by_granule =
+            std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+        // Hold items belonging to L2 mosaic groups unsettled until mosaicking finishes so
+        // `finalize_pending_external_download_batch` persists the durable mosaic destination
+        // path in the Download Center store BEFORE deleting temporary constituent files!
+        let mosaic_member_ids: std::collections::BTreeSet<String> = if mosaic_adjacent_frames {
+            let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
+            insar_core::group_same_pass_adjacent_frames(&all_ids)
+                .into_iter()
+                .filter(|g| g.can_seamless_mosaic)
+                .flat_map(|g| g.member_ids)
+                .collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         for request in &requests {
             if service.pending_external_download_task_cancelled(&task_id_for_job) {
                 results.push(insar_core::DownloadItemResult {
@@ -29387,13 +29403,17 @@ pub fn submit_nisar_subset_download_batch_background(
                             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
                             .replace("+00:00", "Z"),
                     };
-                    if !settle_nisar_subset_batch_granule_in_store(
-                        &service,
-                        &task_id_for_job,
-                        &item_result,
-                    ) {
-                        completed_paths.push(output_path);
+                    let defer_settle_for_mosaic = mosaic_member_ids.contains(&request.granule_id);
+                    if defer_settle_for_mosaic
+                        || !settle_nisar_subset_batch_granule_in_store(
+                            &service,
+                            &task_id_for_job,
+                            &item_result,
+                        )
+                    {
+                        completed_paths.push(output_path.clone());
                     }
+                    completed_by_granule.insert(request.granule_id.clone(), output_path);
                     results.push(item_result);
                 }
                 Err(error) => {
@@ -29428,12 +29448,69 @@ pub fn submit_nisar_subset_download_batch_background(
                 "granule_id": request.granule_id, "completed": results.len(), "total": requests.len(),
             }));
         }
+        let cancelled_before_finalize =
+            service.pending_external_download_task_cancelled(&task_id_for_job);
+        let (mosaic_dest_by_granule, pending_cleanup, mosaic_events, manifest_written) =
+            if !cancelled_before_finalize {
+                prepare_nisar_batch_multiframe(
+                    &task_id_for_job,
+                    &requests,
+                    &completed_by_granule,
+                    mosaic_adjacent_frames,
+                )
+            } else {
+                (
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                )
+            };
+
+        // Rewrite mosaic-group member destinations in `results` to the durable mosaic output
+        // path BEFORE persisting to the task store / Download Center.
+        for item_result in &mut results {
+            if item_result.outcome == insar_core::DownloadOutcome::Completed {
+                if let Some(mosaic_path) = mosaic_dest_by_granule.get(&item_result.item_id) {
+                    item_result.destination = mosaic_path.clone();
+                }
+            }
+        }
+
         match service.finalize_pending_external_download_batch(
             &task_id_for_job,
             &results,
             started.elapsed().as_millis() as u64,
         ) {
-            Ok(true) => {}
+            Ok(true) => {
+                // ONLY delete constituent temporary `_SUBSET.h5` files AFTER:
+                // 1) deep-verified mosaic succeeded,
+                // 2) durable Download Center store persistence returned Ok(true),
+                // 3) durable multiframe_manifest.json write succeeded, and
+                // 4) mosaic file is verified intact (regular non-symlink, exact byte size).
+                if manifest_written {
+                    for (mosaic_path, inputs, expected_bytes) in pending_cleanup {
+                        let mosaic_intact = std::fs::symlink_metadata(&mosaic_path)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && m.is_file()
+                                    && m.len() == expected_bytes
+                                    && expected_bytes > 0
+                            })
+                            .unwrap_or(false);
+                        if mosaic_intact {
+                            for p in &inputs {
+                                if *p != mosaic_path {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                for event in mosaic_events {
+                    let _ = app.emit("nisar:subset-mosaic-done", event);
+                }
+            }
             Ok(false) => {
                 for path in completed_paths {
                     let _ = std::fs::remove_file(path);
@@ -29447,6 +29524,254 @@ pub fn submit_nisar_subset_download_batch_background(
     Ok(
         serde_json::json!({"ok": true, "queued": true, "task_id": task_id, "total_items": total_items, "dataset": "nisar_hdf5_subset"}),
     )
+}
+
+type PreparedNisarMultiframe = (
+    std::collections::BTreeMap<String, std::path::PathBuf>,
+    Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)>,
+    Vec<serde_json::Value>,
+    bool,
+);
+
+fn prepare_nisar_batch_multiframe(
+    task_id: &str,
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+    completed_by_granule: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    mosaic_adjacent_frames: bool,
+) -> PreparedNisarMultiframe {
+    if requests.is_empty() {
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+    }
+    let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
+    let groups = insar_core::group_same_pass_adjacent_frames(&all_ids);
+    if groups.is_empty() {
+        return (
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+    }
+    let output_dir = &requests[0].output_dir;
+    let mut manifest_groups = Vec::with_capacity(groups.len());
+    let mut pending_cleanup: Vec<(std::path::PathBuf, Vec<std::path::PathBuf>, u64)> = Vec::new();
+    let mut mosaic_dest_by_granule =
+        std::collections::BTreeMap::<String, std::path::PathBuf>::new();
+    let mut mosaic_events: Vec<serde_json::Value> = Vec::new();
+
+    for group in groups {
+        let member_paths: Vec<Option<&std::path::PathBuf>> = group
+            .member_ids
+            .iter()
+            .map(|gid| completed_by_granule.get(gid))
+            .collect();
+        let all_completed = member_paths.iter().all(Option::is_some);
+        let mut members = Vec::with_capacity(group.member_ids.len());
+        for (idx, gid) in group.member_ids.iter().enumerate() {
+            let output_file = member_paths[idx]
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned);
+            members.push(insar_core::NisarMultiframeManifestMember {
+                granule_id: gid.clone(),
+                frame: group.frames[idx],
+                output_file,
+            });
+        }
+
+        if group.can_seamless_mosaic && mosaic_adjacent_frames {
+            if all_completed {
+                let inputs: Vec<std::path::PathBuf> = member_paths
+                    .iter()
+                    .filter_map(|p| p.map(|pb| (*pb).clone()))
+                    .collect();
+                let mosaic_req = insar_download::nisar_l2_mosaic::NisarL2MosaicRequest {
+                    input_paths: inputs.clone(),
+                    product_level: group.product_level.clone(),
+                    band: group.band.clone(),
+                    frame_numbers: group.frames.clone(),
+                    source_granule_ids: group.member_ids.clone(),
+                    aoi_bbox_wgs84: Some(requests[0].bbox_wgs84),
+                    output_dir: output_dir.clone(),
+                    output_filename: Some(group.canonical_mosaic_filename.clone()),
+                };
+                match insar_download::nisar_l2_mosaic::execute_nisar_l2_mosaic(&mosaic_req) {
+                    Ok(mosaic_res) => {
+                        for gid in &group.member_ids {
+                            mosaic_dest_by_granule
+                                .insert(gid.clone(), mosaic_res.output_path.clone());
+                        }
+                        pending_cleanup.push((
+                            mosaic_res.output_path.clone(),
+                            inputs,
+                            mosaic_res.output_bytes,
+                        ));
+                        mosaic_events.push(serde_json::json!({
+                            "ok": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "output_path": mosaic_res.output_path.to_string_lossy(),
+                            "output_filename": mosaic_res.output_filename,
+                            "output_bytes": mosaic_res.output_bytes,
+                            "frame_span": mosaic_res.frame_span_token,
+                            "primary_anchor_frame": mosaic_res.primary_anchor_frame,
+                            "anchor_selection_reason": mosaic_res.anchor_selection_reason,
+                            "gunw_phase_offsets": mosaic_res.gunw_phase_offsets,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "l2_mosaic_completed".to_owned(),
+                            mosaic_output_file: Some(mosaic_res.output_filename),
+                            diagnostic: None,
+                            members,
+                        });
+                    }
+                    Err(err) => {
+                        let diag = err.to_string();
+                        mosaic_events.push(serde_json::json!({
+                            "ok": false,
+                            "fallback_separate": true,
+                            "task_id": task_id,
+                            "group_id": group.group_id,
+                            "error": diag,
+                        }));
+                        manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                            group_id: group.group_id,
+                            cycle: group.cycle,
+                            track: group.track,
+                            direction: group.direction,
+                            frames: group.frames,
+                            frame_span_token: group.frame_span_token,
+                            pass_date: group.pass_date,
+                            status: "fallback_separate".to_owned(),
+                            mosaic_output_file: None,
+                            diagnostic: Some(diag),
+                            members,
+                        });
+                    }
+                }
+            } else {
+                manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                    group_id: group.group_id,
+                    cycle: group.cycle,
+                    track: group.track,
+                    direction: group.direction,
+                    frames: group.frames,
+                    frame_span_token: group.frame_span_token,
+                    pass_date: group.pass_date,
+                    status: "fallback_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: Some("incomplete_group_frames".to_owned()),
+                    members,
+                });
+            }
+        } else {
+            manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
+                group_id: group.group_id,
+                cycle: group.cycle,
+                track: group.track,
+                direction: group.direction,
+                frames: group.frames,
+                frame_span_token: group.frame_span_token,
+                pass_date: group.pass_date,
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            });
+        }
+    }
+
+    let first = &requests[0];
+    let product_class = insar_core::NisarProductClass::from_level(&first.product_level)
+        .unwrap_or(insar_core::NisarProductClass::L2);
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: first.product_level.clone(),
+        band: first.band.clone(),
+        product_class,
+        bbox_wgs84: first.bbox_wgs84,
+        groups: manifest_groups,
+    };
+    let manifest_written =
+        insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest).is_ok();
+    (
+        mosaic_dest_by_granule,
+        pending_cleanup,
+        mosaic_events,
+        manifest_written,
+    )
+}
+
+/// Writes `multiframe_manifest.json` for pass-grouped L1 RSLC tasks submitted via the V2 Store path.
+pub fn write_nisar_multiframe_manifest_for_granules(
+    output_dir: &std::path::Path,
+    product_level: &str,
+    band: &str,
+    bbox_wgs84: [f64; 4],
+    granule_ids: &[String],
+) -> Result<serde_json::Value, String> {
+    let groups = insar_core::group_same_pass_adjacent_frames(granule_ids);
+    if groups.is_empty() {
+        return Ok(serde_json::json!({ "ok": true, "written": false, "group_count": 0 }));
+    }
+    let manifest_groups = groups
+        .into_iter()
+        .map(|g| {
+            let members = g
+                .member_ids
+                .iter()
+                .zip(g.frames.iter())
+                .map(|(gid, frame)| insar_core::NisarMultiframeManifestMember {
+                    granule_id: gid.clone(),
+                    frame: *frame,
+                    output_file: Some(format!("{gid}_SUBSET.h5")),
+                })
+                .collect();
+            insar_core::NisarMultiframeManifestGroup {
+                group_id: g.group_id,
+                cycle: g.cycle,
+                track: g.track,
+                direction: g.direction,
+                frames: g.frames,
+                frame_span_token: g.frame_span_token,
+                pass_date: g.pass_date,
+                status: "pass_grouped_separate".to_owned(),
+                mosaic_output_file: None,
+                diagnostic: None,
+                members,
+            }
+        })
+        .collect::<Vec<_>>();
+    let group_count = manifest_groups.len();
+    let product_class = insar_core::NisarProductClass::from_level(product_level)
+        .unwrap_or(insar_core::NisarProductClass::L1);
+    let manifest = insar_core::NisarMultiframeManifest {
+        schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+        product_level: product_level.to_owned(),
+        band: band.to_owned(),
+        product_class,
+        bbox_wgs84,
+        groups: manifest_groups,
+    };
+    let path = insar_download::nisar_l2_mosaic::write_multiframe_manifest(output_dir, &manifest)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "written": true,
+        "group_count": group_count,
+        "path": path.to_string_lossy(),
+    }))
 }
 
 pub fn maybe_record_geodata_download_task(
