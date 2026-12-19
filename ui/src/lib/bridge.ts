@@ -2688,6 +2688,78 @@ export async function loadApplicationTaskEventPage(
   };
 }
 
+export const MAX_SYNTHESIS_EVENT_PAGES = 25;
+
+export interface PaginatedTaskEventsResult {
+  ok: boolean;
+  /** First (newest) page only, keeping activity feed UI bounded. */
+  feedItems: TaskEventProjection[];
+  /** All loaded events across paginated pages for complete synthesis resolution. */
+  allItems: TaskEventProjection[];
+  /** True only when `!has_more` was reached cleanly without stalled cursors or errors. */
+  fullyResolved: boolean;
+}
+
+export async function loadPaginatedTaskEvents(options: {
+  task_id: string;
+  expected_revision: number;
+  page_size?: number;
+  max_pages?: number;
+  isCancelled?: () => boolean;
+}): Promise<PaginatedTaskEventsResult> {
+  const pageSize = Math.min(100, Math.max(1, options.page_size ?? 20));
+  const maxPages = Math.max(1, options.max_pages ?? MAX_SYNTHESIS_EVENT_PAGES);
+  const feedItems: TaskEventProjection[] = [];
+  const allItems: TaskEventProjection[] = [];
+  const seenCursors = new Set<number>();
+  let beforeSequence: number | null = null;
+  let fullyResolved = false;
+  let firstPageOk = false;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await loadApplicationTaskEventPage({
+      task_id: options.task_id,
+      expected_revision: options.expected_revision,
+      before_sequence: beforeSequence,
+      page_size: pageSize,
+    });
+    if (options.isCancelled?.()) {
+      return { ok: false, feedItems, allItems, fullyResolved: false };
+    }
+    if (!res.ok) {
+      fullyResolved = false;
+      break;
+    }
+    if (page === 0) {
+      firstPageOk = true;
+      feedItems.push(...res.items);
+    }
+    allItems.push(...res.items);
+    if (!res.has_more) {
+      fullyResolved = true;
+      break;
+    }
+    const nextCursor =
+      typeof res.next_before_sequence === "number" &&
+      Number.isFinite(res.next_before_sequence)
+        ? res.next_before_sequence
+        : null;
+    if (nextCursor === null || seenCursors.has(nextCursor)) {
+      fullyResolved = false;
+      break;
+    }
+    seenCursors.add(nextCursor);
+    beforeSequence = nextCursor;
+  }
+
+  return {
+    ok: firstPageOk,
+    feedItems,
+    allItems,
+    fullyResolved,
+  };
+}
+
 export async function openApplicationTaskOutput(
   request: DesktopOpenTaskOutputRequest,
 ): Promise<{ ok: true; task_id: string; revision: number } | ApiError> {

@@ -54,7 +54,7 @@ import {
   exportApplicationDownloadTaskManifestCsv,
   getGacosRequestStatus,
   isTauriDesktopHost,
-  loadApplicationTaskEventPage,
+  loadPaginatedTaskEvents,
   loadApplicationTaskPage,
   openApplicationTaskOutput,
   revealLocalFile,
@@ -2051,6 +2051,7 @@ export function TaskDetailView({
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
+  const [synthesisEvents, setSynthesisEvents] = useState<TaskEventProjection[]>([]);
   const liveSynthSeqRef = useRef(1_000_000_000);
   const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
@@ -2128,6 +2129,7 @@ export function TaskDetailView({
     setCsvExporting(false);
     setTaskPage(null);
     setEvents([]);
+    setSynthesisEvents([]);
     setGacosStatus(null);
     setPageLoading(true);
 
@@ -2154,14 +2156,17 @@ export function TaskDetailView({
       try {
         const bridgeApp = getOptionalApplicationBridge();
         if (bridgeApp?.taskEventPage) {
-          const eventRes = await loadApplicationTaskEventPage({
+          const eventRes = await loadPaginatedTaskEvents({
             task_id: task.task_id,
             expected_revision: task.revision,
-            before_sequence: null,
             page_size: 50,
+            isCancelled: () => cancelled,
           });
           if (!cancelled && eventRes.ok) {
-            setEvents(eventRes.items);
+            setEvents(eventRes.feedItems);
+            setSynthesisEvents(eventRes.allItems);
+          } else if (!cancelled && eventRes.allItems.length > 0) {
+            setSynthesisEvents(eventRes.allItems);
           }
         }
       } catch {
@@ -2336,7 +2341,7 @@ export function TaskDetailView({
   });
   const detailEventLikes: readonly TaskEventLike[] = useMemo(
     () => [
-      ...events.map((ev) => ({
+      ...synthesisEvents.map((ev) => ({
         sequence: ev.sequence,
         item_label: ev.item_label,
         event_kind: ev.event_kind,
@@ -2345,7 +2350,7 @@ export function TaskDetailView({
       })),
       ...liveSynthesisEvents,
     ],
-    [events, liveSynthesisEvents],
+    [synthesisEvents, liveSynthesisEvents],
   );
   const detailSynthesis = useMemo(
     () => taskMultiframeSynthesisSummary(task, allPageHierarchyItems, detailEventLikes),

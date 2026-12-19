@@ -4038,3 +4038,104 @@ test("Round 4: DownloadTaskRow paginates past 20 newer events to detect fallback
     registerTestDesktopShellBridge(fixtureBridge);
   }
 });
+
+test("PR #104 P2: TaskDetailView paginates past 55 newer events to recover fallback_separate on page 2", async () => {
+  cleanup();
+  const f13 = "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001";
+  const f14 = "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001";
+  const requestedCursors: Array<number | null> = [];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskEventPage: async (req: {
+        task_id: string;
+        expected_revision: number;
+        before_sequence: number | null;
+        page_size: number;
+      }) => {
+        requestedCursors.push(req.before_sequence);
+        if (req.before_sequence === null) {
+          // 50 newer events on page 1 (newest is a completed synthesis event for group g2).
+          const page1Items = Array.from({ length: 50 }, (_, i) => ({
+            sequence: 60 - i,
+            occurred_at: "2026-12-19T00:00:00Z",
+            level: i === 0 ? "success" : "info",
+            event_kind: i === 0 ? "updated" : "progress",
+            item_label: i === 0 ? "g2" : null,
+            code: null,
+            message_zh: i === 0 ? "跨帧合成已完成" : "正在传输数据",
+          }));
+          return {
+            ok: true,
+            page: {
+              task_id: req.task_id,
+              revision: req.expected_revision,
+              page_size: req.page_size,
+              has_more: true,
+              next_before_sequence: 11,
+              items: page1Items,
+            },
+          };
+        }
+        // Page 2 holds an earlier fallback_separate event for group g1 behind 50+ newer events.
+        return {
+          ok: true,
+          page: {
+            task_id: req.task_id,
+            revision: req.expected_revision,
+            page_size: req.page_size,
+            has_more: false,
+            next_before_sequence: null,
+            items: [
+              {
+                sequence: 5,
+                occurred_at: "2026-12-19T00:00:00Z",
+                level: "warning",
+                event_kind: "updated",
+                item_label: "g1",
+                code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+                message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+              },
+            ],
+          },
+        };
+      },
+    } as never,
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "nisar-rslc-detail-page2-fallback",
+      revision: 60,
+      name: "NISAR RSLC detail page 2 fallback",
+      provider: "ASF",
+      source_provider_id: "nisar_hdf5_subset",
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: [f13, f14],
+      frozen_search_params: {
+        concat_adjacent_rslc_frames: true,
+      },
+    });
+    const detail = render(
+      <I18nProvider>
+        <TaskDetailView task={task} onBack={() => {}} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.deepEqual(requestedCursors, [null, 11]);
+      assert.ok(detail.queryByTestId("detail-stitch-fallback-note") !== null);
+    });
+    // Mixed task (g2 completed + g1 fallback): BOTH stitch badge AND fallback note appear.
+    assert.ok(detail.queryByTestId("detail-stitch-badge") !== null);
+    assert.match(detail.getByTestId("detail-stitch-fallback-note").textContent ?? "", /相干性/);
+  } finally {
+    registerTestDesktopShellBridge(fixtureBridge);
+  }
+});

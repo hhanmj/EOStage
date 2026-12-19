@@ -2369,21 +2369,85 @@ fn merge_geolocation_grid(
         sr_axes.push(read_f64_1d(grp, "slantRange")?);
     }
 
-    let merged_idx = merge_seam_cut_time_index(&time_sources, 1e-6);
+    let mut merged_idx = merge_seam_cut_time_index(&time_sources, 1e-6);
     if merged_idx.is_empty() {
         return Err("merged geolocationGrid/zeroDopplerTime is empty".to_owned());
     }
-    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
-    let ny = merged_time.len();
-    let (merged_sr, exact_sr) = build_coarse_slant_range_axis(&sr_axes, anchor_local);
-    let nx = merged_sr.len();
-
     // Identify contained (non-active) geolocation frames that may contribute wider slant-range
     // wings inside the active frames' azimuth span.
     let active_local_set: HashSet<usize> = merged_idx.iter().map(|&(lp, _, _)| lp).collect();
     let contained_local_indices: Vec<usize> = (0..present.len())
         .filter(|i| !active_local_set.contains(i))
         .collect();
+    let active_local_indices: Vec<usize> = (0..present.len())
+        .filter(|i| active_local_set.contains(i))
+        .collect();
+
+    // If a contained frame extends strictly wider in slant-range than the active envelope, retain
+    // its geolocation timestamps between covering samples so wing coordinates are populated instead
+    // of being left NaN at the covering frame's coarser timestamps.
+    if !contained_local_indices.is_empty() && !active_local_indices.is_empty() {
+        let active_sr_min = active_local_indices
+            .iter()
+            .filter_map(|&i| sr_axes[i].first().copied())
+            .fold(f64::INFINITY, f64::min);
+        let active_sr_max = active_local_indices
+            .iter()
+            .filter_map(|&i| sr_axes[i].last().copied())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let active_t_min = merged_idx.first().map(|e| e.2).unwrap_or(f64::INFINITY);
+        let active_t_max = merged_idx.last().map(|e| e.2).unwrap_or(f64::NEG_INFINITY);
+        let mut extra_rows: Vec<(usize, usize, f64)> = Vec::new();
+        for &cont_pos in &contained_local_indices {
+            let c_sr_min = sr_axes[cont_pos].first().copied().unwrap_or(f64::INFINITY);
+            let c_sr_max = sr_axes[cont_pos]
+                .last()
+                .copied()
+                .unwrap_or(f64::NEG_INFINITY);
+            let wider_wing = c_sr_min < active_sr_min - GEO_SR_RESAMPLE_JITTER_M
+                || c_sr_max > active_sr_max + GEO_SR_RESAMPLE_JITTER_M;
+            if !wider_wing {
+                continue;
+            }
+            for (row_idx, &t) in time_sources[cont_pos].time.iter().enumerate() {
+                if t.is_finite() && t >= active_t_min - 1e-6 && t <= active_t_max + 1e-6 {
+                    extra_rows.push((cont_pos, row_idx, t));
+                }
+            }
+        }
+        if !extra_rows.is_empty() {
+            let mut combined = merged_idx;
+            combined.extend(extra_rows);
+            combined.sort_by(|a, b| {
+                a.2.total_cmp(&b.2)
+                    .then_with(|| {
+                        (!active_local_set.contains(&a.0)).cmp(&(!active_local_set.contains(&b.0)))
+                    })
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut deduped: Vec<(usize, usize, f64)> = Vec::with_capacity(combined.len());
+            for entry in combined {
+                if let Some(last) = deduped.last_mut() {
+                    if entry.2 <= last.2 + 1e-6 {
+                        if !active_local_set.contains(&last.0)
+                            && active_local_set.contains(&entry.0)
+                        {
+                            *last = entry;
+                        }
+                        continue;
+                    }
+                }
+                deduped.push(entry);
+            }
+            merged_idx = deduped;
+        }
+    }
+
+    let merged_time: Vec<f64> = merged_idx.iter().map(|&(_, _, t)| t).collect();
+    let ny = merged_time.len();
+    let (merged_sr, exact_sr) = build_coarse_slant_range_axis(&sr_axes, anchor_local);
+    let nx = merged_sr.len();
 
     let dst_root = dst_file
         .group(".")
@@ -2552,33 +2616,175 @@ fn merge_geolocation_grid(
                 out_buf.extend_from_slice(&init);
             }
             for h in 0..nh {
-                for (dst_r, &(local_pos, src_r, _)) in merged_idx.iter().enumerate() {
-                    let (ref fshape, ref fbuf, _) = frame_bufs[local_pos];
-                    let src_ny = fshape[1];
-                    let src_nx = fshape[2];
-                    let src_base = (h * src_ny + src_r) * src_nx;
+                for (dst_r, &(local_pos, src_r, row_t)) in merged_idx.iter().enumerate() {
                     let dst_base = (h * ny + dst_r) * nx;
-                    if exact_sr && src_nx == nx {
-                        let rb = nx * kind.elem_size();
-                        out_buf[dst_base * kind.elem_size()..dst_base * kind.elem_size() + rb]
-                            .copy_from_slice(
-                                &fbuf
-                                    [src_base * kind.elem_size()..src_base * kind.elem_size() + rb],
+                    if active_local_set.contains(&local_pos) {
+                        let (ref fshape, ref fbuf, _) = frame_bufs[local_pos];
+                        let src_ny = fshape[1];
+                        let src_nx = fshape[2];
+                        let src_base = (h * src_ny + src_r) * src_nx;
+                        if exact_sr && src_nx == nx {
+                            let rb = nx * kind.elem_size();
+                            out_buf[dst_base * kind.elem_size()..dst_base * kind.elem_size() + rb]
+                                .copy_from_slice(
+                                    &fbuf[src_base * kind.elem_size()
+                                        ..src_base * kind.elem_size() + rb],
+                                );
+                        } else {
+                            write_resampled_row_from_kind(
+                                fbuf,
+                                src_base,
+                                &sr_axes[local_pos],
+                                &mut out_buf,
+                                dst_base,
+                                &merged_sr,
+                                kind,
+                                GEO_SR_RESAMPLE_JITTER_M,
                             );
+                        }
                     } else {
-                        write_resampled_row_from_kind(
-                            fbuf,
-                            src_base,
-                            &sr_axes[local_pos],
-                            &mut out_buf,
-                            dst_base,
-                            &merged_sr,
-                            kind,
-                            GEO_SR_RESAMPLE_JITTER_M,
-                        );
+                        // Retained contained-wing timestamp: linearly interpolate covering active
+                        // frame(s) along time so interior columns stay smooth and finite.
+                        let bracketing = active_local_indices.iter().copied().find(|&ap| {
+                            let a_src = &time_sources[ap];
+                            a_src.start_t - 1e-6 <= row_t && row_t <= a_src.end_t + 1e-6
+                        });
+                        let pair_interp: Option<(usize, usize, usize, usize, f64)> =
+                            if let Some(ap) = bracketing {
+                                let a_times = &time_sources[ap].time;
+                                let (tr0, tr1, frac) =
+                                    match a_times.binary_search_by(|v| v.total_cmp(&row_t)) {
+                                        Ok(i) => (i, i, 0.0),
+                                        Err(0) => (0, 0, 0.0),
+                                        Err(hi) if hi >= a_times.len() => {
+                                            let last = a_times.len() - 1;
+                                            (last, last, 0.0)
+                                        }
+                                        Err(hi) => {
+                                            let lo = hi - 1;
+                                            let dt = a_times[hi] - a_times[lo];
+                                            let f = if dt > 0.0 {
+                                                ((row_t - a_times[lo]) / dt).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            (lo, hi, f)
+                                        }
+                                    };
+                                Some((ap, tr0, ap, tr1, frac))
+                            } else {
+                                let prev = active_local_indices
+                                    .iter()
+                                    .copied()
+                                    .filter(|&ap| time_sources[ap].end_t <= row_t)
+                                    .max_by(|&a, &b| {
+                                        time_sources[a].end_t.total_cmp(&time_sources[b].end_t)
+                                    });
+                                let next = active_local_indices
+                                    .iter()
+                                    .copied()
+                                    .filter(|&ap| time_sources[ap].start_t >= row_t)
+                                    .min_by(|&a, &b| {
+                                        time_sources[a].start_t.total_cmp(&time_sources[b].start_t)
+                                    });
+                                match (prev, next) {
+                                    (Some(p), Some(n)) => {
+                                        let t0 = time_sources[p].end_t;
+                                        let t1 = time_sources[n].start_t;
+                                        let dt = t1 - t0;
+                                        let f = if dt > 0.0 {
+                                            ((row_t - t0) / dt).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        Some((p, time_sources[p].time.len() - 1, n, 0, f))
+                                    }
+                                    (Some(p), None) => {
+                                        let last = time_sources[p].time.len() - 1;
+                                        Some((p, last, p, last, 0.0))
+                                    }
+                                    (None, Some(n)) => Some((n, 0, n, 0, 0.0)),
+                                    (None, None) => None,
+                                }
+                            };
+                        if let Some((ap0, r0, ap1, r1, frac)) = pair_interp {
+                            let (ref sh0, ref buf0, _) = frame_bufs[ap0];
+                            let (ref sh1, ref buf1, _) = frame_bufs[ap1];
+                            let base0 = (h * sh0[1] + r0) * sh0[2];
+                            let base1 = (h * sh1[1] + r1) * sh1[2];
+                            let sr0 = &sr_axes[ap0];
+                            let sr1 = &sr_axes[ap1];
+                            match kind {
+                                ScalarKind::F64 => {
+                                    let y0: Vec<f64> = (0..sh0[2])
+                                        .map(|cc| read_f64_elem(buf0, base0 + cc))
+                                        .collect();
+                                    let y1: Vec<f64> = (0..sh1[2])
+                                        .map(|cc| read_f64_elem(buf1, base1 + cc))
+                                        .collect();
+                                    for (c, &x) in merged_sr.iter().enumerate() {
+                                        let v0 = interp_1d_linear_f64(
+                                            sr0,
+                                            &y0,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let v1 = interp_1d_linear_f64(
+                                            sr1,
+                                            &y1,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let val = if v0.is_finite() && v1.is_finite() {
+                                            v0 + frac * (v1 - v0)
+                                        } else if v0.is_finite() {
+                                            v0
+                                        } else {
+                                            v1
+                                        };
+                                        if val.is_finite() {
+                                            write_f64_elem(&mut out_buf, dst_base + c, val);
+                                        }
+                                    }
+                                }
+                                ScalarKind::F32 => {
+                                    let y0: Vec<f64> = (0..sh0[2])
+                                        .map(|cc| read_f32_elem(buf0, base0 + cc) as f64)
+                                        .collect();
+                                    let y1: Vec<f64> = (0..sh1[2])
+                                        .map(|cc| read_f32_elem(buf1, base1 + cc) as f64)
+                                        .collect();
+                                    for (c, &x) in merged_sr.iter().enumerate() {
+                                        let v0 = interp_1d_linear_f64(
+                                            sr0,
+                                            &y0,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let v1 = interp_1d_linear_f64(
+                                            sr1,
+                                            &y1,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let val = if v0.is_finite() && v1.is_finite() {
+                                            v0 + frac * (v1 - v0)
+                                        } else if v0.is_finite() {
+                                            v0
+                                        } else {
+                                            v1
+                                        };
+                                        if val.is_finite() {
+                                            write_f32_elem(&mut out_buf, dst_base + c, val as f32);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     // Fill any non-finite uncovered slant-range wings from contained frames whose
-                    // zeroDopplerTime span covers this active row's timestamp.
+                    // zeroDopplerTime span covers this row's timestamp.
                     if !contained_local_indices.is_empty() {
                         let row_t = merged_time[dst_r];
                         for &cont_pos in &contained_local_indices {
@@ -9448,6 +9654,13 @@ mod tests {
                 .unwrap()
                 .write_raw(&gzt14)
                 .unwrap();
+            let gsr14: Vec<f64> = (0..5)
+                .map(|c| sr0 + 10.0 * dr + (c as f64) * 200.0)
+                .collect();
+            g14.dataset("slantRange")
+                .unwrap()
+                .write_raw(&gsr14)
+                .unwrap();
             h14.flush().unwrap();
         }
 
@@ -9655,8 +9868,10 @@ mod tests {
         )
         .unwrap();
         assert!(out_mask_left
-            .chunks_exact(2)
-            .all(|c| u16::from_le_bytes([c[0], c[1]]) == 2));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|c| u16::from_le_bytes(*c) == 2));
 
         // validSamplesSubSwath1 on row 450 must expand to [0, 52], while row 10 stays [10, 42].
         let (_, vs_bytes, _) = read_dataset_raw_bytes(
@@ -10318,8 +10533,10 @@ mod tests {
         assert!(uncopied_mask.iter().all(|&b| b == 0));
         let copied_wing_mask = read_2d_rows_raw(&mask_ds, 40, 1, 20, 20, 2).unwrap();
         assert!(copied_wing_mask
-            .chunks_exact(2)
-            .all(|c| u16::from_le_bytes([c[0], c[1]]) == 2));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|c| u16::from_le_bytes(*c) == 2));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -11068,6 +11285,206 @@ mod tests {
                 "row {r} validSamplesSubSwath1 must NOT bridge across F14's invalid [28, 32)"
             );
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_geolocation_retains_contained_wing_timestamps_between_covering_samples() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("geo-retain-contained-ts");
+        let out_dir = dir.join("out");
+        let f13 = dir.join("F13.h5");
+        let f14 = dir.join("F14.h5");
+        let dt = 0.001;
+        let dr = 10.0;
+        let sr0 = 1_000_000.0;
+
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 100,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.1, 102.2, 23.3],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 20.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 40,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.15, 102.45, 23.25],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 40],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.020000",
+            ident_end_utc: "2026-12-09T00:01:40.060000",
+        });
+
+        // Replace geolocation grids with deterministic covering [0.0, 10.0] (2 sr cols) and
+        // wider contained [2.0, 3.0] (4 sr cols) strictly between covering timestamps.
+        {
+            let h13 = H5File::open_rw(&f13).unwrap();
+            let g13 = h13
+                .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+                .unwrap();
+            for ds_name in g13.member_names().unwrap() {
+                if !matches!(ds_name.as_str(), "heightAboveEllipsoid" | "epsg") {
+                    let _ = g13.unlink(&ds_name);
+                }
+            }
+            let zt13 = vec![0.0_f64, 10.0_f64];
+            let sr13 = vec![sr0, sr0 + 1000.0];
+            let zt_ds = g13
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("zeroDopplerTime")
+                .unwrap();
+            zt_ds.write_raw(&zt13).unwrap();
+            write_str_attr(zt_ds.id(), "units", "seconds since 2026-12-09T00:00:00").unwrap();
+            g13.new_dataset::<f64>()
+                .shape([2])
+                .create("slantRange")
+                .unwrap()
+                .write_raw(&sr13)
+                .unwrap();
+            // 2 heights x 2 times x 2 sr: at t=0 -> [102.0, 102.1], at t=10 -> [103.0, 103.1]
+            let cx13 = vec![102.0, 102.1, 103.0, 103.1, 102.0, 102.1, 103.0, 103.1];
+            let cy13 = vec![23.0, 23.0, 24.0, 24.0, 23.0, 23.0, 24.0, 24.0];
+            g13.new_dataset::<f64>()
+                .shape([2, 2, 2])
+                .create("coordinateX")
+                .unwrap()
+                .write_raw(&cx13)
+                .unwrap();
+            g13.new_dataset::<f64>()
+                .shape([2, 2, 2])
+                .create("coordinateY")
+                .unwrap()
+                .write_raw(&cy13)
+                .unwrap();
+            h13.flush().unwrap();
+
+            let h14 = H5File::open_rw(&f14).unwrap();
+            let g14 = h14
+                .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+                .unwrap();
+            for ds_name in g14.member_names().unwrap() {
+                if !matches!(ds_name.as_str(), "heightAboveEllipsoid" | "epsg") {
+                    let _ = g14.unlink(&ds_name);
+                }
+            }
+            let zt14 = vec![2.0_f64, 3.0_f64];
+            let sr14 = vec![sr0, sr0 + 1000.0, sr0 + 2000.0, sr0 + 3000.0];
+            let zt_ds14 = g14
+                .new_dataset::<f64>()
+                .shape([2])
+                .create("zeroDopplerTime")
+                .unwrap();
+            zt_ds14.write_raw(&zt14).unwrap();
+            write_str_attr(zt_ds14.id(), "units", "seconds since 2026-12-09T00:00:00").unwrap();
+            g14.new_dataset::<f64>()
+                .shape([4])
+                .create("slantRange")
+                .unwrap()
+                .write_raw(&sr14)
+                .unwrap();
+            // Wing columns (cols 2, 3) carry 104.2/104.3 at t=2 and 104.5/104.6 at t=3.
+            let cx14 = vec![
+                102.2, 102.3, 104.2, 104.3, 102.3, 102.4, 104.5, 104.6, 102.2, 102.3, 104.2, 104.3,
+                102.3, 102.4, 104.5, 104.6,
+            ];
+            let cy14 = vec![
+                23.2, 23.2, 23.25, 23.25, 23.3, 23.3, 23.35, 23.35, 23.2, 23.2, 23.25, 23.25, 23.3,
+                23.3, 23.35, 23.35,
+            ];
+            g14.new_dataset::<f64>()
+                .shape([2, 2, 4])
+                .create("coordinateX")
+                .unwrap()
+                .write_raw(&cx14)
+                .unwrap();
+            g14.new_dataset::<f64>()
+                .shape([2, 2, 4])
+                .create("coordinateY")
+                .unwrap()
+                .write_raw(&cy14)
+                .unwrap();
+            h14.flush().unwrap();
+        }
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.0, 104.6, 24.0]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("concat must retain contained geolocation timestamps");
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let geo = out_h5
+            .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+            .unwrap();
+        let out_t = read_f64_1d(&geo, "zeroDopplerTime").unwrap();
+        assert_eq!(out_t, vec![0.0, 2.0, 3.0, 10.0]);
+        let out_sr = read_f64_1d(&geo, "slantRange").unwrap();
+        assert_eq!(out_sr.len(), 4);
+        let (_, cx_bytes, _) =
+            read_dataset_raw_bytes(&geo.dataset("coordinateX").unwrap()).unwrap();
+        // Row 1 (t=2.0): interior interpolated (102.2, 102.3), wings populated (104.2, 104.3)
+        assert!((read_f64_elem(&cx_bytes, 4) - 102.2).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 5) - 102.3).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 6) - 104.2).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 7) - 104.3).abs() < 1e-9);
+        // Row 2 (t=3.0): interior interpolated (102.3, 102.4), wings populated (104.5, 104.6)
+        assert!((read_f64_elem(&cx_bytes, 8) - 102.3).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 9) - 102.4).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 10) - 104.5).abs() < 1e-9);
+        assert!((read_f64_elem(&cx_bytes, 11) - 104.6).abs() < 1e-9);
 
         let _ = fs::remove_dir_all(&dir);
     }
