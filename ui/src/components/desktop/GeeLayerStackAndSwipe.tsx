@@ -5,6 +5,7 @@ import {
   EyeOff,
   Layers,
   LocateFixed,
+  MapPinned,
   Pin,
   PinOff,
   Trash2,
@@ -247,21 +248,27 @@ export function GeeMapLeafletOverlays({
     layers: {},
     groupHidden: { overlay: false, vector: false },
   };
-  if (!bridge.enabled) return null;
+  const visiblePool = bridge.enabled
+    ? layers
+    : layers.filter(
+        (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
+      );
+  if (!bridge.enabled && visiblePool.length === 0) return null;
 
   const bridgeFor = (layer: { id: string }) =>
-    bridge.layers[layer.id] ?? null;
+    bridge.enabled ? bridge.layers[layer.id] ?? null : null;
 
   const hasControlledPair = Boolean(
+    bridge.enabled &&
     swipeLeftLayer &&
     swipeRightLayer &&
     swipeLeftLayer.id !== swipeRightLayer.id
   );
   const storeLeft = swipe.enabled
-    ? layers.find((l) => l.id === swipe.leftLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
+    ? visiblePool.find((l) => l.id === swipe.leftLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
     : null;
   const storeRight = swipe.enabled
-    ? layers.find((l) => l.id === swipe.rightLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
+    ? visiblePool.find((l) => l.id === swipe.rightLayerId && l.visible && (bridgeFor(l)?.visible ?? true)) ?? null
     : null;
   const leftLayer = hasControlledPair ? swipeLeftLayer : storeLeft;
   const rightLayer = hasControlledPair ? swipeRightLayer : storeRight;
@@ -287,7 +294,7 @@ export function GeeMapLeafletOverlays({
       .sort((a, b) => a.z - b.z)
       .map((entry) => entry.layer);
 
-  const regularLayers = renderOrder(layers)
+  const regularLayers = renderOrder(visiblePool)
     .filter(
       (layer) =>
         layer.visible &&
@@ -297,7 +304,7 @@ export function GeeMapLeafletOverlays({
         (!activeSwipePair || (layer.id !== leftLayer?.id && layer.id !== rightLayer?.id))
     );
 
-  const vectorLayers = renderOrder(layers)
+  const vectorLayers = renderOrder(visiblePool)
     .filter((layer) =>
       layer.visible &&
       (bridgeFor(layer)?.visible ?? true) &&
@@ -489,12 +496,14 @@ export function GeeLayerStackHud({
   swipePosition = 50,
   onSwipePositionChange,
   onClearSwipe,
+  onSetLayerAsAoi,
 }: {
   swipeLeftLayer?: MapSwipeLayerSpec | null;
   swipeRightLayer?: MapSwipeLayerSpec | null;
   swipePosition?: number;
   onSwipePositionChange?: (position: number) => void;
   onClearSwipe?: () => void;
+  onSetLayerAsAoi?: (layer: GeeMapLayerItem) => void;
 } = {}) {
   const { t } = useI18n();
   const { layers, swipe } = useGeeLayerStore();
@@ -567,6 +576,9 @@ export function GeeLayerStackHud({
 
   const swipeableLayers = layers.filter(
     (l) => Boolean(l.tileUrlTemplate || l.previewDataUrl)
+  );
+  const hasLocalLayers = layers.some(
+    (l) => l.sourceKind === "local_raster" || l.sourceKind === "local_vector"
   );
   const swipeBadgesTopClass =
     hasTopSplitHeader && hasControlledPin && onClearSwipe ? "top-24" : "top-14";
@@ -730,7 +742,9 @@ export function GeeLayerStackHud({
               <div className="flex items-center gap-2 text-xs font-semibold text-sp-text">
                 <Layers className="h-3.5 w-3.5 text-sp-accent" />
                 <span>
-                  {t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
+                  {hasLocalLayers
+                    ? t("mapWorkbench.gee.unifiedLayerStackHeading", { count: layers.length })
+                    : t("mapWorkbench.gee.layerStackHeading", { count: layers.length })}
                 </span>
               </div>
               <div className="flex items-center gap-1">
@@ -825,6 +839,23 @@ export function GeeLayerStackHud({
                       >
                         {layer.pinned ? <Pin className="h-3 w-3" /> : <PinOff className="h-3 w-3" />}
                       </button>
+                      {onSetLayerAsAoi &&
+                        Array.isArray(layer.bbox) &&
+                        layer.bbox.length === 4 &&
+                        layer.bbox.every((n) => typeof n === "number" && Number.isFinite(n)) &&
+                        layer.bbox[0] < layer.bbox[2] &&
+                        layer.bbox[1] < layer.bbox[3] && (
+                        <button
+                          type="button"
+                          data-testid={`gee-layer-set-aoi-${layer.id}`}
+                          title={t("mapWorkbench.gee.setLayerAsAoiTitle")}
+                          aria-label={t("mapWorkbench.gee.setLayerAsAoiAria", { title: layer.title })}
+                          onClick={() => onSetLayerAsAoi(layer)}
+                          className="h-5 w-5 rounded-sp-sm inline-flex items-center justify-center text-sp-text-muted hover:text-sp-accent hover:bg-sp-hover cursor-pointer shrink-0"
+                        >
+                          <MapPinned className="h-3 w-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         title={t("mapWorkbench.gee.zoomToLayerTitle")}

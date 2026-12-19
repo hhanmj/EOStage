@@ -1,0 +1,772 @@
+use base64::Engine as _;
+use insar_application_service::{
+    ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest, ApplicationService,
+};
+use insar_gis::LazyNativeGisEngine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub const MAX_RASTER_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_PREVIEW_DIM: u32 = 1024;
+const MIN_PREVIEW_DIM: u32 = 64;
+const MAX_PREVIEW_DIM: u32 = 1024;
+
+const RASTER_EXTENSIONS: &[&str] = &["tif", "tiff", "vrt", "img", "jp2", "nc", "h5", "he5", "hdf"];
+const VECTOR_EXTENSIONS: &[&str] = &["shp", "zip", "geojson", "json", "kml", "kmz", "gpkg"];
+const RASTER_PREVIEW_EXTENSIONS: &[&str] = &["tif", "tiff", "img", "jp2"];
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct InspectLocalGisFileRequest {
+    pub path: String,
+    #[serde(default)]
+    pub render_preview: bool,
+    #[serde(default)]
+    pub max_preview_dim: Option<u32>,
+}
+
+fn error_result(message: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "error": message.into(),
+    })
+}
+
+fn file_name_from_path(path: &Path) -> String {
+    path.file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+fn extension_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+fn valid_wgs84_bbox(arr: [f64; 4]) -> bool {
+    arr.iter().all(|v| v.is_finite())
+        && arr[0] >= -180.0
+        && arr[2] <= 180.0
+        && arr[1] >= -90.0
+        && arr[3] <= 90.0
+        && arr[0] < arr[2]
+        && arr[1] < arr[3]
+}
+
+fn union_preview_bbox(features: &[Value]) -> Option<[f64; 4]> {
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut found = false;
+    for feature in features {
+        let Some(bbox) = feature.get("bbox") else {
+            continue;
+        };
+        let parsed = if let Some(obj) = bbox.as_object() {
+            match (
+                obj.get("west").and_then(Value::as_f64),
+                obj.get("south").and_then(Value::as_f64),
+                obj.get("east").and_then(Value::as_f64),
+                obj.get("north").and_then(Value::as_f64),
+            ) {
+                (Some(w), Some(s), Some(e), Some(n)) => Some([w, s, e, n]),
+                _ => None,
+            }
+        } else if let Some(arr) = bbox.as_array() {
+            if arr.len() == 4 {
+                match (
+                    arr[0].as_f64(),
+                    arr[1].as_f64(),
+                    arr[2].as_f64(),
+                    arr[3].as_f64(),
+                ) {
+                    (Some(w), Some(s), Some(e), Some(n)) => Some([w, s, e, n]),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(b) = parsed {
+            if b.iter().all(|v| v.is_finite()) {
+                west = west.min(b[0]);
+                south = south.min(b[1]);
+                east = east.max(b[2]);
+                north = north.max(b[3]);
+                found = true;
+            }
+        }
+    }
+    if found && valid_wgs84_bbox([west, south, east, north]) {
+        Some([west, south, east, north])
+    } else {
+        None
+    }
+}
+
+fn friendly_raster_preview_reason(raw: &str, size_bytes: u64, ext: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if size_bytes > MAX_RASTER_PREVIEW_BYTES
+        || lower.contains("256 mib")
+        || lower.contains("256 mb")
+        || lower.contains("max_preview_mem")
+        || raw.contains("体积")
+    {
+        return "栅格文件超过 256 MB 预览上限，无法直接叠加到地图（仍可拖入对话区交给 AI 分析）"
+            .to_owned();
+    }
+    if lower.contains("gis_engine_unavailable") || raw.contains("runtime") || raw.contains("GDAL") {
+        return "当前本机未就绪原生栅格预览组件，暂无法直接叠加到地图（仍可拖入对话区交给 AI 分析）"
+            .to_owned();
+    }
+    if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+        return format!("格式 .{ext} 暂不支持地图直接预览，仍可拖入对话区交给 AI 工具分析或转换");
+    }
+    if lower.contains("crs")
+        || lower.contains("projection")
+        || raw.contains("坐标系")
+        || raw.contains("地理范围")
+    {
+        return "该栅格缺少地理坐标系或地理范围，无法叠加到地图（仍可拖入对话区交给 AI 处理）"
+            .to_owned();
+    }
+    let detail = raw.trim();
+    if detail.is_empty() {
+        "该栅格暂无法渲染到地图（仍可拖入对话区交给 AI 分析）".to_owned()
+    } else {
+        format!("该栅格暂无法渲染到地图（{detail}），仍可拖入对话区交给 AI 分析")
+    }
+}
+
+pub fn inspect_local_gis_file(
+    service: &ApplicationService,
+    engine: Option<&LazyNativeGisEngine>,
+    request: &InspectLocalGisFileRequest,
+) -> Value {
+    let trimmed = request.path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return error_result("文件路径无效");
+    }
+    let path = Path::new(trimmed);
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(_) => return error_result("文件不存在或无法读取"),
+    };
+    if sym_meta.file_type().is_symlink() {
+        return error_result("不支持直接读取符号链接文件，请拖入原始文件");
+    }
+    let meta = sym_meta;
+    if !meta.is_file() {
+        return error_result("仅支持拖入本地普通文件（不支持目录或特殊设备文件）");
+    }
+
+    let size_bytes = meta.len();
+    let file_name = file_name_from_path(path);
+    let ext = extension_lower(path);
+    let ext_dot = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{ext}")
+    };
+
+    if RASTER_EXTENSIONS.contains(&ext.as_str()) {
+        return inspect_raster_file(
+            engine, trimmed, path, &file_name, &ext, &ext_dot, size_bytes, request,
+        );
+    }
+    if VECTOR_EXTENSIONS.contains(&ext.as_str()) {
+        return inspect_vector_file(
+            service,
+            trimmed,
+            &file_name,
+            &ext,
+            &ext_dot,
+            size_bytes,
+            request.render_preview,
+        );
+    }
+    error_result(
+        "暂不支持该文件格式，请拖入常见栅格（.tif/.img/.vrt/.jp2/.nc/.h5）或矢量（.shp/.zip/.geojson/.kml/.kmz/.gpkg）文件。",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_raster_file(
+    engine: Option<&LazyNativeGisEngine>,
+    trimmed_path: &str,
+    path: &Path,
+    file_name: &str,
+    ext: &str,
+    ext_dot: &str,
+    size_bytes: u64,
+    request: &InspectLocalGisFileRequest,
+) -> Value {
+    let owned_engine;
+    let active_engine = match engine {
+        Some(e) => e,
+        None => {
+            owned_engine = LazyNativeGisEngine::discover_product();
+            &owned_engine
+        }
+    };
+
+    let mut driver: Option<String> = None;
+    let mut width: Option<u64> = None;
+    let mut height: Option<u64> = None;
+    let mut band_count: Option<u64> = None;
+    let mut dtype: Option<Value> = None;
+    let mut crs: Option<String> = None;
+    let mut has_bounds = false;
+    let mut wgs84_bbox: Option<[f64; 4]> = None;
+    let mut inspect_err: Option<String> = None;
+
+    match active_engine.inspect_raster_source(trimmed_path) {
+        Ok(val) => {
+            if let Some(meta) = val.get("metadata").and_then(Value::as_object) {
+                driver = meta
+                    .get("driver")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                width = meta.get("width").and_then(Value::as_u64);
+                height = meta.get("height").and_then(Value::as_u64);
+                band_count = meta.get("count").and_then(Value::as_u64);
+                dtype = meta.get("dtype").cloned();
+                crs = meta
+                    .get("crs")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Some(bounds) = meta.get("bounds").and_then(Value::as_array) {
+                    if bounds.len() == 4 {
+                        let parsed = [
+                            bounds[0].as_f64().unwrap_or(f64::NAN),
+                            bounds[1].as_f64().unwrap_or(f64::NAN),
+                            bounds[2].as_f64().unwrap_or(f64::NAN),
+                            bounds[3].as_f64().unwrap_or(f64::NAN),
+                        ];
+                        if parsed.iter().all(|v| v.is_finite())
+                            && parsed[0] < parsed[2]
+                            && parsed[1] < parsed[3]
+                        {
+                            has_bounds = true;
+                            let looks_wgs84 = crs
+                                .as_deref()
+                                .map(|c| {
+                                    let lc = c.to_ascii_lowercase();
+                                    lc.contains("4326")
+                                        || lc.contains("crs84")
+                                        || lc.contains("wgs 84")
+                                        || lc.contains("wgs_1984")
+                                })
+                                .unwrap_or(false);
+                            if looks_wgs84 && valid_wgs84_bbox(parsed) {
+                                wgs84_bbox = Some(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            inspect_err = Some(err.to_string());
+        }
+    }
+
+    let mut can_map_preview = false;
+    let mut map_preview_reason: Option<String> = None;
+    let mut preview_data_url: Option<String> = None;
+
+    if request.render_preview {
+        if size_bytes > MAX_RASTER_PREVIEW_BYTES {
+            map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
+        } else if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+            map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
+        } else if inspect_err.is_some() && ext != "jp2" {
+            let err = inspect_err.as_deref().unwrap_or_default();
+            map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
+        } else if inspect_err.is_none() && (crs.is_none() || !has_bounds) {
+            map_preview_reason = Some(
+                "该栅格缺少地理坐标系或地理范围，无法叠加到地图（仍可拖入对话区交给 AI 处理）"
+                    .to_owned(),
+            );
+        } else {
+            let max_dim = request
+                .max_preview_dim
+                .unwrap_or(DEFAULT_MAX_PREVIEW_DIM)
+                .clamp(MIN_PREVIEW_DIM, MAX_PREVIEW_DIM);
+            match active_engine.render_raster_preview_png(path, max_dim) {
+                Ok((png_bytes, bbox)) => {
+                    if valid_wgs84_bbox(bbox) && !png_bytes.is_empty() {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+                        preview_data_url = Some(format!("data:image/png;base64,{encoded}"));
+                        wgs84_bbox = Some(bbox);
+                        can_map_preview = true;
+                    } else {
+                        map_preview_reason = Some(
+                            "该栅格生成的预览范围无效，无法叠加到地图（仍可拖入对话区交给 AI 处理）"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    map_preview_reason = Some(friendly_raster_preview_reason(
+                        &err.to_string(),
+                        size_bytes,
+                        ext,
+                    ));
+                }
+            }
+        }
+    } else if size_bytes > MAX_RASTER_PREVIEW_BYTES {
+        map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
+    } else if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+        map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
+    } else if let Some(err) = &inspect_err {
+        map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
+    } else if crs.is_none() || !has_bounds {
+        map_preview_reason = Some(
+            "该栅格缺少地理坐标系或地理范围，无法叠加到地图（仍可拖入对话区交给 AI 处理）"
+                .to_owned(),
+        );
+    } else {
+        can_map_preview = true;
+    }
+
+    json!({
+        "ok": true,
+        "kind": "raster",
+        "path": trimmed_path,
+        "file_name": file_name,
+        "extension": ext_dot,
+        "size_bytes": size_bytes,
+        "can_map_preview": can_map_preview,
+        "map_preview_reason": map_preview_reason,
+        "crs": crs,
+        "wgs84_bbox": wgs84_bbox,
+        "preview_data_url": preview_data_url,
+        "vector_geojson": Value::Null,
+        "aoi_geometry": Value::Null,
+        "metadata": {
+            "driver": driver,
+            "width": width,
+            "height": height,
+            "band_count": band_count,
+            "dtype": dtype,
+            "feature_count": Value::Null,
+            "fields": [],
+            "display_field": Value::Null,
+        }
+    })
+}
+
+fn inspect_vector_file(
+    service: &ApplicationService,
+    trimmed_path: &str,
+    file_name: &str,
+    ext: &str,
+    ext_dot: &str,
+    size_bytes: u64,
+    render_preview: bool,
+) -> Value {
+    if ext == "gpkg" {
+        return json!({
+            "ok": true,
+            "kind": "vector",
+            "path": trimmed_path,
+            "file_name": file_name,
+            "extension": ext_dot,
+            "size_bytes": size_bytes,
+            "can_map_preview": false,
+            "map_preview_reason": "GeoPackage (.gpkg) 暂不支持地图直接叠加预览，可拖入对话区交给 AI 工具分析或转换",
+            "crs": Value::Null,
+            "wgs84_bbox": Value::Null,
+            "preview_data_url": Value::Null,
+            "vector_geojson": Value::Null,
+            "aoi_geometry": Value::Null,
+            "metadata": {
+                "driver": "GPKG",
+                "width": Value::Null,
+                "height": Value::Null,
+                "band_count": Value::Null,
+                "dtype": Value::Null,
+                "feature_count": Value::Null,
+                "fields": [],
+                "display_field": Value::Null,
+            }
+        });
+    }
+
+    let import_req = ApplicationAoiImportRequest {
+        source: "path".to_owned(),
+        path: Some(trimmed_path.to_owned()),
+        ..Default::default()
+    };
+    match service.aoi_import(&import_req) {
+        Ok(preview) => {
+            let feature_count = preview.get("total_features").and_then(Value::as_u64);
+            let fields = preview
+                .get("fields")
+                .cloned()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+            let display_field = preview.get("display_field").cloned().unwrap_or(Value::Null);
+            let wgs84_bbox = preview
+                .get("features")
+                .and_then(Value::as_array)
+                .and_then(|features| union_preview_bbox(features));
+            let geojson = preview.get("geojson").cloned().unwrap_or(Value::Null);
+            let mut aoi_geometry = Value::Null;
+            if render_preview && geojson.is_object() {
+                if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
+                    geojson: geojson.clone(),
+                    feature_ids: Vec::new(),
+                    name_field: display_field.as_str().map(ToOwned::to_owned),
+                    download_mode: Some("merge".to_owned()),
+                }) {
+                    if let Some(geom) = norm.get("geometry") {
+                        aoi_geometry = geom.clone();
+                    }
+                }
+            }
+            let can_map_preview = wgs84_bbox.is_some();
+            let map_preview_reason = if can_map_preview {
+                None
+            } else {
+                Some(
+                    "未能从该矢量文件中解析出有效的 WGS84 范围（仍可拖入对话区交给 AI 处理）"
+                        .to_owned(),
+                )
+            };
+            json!({
+                "ok": true,
+                "kind": "vector",
+                "path": trimmed_path,
+                "file_name": file_name,
+                "extension": ext_dot,
+                "size_bytes": size_bytes,
+                "can_map_preview": can_map_preview,
+                "map_preview_reason": map_preview_reason,
+                "crs": "EPSG:4326",
+                "wgs84_bbox": wgs84_bbox,
+                "preview_data_url": Value::Null,
+                "vector_geojson": if render_preview { geojson } else { Value::Null },
+                "aoi_geometry": aoi_geometry,
+                "metadata": {
+                    "driver": ext.to_ascii_uppercase(),
+                    "width": Value::Null,
+                    "height": Value::Null,
+                    "band_count": Value::Null,
+                    "dtype": Value::Null,
+                    "feature_count": feature_count,
+                    "fields": fields,
+                    "display_field": display_field,
+                }
+            })
+        }
+        Err(err) => {
+            let reason = err.to_string();
+            if ext == "json" || ext == "zip" {
+                return error_result(format!("该 .{ext} 文件不是有效的矢量数据（{reason}）"));
+            }
+            json!({
+                "ok": true,
+                "kind": "vector",
+                "path": trimmed_path,
+                "file_name": file_name,
+                "extension": ext_dot,
+                "size_bytes": size_bytes,
+                "can_map_preview": false,
+                "map_preview_reason": format!("矢量文件暂无法直接叠加到地图（{reason}），仍可拖入对话区交给 AI 分析"),
+                "crs": Value::Null,
+                "wgs84_bbox": Value::Null,
+                "preview_data_url": Value::Null,
+                "vector_geojson": Value::Null,
+                "aoi_geometry": Value::Null,
+                "metadata": {
+                    "driver": ext.to_ascii_uppercase(),
+                    "width": Value::Null,
+                    "height": Value::Null,
+                    "band_count": Value::Null,
+                    "dtype": Value::Null,
+                    "feature_count": Value::Null,
+                    "fields": [],
+                    "display_field": Value::Null,
+                }
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use insar_application_service::ApplicationServiceConfig;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-local-gis-drop-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn liveness_service() -> ApplicationService {
+        ApplicationService::new(ApplicationServiceConfig::liveness_only())
+    }
+
+    #[test]
+    fn rejects_empty_missing_directory_and_unsupported_paths() {
+        let dir = temp_dir("reject");
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+
+        let empty = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: "   ".to_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(empty["ok"], false);
+
+        let missing = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: dir.join("nope.tif").to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(missing["ok"], false);
+
+        let directory = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: dir.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(directory["ok"], false);
+
+        let txt = dir.join("notes.txt");
+        fs::write(&txt, b"hello").unwrap();
+        let unsupported = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: txt.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(unsupported["ok"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_valid_geojson_with_bbox_and_features() {
+        let dir = temp_dir("geojson");
+        let path = dir.join("study.geojson");
+        let content = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "name": "Hefei" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[117.1, 31.7], [117.4, 31.7], [117.4, 32.0], [117.1, 32.0], [117.1, 31.7]]]
+                }
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&content).unwrap()).unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+        let result = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["kind"], "vector");
+        assert_eq!(result["can_map_preview"], true);
+        assert_eq!(result["metadata"]["feature_count"], 1);
+        assert_eq!(result["wgs84_bbox"], json!([117.1, 31.7, 117.4, 32.0]));
+        assert!(result["vector_geojson"].is_object());
+        assert!(result["aoi_geometry"].is_object());
+
+        let light = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: path.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(light["ok"], true);
+        assert_eq!(light["can_map_preview"], true);
+        assert!(light["vector_geojson"].is_null());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpkg_and_invalid_tif_gracefully_degrade_for_agent_reference() {
+        let dir = temp_dir("degrade");
+        let gpkg = dir.join("sample.gpkg");
+        fs::write(&gpkg, b"SQLite format 3\0").unwrap();
+
+        let tif = dir.join("broken.tif");
+        fs::write(&tif, b"not a real tiff").unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+
+        let gpkg_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: gpkg.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(gpkg_res["ok"], true);
+        assert_eq!(gpkg_res["kind"], "vector");
+        assert_eq!(gpkg_res["can_map_preview"], false);
+        assert!(gpkg_res["map_preview_reason"]
+            .as_str()
+            .unwrap()
+            .contains(".gpkg"));
+
+        let tif_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: tif.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(tif_res["ok"], true);
+        assert_eq!(tif_res["kind"], "raster");
+        assert_eq!(tif_res["can_map_preview"], false);
+        assert!(tif_res["map_preview_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_nul_path_generic_non_gis_json_zip_and_symlinks() {
+        let dir = temp_dir("security");
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+
+        let nul_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: format!("{}\0bad.tif", dir.to_string_lossy()),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(nul_res["ok"], false);
+
+        let plain_json = dir.join("package.json");
+        fs::write(&plain_json, br#"{"name":"demo","version":"1.0.0"}"#).unwrap();
+        let json_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: plain_json.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(json_res["ok"], false);
+        assert!(json_res["error"]
+            .as_str()
+            .is_some_and(|s| s.contains(".json")));
+
+        let plain_zip = dir.join("backup.zip");
+        fs::write(&plain_zip, b"not a shapefile zip").unwrap();
+        let zip_res = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: plain_zip.to_string_lossy().into_owned(),
+                render_preview: false,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(zip_res["ok"], false);
+        assert!(zip_res["error"]
+            .as_str()
+            .is_some_and(|s| s.contains(".zip")));
+
+        let target = dir.join("real.geojson");
+        fs::write(&target, br#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let link = dir.join("link.geojson");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if linked {
+            let link_res = inspect_local_gis_file(
+                &service,
+                Some(&engine),
+                &InspectLocalGisFileRequest {
+                    path: link.to_string_lossy().into_owned(),
+                    render_preview: false,
+                    max_preview_dim: None,
+                },
+            );
+            assert_eq!(link_res["ok"], false);
+            assert!(link_res["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("符号链接")));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn friendly_reason_does_not_misclassify_arbitrary_256_substring() {
+        let reason = friendly_raster_preview_reason("block size 256 invalid", 1024, "tif");
+        assert!(!reason.contains("超过 256 MB"));
+        assert!(reason.contains("block size 256 invalid"));
+
+        let over_limit =
+            friendly_raster_preview_reason("too big", MAX_RASTER_PREVIEW_BYTES + 1, "tif");
+        assert!(over_limit.contains("256 MB"));
+    }
+}

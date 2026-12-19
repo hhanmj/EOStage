@@ -65,6 +65,12 @@ import {
 } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
+import {
+  createComposerGisRefAttachment,
+  inspectLocalGisFile,
+  normalizeDroppedGisPaths,
+  pushLocalGisResultToMapLayer,
+} from "@/lib/localGisDrop";
 import { ChatTokenizedText } from "./agent/ChatTokenizedText";
 import {
   getBusySendPrefs,
@@ -2755,11 +2761,74 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
   }, [isCurrentVectorImport, onUpdateWorkbenchAoi]);
 
+  const agentDropContainerRef = useRef<HTMLDivElement | null>(null);
+  const [agentNativeDragOver, setAgentNativeDragOver] = useState(false);
+
+  const handleLoadGisAttachmentToMap = useCallback(
+    async (att: ComposerAttachment) => {
+      if (!att.localPath) return;
+      setAttachmentError(null);
+      const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
+      const pushed = pushLocalGisResultToMapLayer(inspected);
+      if (!pushed.ok) {
+        setAttachmentError(pushed.error);
+      }
+    },
+    []
+  );
+
+  const handleAgentNativeDroppedPaths = useCallback(
+    async (paths: readonly string[]) => {
+      const gisPaths = normalizeDroppedGisPaths(paths);
+      const hasInspectBridge =
+        typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
+      if (gisPaths.length > 0 && hasInspectBridge) {
+        setAttachmentError(null);
+        const currentCount = composerAttachmentsRef.current.length;
+        const remainingSlots = Math.max(0, MAX_COMPOSER_ATTACHMENTS - currentCount);
+        if (remainingSlots <= 0) {
+          setAttachmentError(
+            t("agent.composer.maxAttachmentsError", { max: MAX_COMPOSER_ATTACHMENTS })
+          );
+          return;
+        }
+        let firstError: string | null =
+          gisPaths.length > remainingSlots
+            ? t("agent.composer.maxAttachmentsTruncatedError", {
+                max: MAX_COMPOSER_ATTACHMENTS,
+                count: remainingSlots,
+              })
+            : null;
+        const added: ComposerAttachment[] = [];
+        for (const targetPath of gisPaths.slice(0, remainingSlots)) {
+          const inspected = await inspectLocalGisFile(targetPath, { renderPreview: false });
+          if (inspected.ok) {
+            added.push(createComposerGisRefAttachment(inspected));
+          } else if (!firstError) {
+            firstError = inspected.error;
+          }
+        }
+        if (added.length > 0) {
+          setComposerAttachments((prev) =>
+            mergeUniqueComposerAttachments(prev, added, MAX_COMPOSER_ATTACHMENTS)
+          );
+        }
+        if (firstError) {
+          setAttachmentError(firstError);
+        }
+        return;
+      }
+      await handleVectorPaths(paths);
+    },
+    [handleVectorPaths, t]
+  );
+
   useNativeVectorDropTarget({
     enabled: true,
-    priority: 5,
-    onHoverChange: () => {},
-    onPathsDropped: (paths) => { void handleVectorPaths(paths); },
+    priority: 12,
+    containerRef: agentDropContainerRef,
+    onHoverChange: setAgentNativeDragOver,
+    onPathsDropped: (paths) => { void handleAgentNativeDroppedPaths(paths); },
   });
 
   const handlePickVectorFiles = useCallback(async () => {
@@ -5778,7 +5847,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         >
           {!activeSessionId ? (
-            <div className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface">
+            <div
+              ref={agentDropContainerRef}
+              className="agent-empty relative flex h-full w-full items-center justify-center p-6 overflow-auto bg-sp-surface"
+            >
               <div className="hero flex w-full max-w-[660px] flex-col gap-3.5 -mt-4">
                 {/* EOStage Hero Row: EOStage Wordmark on left, Real Map-Split Segmented Pill on right */}
                 <div className="flex min-h-7 items-center justify-between gap-2 pl-1.5 pr-1">
@@ -5905,6 +5977,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
+                    onLoadGisAttachmentToMap={handleLoadGisAttachmentToMap}
+                    nativeDragOver={agentNativeDragOver}
                     attachmentError={attachmentError}
                     hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}
@@ -6044,7 +6118,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   )}
             </div>
           ) : (
-            <section className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text">
+            <section
+              ref={agentDropContainerRef}
+              className="chat flex flex-1 flex-col h-full bg-sp-surface min-w-0 border-r border-sp-line overflow-hidden select-text"
+            >
               {/* 消息区域包装容器 (flex-1 min-h-0 relative) */}
               <div className="relative flex-1 min-h-0">
                 <AgentTaskProgressCard
@@ -7175,6 +7252,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     sessionHasImages={sessionHasImages}
                     onAddAttachments={handleAddComposerAttachments}
                     onRemoveAttachment={handleRemoveComposerAttachment}
+                    onLoadGisAttachmentToMap={handleLoadGisAttachmentToMap}
+                    nativeDragOver={agentNativeDragOver}
                     attachmentError={attachmentError}
                     hasWorkbenchHandoff={Boolean(pendingWorkbenchHandoff)}
                     manualWorkbenchHandoff={manualWorkbenchHandoffAvailability}

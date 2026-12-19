@@ -606,6 +606,9 @@ export interface GeeMapLayerItem {
   title: string;
   datasetId: string;
   operation: string;
+  sourceKind?: "gee" | "local_raster" | "local_vector";
+  localPath?: string | null;
+  aoiGeometry?: Record<string, unknown> | null;
   bbox: [number, number, number, number];
   visible: boolean;
   opacity: number;

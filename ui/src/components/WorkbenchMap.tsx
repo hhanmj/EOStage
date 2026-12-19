@@ -69,7 +69,13 @@ import {
   useNativeVectorDropTarget,
   vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
-import { openExternalUrl, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
+import {
+  inspectLocalGisFile,
+  isLocalPmTilesPath,
+  normalizeDroppedGisPaths,
+  pushLocalGisResultToMapLayer,
+} from "@/lib/localGisDrop";
+import { isTauriDesktopHost, openExternalUrl, setWorkingAoi, type AoiPreviewOk, type Bbox, type Json, type SceneRow } from "@/lib/bridge";
 import { VectorFeaturePickerModal } from "@/components/desktop/VectorFeaturePickerModal";
 import {
   ASF_SENTINEL1_GRD_GEOGRAPHIC_PREVIEW_PROFILE,
@@ -98,6 +104,7 @@ import {
   subscribeGeeLayerStore,
   updateGeeMapLayer,
   zoomToGeeBbox,
+  type GeeMapLayerItem,
 } from "@/lib/geeCloudSuiteClient";
 import {
   MAP_ANNOTATION_PROVIDERS,
@@ -3133,14 +3140,80 @@ function WorkbenchMapComponent({
     void importPreview(preview, name);
   }, [importPreview]);
 
+  const handleSetLayerAsAoi = useCallback(
+    (layer: GeeMapLayerItem) => {
+      const [west, south, east, north] = layer.bbox;
+      const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+      const rectGeometry: Record<string, unknown> = {
+        type: "Polygon",
+        coordinates: [
+          [
+            [west, south],
+            [east, south],
+            [east, north],
+            [west, north],
+            [west, south],
+          ],
+        ],
+      };
+      const candidateGeometry =
+        layer.aoiGeometry && typeof layer.aoiGeometry === "object"
+          ? layer.aoiGeometry
+          : rectGeometry;
+      if (onVectorAoiImported) {
+        onVectorAoiImported(candidateGeometry, bbox, layer.title);
+        return;
+      }
+      if (isTauriDesktopHost()) {
+        void setWorkingAoi(candidateGeometry as Json, layer.title, "uploaded_geometry")
+          .then((res) => {
+            if (!res.ok) {
+              setVectorDropError(res.error || t("mapWorkbench.conditions.vectorImportFailed"));
+            }
+          })
+          .catch((err) => {
+            setVectorDropError(
+              vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
+            );
+          });
+      }
+    },
+    [onVectorAoiImported, t],
+  );
+
   useNativeVectorDropTarget({
-    enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport),
-    priority: onVectorAoiImported ? 10 : 1,
+    enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport || isTauriDesktopHost()),
+    priority: 10,
+    containerRef,
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
-      const pmtPath = paths.find((p) => p.toLowerCase().endsWith(".pmtiles"));
+      const pmtPath = paths.find((p) => isLocalPmTilesPath(p));
       if (pmtPath) {
         void inspectAndAttachLocalPmTilesRef.current(pmtPath);
+        return;
+      }
+      const gisPaths = normalizeDroppedGisPaths(paths);
+      const hasInspectBridge =
+        typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
+      if (gisPaths.length > 0 && hasInspectBridge) {
+        setVectorImportBusy(true);
+        void (async () => {
+          const errors: string[] = [];
+          for (const targetPath of gisPaths) {
+            const inspected = await inspectLocalGisFile(targetPath, { renderPreview: true });
+            const pushed = pushLocalGisResultToMapLayer(inspected);
+            if (!pushed.ok) {
+              errors.push(pushed.error);
+            }
+          }
+          setVectorDropError(errors.length > 0 ? errors[0] : null);
+        })()
+          .catch((err) =>
+            setVectorDropError(
+              vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
+            ),
+          )
+          .finally(() => setVectorImportBusy(false));
         return;
       }
       if (!onVectorAoiImported) return;
@@ -5931,6 +6004,7 @@ function WorkbenchMapComponent({
         swipePosition={swipePosition}
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
+        onSetLayerAsAoi={handleSetLayerAsAoi}
       />
       )}
 

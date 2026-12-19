@@ -317,6 +317,7 @@ export function AoiDrawMap({
   const [dropBusy, setDropBusy] = useState(false);
   const [dropError, setDropError] = useState<string | null>(null);
   const dragDepthRef = useRef(0);
+  const drawContainerRef = useRef<HTMLDivElement | null>(null);
 
   const cleanedAttribution = useMemo(
     () => (tileLayer.attribution || "").replaceAll("&copy;", "©").replaceAll("&amp;", "&").trim(),
@@ -375,6 +376,7 @@ export function AoiDrawMap({
   useNativeVectorDropTarget({
     enabled: drawActive && Boolean(onGeometryImport),
     priority: 20,
+    containerRef: drawContainerRef,
     onHoverChange: setNativeDragActive,
     onPathsDropped: (paths) => {
       setDropBusy(true);
@@ -393,6 +395,7 @@ export function AoiDrawMap({
 
   return (
     <div
+      ref={drawContainerRef}
       className="relative h-full w-full overflow-hidden rounded-lg border bg-[linear-gradient(0deg,rgba(13,148,136,0.08)_1px,transparent_1px),linear-gradient(90deg,rgba(13,148,136,0.08)_1px,transparent_1px)] bg-[size:32px_32px]"
       onDragEnter={(e) => {
         if (!drawActive || !onGeometryImport) return;

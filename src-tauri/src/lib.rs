@@ -15,6 +15,7 @@ mod external_url;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
 mod local_file_actions;
+mod local_gis_drop;
 pub mod log_dehydrator;
 #[cfg(target_os = "macos")]
 mod macos_cdp_bridge;
@@ -2432,6 +2433,7 @@ fn run_desktop_with_application_service(
             commands::application_open_external_url,
             commands::application_aoi_import,
             commands::application_aoi_normalize,
+            commands::application_inspect_local_gis_file,
             commands::application_admin_boundary_search,
             commands::application_admin_boundary_resolve,
             commands::application_admin_options,

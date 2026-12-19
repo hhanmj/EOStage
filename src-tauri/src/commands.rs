@@ -629,6 +629,22 @@ pub async fn application_aoi_normalize(
 }
 
 #[tauri::command]
+pub async fn application_inspect_local_gis_file(
+    window: tauri::WebviewWindow,
+    request: crate::local_gis_drop::InspectLocalGisFileRequest,
+) -> Result<Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(app
+            .state::<ApplicationServiceState>()
+            .inspect_local_gis_file(&request))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_admin_boundary_search(
     window: tauri::WebviewWindow,
     request: AdminBoundarySearchRequest,
@@ -10498,6 +10514,21 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(application_gis_raster_inspect(
                 window.clone(),
                 app.state::<ApplicationServiceState>(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_inspect_local_gis_file" => {
+            let arg_request: crate::local_gis_drop::InspectLocalGisFileRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_inspect_local_gis_file(
+                window.clone(),
                 arg_request,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
