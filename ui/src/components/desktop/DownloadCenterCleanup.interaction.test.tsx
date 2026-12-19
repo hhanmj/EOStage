@@ -4139,3 +4139,163 @@ test("PR #104 P2: TaskDetailView paginates past 55 newer events to recover fallb
     registerTestDesktopShellBridge(fixtureBridge);
   }
 });
+
+test("Fix 4: active ISRO Bhoonidhi task renders localized rate-limit cooldown hint and clears when reset", async () => {
+  cleanup();
+  const sbandTask = makeParentSarTask({
+    task_id: "nisar-sband-cooldown-ui",
+    revision: 3,
+    name: "NISAR S-Band RSLC",
+    provider: "ISRO Bhoonidhi",
+    source_provider_id: "isro.nrsc.bhoonidhi",
+    dataset: "NISAR_S1_RSLC",
+    task_type: "nisar_subset",
+    status: "running",
+    items_count: 2,
+    completed_items_count: 0,
+    scene_ids: [
+      "NISAR_S1_PR_RSLC_001_031_A_010_20261209",
+      "NISAR_S1_PR_RSLC_001_032_A_010_20261209",
+    ],
+  });
+  const row = render(
+    <I18nProvider>
+      <DownloadTaskRow task={sbandTask} />
+    </I18nProvider>,
+  );
+  assert.ok(row.queryByTestId("rate-limit-cooldown-hint") === null);
+
+  emitLocalDesktopHostEvent("download:rate-limit-cooldown", {
+    provider_id: "isro.nrsc.bhoonidhi",
+    remaining_seconds: 55,
+    cooldown_until_ms: Date.now() + 55_000,
+  });
+
+  await waitFor(() => {
+    const hint = row.getByTestId("rate-limit-cooldown-hint");
+    assert.match(hint.textContent ?? "", /ISRO 限流冷却中（约 \d+ 秒后自动续传）/);
+  });
+
+  emitLocalDesktopHostEvent("download:rate-limit-cooldown", {
+    provider_id: "isro.nrsc.bhoonidhi",
+    remaining_seconds: 0,
+    cooldown_until_ms: 0,
+  });
+
+  await waitFor(() => {
+    assert.ok(row.queryByTestId("rate-limit-cooldown-hint") === null);
+  });
+});
+
+test("Fix 5: collapsed completed rslc_concat_completed history card renders 14px Combine stitch icon beside scissors while fallback_separate stays suppressed", async () => {
+  cleanup();
+  const f13 = "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001";
+  const f14 = "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001";
+  const completedTask = makeParentSarTask({
+    task_id: "nisar-lband-concat-collapsed-history",
+    revision: 12,
+    name: "NISAR L-Band RSLC",
+    provider: "ASF",
+    source_provider_id: "nisar_hdf5_subset",
+    dataset: "NISAR_L1_RSLC",
+    task_type: "nisar_subset",
+    status: "completed",
+    items_count: 2,
+    completed_items_count: 2,
+    scene_ids: [f13, f14],
+    frozen_search_params: {
+      concat_adjacent_rslc_frames: true,
+    },
+    scene_items: [
+      {
+        scene_id: f13,
+        status: "completed",
+        metadata: {
+          band: "L",
+          product_type: "RSLC",
+          delivery_kind: "remote_derived_subset_v2",
+          multiframe_status: "rslc_concat_completed",
+          output_filename: "NISAR_L1_PR_RSLC_037_155_A_F013-014_CONCAT_SUBSET.h5",
+        },
+      },
+      {
+        scene_id: f14,
+        status: "completed",
+        metadata: {
+          band: "L",
+          product_type: "RSLC",
+          delivery_kind: "remote_derived_subset_v2",
+          multiframe_status: "rslc_concat_completed",
+          output_filename: "NISAR_L1_PR_RSLC_037_155_A_F013-014_CONCAT_SUBSET.h5",
+        },
+      },
+    ] as never,
+  });
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={completedTask} />
+    </I18nProvider>,
+  );
+
+  const scissors = view.getByTestId("subset-scissors-badge");
+  const stitch = view.getByTestId("stitch-badge");
+  assert.ok(scissors !== null);
+  assert.ok(stitch !== null);
+  assert.equal(stitch.getAttribute("data-stitch-mode"), "rslc_concat");
+  const svg = stitch.querySelector("svg");
+  assert.ok(svg !== null);
+  assert.match(svg.getAttribute("class") ?? "", /h-3\.5/);
+  assert.match(svg.getAttribute("class") ?? "", /w-3\.5/);
+  assert.equal(stitch.textContent ?? "", "");
+
+  // Also verify code === "rslc_concat_completed" confirms completion without message_zh.
+  cleanup();
+  const codeOnlyTask = makeParentSarTask({
+    ...completedTask,
+    task_id: "nisar-lband-concat-code-only",
+    scene_items: [
+      {
+        scene_id: f13,
+        status: "completed",
+        metadata: {
+          band: "L",
+          product_type: "RSLC",
+          delivery_kind: "remote_derived_subset_v2",
+          code: "rslc_concat_completed",
+        },
+      },
+    ] as never,
+  });
+  const codeView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={codeOnlyTask} />
+    </I18nProvider>,
+  );
+  assert.ok(codeView.getByTestId("stitch-badge") !== null);
+
+  // fallback_separate MUST still suppress stitch-badge.
+  cleanup();
+  const fallbackTask = makeParentSarTask({
+    ...completedTask,
+    task_id: "nisar-lband-concat-fallback-suppressed",
+    scene_items: [
+      {
+        scene_id: f13,
+        status: "completed",
+        metadata: {
+          band: "L",
+          product_type: "RSLC",
+          delivery_kind: "remote_derived_subset_v2",
+          multiframe_status: "fallback_separate",
+        },
+      },
+    ] as never,
+  });
+  const fbView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={fallbackTask} />
+    </I18nProvider>,
+  );
+  assert.ok(fbView.queryByTestId("stitch-badge") === null);
+});

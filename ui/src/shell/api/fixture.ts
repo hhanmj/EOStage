@@ -2,6 +2,7 @@
  * C1 Contract Mock Fixture 模块
  * 供切片 2 数据工作台数据流与交互测试使用
  */
+import { projectSnapshotItemToSceneRow } from "./rowProjection.ts";
 import type {
   SourceDescriptor,
   SourceView,
@@ -1222,6 +1223,51 @@ class FixtureDatabase {
     return this.sourceViews.get(resourceId);
   }
 
+  public recordSourceViewBatch(
+    request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+  ): SourceView {
+    if (!request.candidates || request.candidates.length === 0) {
+      this.retireSourceView(request.resource_id, {
+        expectedBatchId: request.expected_batch_id ?? null,
+        cutoffAt: request.cutoff_at ?? null,
+      });
+      return this.sourceViews.get(request.resource_id) ?? {
+        resource_id: request.resource_id,
+        batch_id: null,
+        revision: null,
+        item_count: 0,
+        searched_at: null,
+        pending_request_id: null,
+        last_error: null,
+      };
+    }
+    const batchId = `batch-view-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const searchedAt = new Date().toISOString();
+    const scenes = request.candidates.map((item) => projectSnapshotItemToSceneRow(item));
+    const rowMap = new Map<string, RowTaskState>();
+    for (const sc of scenes) {
+      rowMap.set(sc.scene_id, {
+        item_id: sc.scene_id,
+        task_id: null,
+        task_status: null,
+        item_status: null,
+        actions: ["download"],
+      });
+    }
+    this.batches.set(batchId, { revision: 0, scenes, rows: rowMap });
+    const view: SourceView = {
+      resource_id: request.resource_id,
+      batch_id: batchId,
+      revision: 0,
+      item_count: scenes.length,
+      searched_at: searchedAt,
+      pending_request_id: null,
+      last_error: null,
+    };
+    this.sourceViews.set(request.resource_id, view);
+    return view;
+  }
+
   public retireSourceView(
     resourceId: string,
     options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
@@ -1647,6 +1693,12 @@ export async function getSourceViews(): Promise<SourceView[]> {
 
 export async function getSourceView(resourceId: string): Promise<SourceView | undefined> {
   return getDb().getSourceView(resourceId);
+}
+
+export async function recordSourceViewBatch(
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+): Promise<SourceView> {
+  return getDb().recordSourceViewBatch(request);
 }
 
 export async function retireSourceView(

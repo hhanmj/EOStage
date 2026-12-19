@@ -805,6 +805,133 @@ impl TaskStore {
         )?;
         Ok(())
     }
+
+    /// Persist a view-eligible search batch and advance `source_views` for
+    /// `resource_id` in a single transaction, without overwriting the legacy
+    /// `workbench_state` slot. Used by dedicated multi-product searches (such
+    /// as NISAR L-Band `nisar_products` and S-Band `bhoonidhi_sband_products`)
+    /// so switching sources and restarting both restore the latest results.
+    pub fn save_source_view_batch(
+        &mut self,
+        resource_id: &str,
+        batch: &FrozenSearchBatch,
+        at: &str,
+    ) -> Result<StoreSourceView, StoreError> {
+        valid_view_key(resource_id, None)?;
+        batch.validate().map_err(StoreError::invalid)?;
+        if crate::history::parse_rfc3339_utc_nanos(&batch.created_at).is_none()
+            || crate::history::parse_rfc3339_utc_nanos(at).is_none()
+        {
+            return Err(StoreError::invalid("invalid source view batch timestamp"));
+        }
+        let batch_json = serde_json::to_string(batch).map_err(StoreError::Corrupt)?;
+        let candidate_count = batch.candidates.len() as u64;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_batches WHERE batch_id = ?1)",
+            [&batch.batch_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::AlreadyExists);
+        }
+        transaction.execute(
+            "INSERT INTO search_batches(batch_id, provider_id, created_at, snapshot_json) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                batch.batch_id,
+                batch.provider_id,
+                batch.created_at,
+                batch_json
+            ],
+        )?;
+        insert_batch_header(&transaction, batch, true)?;
+        crate::batch_candidates::insert_batch_candidates(&transaction, batch)?;
+        ensure_view_row(&transaction, resource_id, at)?;
+        let existing: Option<(Option<String>, Option<String>)> = transaction
+            .query_row(
+                "SELECT batch_id, searched_at FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let should_advance = match existing {
+            Some((Some(ref old_batch), Some(ref old_searched_at))) => batch_timestamp_is_newer(
+                &batch.created_at,
+                &batch.batch_id,
+                old_searched_at,
+                old_batch,
+            ),
+            _ => true,
+        };
+        if should_advance {
+            transaction.execute(
+                "UPDATE source_views
+                 SET batch_id = ?2,
+                     searched_at = ?3,
+                     item_count = ?4,
+                     last_error_json = NULL,
+                     updated_at = ?5
+                 WHERE resource_id = ?1",
+                params![
+                    resource_id,
+                    batch.batch_id,
+                    batch.created_at,
+                    i64::try_from(candidate_count)
+                        .map_err(|_| StoreError::invalid("candidate count exceeds SQLite range"))?,
+                    at
+                ],
+            )?;
+        }
+        crate::cache_maintenance::prune_disposable_search_batches_in_tx(
+            &transaction,
+            Some(&batch.batch_id),
+            None,
+            crate::cache_maintenance::SEARCH_CACHE_DEFAULT_TTL_SECONDS,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_ENTRIES,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_BYTES,
+            false,
+        )?;
+        let (batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = transaction.query_row(
+            "SELECT batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at
+             FROM source_views WHERE resource_id = ?1",
+            [resource_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        transaction.commit()?;
+        let last_error = last_error_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(StoreError::Corrupt)?;
+        Ok(StoreSourceView {
+            resource_id: resource_id.to_owned(),
+            batch_id,
+            item_count: u64::try_from(item_count).unwrap_or(0),
+            searched_at,
+            pending_request_id,
+            last_error,
+            updated_at,
+        })
+    }
 }
 
 /// Request to move selected products of a failed source-batch task onto the

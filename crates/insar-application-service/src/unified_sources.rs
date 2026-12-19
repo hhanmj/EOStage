@@ -296,6 +296,115 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+const MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES: usize = 2000;
+
+/// Request to persist a dedicated non-unified search result batch (for example
+/// NISAR L-Band `nisar_products` or S-Band `bhoonidhi_sband_products`) as a
+/// view-eligible `search_batches` entry and update `source_views`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecordSourceViewBatchRequest {
+    pub resource_id: String,
+    #[serde(default)]
+    pub aoi_name: Option<String>,
+    #[serde(default)]
+    pub aoi_geojson: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub query: serde_json::Map<String, serde_json::Value>,
+    pub candidates: Vec<insar_core::SnapshotItem>,
+    #[serde(default)]
+    pub remote_total: Option<u64>,
+    #[serde(default)]
+    pub expected_batch_id: Option<String>,
+    #[serde(default)]
+    pub cutoff_at: Option<String>,
+}
+
+struct CanonicalRouteKeys {
+    provider_id: String,
+    logical_dataset: Option<String>,
+    native_collection_id: Option<String>,
+    dataset: Option<String>,
+}
+
+fn canonical_route_for_resource(resource_id: &str) -> Option<CanonicalRouteKeys> {
+    let registry = ResourceRegistry::embedded_ref().ok()?;
+    let resource = registry.resource(resource_id)?;
+    let common = resource.common();
+    if let ResourceDescriptor::ScienceDataset { science, .. } = resource {
+        if let Some(sar) = science.sar_search.as_ref() {
+            if let Some(logical_dataset) = sar.logical_dataset.as_deref() {
+                if let Some(route) = common
+                    .provider_routes
+                    .iter()
+                    .find(|route| {
+                        route.route_id == sar.provider_route_id && active(&route.lifecycle)
+                    })
+                    .or_else(|| {
+                        common
+                            .provider_routes
+                            .iter()
+                            .find(|route| active(&route.lifecycle))
+                    })
+                {
+                    let native = route.native_collection_id.as_deref();
+                    if source_for_route(&route.provider_id, Some(logical_dataset), native, None)
+                        .as_deref()
+                        == Some(resource_id)
+                    {
+                        return Some(CanonicalRouteKeys {
+                            provider_id: route.provider_id.clone(),
+                            logical_dataset: Some(logical_dataset.to_owned()),
+                            native_collection_id: native.map(ToOwned::to_owned),
+                            dataset: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    common
+        .provider_routes
+        .iter()
+        .find(|route| active(&route.lifecycle))
+        .map(|route| CanonicalRouteKeys {
+            provider_id: route.provider_id.clone(),
+            logical_dataset: None,
+            native_collection_id: route.native_collection_id.clone(),
+            dataset: Some(resource_id.to_owned()),
+        })
+}
+
+fn sanitize_persisted_json_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        let lower = key.to_ascii_lowercase();
+        if lower.contains("token")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("authorization")
+            || lower.contains("cookie")
+            || lower.contains("api_key")
+            || lower == "access_key"
+            || lower == "private_key"
+            || lower == "bearer"
+            || lower == "credential"
+            || lower == "credentials"
+        {
+            continue;
+        }
+        let cleaned = match value {
+            serde_json::Value::Object(obj) => {
+                serde_json::Value::Object(sanitize_persisted_json_map(obj))
+            }
+            other => other.clone(),
+        };
+        out.insert(key.clone(), cleaned);
+    }
+    out
+}
+
 impl ApplicationService {
     /// Read-only Registry + schema projection. No Store, network or credentials are opened.
     pub fn list_sources(&self) -> Result<Vec<SourceDescriptor>, ApplicationServiceError> {
@@ -495,6 +604,176 @@ impl ApplicationService {
             effective_cutoff,
             &now,
         )?)
+    }
+
+    /// Persist a dedicated non-unified search result batch into `search_batches`
+    /// and advance `source_views` for `resource_id` so switching sources or
+    /// restarting restores the latest results immediately. When `candidates` is
+    /// empty, retires any matching stale batch instead of storing an empty row.
+    pub fn record_source_view_batch(
+        &self,
+        request: RecordSourceViewBatchRequest,
+    ) -> Result<insar_core::SourceView, ApplicationServiceError> {
+        let resource_id = request.resource_id.trim().to_owned();
+        if resource_id.is_empty()
+            || resource_id.len() > 128
+            || resource_id.chars().any(char::is_control)
+        {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "invalid source view resource ID".to_owned(),
+            });
+        }
+        if request.candidates.len() > MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: format!(
+                    "source view batch exceeds maximum candidate count ({MAX_RECORD_SOURCE_VIEW_BATCH_CANDIDATES})"
+                ),
+            });
+        }
+        if let Some(ref cutoff) = request.cutoff_at {
+            if chrono::DateTime::parse_from_rfc3339(cutoff).is_err() {
+                return Err(ApplicationServiceError::InvalidRequest {
+                    reason: "invalid source view batch cutoff timestamp".to_owned(),
+                });
+            }
+        }
+        let Some(CanonicalRouteKeys {
+            provider_id,
+            logical_dataset,
+            native_collection_id,
+            dataset,
+        }) = canonical_route_for_resource(&resource_id)
+        else {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: format!("unknown or inactive source resource ID: {resource_id}"),
+            });
+        };
+        if request.candidates.is_empty() {
+            let _ = self.retire_source_view(
+                &resource_id,
+                request.expected_batch_id.as_deref(),
+                request.cutoff_at.as_deref(),
+            )?;
+            let view = self
+                .source_views()?
+                .into_iter()
+                .find(|v| v.resource_id == resource_id)
+                .unwrap_or(insar_core::SourceView {
+                    resource_id,
+                    batch_id: None,
+                    revision: None,
+                    item_count: 0,
+                    searched_at: None,
+                    pending_request_id: None,
+                    last_error: None,
+                });
+            return Ok(view);
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut deduped = Vec::with_capacity(request.candidates.len());
+        for mut item in request.candidates {
+            let trimmed_id = item.item_id.trim().to_owned();
+            if trimmed_id.is_empty() || !seen.insert(trimmed_id.clone()) {
+                continue;
+            }
+            item.item_id = trimmed_id;
+            let raw_provider = item.provider_id.trim();
+            if !raw_provider.is_empty() && raw_provider != provider_id {
+                item.metadata
+                    .entry("source_provider_label".to_owned())
+                    .or_insert_with(|| serde_json::Value::String(raw_provider.to_owned()));
+            }
+            item.provider_id = provider_id.clone();
+            item.metadata = sanitize_persisted_json_map(&item.metadata);
+            item.payload = sanitize_persisted_json_map(&item.payload);
+            item.asset_access = None;
+            item.execution_policy = None;
+            deduped.push(item);
+        }
+        if deduped.is_empty() {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "source view batch contained no valid candidate IDs".to_owned(),
+            });
+        }
+
+        let mut query = sanitize_persisted_json_map(&request.query);
+        query.remove("derived_from_batch_id");
+        query.insert(
+            "resource_id".to_owned(),
+            serde_json::Value::String(resource_id.clone()),
+        );
+        if let Some(logical) = logical_dataset {
+            query.insert(
+                "logical_dataset".to_owned(),
+                serde_json::Value::String(logical),
+            );
+        }
+        if let Some(native) = native_collection_id {
+            query.insert(
+                "native_collection_id".to_owned(),
+                serde_json::Value::String(native),
+            );
+        }
+        if let Some(ds) = dataset {
+            query.insert("dataset".to_owned(), serde_json::Value::String(ds));
+        }
+
+        let now = now_rfc3339();
+        let aoi_name = request
+            .aoi_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AOI")
+            .to_owned();
+        let batch_id = format!("batch-view-{}", uuid::Uuid::new_v4());
+        let stats_source =
+            if query.get("source_kind").and_then(|v| v.as_str()) == Some("nisar_products") {
+                "ASF_CMR".to_owned()
+            } else {
+                "TYPED_CATALOG".to_owned()
+            };
+        let batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id,
+            provider_id,
+            created_at: now.clone(),
+            aoi_name,
+            aoi_geojson: request.aoi_geojson,
+            query,
+            search_stats: request.remote_total.map(|remote_total| {
+                let count = deduped.len() as u64;
+                insar_core::FrozenSearchStats {
+                    matched_count: Some(remote_total.max(count)),
+                    fetched_record_count: Some(count),
+                    mapped_record_count: Some(count),
+                    provider_returned_count: count,
+                    frozen_candidate_count: count,
+                    truncated: remote_total > count,
+                    source: stats_source,
+                    source_attempts: Vec::new(),
+                }
+            }),
+            candidates: deduped,
+        };
+        batch
+            .validate()
+            .map_err(|reason| ApplicationServiceError::InvalidRequest { reason })?;
+        let store = self.store_handle()?;
+        let mut store = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let saved = store.save_source_view_batch(&resource_id, &batch, &now)?;
+        Ok(insar_core::SourceView {
+            resource_id: saved.resource_id,
+            batch_id: saved.batch_id.clone(),
+            revision: saved.batch_id.as_ref().map(|_| 0),
+            item_count: saved.item_count,
+            searched_at: saved.searched_at,
+            pending_request_id: saved.pending_request_id,
+            last_error: saved.last_error,
+        })
     }
 
     /// Persist a source-view transition from the search worker. Failure to

@@ -785,3 +785,86 @@ fn retire_source_view_rejects_cross_resource_batch_when_target_view_is_empty() {
         .iter()
         .any(|h| h.batch_id == "batch-landsat-old"));
 }
+
+#[test]
+fn save_source_view_batch_persists_nisar_lband_across_reopen_without_touching_other_sources() {
+    let db = Temp::new();
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "batch-view-nisar-l-1".to_owned(),
+        provider_id: "asf.nasa.earthdata".to_owned(),
+        created_at: "2026-12-19T08:00:00.000Z".to_owned(),
+        aoi_name: "Test AOI".to_owned(),
+        aoi_geojson: None,
+        query: serde_json::json!({
+            "resource_id": "science.nisar.l.rslc.provisional.v1",
+            "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+            "native_collection_id": "C2853145197-ASF",
+            "source_kind": "nisar_products"
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+        search_stats: None,
+        candidates: vec![insar_core::SnapshotItem {
+            item_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5".to_owned(),
+            acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }],
+    };
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        let saved = store
+            .save_source_view_batch(
+                "science.nisar.l.rslc.provisional.v1",
+                &batch,
+                "2026-12-19T08:00:00.000Z",
+            )
+            .unwrap();
+        assert_eq!(saved.batch_id.as_deref(), Some("batch-view-nisar-l-1"));
+        assert_eq!(saved.item_count, 1);
+
+        // Saving a Sentinel-1 view must leave the NISAR L-Band view untouched.
+        let s1_batch = FrozenSearchBatch {
+            batch_id: "batch-view-s1-1".to_owned(),
+            query: serde_json::json!({
+                "resource_id": "science.sentinel-1.standard.v1",
+                "logical_dataset": "sar.sentinel1.slc.v1",
+                "native_collection_id": "C1214470488-ASF"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            created_at: "2026-12-19T08:01:00.000Z".to_owned(),
+            ..batch.clone()
+        };
+        store
+            .save_source_view_batch(
+                "science.sentinel-1.standard.v1",
+                &s1_batch,
+                "2026-12-19T08:01:00.000Z",
+            )
+            .unwrap();
+    }
+
+    // Reopen SQLite and confirm NISAR L-Band source_view survived intact.
+    let reopened = TaskStore::open(&db.0).unwrap();
+    let views = reopened.load_source_views().unwrap();
+    let nisar_view = views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .expect("NISAR L-Band source_views row must persist across reopen");
+    assert_eq!(nisar_view.batch_id.as_deref(), Some("batch-view-nisar-l-1"));
+    assert_eq!(nisar_view.item_count, 1);
+    let s1_view = views
+        .iter()
+        .find(|v| v.resource_id == "science.sentinel-1.standard.v1")
+        .expect("Sentinel-1 source_views row must persist");
+    assert_eq!(s1_view.batch_id.as_deref(), Some("batch-view-s1-1"));
+}

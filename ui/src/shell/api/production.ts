@@ -80,6 +80,15 @@ export async function retireSourceView(
   return defaultUnifiedClient.retireSourceView(resourceId, options);
 }
 
+export async function recordSourceViewBatch(
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+): Promise<SourceView | null> {
+  if (!isTauriDesktopHost()) {
+    return null;
+  }
+  return defaultUnifiedClient.recordSourceViewBatch(request);
+}
+
 export async function searchStart(
   request: UnifiedSearchRequest | SearchStartParams,
   options?: { bypassCache?: boolean },

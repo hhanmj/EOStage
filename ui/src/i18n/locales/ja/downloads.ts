@@ -250,6 +250,8 @@ export const downloads: Messages["downloads"] = {
     rangeSubsetBadge: "バイト範囲切り出し",
     stitchL2MosaicTooltip: "フレーム間シームレス結合",
     stitchRslcConcatTooltip: "同一軌道フレーム結合",
+    rateLimitCooldownIsro: "ISRO レート制限待機中（約 {seconds} 秒）",
+    rateLimitCooldownGeneric: "レート制限待機中（約 {seconds} 秒）",
     subsetParamBand: "バンド {value}",
     subsetParamPolarization: "偏波 {value}",
     subsetParamLayers: "レイヤー {value}",

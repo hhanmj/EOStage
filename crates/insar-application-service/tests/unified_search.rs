@@ -2753,3 +2753,138 @@ fn fourteen_day_stale_nisar_and_catalogue_source_views_refresh_and_retire_across
     assert_eq!(restarted_hls.searched_at, refreshed_hls.searched_at);
     restarted.shutdown().unwrap();
 }
+
+#[test]
+fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restart() {
+    let db = TempStore::new();
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+
+    let mut meta = serde_json::Map::new();
+    meta.insert("release_tier".to_owned(), json!("validated"));
+    meta.insert("access_token".to_owned(), json!("must-be-stripped"));
+
+    // 1. Search NISAR L-Band -> persist into source_views.
+    let nisar_saved = service
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: json!({"source_kind": "nisar_products", "nisar_level": "RSLC"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5".to_owned(),
+                acquisition_datetime: Some("2026-12-09T22:31:04Z".to_owned()),
+                footprint_geojson: None,
+                metadata: meta,
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap();
+    let nisar_batch_id = nisar_saved.batch_id.clone().expect("batch_id must be set");
+    assert_eq!(nisar_saved.item_count, 1);
+
+    // 2. Switch to Sentinel-1 and record a separate view.
+    let s1_saved = service
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.sentinel-1.standard.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: json!({"source_kind": "sentinel1"})
+                .as_object()
+                .unwrap()
+                .clone(),
+            candidates: vec![insar_core::SnapshotItem {
+                item_id: "S1A_IW_SLC_20261209".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "S1A_IW_SLC_20261209.zip".to_owned(),
+                acquisition_datetime: Some("2026-12-09T10:00:00Z".to_owned()),
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+            remote_total: Some(1),
+            expected_batch_id: None,
+            cutoff_at: None,
+        })
+        .unwrap();
+    assert!(s1_saved.batch_id.is_some());
+    service.shutdown().unwrap();
+
+    // 3. Reopen and switch back to NISAR L-Band -> exact results restore, secret stripped.
+    let restarted = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let views = restarted.source_views().unwrap();
+    let nisar_view = views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(
+        nisar_view.batch_id.as_deref(),
+        Some(nisar_batch_id.as_str())
+    );
+    assert_eq!(nisar_view.item_count, 1);
+    let page = restarted
+        .batch_page(&insar_core::StoreBatchPageRequest {
+            batch_id: nisar_batch_id.clone(),
+            revision: 0,
+            page: 0,
+            page_size: 50,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].item_id,
+        "NISAR_L1_PR_RSLC_037_155_A_013_20261209"
+    );
+    assert!(!page.items[0].metadata.contains_key("access_token"));
+    assert_eq!(
+        page.items[0]
+            .metadata
+            .get("release_tier")
+            .and_then(|v| v.as_str()),
+        Some("validated")
+    );
+
+    // 4. Empty candidate batch retires the stale view instead of persisting an empty row.
+    let retired = restarted
+        .record_source_view_batch(insar_application_service::RecordSourceViewBatchRequest {
+            resource_id: "science.nisar.l.rslc.provisional.v1".to_owned(),
+            aoi_name: Some("Test Region".to_owned()),
+            aoi_geojson: None,
+            query: serde_json::Map::new(),
+            candidates: Vec::new(),
+            remote_total: Some(0),
+            expected_batch_id: Some(nisar_batch_id),
+            cutoff_at: None,
+        })
+        .unwrap();
+    assert_eq!(retired.batch_id, None);
+    assert_eq!(retired.item_count, 0);
+    restarted.shutdown().unwrap();
+}

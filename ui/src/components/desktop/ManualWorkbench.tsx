@@ -111,6 +111,7 @@ import type { UnifiedSearchRequest } from "@/lib/generated/v3-contracts";
 import { buildManualConditionTags, manualConditionsChanged } from "./manualSearchConditions";
 import { shouldShowStaleBatchBanner, staleSearchBatchAgeLabel, type ManualConditionsGroup } from "@/shell/api/manualConditionsLogic";
 import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
+import { bboxFromGeoJson } from "@/lib/nisarSubsetEstimate";
 import { CatalogResultRow } from "./CatalogResultRow";
 import { ManualConditionsPanel } from "./ManualConditionsPanel";
 import type { GeeSyncedResultsPayload } from "./GeeCatalogAutocomplete";
@@ -598,6 +599,47 @@ export function ManualWorkbench({
   );
   const mapButtonRef = React.useRef<HTMLButtonElement>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const sceneFocusNonceRef = React.useRef(0);
+  const [sceneFocusBoundsRequest, setSceneFocusBoundsRequest] = useState<{
+    bbox: Bbox;
+    nonce: number;
+  } | null>(null);
+  const handleFocusScene = useCallback((scene: SceneRow) => {
+    const rawBox = scene.footprint_bbox;
+    const bbox: Bbox | null =
+      rawBox &&
+      Number.isFinite(rawBox.west) &&
+      Number.isFinite(rawBox.south) &&
+      Number.isFinite(rawBox.east) &&
+      Number.isFinite(rawBox.north) &&
+      rawBox.west <= rawBox.east &&
+      rawBox.south <= rawBox.north
+        ? {
+            west: rawBox.west,
+            south: rawBox.south,
+            east: rawBox.east,
+            north: rawBox.north,
+            crs: "EPSG:4326",
+          }
+        : (() => {
+            const derived = bboxFromGeoJson(scene.footprint_geojson);
+            return derived
+              ? {
+                  west: derived.west,
+                  south: derived.south,
+                  east: derived.east,
+                  north: derived.north,
+                  crs: "EPSG:4326",
+                }
+              : null;
+          })();
+    if (!bbox) return;
+    sceneFocusNonceRef.current += 1;
+    setSceneFocusBoundsRequest({
+      bbox,
+      nonce: sceneFocusNonceRef.current,
+    });
+  }, []);
   const [containerWidth, setContainerWidth] = useState(layoutWidth ?? 0);
   const [draggingSplitter, setDraggingSplitter] = useState<ManualColumnSplitter | null>(null);
 
@@ -1384,6 +1426,7 @@ export function ManualWorkbench({
       aoiBbox={workingAoi}
       aoiGeometry={workingGeometry}
       aoiName={aoiLabel}
+      focusBoundsRequest={sceneFocusBoundsRequest}
       adminPreviewGeometry={adminPreviewGeometry}
       geodataRasterOverlay={geodataRasterOverlay}
       swipeLeftLayer={swipeLeftLayer}
@@ -2674,6 +2717,7 @@ export function ManualWorkbench({
                           hideDownload={isSearchOnly}
                           onToggleFailureExpand={handleToggleFailureExpand}
                           onSelectScene={(id) => onSelectScene(id || null)}
+                          onFocusScene={handleFocusScene}
                           onHoverChange={setHoveredSceneId}
                           onToggleCheckScene={onToggleCheckScene}
                           onRowAction={onRowAction}
@@ -2729,6 +2773,7 @@ export function ManualWorkbench({
                     hideDownload={isSearchOnly}
                     onToggleFailureExpand={handleToggleFailureExpand}
                     onSelectScene={(id) => onSelectScene(id || null)}
+                    onFocusScene={handleFocusScene}
                     onHoverChange={setHoveredSceneId}
                     onToggleCheckScene={onToggleCheckScene}
                     onRowAction={onRowAction}

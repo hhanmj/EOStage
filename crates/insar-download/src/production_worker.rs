@@ -397,6 +397,7 @@ struct NisarSubsetTransferProgressReporter<'a> {
     observed_bytes: u64,
     last_published_bytes: u64,
     planned_total_bytes: Option<u64>,
+    suppress_pre_seed_emit: bool,
     transfer_complete_published: bool,
     waiting_for_output_published: bool,
     sink: &'a mut dyn FnMut(DownloadItemProgress),
@@ -404,9 +405,19 @@ struct NisarSubsetTransferProgressReporter<'a> {
 
 #[cfg(feature = "nisar-subset-production")]
 impl<'a> NisarSubsetTransferProgressReporter<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(
         task_id: impl Into<String>,
         item_id: impl Into<String>,
+        sink: &'a mut dyn FnMut(DownloadItemProgress),
+    ) -> Self {
+        Self::new_with_resume_guard(task_id, item_id, false, sink)
+    }
+
+    fn new_with_resume_guard(
+        task_id: impl Into<String>,
+        item_id: impl Into<String>,
+        suppress_pre_seed_emit: bool,
         sink: &'a mut dyn FnMut(DownloadItemProgress),
     ) -> Self {
         let now = Instant::now();
@@ -420,6 +431,7 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             observed_bytes: 0,
             last_published_bytes: 0,
             planned_total_bytes: None,
+            suppress_pre_seed_emit,
             transfer_complete_published: false,
             waiting_for_output_published: false,
             sink,
@@ -427,7 +439,14 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 
     fn observe(&mut self, delta: u64) {
-        self.observed_bytes = self.observed_bytes.saturating_add(delta);
+        let next = self.observed_bytes.saturating_add(delta);
+        self.observed_bytes = match self.planned_total_bytes {
+            Some(total) if total > 0 => next.min(total),
+            _ => next,
+        };
+        if self.suppress_pre_seed_emit {
+            return;
+        }
         let pending_bytes = self
             .observed_bytes
             .saturating_sub(self.last_published_bytes);
@@ -436,6 +455,33 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
                 && self.last_published_at.elapsed() >= NISAR_SUBSET_PROGRESS_EMIT_INTERVAL)
         {
             self.publish();
+        }
+    }
+
+    /// Seeds verified already-completed science range bytes from
+    /// `science-checkpoint-v2.json` before publishing the first resumed
+    /// progress update. Clears `suppress_pre_seed_emit`, aligns
+    /// `last_rate_sample_bytes` to prevent a fake speed spike, clamps to
+    /// `total_bytes`, and publishes immediately when `planned_execution_bytes > 0`.
+    fn seed_resumed_bytes(&mut self, verified_completed_bytes: u64, planned_execution_bytes: u64) {
+        self.suppress_pre_seed_emit = false;
+        let planning_bytes = self.observed_bytes;
+        let total_bytes = planned_execution_bytes.saturating_add(planning_bytes);
+        if verified_completed_bytes > 0 {
+            let seeded = planning_bytes.saturating_add(verified_completed_bytes);
+            let clamped = if total_bytes > 0 {
+                seeded.min(total_bytes)
+            } else {
+                seeded
+            };
+            self.observed_bytes = clamped;
+            self.last_rate_sample_bytes = clamped;
+            self.last_rate_sample_at = Instant::now();
+            self.smoothed_bps = None;
+            self.last_published_bytes = 0;
+        }
+        if total_bytes > 0 {
+            self.report_planned_total_bytes(total_bytes);
         }
     }
 
@@ -457,6 +503,9 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 
     fn flush(&mut self) {
+        if self.suppress_pre_seed_emit {
+            return;
+        }
         if self.observed_bytes > self.last_published_bytes {
             self.publish();
         }
@@ -515,7 +564,11 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         if planned_bytes == 0 {
             return;
         }
+        self.suppress_pre_seed_emit = false;
         self.planned_total_bytes = Some(planned_bytes);
+        if self.observed_bytes > planned_bytes {
+            self.observed_bytes = planned_bytes;
+        }
         self.publish();
     }
 
@@ -603,6 +656,60 @@ mod planned_bytes_tests {
         assert_eq!(rows[2].status, DownloadItemStatus::Active);
         assert_eq!(rows[3].total_bytes, None);
         assert_eq!(rows[3].bytes_per_second, 0.0);
+    }
+
+    #[test]
+    fn resume_guard_suppresses_pre_seed_planning_emits_and_progresses_monotonically_to_total() {
+        let rows = std::cell::RefCell::new(Vec::new());
+        let planned_execution = 1_788_000_000_u64;
+        let verified_checkpoint_bytes = 1_030_000_000_u64;
+        let mut sink = |row| rows.borrow_mut().push(row);
+        {
+            let mut reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
+                "task-resume",
+                "item-resume",
+                true,
+                &mut sink,
+            );
+            // Tiny planning-reopen reads MUST NOT overwrite persisted checkpoint bytes with KB!
+            reporter.observe(512 * 1024);
+            reporter.observe(256 * 1024);
+            reporter.flush();
+            assert!(
+                rows.borrow().is_empty(),
+                "pre-seed planning emits must stay suppressed on resume"
+            );
+
+            // Seed verified bytes from science-checkpoint-v2.json.
+            reporter.seed_resumed_bytes(verified_checkpoint_bytes, planned_execution);
+            let expected_planning = 768 * 1024_u64;
+            let expected_total = planned_execution + expected_planning;
+            {
+                let snap = rows.borrow();
+                assert_eq!(snap.len(), 1);
+                assert_eq!(
+                    snap[0].bytes_completed,
+                    verified_checkpoint_bytes + expected_planning
+                );
+                assert_eq!(snap[0].total_bytes, Some(expected_total));
+                // Must NOT report a fake multi-GB/s spike from resumed checkpoint bytes!
+                assert_eq!(snap[0].bytes_per_second, 0.0);
+            }
+
+            // Subsequent new bytes advance monotonically from seeded bytes and clamp to total.
+            reporter.observe(200_000_000);
+            reporter.observe(900_000_000);
+            reporter.flush();
+            let snap = rows.borrow();
+            assert!(snap.len() >= 2);
+            assert!(snap[1].bytes_completed > snap[0].bytes_completed);
+            let last = snap.last().unwrap();
+            assert_eq!(last.bytes_completed, expected_total);
+            assert_eq!(last.total_bytes, Some(expected_total));
+            assert!(snap
+                .windows(2)
+                .all(|w| w[0].bytes_completed <= w[1].bytes_completed));
+        }
     }
 }
 
@@ -1674,9 +1781,17 @@ impl ProductionDownloadWorker {
         // means "science transfer complete, output being produced" to the
         // task card; until this run transfers bytes the item has no row and
         // reads as preparing, or verifying when verified bytes already exist.
-        let mut progress_reporter = NisarSubsetTransferProgressReporter::new(
+        // On resume from an existing `science-checkpoint-v2.json`, suppress
+        // tiny pre-seed planning updates so `download_progress.bytes_completed`
+        // never resets backward before verified checkpoint bytes are seeded.
+        let has_existing_science_checkpoint = bootstrap
+            .science_workspace_v2()
+            .science_checkpoint_path_v2()
+            .is_file();
+        let mut progress_reporter = NisarSubsetTransferProgressReporter::new_with_resume_guard(
             work.task.task_id.clone(),
             work.item.item_id.clone(),
+            has_existing_science_checkpoint,
             progress,
         );
         let completed = match crate::plan_and_freeze_nisar_subset_v2_with_progress(
@@ -1745,30 +1860,15 @@ impl ProductionDownloadWorker {
             return nisar_v2_stopped_result(&work, destination, &control);
         }
         let physical = completed.physical_execution_plan().clone();
-        // Truthful Range V2 progress: publish metadata bytes already observed
-        // plus the REAL remaining planned subset execution ranges as the
-        // item's total_bytes — never the full-scene archive size. Published
-        // before any science byte moves.
-        if let Ok(planned_bytes) = physical.estimated_execution_transfer_response_bytes() {
-            // `observed_bytes` already includes metadata/planning responses;
-            // the physical estimate covers the remaining execution ranges.
-            // Their sum is the honest end-to-end transfer total.
-            progress_reporter.report_planned_total_bytes(
-                planned_bytes.saturating_add(progress_reporter.observed_bytes),
-            );
-        }
-        // Issue #8 slice 6: a frozen plan, including one frozen before output
-        // admission existed, is admitted again before any science request.
-        let off_volume_staging_dir = nisar_subset_v2_off_volume_staging_dir(
-            &work.task.output_root,
-            &work.task.task_id,
-            &work.item.item_id,
-        );
-        let staging_pending_bytes = if off_volume_staging_dir.is_some() {
-            let planned_bytes = physical
-                .estimated_execution_transfer_response_bytes()
-                .unwrap_or(0);
-            let verified_completed_bytes = match bootstrap.resolved_asset_v2().ok().and_then(|asset| {
+        // Verify already-completed science checkpoint bytes for BOTH in-place
+        // sparse workspaces and off-volume APFS sparse staging so resumed
+        // transfers start monotonically at `>= verified_completed_bytes`
+        // instead of resetting `download_progress.bytes_completed` to 0 B.
+        let planned_bytes = physical
+            .estimated_execution_transfer_response_bytes()
+            .unwrap_or(0);
+        let verified_completed_bytes = if has_existing_science_checkpoint {
+            match bootstrap.resolved_asset_v2().ok().and_then(|asset| {
                 crate::nisar_science_transfer_v2::NisarSubsetScienceRemoteSourceV2::from_frozen_authority(
                     asset.effective_url(),
                     &work,
@@ -1786,7 +1886,24 @@ impl ProductionDownloadWorker {
                     )
                 }
                 None => 0,
-            };
+            }
+        } else {
+            0
+        };
+        // Truthful Range V2 progress: seed verified checkpoint bytes (when
+        // resuming) and publish the real planned subset transfer total before
+        // any science byte moves — never the full-scene archive size.
+        if planned_bytes > 0 || verified_completed_bytes > 0 {
+            progress_reporter.seed_resumed_bytes(verified_completed_bytes, planned_bytes);
+        }
+        // Issue #8 slice 6: a frozen plan, including one frozen before output
+        // admission existed, is admitted again before any science request.
+        let off_volume_staging_dir = nisar_subset_v2_off_volume_staging_dir(
+            &work.task.output_root,
+            &work.task.task_id,
+            &work.item.item_id,
+        );
+        let staging_pending_bytes = if off_volume_staging_dir.is_some() {
             remaining_staging_transfer_bytes(
                 planned_bytes,
                 verified_completed_bytes,
@@ -1956,6 +2073,7 @@ impl ProductionDownloadWorker {
         let science = match science_result {
             Ok(science) => science,
             Err(error) => {
+                progress_reporter.flush();
                 return nisar_v2_science_execution_failure(
                     &work,
                     destination,
@@ -1963,7 +2081,7 @@ impl ProductionDownloadWorker {
                     &control,
                     science_auth_cause,
                     science_executor.failure_diagnostic_for(error),
-                )
+                );
             }
         };
         progress_reporter.mark_transfer_complete();

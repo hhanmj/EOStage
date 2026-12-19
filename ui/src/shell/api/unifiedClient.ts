@@ -114,6 +114,10 @@ function defaultInvoke(): InvokeFn {
             : undefined;
         return unified.retireSourceView(args?.resourceId as string, retireOptions);
       }
+      case "application_record_source_view_batch": {
+        if (!unified.recordSourceViewBatch) return null;
+        return unified.recordSourceViewBatch(args?.request as any);
+      }
       case "application_search_start":
         return args?.bypassCache
           ? unified.searchStart(args?.request as UnifiedSearchRequest, { bypassCache: true })
@@ -259,6 +263,14 @@ export class UnifiedClient {
       ...(options?.cutoffAt ? { cutoffAt: options.cutoffAt } : {}),
     });
     return result !== false;
+  }
+
+  public async recordSourceViewBatch(
+    request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+  ): Promise<SourceView | null> {
+    return (await this.invoke("application_record_source_view_batch", {
+      request,
+    })) as SourceView | null;
   }
 
   public async searchStart(

@@ -347,6 +347,63 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
 }
 
 /**
+ * SceneRow → SnapshotItem 序列化投影，用于把 dedicated/non-batch 搜索结果
+ * （如 NISAR L-Band `nisar_products` / S-Band `bhoonidhi_sband_products`）
+ * 持久化进 `search_batches` + `source_views`，确保切源和重启后立即恢复。
+ */
+export function sceneRowToSnapshotItem(
+  scene: SceneRow,
+  fallbackProviderId: string,
+): SnapshotItem {
+  const rawMeta =
+    scene.native_metadata && typeof scene.native_metadata === "object"
+      ? (scene.native_metadata as Record<string, unknown>)
+      : {};
+  const metadata: Record<string, unknown> = { ...rawMeta };
+  const assignIfMissing = (key: string, value: unknown) => {
+    if (value === undefined || value === null || value === "") return;
+    if (metadata[key] === undefined || metadata[key] === null || metadata[key] === "") {
+      metadata[key] = value;
+    }
+  };
+  assignIfMissing("platform", scene.platform);
+  assignIfMissing("processing_level", scene.processing_level);
+  assignIfMissing("product_type", scene.product_type);
+  assignIfMissing("beam_mode", scene.beam_mode);
+  assignIfMissing("polarization", scene.polarization);
+  assignIfMissing("orbit_direction", scene.orbit_direction);
+  assignIfMissing("relative_orbit", scene.relative_orbit);
+  assignIfMissing("absolute_orbit", scene.absolute_orbit);
+  assignIfMissing("frame", scene.frame);
+  assignIfMissing("asf_frame", scene.asf_frame);
+  assignIfMissing("full_burst_id", scene.full_burst_id);
+  assignIfMissing("path", scene.path);
+  assignIfMissing("file_size_remote", scene.file_size_remote);
+  if (scene.footprint_bbox) {
+    assignIfMissing("footprint_bbox", scene.footprint_bbox);
+  }
+  if (Array.isArray(scene.assets) && scene.assets.length > 0) {
+    assignIfMissing("assets", scene.assets);
+  }
+  const footprintGeojson =
+    scene.footprint_geojson && typeof scene.footprint_geojson === "object"
+      ? (scene.footprint_geojson as Record<string, unknown>)
+      : undefined;
+  return {
+    item_id: scene.scene_id,
+    provider_id:
+      typeof scene.provider === "string" && scene.provider.trim()
+        ? scene.provider.trim()
+        : fallbackProviderId,
+    display_name: scene.file_name || scene.scene_id,
+    acquisition_datetime: scene.acquisition_datetime || null,
+    footprint_geojson: footprintGeojson ?? null,
+    metadata,
+    payload: {},
+  };
+}
+
+/**
  * 结果卡行内权威操作映射（项 2）
  * 严格按照 RowTaskState 切换：
  * - running -> ["pause"]

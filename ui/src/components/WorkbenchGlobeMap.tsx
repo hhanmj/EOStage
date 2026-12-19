@@ -586,7 +586,7 @@ export function WorkbenchGlobeMap({
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
       [[focusBoundsRequest.bbox.west, focusBoundsRequest.bbox.south], [focusBoundsRequest.bbox.east, focusBoundsRequest.bbox.north]],
-      { padding: 40, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
+      { padding: 40, maxZoom: 13, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
     );
   }, [mapApi, focusBoundsRequest]);
 
