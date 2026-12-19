@@ -1564,13 +1564,31 @@ impl ProductionDownloadWorker {
             work.task.task_id.clone(),
             work.item.item_id.clone(),
         );
+        let bhoonidhi_bearer_hook: Option<
+            Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>,
+        > = if work.item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID {
+            self.resolver_runtime_for_use()
+                .bhoonidhi_session()
+                .map(|session| {
+                    Arc::new(BhoonidhiBearerAuthHookV2(session))
+                        as Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>
+                })
+        } else {
+            None
+        };
         let subset_transfer = self.nisar_subset_transfer(&work.item.provider_id);
         let bootstrap = match crate::nisar_planning_v2::NisarSubsetHttpMetadataBootstrapV2::new(
             Arc::clone(&subset_transfer),
             asset,
             workspace,
         ) {
-            Ok(bootstrap) => bootstrap.with_body_activity(body_activity.clone()),
+            Ok(bootstrap) => {
+                let bootstrap = bootstrap.with_body_activity(body_activity.clone());
+                match &bhoonidhi_bearer_hook {
+                    Some(hook) => bootstrap.with_bearer_auth_hook(Arc::clone(hook)),
+                    None => bootstrap,
+                }
+            }
             Err(error) => {
                 return nisar_v2_planning_failure(&work, destination, error, None, &control)
             }
@@ -1755,6 +1773,10 @@ impl ProductionDownloadWorker {
             ) {
                 Ok(executor) => {
                     let executor = executor.with_body_activity(body_activity);
+                    let executor = match &bhoonidhi_bearer_hook {
+                        Some(hook) => executor.with_bearer_auth_hook(Arc::clone(hook)),
+                        None => executor,
+                    };
                     if !cfg!(test) {
                         executor
                             .with_parallel_range_workers(nisar_science_parallel_range_workers(
@@ -5013,7 +5035,7 @@ fn normalize_sentinel_product_type(value: &str) -> Option<String> {
     matches!(family, "SLC" | "GRD" | "RAW" | "OCN").then(|| family.to_string())
 }
 
-pub fn nisar_subset_v2_recovery_workspace_root_for(
+fn legacy_nisar_subset_v2_recovery_workspace_root_for(
     output_root: &std::path::Path,
     task_id: &str,
     item_id: &str,
@@ -5027,6 +5049,241 @@ pub fn nisar_subset_v2_recovery_workspace_root_for(
     output_root
         .join(".nisar-subset-v2-recovery")
         .join(format!("{:x}", digest.finalize()))
+}
+
+fn first_existing_ancestor(path: &std::path::Path) -> Option<PathBuf> {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate.exists() {
+            return Some(candidate.to_path_buf());
+        }
+        current = candidate.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_path_is_known_non_sparse(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and `stat` is writable storage for `statfs`.
+    if unsafe { libc::statfs(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `statfs` returned 0 so `stat` is initialized.
+    let stat = unsafe { stat.assume_init() };
+    // SAFETY: `f_fstypename` is a NUL-terminated ASCII C string populated by `statfs`.
+    let fs_type = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+    let name = fs_type.to_bytes();
+    name.eq_ignore_ascii_case(b"exfat")
+        || name.eq_ignore_ascii_case(b"msdos")
+        || name.eq_ignore_ascii_case(b"fat32")
+}
+
+#[cfg(unix)]
+fn unix_probe_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
+    const PROBE_OFFSET: u64 = 16 * 1024 * 1024;
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe_path = dir.join(format!(".eostage-sparse-probe-{pid}-{nanos}"));
+    let mut file = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe_path)
+    {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    let result = file
+        .seek(SeekFrom::Start(PROBE_OFFSET))
+        .and_then(|_| file.write_all(&[1_u8]))
+        .and_then(|_| file.metadata());
+    drop(file);
+    let _ = std::fs::remove_file(&probe_path);
+    match result {
+        Ok(metadata) => Some(metadata.blocks().saturating_mul(512) < PROBE_OFFSET / 2),
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn windows_directory_supports_sparse(dir: &std::path::Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x0000_0040;
+    let wide = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut root_buf = vec![0_u16; wide.len().max(260)];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `root_buf` is writable storage.
+    let ok =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), root_buf.as_mut_ptr(), root_buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let mut flags = 0_u32;
+    // SAFETY: `root_buf` is NUL-terminated UTF-16 populated by `GetVolumePathNameW`.
+    let info_ok = unsafe {
+        GetVolumeInformationW(
+            root_buf.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (info_ok != 0).then_some(flags & FILE_SUPPORTS_SPARSE_FILES != 0)
+}
+
+/// Returns `false` when `dir` (or its closest existing ancestor) is on a
+/// non-sparse filesystem such as ExFAT/FAT32 where seeking near EOF zero-fills
+/// the entire multi-gigabyte gap synchronously.
+pub(crate) fn directory_supports_sparse_files(dir: &std::path::Path) -> bool {
+    let Some(existing) = first_existing_ancestor(dir) else {
+        return true;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if macos_path_is_known_non_sparse(&existing) {
+            return false;
+        }
+        unix_probe_directory_supports_sparse(&existing).unwrap_or(true)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        unix_probe_directory_supports_sparse(&existing).unwrap_or(true)
+    }
+    #[cfg(windows)]
+    {
+        windows_directory_supports_sparse(&existing).unwrap_or(true)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = existing;
+        true
+    }
+}
+
+pub(crate) fn default_sparse_recovery_staging_base() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        Some(
+            PathBuf::from(local)
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cache) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Some(
+                PathBuf::from(cache)
+                    .join("EOStage")
+                    .join("nisar-subset-v2-sparse-recovery"),
+            );
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("EOStage")
+                .join("nisar-subset-v2-sparse-recovery"),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+pub(crate) fn nisar_subset_v2_sparse_staging_workspace_root_for(
+    staging_base: &std::path::Path,
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let mut output_digest = Sha256::new();
+    output_digest.update(b"NisarSubsetV2SparseOutputRoot");
+    let canonical_output =
+        std::fs::canonicalize(output_root).unwrap_or_else(|_| output_root.to_path_buf());
+    output_digest.update(canonical_output.to_string_lossy().as_bytes());
+    let output_key = format!("{:x}", output_digest.finalize());
+    legacy_nisar_subset_v2_recovery_workspace_root_for(
+        &staging_base.join(output_key),
+        task_id,
+        item_id,
+    )
+}
+
+fn select_nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+    output_supports_sparse: bool,
+    staging_base: Option<&std::path::Path>,
+) -> PathBuf {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    // Always honor an existing legacy workspace so preserved/resumed tasks are never orphaned.
+    if legacy_root.exists() || output_supports_sparse {
+        return legacy_root;
+    }
+    if let Some(base) = staging_base {
+        if std::fs::create_dir_all(base).is_ok() && directory_supports_sparse_files(base) {
+            return nisar_subset_v2_sparse_staging_workspace_root_for(
+                base,
+                output_root,
+                task_id,
+                item_id,
+            );
+        }
+    }
+    legacy_root
+}
+
+pub fn nisar_subset_v2_recovery_workspace_root_for(
+    output_root: &std::path::Path,
+    task_id: &str,
+    item_id: &str,
+) -> PathBuf {
+    let legacy_root =
+        legacy_nisar_subset_v2_recovery_workspace_root_for(output_root, task_id, item_id);
+    if legacy_root.exists() || directory_supports_sparse_files(output_root) {
+        return legacy_root;
+    }
+    let staging_base = default_sparse_recovery_staging_base();
+    select_nisar_subset_v2_recovery_workspace_root_for(
+        output_root,
+        task_id,
+        item_id,
+        false,
+        staging_base.as_deref(),
+    )
 }
 
 #[cfg(feature = "nisar-subset-production")]
@@ -5109,6 +5366,52 @@ fn nisar_v2_stopped_result(
 }
 
 #[cfg(feature = "nisar-subset-production")]
+struct BhoonidhiBearerAuthHookV2(Arc<crate::BhoonidhiSession>);
+
+#[cfg(feature = "nisar-subset-production")]
+impl crate::nisar_planning_v2::NisarBearerAuthHookV2 for BhoonidhiBearerAuthHookV2 {
+    fn current_bearer(
+        &self,
+        control: &WorkerControl,
+    ) -> Result<Option<(crate::http_transfer::SecretString, u64)>, ()> {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(());
+        }
+        let token = match self.0.access_token() {
+            Ok(token) => token,
+            Err(crate::BhoonidhiAuthError::Timeout) => {
+                self.0.refresh_if_expired().map_err(|_| ())?;
+                self.0.access_token().map_err(|_| ())?
+            }
+            Err(_) => return Err(()),
+        };
+        Ok(Some((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        )))
+    }
+
+    fn refresh_after_rejection(
+        &self,
+        failed_generation: u64,
+        control: &WorkerControl,
+    ) -> Result<(crate::http_transfer::SecretString, u64), ()> {
+        if control.is_cancelled() || control.is_paused() {
+            return Err(());
+        }
+        let _outcome = self
+            .0
+            .refresh_after_rejection(failed_generation)
+            .map_err(|_| ())?;
+        let token = self.0.access_token().map_err(|_| ())?;
+        Ok((
+            crate::http_transfer::SecretString::new(token.as_str().to_owned()),
+            token.generation(),
+        ))
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
 fn nisar_v2_planning_failure(
     work: &DownloadWork,
     destination: PathBuf,
@@ -5183,6 +5486,8 @@ pub(crate) fn nisar_v2_planning_failure_after(
         }
         crate::NisarSubsetPlanningErrorV2::RecoveryInvalid => "NISAR_SUBSET_V2_RECOVERY_INVALID",
         crate::NisarSubsetPlanningErrorV2::BootstrapFailed => "NISAR_SUBSET_V2_BOOTSTRAP_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected => "NISAR_SUBSET_V2_AUTH_FAILED",
+        crate::NisarSubsetPlanningErrorV2::BootstrapForbidden => "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
         crate::NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable => {
             "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE"
         }
@@ -5321,6 +5626,33 @@ pub(crate) fn nisar_v2_planning_failure_after(
             reason.push_str(" source=tls_certificate");
         }
         reason.push(']');
+    } else if let Some(observation) = observation.filter(|observation| {
+        observation.failure_code == code
+            && observation.http_status.is_some()
+            && matches!(
+                observation.stage.as_str(),
+                "preflight"
+                    | "metadata_prefix"
+                    | "metadata_discovery"
+                    | "additional_geolocation"
+                    | "planning_revalidation"
+            )
+    }) {
+        let http_status = observation
+            .http_status
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        let response_body_bytes = observation
+            .response_body_bytes
+            .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        reason.push_str(&format!(
+            " [stage={} http_status={} request_count={} response_body_bytes={} range_start={} range_end_exclusive={}]",
+            observation.stage,
+            http_status,
+            observation.request_count,
+            response_body_bytes,
+            observation.start,
+            observation.end_exclusive,
+        ));
     }
     // Fallback disclosure for the owner: when remote Range planning genuinely
     // fails, the structured error names the full-scene archive size that was
@@ -8906,5 +9238,187 @@ mod tests {
         assert!(bhoonidhi_workers <= crate::BHOONIDHI_MAX_CONCURRENT_DOWNLOADS);
         assert_eq!(bhoonidhi_workers, 1);
         assert_eq!(super::nisar_science_parallel_range_workers("asf.nisar"), 4);
+    }
+
+    #[test]
+    fn non_sparse_output_uses_sparse_staging_root_and_preserves_legacy_workspace() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "eostage-non-sparse-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let output_root = temp_root.join("exfat-out");
+        let staging_base = temp_root.join("sparse-cache");
+        std::fs::create_dir_all(&output_root).unwrap();
+        std::fs::create_dir_all(&staging_base).unwrap();
+
+        let sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            true,
+            Some(&staging_base),
+        );
+        assert!(sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        let non_sparse_choice = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert!(non_sparse_choice.starts_with(&staging_base));
+        assert!(!non_sparse_choice.starts_with(&output_root));
+        assert_eq!(
+            non_sparse_choice
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str()),
+            Some(".nisar-subset-v2-recovery")
+        );
+
+        // Existing legacy workspace must always be preserved, even on non-sparse volumes.
+        std::fs::create_dir_all(&sparse_choice).unwrap();
+        let preserved = super::select_nisar_subset_v2_recovery_workspace_root_for(
+            &output_root,
+            "task-1",
+            "item-1",
+            false,
+            Some(&staging_base),
+        );
+        assert_eq!(preserved, sparse_choice);
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[ignore = "requires INSAR_EXFAT_TEST_DIR pointing at a real non-sparse ExFAT volume"]
+    fn real_exfat_output_routes_sparse_staging_and_avoids_zero_fill() {
+        use std::io::{Seek, SeekFrom, Write};
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let exfat_dir = PathBuf::from(
+            std::env::var("INSAR_EXFAT_TEST_DIR").expect("INSAR_EXFAT_TEST_DIR must be set"),
+        );
+        std::fs::create_dir_all(&exfat_dir).unwrap();
+        assert!(
+            !super::directory_supports_sparse_files(&exfat_dir),
+            "ExFAT test dir must be detected as non-sparse"
+        );
+        let ws = super::nisar_subset_v2_recovery_workspace_root_for(
+            &exfat_dir,
+            "item105-sparse-proof-task",
+            "item105-sparse-proof-scene",
+        );
+        assert!(
+            !ws.starts_with(&exfat_dir),
+            "sparse workspace for ExFAT output must stage off-volume: {}",
+            ws.display()
+        );
+        std::fs::create_dir_all(&ws).unwrap();
+        let part = ws.join("ranges.part");
+        let eof_size = 37_404_603_735_u64;
+        let eof_heap_start = 37_403_317_047_u64;
+        let heap_len = (eof_size - eof_heap_start) as usize;
+        let t0 = std::time::Instant::now();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&part)
+                .unwrap();
+            file.set_len(eof_size).unwrap();
+            file.seek(SeekFrom::Start(eof_heap_start)).unwrap();
+            file.write_all(&vec![0x42_u8; heap_len]).unwrap();
+            file.flush().unwrap();
+        }
+        let elapsed = t0.elapsed();
+        let md = std::fs::metadata(&part).unwrap();
+        assert_eq!(md.len(), eof_size);
+        #[cfg(unix)]
+        {
+            let physical_bytes = md.blocks().saturating_mul(512);
+            eprintln!(
+                "EXFAT_SPARSE_PROOF ws={} elapsed_ms={} logical={} physical={}",
+                ws.display(),
+                elapsed.as_millis(),
+                md.len(),
+                physical_bytes
+            );
+            assert!(
+                physical_bytes < 16 * 1024 * 1024,
+                "expected < 16 MiB physical bytes, got {physical_bytes}"
+            );
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "EOF HEAP write into sparse staging must be instant, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        if let Some(parent) = ws.parent() {
+            let _ = std::fs::remove_dir(parent);
+            if let Some(grandparent) = parent.parent() {
+                let _ = std::fs::remove_dir(grandparent);
+            }
+        }
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_v2_planning_failure_surfaces_http_status_stage_and_range_without_transport_diagnostic()
+    {
+        let item = burst_worker_item(AssetRole::Primary);
+        let task = burst_worker_task(std::slice::from_ref(&item), std::path::Path::new("output"));
+        let work = DownloadWork { task, item };
+        let obs = crate::nisar_planning_v2::NisarSubsetRangeFailureObservationV2 {
+            stage: "metadata_discovery".to_owned(),
+            start: 37_403_317_047,
+            end_exclusive: 37_404_603_735,
+            source_size_bytes: 37_404_603_735,
+            disposition: "sent_response_rejected",
+            request_count: 1,
+            http_status: Some(401),
+            response_body_bytes: None,
+            transport_diagnostic: None,
+            validator_sha256: None,
+            failure_code: "NISAR_SUBSET_V2_AUTH_FAILED",
+            redirect_occurred: false,
+            redirect_hop_index: None,
+            redirect_source_host_class: None,
+            redirect_destination_host_class: None,
+            redirect_source_path_class: None,
+            redirect_destination_path_class: None,
+            redirect_same_origin: None,
+            redirect_scheme_transition: None,
+            redirect_policy_result: None,
+            redirect_rejection_reason: None,
+        };
+        let result = super::nisar_v2_planning_failure_after(
+            &work,
+            std::path::PathBuf::from("/tmp/out"),
+            crate::NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+            &[obs],
+            &WorkerControl::default(),
+        );
+        let failure = result.failure.expect("failure");
+        assert_eq!(failure.code, "NISAR_SUBSET_V2_AUTH_FAILED");
+        assert!(!failure.retryable);
+        assert!(failure.reason_zh.contains("stage=metadata_discovery"));
+        assert!(failure.reason_zh.contains("http_status=401"));
+        assert!(failure.reason_zh.contains("range_start=37403317047"));
+        assert!(failure
+            .reason_zh
+            .contains("range_end_exclusive=37404603735"));
     }
 }

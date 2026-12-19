@@ -775,6 +775,75 @@ struct V2CandidateFileGuard {
 }
 
 #[cfg(feature = "nisar-subset-production")]
+thread_local! {
+    static LAST_V2_WRITER_VALIDATION_SUBREASON: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn clear_v2_writer_validation_subreason() {
+    LAST_V2_WRITER_VALIDATION_SUBREASON.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn set_v2_writer_validation_subreason(reason: impl Into<String>) {
+    LAST_V2_WRITER_VALIDATION_SUBREASON.with(|slot| *slot.borrow_mut() = Some(reason.into()));
+}
+
+#[cfg(feature = "nisar-subset-production")]
+pub(crate) fn take_last_nisar_v2_writer_validation_subreason() -> Option<String> {
+    LAST_V2_WRITER_VALIDATION_SUBREASON.with(|slot| slot.borrow_mut().take())
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn map_v2_security_validation_error(
+    error: crate::artifact_validation::ArtifactValidationError,
+) -> NisarSubsetWriteError {
+    use crate::artifact_validation::{ArtifactValidationErrorKind, ArtifactValidationIssue};
+    set_v2_writer_validation_subreason(format!("security:{:?}", error.issue()));
+    if error.issue() == ArtifactValidationIssue::DeadlineExceeded
+        || error.kind() == ArtifactValidationErrorKind::LocalReadFailed
+    {
+        NisarSubsetWriteError::Persistence
+    } else {
+        NisarSubsetWriteError::PostWriteScienceValidation
+    }
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn v2_post_write_error(subreason: &'static str) -> NisarSubsetWriteError {
+    set_v2_writer_validation_subreason(subreason);
+    NisarSubsetWriteError::PostWriteScienceValidation
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn v2_verify_identity_error() -> NisarSubsetWriteError {
+    set_v2_writer_validation_subreason("identity_mismatch");
+    NisarSubsetWriteError::RecoveryInvalid
+}
+
+#[cfg(feature = "nisar-subset-production")]
+fn candidate_guard_identity_compatible(
+    recorded: &CandidateFileIdentity,
+    current: &CandidateFileIdentity,
+    _file: &fs::File,
+) -> bool {
+    if current == recorded {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if current.size == recorded.size
+            && macos_candidate_identity_compatible(recorded, current, _file.as_raw_fd())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(feature = "nisar-subset-production")]
 impl V2CandidateFileGuard {
     fn open_named_immutable(path: &Path) -> Result<Self, NisarSubsetWriteError> {
         let file = open_immutable_v2_candidate_file(path)?;
@@ -869,7 +938,7 @@ impl V2CandidateFileGuard {
         } else {
             candidate_file_identity(&self.file)?
         };
-        if retained != self.identity {
+        if !candidate_guard_identity_compatible(&self.identity, &retained, &self.file) {
             return Err(NisarSubsetWriteError::RecoveryInvalid);
         }
 
@@ -886,7 +955,7 @@ impl V2CandidateFileGuard {
                     return Err(NisarSubsetWriteError::RecoveryInvalid);
                 }
                 let reopened = open_candidate_file(&exact_path)?;
-                if candidate_file_identity(&reopened)? != self.identity {
+                if candidate_file_identity(&reopened)? != retained {
                     return Err(NisarSubsetWriteError::RecoveryInvalid);
                 }
                 return Ok(());
@@ -894,7 +963,7 @@ impl V2CandidateFileGuard {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let reopened = open_published_v2_child(publication)?;
-                if candidate_file_identity(&reopened)? != self.identity {
+                if candidate_file_identity(&reopened)? != retained {
                     return Err(NisarSubsetWriteError::RecoveryInvalid);
                 }
                 return Ok(());
@@ -910,7 +979,7 @@ impl V2CandidateFileGuard {
 
         if let Some(path) = &self.named_path {
             let reopened = open_candidate_file(path)?;
-            if candidate_file_identity(&reopened)? != self.identity {
+            if candidate_file_identity(&reopened)? != retained {
                 return Err(NisarSubsetWriteError::RecoveryInvalid);
             }
         } else if self.identity.platform != "unix-unnamed" {
@@ -5138,7 +5207,7 @@ impl OfflineNisarSubsetWriter {
             let manifest = build_v2_manifest(&selection, &materials, validation)?;
             candidate
                 .verify_identity()
-                .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+                .map_err(|_| v2_verify_identity_error())?;
             #[cfg(test)]
             if failpoint == WriterFailpointV2::AfterValidationBeforePromotion {
                 candidate_cleanup.preserve_for_crash();
@@ -6571,6 +6640,7 @@ fn validate_v2_candidate(
     cancelled: &(dyn Fn() -> bool + Sync),
     failpoint: WriterFailpointV2,
 ) -> Result<CandidateValidationV2, NisarSubsetWriteError> {
+    clear_v2_writer_validation_subreason();
     let science_root = selection.science_root()?;
     let soft_link = single_window_rslc_soft_link_paths(science_root, materials);
     let allowed_soft_links: Vec<(&str, &str)> = soft_link
@@ -6578,10 +6648,10 @@ fn validate_v2_candidate(
         .map(|(link_path, target_path)| vec![(link_path.as_str(), target_path.as_str())])
         .unwrap_or_default();
     validate_v2_derived_hdf5_security(&candidate.hdf5_path(), &allowed_soft_links)
-        .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+        .map_err(map_v2_security_validation_error)?;
     candidate
         .verify_identity()
-        .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+        .map_err(|_| v2_verify_identity_error())?;
     #[cfg(test)]
     let open_fault = V2_CANDIDATE_OPEN_FAULT.with(|fault| fault.replace(false));
     #[cfg(not(test))]
@@ -6597,13 +6667,17 @@ fn validate_v2_candidate(
     }
     .map_err(|_| NisarSubsetWriteError::Persistence)?;
     if !file.is_read_only() {
-        return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+        return Err(v2_post_write_error("read_only"));
     }
-    validate_v2_metadata_closure(&file, metadata)?;
+    validate_v2_metadata_closure(&file, metadata).inspect_err(|err| {
+        if *err == NisarSubsetWriteError::PostWriteScienceValidation {
+            set_v2_writer_validation_subreason("metadata_closure");
+        }
+    })?;
     // The expected samples are re-read from the pinned source tile by tile;
     // the caller revalidates the source material around this pass.
-    let source = crate::hdf5_file::open(source_path)
-        .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+    let source =
+        crate::hdf5_file::open(source_path).map_err(|_| v2_post_write_error("source_open"))?;
     let mut source_masks = BTreeMap::<String, Dataset>::new();
     let identification_path = science_root.identification_path();
     let provenance_path = science_root.provenance_path();
@@ -6872,7 +6946,13 @@ fn validate_v2_candidate(
             &material.science_tiles,
             cancelled,
         )
-        .map_err(map_v2_stream_verify_error)?;
+        .map_err(|error| {
+            let mapped = map_v2_stream_verify_error(error);
+            if mapped == NisarSubsetWriteError::PostWriteScienceValidation {
+                set_v2_writer_validation_subreason("science_mismatch");
+            }
+            mapped
+        })?;
         drop(source_science);
         let graph = dimension_scales::read_graph(&dataset)
             .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
@@ -6984,7 +7064,13 @@ fn validate_v2_candidate(
                 &material.mask_tiles,
                 cancelled,
             )
-            .map_err(map_v2_stream_verify_error)?,
+            .map_err(|error| {
+                let mapped = map_v2_stream_verify_error(error);
+                if mapped == NisarSubsetWriteError::PostWriteScienceValidation {
+                    set_v2_writer_validation_subreason("mask_mismatch");
+                }
+                mapped
+            })?,
             Hdf5ChunkDatatypeV1::UnsignedU16 => v2_stream_verify::<u16>(
                 source_mask,
                 [material.line_start, material.sample_start],
@@ -6992,9 +7078,15 @@ fn validate_v2_candidate(
                 &material.mask_tiles,
                 cancelled,
             )
-            .map_err(map_v2_stream_verify_error)?,
+            .map_err(|error| {
+                let mapped = map_v2_stream_verify_error(error);
+                if mapped == NisarSubsetWriteError::PostWriteScienceValidation {
+                    set_v2_writer_validation_subreason("mask_mismatch");
+                }
+                mapped
+            })?,
             Hdf5ChunkDatatypeV1::ComplexF32LittleEndianRi => {
-                return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+                return Err(v2_post_write_error("mask_shape"));
             }
         }
         if material.single_window_rslc
@@ -7085,14 +7177,14 @@ fn validate_v2_candidate(
     collect_v2_object_paths(&root, "", &mut actual_graph)?;
     let expected_graph = expected_v2_object_graph(selection, metadata, materials)?;
     if actual_graph != expected_graph {
-        return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+        return Err(v2_post_write_error("object_graph"));
     }
     drop(file);
     drop(source_masks);
     drop(source);
     candidate
         .verify_identity()
-        .map_err(|_| NisarSubsetWriteError::PostWriteScienceValidation)?;
+        .map_err(|_| v2_verify_identity_error())?;
     #[cfg(test)]
     if failpoint == WriterFailpointV2::AfterCandidateSemanticBeforeHash {
         return Err(NisarSubsetWriteError::InjectedFailure);
@@ -7102,7 +7194,7 @@ fn validate_v2_candidate(
         if mutate_candidate_after_semantic_before_hash_for_test(&candidate.hdf5_path())? {
             return Err(NisarSubsetWriteError::InjectedFailure);
         }
-        return Err(NisarSubsetWriteError::PostWriteScienceValidation);
+        return Err(v2_post_write_error("sha256"));
     }
     #[cfg(not(test))]
     let _ = failpoint;
@@ -7110,7 +7202,8 @@ fn validate_v2_candidate(
     // validation failure (review of slice 7, P1-2).
     let artifact_sha256 = candidate.sha256(cancelled).map_err(|error| match error {
         NisarSubsetWriteError::Cancelled | NisarSubsetWriteError::Persistence => error,
-        _ => NisarSubsetWriteError::PostWriteScienceValidation,
+        NisarSubsetWriteError::RecoveryInvalid => v2_verify_identity_error(),
+        _ => v2_post_write_error("sha256"),
     })?;
     Ok(CandidateValidationV2 {
         artifact_size_bytes: candidate.identity.size,

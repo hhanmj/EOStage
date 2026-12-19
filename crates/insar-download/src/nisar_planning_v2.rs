@@ -31,6 +31,7 @@ use crate::hdf5_range_transfer::{
     inspect_nisar_planning_physical_ranges_v2, nisar_live_budget_response_limit,
     response_strong_etag, validate_content_range, NisarPlanningPhysicalRangeCatalogV2,
 };
+use crate::http_transfer::SecretString;
 use crate::nisar_science_root::NisarScienceRoot;
 use crate::{
     build_nisar_subset_source_dependency_graph_v2, DownloadWork, Hdf5RangeWorkspaceV1,
@@ -2873,6 +2874,8 @@ impl NisarPrefixDurableFailureObservationV2 {
             }
             "NISAR_SUBSET_V2_RECOVERY_INVALID" => "NISAR_SUBSET_V2_RECOVERY_INVALID",
             "NISAR_SUBSET_V2_BOOTSTRAP_FAILED" => "NISAR_SUBSET_V2_BOOTSTRAP_FAILED",
+            "NISAR_SUBSET_V2_AUTH_FAILED" => "NISAR_SUBSET_V2_AUTH_FAILED",
+            "NISAR_SUBSET_V2_ACCESS_FORBIDDEN" => "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
             "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE" => "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE",
             "NISAR_SUBSET_V2_RANGE_UNSUPPORTED" => "NISAR_SUBSET_V2_RANGE_UNSUPPORTED",
             "NISAR_SUBSET_V2_RESPONSE_INVALID" => "NISAR_SUBSET_V2_RESPONSE_INVALID",
@@ -3008,6 +3011,8 @@ fn planning_failure_code(error: NisarSubsetPlanningErrorV2) -> &'static str {
         }
         NisarSubsetPlanningErrorV2::RecoveryInvalid => "NISAR_SUBSET_V2_RECOVERY_INVALID",
         NisarSubsetPlanningErrorV2::BootstrapFailed => "NISAR_SUBSET_V2_BOOTSTRAP_FAILED",
+        NisarSubsetPlanningErrorV2::BootstrapAuthRejected => "NISAR_SUBSET_V2_AUTH_FAILED",
+        NisarSubsetPlanningErrorV2::BootstrapForbidden => "NISAR_SUBSET_V2_ACCESS_FORBIDDEN",
         NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable => {
             "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE"
         }
@@ -3073,6 +3078,8 @@ fn planning_error_from_failure_code(code: &str) -> Option<NisarSubsetPlanningErr
         }
         "NISAR_SUBSET_V2_RECOVERY_INVALID" => NisarSubsetPlanningErrorV2::RecoveryInvalid,
         "NISAR_SUBSET_V2_BOOTSTRAP_FAILED" => NisarSubsetPlanningErrorV2::BootstrapFailed,
+        "NISAR_SUBSET_V2_AUTH_FAILED" => NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+        "NISAR_SUBSET_V2_ACCESS_FORBIDDEN" => NisarSubsetPlanningErrorV2::BootstrapForbidden,
         "NISAR_SUBSET_V2_SOURCE_UNAVAILABLE" => {
             NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable
         }
@@ -3321,7 +3328,33 @@ fn parse_exact_range_response(
     let status = Some(response.status().as_u16());
     let validator_sha256 = response_validator_sha256(&response, source_size);
     match response.status() {
-        StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+        StatusCode::UNAUTHORIZED => {
+            return Err(range_parse_failure(
+                NisarSubsetPlanningErrorV2::BootstrapAuthRejected,
+                start,
+                end_exclusive,
+                source_size,
+                "sent_response_rejected",
+                request_count,
+                status,
+                None,
+                validator_sha256,
+            ))
+        }
+        StatusCode::FORBIDDEN => {
+            return Err(range_parse_failure(
+                NisarSubsetPlanningErrorV2::BootstrapForbidden,
+                start,
+                end_exclusive,
+                source_size,
+                "sent_response_rejected",
+                request_count,
+                status,
+                None,
+                validator_sha256,
+            ))
+        }
+        StatusCode::NOT_FOUND => {
             return Err(range_parse_failure(
                 NisarSubsetPlanningErrorV2::BootstrapSourceUnavailable,
                 start,
@@ -3553,6 +3586,22 @@ fn parse_exact_range_response(
     Ok((body, etag, request_count))
 }
 
+/// Optional runtime bearer provider for long-running NISAR exact-Range
+/// transfers (such as Bhoonidhi JWT sessions with a 20-minute TTL).
+pub(crate) trait NisarBearerAuthHookV2: Send + Sync {
+    /// Returns the currently valid bearer token and its session generation,
+    /// proactively refreshing if expired.
+    fn current_bearer(&self, control: &WorkerControl) -> Result<Option<(SecretString, u64)>, ()>;
+
+    /// Refreshes the bearer token after an HTTP `401 Unauthorized` response
+    /// for `failed_generation`.
+    fn refresh_after_rejection(
+        &self,
+        failed_generation: u64,
+        control: &WorkerControl,
+    ) -> Result<(SecretString, u64), ()>;
+}
+
 pub(crate) struct NisarSubsetHttpMetadataBootstrapV2 {
     http: Arc<HttpTransfer>,
     unbound_asset: Mutex<Option<ResolvedAsset>>,
@@ -3560,6 +3609,7 @@ pub(crate) struct NisarSubsetHttpMetadataBootstrapV2 {
     workspace: Hdf5RangeWorkspaceV1,
     range_failure_observations: Mutex<Vec<NisarSubsetRangeFailureObservationV2>>,
     body_activity: Option<crate::transfer_activity::TaskBodyActivity>,
+    bearer_auth_hook: Option<Arc<dyn NisarBearerAuthHookV2>>,
     /// The wait before an automatic retry of a planning Range (preflight since
     /// downloader enhancement D1c; metadata prefix, metadata discovery and
     /// additional geolocation since D1d): the bounded science backoff.
@@ -3589,6 +3639,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             workspace,
             range_failure_observations: Mutex::new(Vec::new()),
             body_activity: None,
+            bearer_auth_hook: None,
             planning_retry_backoff: Arc::new(
                 crate::nisar_science_transfer_v2::science_retry_backoff,
             ),
@@ -3732,6 +3783,52 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         self
     }
 
+    pub(crate) fn with_bearer_auth_hook(mut self, hook: Arc<dyn NisarBearerAuthHookV2>) -> Self {
+        self.bearer_auth_hook = Some(hook);
+        self
+    }
+
+    fn current_bearer_for_request(
+        &self,
+        control: &WorkerControl,
+    ) -> Result<Option<(SecretString, u64)>, NisarSubsetPlanningErrorV2> {
+        let Some(hook) = &self.bearer_auth_hook else {
+            return Ok(None);
+        };
+        if !is_control_active(control) {
+            return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
+        }
+        hook.current_bearer(control).map_err(|_| {
+            if !is_control_active(control) {
+                NisarSubsetPlanningErrorV2::ExecutionStopped
+            } else {
+                NisarSubsetPlanningErrorV2::BootstrapAuthRejected
+            }
+        })
+    }
+
+    fn refresh_bearer_after_401(
+        &self,
+        failed_generation: u64,
+        control: &WorkerControl,
+    ) -> Result<Option<(SecretString, u64)>, NisarSubsetPlanningErrorV2> {
+        let Some(hook) = &self.bearer_auth_hook else {
+            return Ok(None);
+        };
+        if !is_control_active(control) {
+            return Err(NisarSubsetPlanningErrorV2::ExecutionStopped);
+        }
+        hook.refresh_after_rejection(failed_generation, control)
+            .map(Some)
+            .map_err(|_| {
+                if !is_control_active(control) {
+                    NisarSubsetPlanningErrorV2::ExecutionStopped
+                } else {
+                    NisarSubsetPlanningErrorV2::BootstrapAuthRejected
+                }
+            })
+    }
+
     fn record_range_failure_observation(
         &self,
         stage: &str,
@@ -3739,6 +3836,18 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
     ) {
         let mut observation = observation.clone();
         observation.stage = stage.to_owned();
+        if let Some(status) = observation.http_status {
+            set_nisar_v2_planning_diagnostic(format!(
+                "stage={stage} http_status={status} range={}..{}",
+                observation.start, observation.end_exclusive
+            ));
+        }
+        if stage == "metadata_discovery" || stage == "additional_geolocation" {
+            let durable = NisarPrefixDurableFailureObservationV2::from_runtime(&observation);
+            if let Ok(json) = serde_json::to_string(&durable) {
+                let _ = self.workspace.persist_planning_discovery_failure_v2(&json);
+            }
+        }
         if let Ok(mut values) = self.range_failure_observations.lock() {
             values.push(observation);
         }
@@ -3837,6 +3946,7 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             attempt += 1;
             let reservation = ledger.reserve(BootstrapCategory::Preflight, 0, 1, 1)?;
             let outcome = {
+                let active_bearer = self.current_bearer_for_request(control)?;
                 let guard = self
                     .unbound_asset
                     .lock()
@@ -3848,17 +3958,19 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 let attempt_wait_budget = wait_budget.remaining_for_range(range_wait_remaining);
                 let outcome = self
                     .http
-                    .send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked(
+                    .send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
                         asset,
                         0,
                         1,
+                        active_bearer.as_ref().map(|(token, _)| token),
                         &|| control.is_cancelled() || control.is_paused(),
                         attempt_wait_budget,
                         &mut rate_limit_waited,
                     );
                 wait_budget.charge_range_wait(&mut range_wait_remaining, rate_limit_waited);
-                outcome
+                (outcome, active_bearer.map(|(_, gen)| gen))
             };
+            let (outcome, active_generation) = outcome;
             match parse_exact_range_response(
                 outcome,
                 0,
@@ -3870,7 +3982,72 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
                 self.body_activity.as_ref(),
             ) {
                 Ok(result) => break (reservation, result),
-                Err(failure) => {
+                Err(mut failure) => {
+                    if failure.error == NisarSubsetPlanningErrorV2::BootstrapAuthRejected {
+                        if let Some(failed_generation) = active_generation {
+                            if let Ok(Some((refreshed_token, _))) =
+                                self.refresh_bearer_after_401(failed_generation, control)
+                            {
+                                let guard = self
+                                    .unbound_asset
+                                    .lock()
+                                    .map_err(|_| NisarSubsetPlanningErrorV2::BootstrapFailed)?;
+                                let asset = guard
+                                    .as_ref()
+                                    .ok_or(NisarSubsetPlanningErrorV2::BootstrapFailed)?;
+                                let mut rate_limit_waited = std::time::Duration::ZERO;
+                                let attempt_wait_budget =
+                                    wait_budget.remaining_for_range(range_wait_remaining);
+                                let retry_outcome = self
+                                    .http
+                                    .send_resolved_preflight_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
+                                        asset,
+                                        0,
+                                        1,
+                                        Some(&refreshed_token),
+                                        &|| control.is_cancelled() || control.is_paused(),
+                                        attempt_wait_budget,
+                                        &mut rate_limit_waited,
+                                    );
+                                wait_budget.charge_range_wait(
+                                    &mut range_wait_remaining,
+                                    rate_limit_waited,
+                                );
+                                drop(guard);
+                                match parse_exact_range_response(
+                                    retry_outcome,
+                                    0,
+                                    1,
+                                    source_size,
+                                    None,
+                                    control,
+                                    transfer_progress,
+                                    self.body_activity.as_ref(),
+                                ) {
+                                    Ok((body, etag, retry_count)) => {
+                                        break (
+                                            reservation,
+                                            (
+                                                body,
+                                                etag,
+                                                failure
+                                                    .observation
+                                                    .request_count
+                                                    .saturating_add(retry_count),
+                                            ),
+                                        );
+                                    }
+                                    Err(mut retry_failure) => {
+                                        retry_failure.observation.request_count =
+                                            failure.observation.request_count.saturating_add(
+                                                retry_failure.observation.request_count,
+                                            );
+                                        failure = retry_failure;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.record_range_failure_observation(
                         BootstrapCategory::Preflight.evidence_stage(),
                         &failure.observation,
@@ -3932,15 +4109,19 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
         let asset = self
             .resolved_asset_v2()
             .map_err(NisarSubsetRangeFetchFailureV2::Planning)?;
+        let active_bearer = self
+            .current_bearer_for_request(control)
+            .map_err(NisarSubsetRangeFetchFailureV2::Planning)?;
         let mut rate_limit_waited = std::time::Duration::ZERO;
         let attempt_wait_budget = wait_budget.remaining_for_range(*range_wait_remaining);
         let outcome = self
             .http
-            .send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked(
+            .send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
                 &asset,
                 start,
                 end_exclusive,
                 &source_validator.value,
+                active_bearer.as_ref().map(|(token, _)| token),
                 &|| control.is_cancelled() || control.is_paused(),
                 attempt_wait_budget,
                 &mut rate_limit_waited,
@@ -3957,7 +4138,58 @@ impl NisarSubsetHttpMetadataBootstrapV2 {
             self.body_activity.as_ref(),
         ) {
             Ok(result) => result,
-            Err(failure) => {
+            Err(mut failure) => {
+                if failure.error == NisarSubsetPlanningErrorV2::BootstrapAuthRejected {
+                    if let Some((_, failed_generation)) = active_bearer {
+                        if let Ok(Some((refreshed_token, _))) =
+                            self.refresh_bearer_after_401(failed_generation, control)
+                        {
+                            let mut retry_waited = std::time::Duration::ZERO;
+                            let retry_wait_budget =
+                                wait_budget.remaining_for_range(*range_wait_remaining);
+                            let retry_outcome = self
+                                .http
+                                .send_resolved_exact_range_once_trusted_redirect_with_wait_budget_tracked_and_bearer(
+                                    &asset,
+                                    start,
+                                    end_exclusive,
+                                    &source_validator.value,
+                                    Some(&refreshed_token),
+                                    &|| control.is_cancelled() || control.is_paused(),
+                                    retry_wait_budget,
+                                    &mut retry_waited,
+                                );
+                            wait_budget.charge_range_wait(range_wait_remaining, retry_waited);
+                            match parse_exact_range_response(
+                                retry_outcome,
+                                start,
+                                end_exclusive,
+                                source_validator.content_length,
+                                Some(&source_validator.value),
+                                control,
+                                transfer_progress,
+                                self.body_activity.as_ref(),
+                            ) {
+                                Ok((body, _, retry_count)) => {
+                                    return Ok((
+                                        body,
+                                        failure
+                                            .observation
+                                            .request_count
+                                            .saturating_add(retry_count),
+                                    ));
+                                }
+                                Err(mut retry_failure) => {
+                                    retry_failure.observation.request_count = failure
+                                        .observation
+                                        .request_count
+                                        .saturating_add(retry_failure.observation.request_count);
+                                    failure = retry_failure;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.record_range_failure_observation(stage, &failure.observation);
                 return Err(NisarSubsetRangeFetchFailureV2::Parse(failure));
             }
@@ -7426,6 +7658,10 @@ pub enum NisarSubsetPlanningErrorV2 {
     RecoveryInvalid,
     #[error("NISAR V2 metadata bootstrap failed")]
     BootstrapFailed,
+    #[error("NISAR V2 source authentication was rejected (HTTP 401)")]
+    BootstrapAuthRejected,
+    #[error("NISAR V2 source access was forbidden (HTTP 403)")]
+    BootstrapForbidden,
     #[error("NISAR V2 source is unavailable")]
     BootstrapSourceUnavailable,
     #[error("NISAR V2 source does not support exact Range responses")]

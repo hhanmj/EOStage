@@ -2281,6 +2281,7 @@ pub(crate) struct NisarSubsetScienceRangeExecutorV2 {
     http: std::sync::Arc<HttpTransfer>,
     asset: std::sync::Arc<ResolvedAsset>,
     body_activity: Option<crate::transfer_activity::TaskBodyActivity>,
+    bearer_auth_hook: Option<std::sync::Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>>,
     #[cfg(test)]
     after_commit_hook: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
@@ -2322,6 +2323,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             http,
             asset,
             body_activity: None,
+            bearer_auth_hook: None,
             #[cfg(test)]
             after_commit_hook: None,
             #[cfg(test)]
@@ -2438,6 +2440,14 @@ impl NisarSubsetScienceRangeExecutorV2 {
         activity: crate::transfer_activity::TaskBodyActivity,
     ) -> Self {
         self.body_activity = Some(activity);
+        self
+    }
+
+    pub(crate) fn with_bearer_auth_hook(
+        mut self,
+        hook: std::sync::Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>,
+    ) -> Self {
+        self.bearer_auth_hook = Some(hook);
         self
     }
 
@@ -3522,14 +3532,35 @@ impl NisarSubsetScienceRangeExecutorV2 {
             request_slots.set(remaining);
             true
         };
-        let outcome = self.http.send_resolved_exact_range_once_with_request_gate(
-            initial_asset.as_ref(),
-            start,
-            end_exclusive,
-            strong_etag,
-            &stopped,
-            &reserve_request,
-        );
+        let proactive_bearer = if let Some(hook) = &self.bearer_auth_hook {
+            match hook.current_bearer(control) {
+                Ok(bearer) => bearer,
+                Err(()) => {
+                    return failure(
+                        if control.is_cancelled() || control.is_paused() {
+                            stop_error(control)
+                        } else {
+                            NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
+                        },
+                        0,
+                        0,
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = self
+            .http
+            .send_resolved_exact_range_once_with_request_gate_and_bearer(
+                initial_asset.as_ref(),
+                start,
+                end_exclusive,
+                strong_etag,
+                proactive_bearer.as_ref().map(|(token, _)| token),
+                &stopped,
+                &reserve_request,
+            );
         let (mut response, mut request_count) = match outcome {
             ExactRangeSendOutcome::Response {
                 response,
@@ -3567,6 +3598,82 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 );
             }
         };
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let (Some(hook), Some((_, failed_generation))) =
+                (&self.bearer_auth_hook, proactive_bearer.as_ref())
+            {
+                if request_slots.get() > 0 {
+                    if let Ok((refreshed_token, _)) =
+                        hook.refresh_after_rejection(*failed_generation, control)
+                    {
+                        drop(response);
+                        let retry = self
+                            .http
+                            .send_resolved_exact_range_once_with_request_gate_and_bearer(
+                                initial_asset.as_ref(),
+                                start,
+                                end_exclusive,
+                                strong_etag,
+                                Some(&refreshed_token),
+                                &stopped,
+                                &reserve_request,
+                            );
+                        let (retry_response, retry_count) = match retry {
+                            ExactRangeSendOutcome::Response {
+                                response,
+                                request_count,
+                            } => (response, request_count),
+                            ExactRangeSendOutcome::Cancelled {
+                                request_count: retry_count,
+                            } => {
+                                return failure(
+                                    stop_error(control),
+                                    request_count.saturating_add(retry_count),
+                                    0,
+                                );
+                            }
+                            ExactRangeSendOutcome::RetryableExhausted {
+                                request_count: retry_count,
+                                diagnostic,
+                            } => {
+                                return failure_with(
+                                    NisarSubsetScienceTransferErrorV2::Transport,
+                                    request_count.saturating_add(retry_count),
+                                    0,
+                                    diagnostic.http_status,
+                                    Some(diagnostic.cause.as_str()),
+                                );
+                            }
+                            ExactRangeSendOutcome::ProtocolRejected {
+                                request_count: retry_count,
+                            }
+                            | ExactRangeSendOutcome::TrustedRedirectRejected {
+                                request_count: retry_count,
+                                ..
+                            } => {
+                                return failure(
+                                    NisarSubsetScienceTransferErrorV2::ResponseInvalid,
+                                    request_count.saturating_add(retry_count),
+                                    0,
+                                );
+                            }
+                            #[cfg(feature = "nisar-subset-production")]
+                            ExactRangeSendOutcome::BudgetExceeded {
+                                request_count: retry_count,
+                            } => {
+                                return failure(
+                                    NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                                    request_count.saturating_add(retry_count),
+                                    0,
+                                );
+                            }
+                        };
+                        request_count = request_count.saturating_add(retry_count);
+                        response = retry_response;
+                    }
+                }
+            }
+        }
         if matches!(
             response.status(),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
