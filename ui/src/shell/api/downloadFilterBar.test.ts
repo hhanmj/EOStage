@@ -15,6 +15,7 @@ import {
   shouldHideRedundantDatasetToken,
   taskDataTypeKey,
   taskDataTypeLabel,
+  taskMultiframeFallbackMeta,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
@@ -1275,6 +1276,65 @@ test("taskStitchMeta detects L2 mosaic & RSLC concat for canonical NISAR outputs
         },
       ],
     }),
+    null,
+  );
+});
+
+test("Item 108: taskMultiframeFallbackMeta detects fallback_separate, sanitizes paths/tokens, and suppresses taskStitchMeta", () => {
+  const taskWithMeta = {
+    dataset: "NISAR_L1_RSLC",
+    task_type: "nisar_subset",
+    items: [
+      {
+        destination: "/data/F013_SUBSET.h5",
+        metadata: {
+          nisar_subset_prepared_intent_v2_envelope: {
+            intent: { concat_adjacent_rslc_frames: true },
+          },
+          multiframe_status: "fallback_separate",
+          multiframe_diagnostic:
+            "NISAR_RSLC_CONCAT_IO: failed at /Users/alice/Downloads/f14.h5 https://host.example/file?token=abc123",
+        },
+      },
+    ],
+  };
+  assert.deepEqual(taskMultiframeFallbackMeta(taskWithMeta), {
+    mode: "rslc_concat",
+    reason: "NISAR_RSLC_CONCAT_IO: failed at [path] [url]",
+    frameSpan: null,
+    constituentFrames: [],
+  });
+  assert.equal(taskStitchMeta(taskWithMeta), null);
+
+  const taskWithManifestAndEvent = {
+    dataset: "NISAR_L2_GSLC",
+    task_type: "nisar_subset",
+    frozen_search_params: { mosaic_adjacent_frames: true },
+  };
+  assert.deepEqual(
+    taskMultiframeFallbackMeta(taskWithManifestAndEvent, null, [
+      {
+        event_type: "multiframe_fallback",
+        payload: {
+          fallback_separate: true,
+          mode: "l2_mosaic",
+          frame_span_token: "F073-074",
+          frames: [73, 74],
+          error: "UTM zone mismatch across C:\\Users\\alice\\out\\f73.h5",
+        },
+      },
+    ]),
+    {
+      mode: "l2_mosaic",
+      reason: "UTM zone mismatch across [path]",
+      frameSpan: "F073-074",
+      constituentFrames: ["73", "74"],
+    },
+  );
+  assert.equal(
+    taskStitchMeta(taskWithManifestAndEvent, null, [
+      { payload: { fallback_separate: true } },
+    ]),
     null,
   );
 });

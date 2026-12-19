@@ -2623,6 +2623,27 @@ export interface TaskStitchMeta {
   sceneCount: number | null;
 }
 
+export interface TaskMultiframeFallbackMeta {
+  mode: TaskStitchMode;
+  reason: string | null;
+  frameSpan: string | null;
+  constituentFrames: string[];
+}
+
+export interface TaskEventLike {
+  event_type?: string | null;
+  event_kind?: string | null;
+  type?: string | null;
+  kind?: string | null;
+  code?: string | null;
+  message?: string | null;
+  message_zh?: string | null;
+  summary?: string | null;
+  detail?: string | null;
+  payload?: Record<string, unknown> | null;
+  data?: Record<string, unknown> | null;
+}
+
 const CANONICAL_NISAR_CONCAT_FILE_RE =
   /^NISAR_.*_CONCAT(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
 const CANONICAL_NISAR_MOSAIC_FILE_RE =
@@ -2645,6 +2666,179 @@ function readEnvelopeBoolFlag(meta: Record<string, unknown>, key: string): boole
     return (envRec.intent as Record<string, unknown>)[key] === true;
   }
   return false;
+}
+
+function isFallbackStatusValue(val: unknown): boolean {
+  return typeof val === "string" && val.trim().toLowerCase() === "fallback_separate";
+}
+
+function sanitizeMultiframeDiagnostic(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = raw.trim();
+  if (!cleaned) return null;
+  // Strip local filesystem absolute paths (POSIX & Windows) and signed URL query strings.
+  cleaned = cleaned
+    .replace(/https?:\/\/\S+\?\S+/gi, "[url]")
+    .replace(/[A-Za-z]:\\(?:[^\s"'`,;)]+\\)*[^\s"'`,;)]+/g, "[path]")
+    .replace(/(?:^|(?<=[\s("'`,:=]))\/(?:Users|Volumes|home|tmp|var|private|opt|root|mnt|data)\/[^\s"'`,;)]+/gi, "[path]")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  if (cleaned.length > 180) {
+    cleaned = `${cleaned.slice(0, 177).trimEnd()}…`;
+  }
+  return cleaned;
+}
+
+function inspectMultiframeFallbackRecord(
+  record: Record<string, unknown> | null | undefined,
+): { found: boolean; mode: TaskStitchMode | null; reason: string | null; frameSpan: string | null; frames: string[] } {
+  if (!record || typeof record !== "object") {
+    return { found: false, mode: null, reason: null, frameSpan: null, frames: [] };
+  }
+  let found =
+    record.fallback_separate === true ||
+    isFallbackStatusValue(record.multiframe_status) ||
+    isFallbackStatusValue(record.stitch_status) ||
+    isFallbackStatusValue(record.status);
+  let mode: TaskStitchMode | null = null;
+  const rawMode =
+    typeof record.mode === "string"
+      ? record.mode
+      : typeof record.multiframe_mode === "string"
+        ? record.multiframe_mode
+        : null;
+  if (rawMode) {
+    const lm = rawMode.trim().toLowerCase();
+    if (lm.includes("rslc") || lm.includes("concat")) mode = "rslc_concat";
+    else if (lm.includes("mosaic") || lm.includes("l2")) mode = "l2_mosaic";
+  }
+  if (!mode) {
+    if (readBoolFlag(record, "concat_adjacent_rslc_frames")) mode = "rslc_concat";
+    else if (readBoolFlag(record, "mosaic_adjacent_frames")) mode = "l2_mosaic";
+  }
+  let reason =
+    sanitizeMultiframeDiagnostic(record.multiframe_fallback_reason) ??
+    sanitizeMultiframeDiagnostic(record.fallback_reason) ??
+    sanitizeMultiframeDiagnostic(record.multiframe_diagnostic) ??
+    (found
+      ? sanitizeMultiframeDiagnostic(record.diagnostic) ??
+        sanitizeMultiframeDiagnostic(record.error)
+      : null);
+  let frameSpan: string | null =
+    typeof record.frame_span_token === "string" && record.frame_span_token.trim()
+      ? record.frame_span_token.trim()
+      : typeof record.frame_span === "string" && record.frame_span.trim()
+        ? record.frame_span.trim()
+        : null;
+  const frames: string[] = [];
+  collectFrameTokensFromValue(record.frames, frames);
+
+  const manifest = record.multiframe_manifest;
+  if (manifest && typeof manifest === "object") {
+    const mRec = manifest as Record<string, unknown>;
+    const groups = Array.isArray(mRec.groups) ? mRec.groups : [];
+    for (const grp of groups) {
+      if (!grp || typeof grp !== "object") continue;
+      const gRec = grp as Record<string, unknown>;
+      if (isFallbackStatusValue(gRec.status)) {
+        found = true;
+        if (!mode) {
+          const level = typeof mRec.product_level === "string" ? mRec.product_level.trim().toUpperCase() : "";
+          mode = level === "RSLC" ? "rslc_concat" : "l2_mosaic";
+        }
+        reason = reason ?? sanitizeMultiframeDiagnostic(gRec.diagnostic);
+        if (!frameSpan && typeof gRec.frame_span_token === "string" && gRec.frame_span_token.trim()) {
+          frameSpan = gRec.frame_span_token.trim();
+        }
+        collectFrameTokensFromValue(gRec.frames, frames);
+      }
+    }
+  }
+  return { found, mode, reason, frameSpan, frames };
+}
+
+/**
+ * Detects when a task requested cross-frame concatenation/mosaic (`l2_mosaic` or `rslc_concat`)
+ * and recorded `fallback_separate` in task metadata, item metadata, manifest snapshot, or events.
+ * Always returns sanitized diagnostic text (never leaking local absolute paths or tokens).
+ */
+export function taskMultiframeFallbackMeta(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  events?: readonly TaskEventLike[] | null,
+): TaskMultiframeFallbackMeta | null {
+  if (!task) return null;
+  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
+  const allItems: readonly NisarHierarchyItemInput[] = [
+    ...normalizedExtra,
+    ...(task.items ?? []),
+    ...(task.scene_items ?? []),
+  ];
+
+  let found = false;
+  let mode: TaskStitchMode | null = null;
+  let reason: string | null = null;
+  let frameSpan: string | null = null;
+  const frames: string[] = [];
+
+  const absorb = (rec: Record<string, unknown> | null | undefined) => {
+    const info = inspectMultiframeFallbackRecord(rec);
+    if (info.found) found = true;
+    mode = mode ?? info.mode;
+    reason = reason ?? info.reason;
+    frameSpan = frameSpan ?? info.frameSpan;
+    if (info.frames.length > 0) frames.push(...info.frames);
+  };
+
+  absorb(task.frozen_search_params as Record<string, unknown> | null | undefined);
+  for (const item of allItems) {
+    const meta = item.metadata && typeof item.metadata === "object"
+      ? (item.metadata as Record<string, unknown>)
+      : null;
+    if (!meta) continue;
+    absorb(meta);
+    if (!mode) {
+      if (readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames")) mode = "rslc_concat";
+      else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) mode = "l2_mosaic";
+    }
+    const envelope = meta.nisar_subset_prepared_intent_v2_envelope;
+    if (envelope && typeof envelope === "object") {
+      absorb(envelope as Record<string, unknown>);
+    }
+  }
+  for (const ev of events ?? []) {
+    if (!ev || typeof ev !== "object") continue;
+    const evRec = ev as Record<string, unknown>;
+    absorb(evRec);
+    if (ev.payload && typeof ev.payload === "object") absorb(ev.payload);
+    if (ev.data && typeof ev.data === "object") absorb(ev.data);
+    const codeText = typeof ev.code === "string" ? ev.code.trim() : "";
+    const msgText = typeof ev.message_zh === "string" ? ev.message_zh.trim() : "";
+    if (
+      /fallback_separate/i.test(codeText) ||
+      /fallback_separate/i.test(msgText)
+    ) {
+      found = true;
+      if (!mode) {
+        if (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)) mode = "l2_mosaic";
+        else mode = "rslc_concat";
+      }
+      reason = reason ?? sanitizeMultiframeDiagnostic(msgText || codeText);
+    }
+  }
+
+  if (!found) return null;
+  return {
+    mode: mode ?? "rslc_concat",
+    reason,
+    frameSpan,
+    constituentFrames: [...new Set(frames)],
+  };
 }
 
 function collectFrameTokensFromValue(val: unknown, out: string[]): void {
@@ -2676,8 +2870,12 @@ function collectFrameTokensFromValue(val: unknown, out: string[]): void {
 export function taskStitchMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+  events?: readonly TaskEventLike[] | null,
 ): TaskStitchMeta | null {
   if (!task) return null;
+  if (taskMultiframeFallbackMeta(task, extraItems, events) !== null) {
+    return null;
+  }
   const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
     ? []
     : Array.isArray(extraItems)

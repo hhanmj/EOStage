@@ -137,8 +137,10 @@ import {
   taskDataTypeLabel,
   taskMatchesStatusFilter,
   taskScienceParamSummary,
+  taskMultiframeFallbackMeta,
   taskStitchMeta,
   type DownloadStatusFilter,
+  type TaskEventLike,
 } from "./downloadFilterLogic.ts";
 import { classifyTaskDomain, extractItemMetadataBadges } from "./taskTaxonomy.ts";
 import { DownloadTaskRow } from "./DownloadTaskRow.tsx";
@@ -2290,7 +2292,22 @@ export function TaskDetailView({
     loadedCount: allPageHierarchyItems.length,
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
-  const detailStitchMeta = taskStitchMeta(task, allPageHierarchyItems);
+  const detailEventLikes: readonly TaskEventLike[] = useMemo(
+    () =>
+      events.map((ev) => ({
+        event_kind: ev.event_kind,
+        code: ev.code,
+        message_zh: ev.message_zh,
+      })),
+    [events],
+  );
+  const detailFallbackMeta = useMemo(
+    () => taskMultiframeFallbackMeta(task, allPageHierarchyItems, detailEventLikes),
+    [task, allPageHierarchyItems, detailEventLikes],
+  );
+  const detailStitchMeta = detailFallbackMeta
+    ? null
+    : taskStitchMeta(task, allPageHierarchyItems, detailEventLikes);
   const detailStitchModeLabel = detailStitchMeta
     ? detailStitchMeta.mode === "rslc_concat"
       ? t("downloads.detail.stitchRslcConcatMode")
@@ -2963,6 +2980,29 @@ export function TaskDetailView({
             </div>
           )}
         </div>
+
+        {detailFallbackMeta && (
+          <div
+            data-testid="detail-stitch-fallback-note"
+            className="pt-2 border-t border-sp-divider"
+          >
+            <div className="rounded-sp-sm border border-sp-line bg-sp-warning-bg p-3 text-xs text-sp-warning-text leading-relaxed">
+              <div className="font-semibold">
+                {t("downloads.detail.stitchFallbackTitle")}
+              </div>
+              <div className="mt-1 text-sp-text-secondary">
+                {t("downloads.detail.stitchFallbackHint")}
+              </div>
+              {detailFallbackMeta.reason && (
+                <div className="mt-1 font-mono text-xs text-sp-text-muted break-words">
+                  {t("downloads.detail.stitchFallbackReasonLabel", {
+                    reason: detailFallbackMeta.reason,
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {task.status === "failed" && (() => {
           const reason = failureReasonLine(task);
