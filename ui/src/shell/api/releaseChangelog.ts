@@ -87,7 +87,7 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
           "稳定关于页面更新检查状态布局，将 2D 研究区边界调整至影像足迹下方，并支持一键关闭空间范围错误提示。",
         ],
         itemsEn: [
-          "Added instant local Chinese administrative region search and smoother complex-polygon remote search with exact local boundary matching.",
+          "Added instant place-name search for Chinese administrative regions and improved search reliability and accuracy for complex study areas.",
           "Polished Sentinel-1 Burst download cards with canonical Burst IDs, paired .tiff + .xml grouping, and real-time expanded child progress.",
           "Stabilized About page update status layout, placed 2D AOI boundaries beneath scene footprints, and made spatial-scope error alerts cleanly dismissible.",
         ],
