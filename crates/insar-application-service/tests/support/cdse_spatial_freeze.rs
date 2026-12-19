@@ -81,12 +81,13 @@ fn complex_cdse_http_search_freezes_exact_aoi_and_preserves_archive_task_after_r
     let mut operation = request("complex-cdse-http", "complex-cdse-batch");
     operation.search.aoi_geojson = Some(geometry.clone());
     operation.aoi_geojson = Some(geometry.clone());
-    assert_eq!(
-        build_odata_request_for_use(&operation.search, RouteUse::Production)
-            .unwrap_err()
-            .code,
-        "CDSE_ODATA_AOI_TOO_COMPLEX"
-    );
+    let request = build_odata_request_for_use(&operation.search, RouteUse::Production)
+        .expect("build_odata_request_for_use projects dense AOI to bbox");
+    assert!(request.path_and_query().len() < 1024);
+    assert!(insar_provider::cdse::query::requires_compact_aoi_transport(
+        &operation.search,
+        RouteUse::Production
+    ));
     let record = |index: u64, x: f64, y: f64| {
         json!({
             "Id":format!("00000000-0000-4000-8000-{index:012}"),"Name":format!("S2_FIXTURE_{index}.SAFE"),

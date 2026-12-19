@@ -1316,6 +1316,28 @@ pub async fn application_source_views(
 }
 
 #[tauri::command]
+pub async fn application_retire_source_view(
+    window: tauri::WebviewWindow,
+    resource_id: String,
+    expected_batch_id: Option<String>,
+    cutoff_at: Option<String>,
+) -> Result<bool, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .retire_source_view(
+                &resource_id,
+                expected_batch_id.as_deref(),
+                cutoff_at.as_deref(),
+            )
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub fn application_provider_capabilities(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, ApplicationServiceState>,
@@ -6169,7 +6191,9 @@ pub struct NisarWriteMultiframeManifestRequest {
     pub bbox_wgs84: [f64; 4],
     pub granule_ids: Vec<String>,
     #[serde(default)]
-    pub concat_adjacent_frames: Option<bool>,
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub completed_outputs: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -6193,14 +6217,37 @@ pub async fn application_nisar_write_multiframe_manifest(
     request: NisarWriteMultiframeManifestRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
     tauri::async_runtime::spawn_blocking(move || {
+        let completed_from_store = match (&request.completed_outputs, request.task_id.as_deref()) {
+            (Some(_), _) => None,
+            (None, Some(task_id)) => Some(
+                service
+                    .completed_download_destinations_for_task(task_id)
+                    .map_err(|err| {
+                        ShellError::application_service_with_context(
+                            "V3_NISAR_MULTIFRAME_MANIFEST_FAILED",
+                            err.to_string(),
+                        )
+                    })?,
+            ),
+            (None, None) => None,
+        };
+        let completed_ref = request
+            .completed_outputs
+            .as_ref()
+            .or(completed_from_store.as_ref());
         crate::geodata_tools::write_nisar_multiframe_manifest_for_granules(
             &request.output_dir,
             &request.product_level,
             &request.band,
             request.bbox_wgs84,
             &request.granule_ids,
-            request.concat_adjacent_frames,
+            completed_ref,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_NISAR_MULTIFRAME_MANIFEST_FAILED", err)
@@ -7477,6 +7524,25 @@ pub fn dispatch_macos_cdp_command(
         }
         "application_source_views" => {
             match tauri::async_runtime::block_on(application_source_views(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_retire_source_view" => {
+            let arg_resource_id: String = extract_cdp_arg(args, "resource_id", "resourceId")?;
+            let arg_expected_batch_id: Option<String> =
+                extract_cdp_arg(args, "expected_batch_id", "expectedBatchId")?;
+            let arg_cutoff_at: Option<String> = extract_cdp_arg(args, "cutoff_at", "cutoffAt")?;
+            match tauri::async_runtime::block_on(application_retire_source_view(
+                window.clone(),
+                arg_resource_id,
+                arg_expected_batch_id,
+                arg_cutoff_at,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

@@ -11877,7 +11877,8 @@ export async function writeNisarMultiframeManifest(request: {
   band: string;
   bbox_wgs84: [number, number, number, number];
   granule_ids: string[];
-  concat_adjacent_frames?: boolean;
+  task_id?: string;
+  completed_outputs?: Record<string, string>;
 }): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();

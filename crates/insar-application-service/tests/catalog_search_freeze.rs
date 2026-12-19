@@ -1275,7 +1275,7 @@ fn deterministic_sentinel_rectangle_and_inner_mongolia_multipolygon_n30_n250_mat
             .unwrap()
             .clone(),
             vec![97.0, 37.0, 126.0, 53.0],
-            "MULTIPOLYGON",
+            "POLYGON((97",
         ),
     ];
 

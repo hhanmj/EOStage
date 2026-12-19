@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hdf5::types::{FixedAscii, VarLenAscii, VarLenUnicode};
 use hdf5::{File as H5File, Group as H5Group};
 use hdf5_sys::h5a::{
-    H5Aclose, H5Acreate2, H5Adelete, H5Aexists, H5Aget_space, H5Aget_type, H5Aread, H5Awrite,
+    H5Aclose, H5Acreate2, H5Adelete, H5Aexists, H5Aget_space, H5Aget_type, H5Aopen, H5Aread,
+    H5Awrite,
 };
 use hdf5_sys::h5d::{
     H5D_fill_value_t, H5Dclose, H5Dcreate2, H5Dget_create_plist, H5Dget_type, H5Dread, H5Dwrite,
@@ -44,8 +45,9 @@ use hdf5_sys::h5s::{
 };
 use hdf5_sys::h5t::{
     H5T_class_t, H5T_cset_t, H5T_str_t, H5Tclose, H5Tcopy, H5Tget_class, H5Tget_member_offset,
-    H5Tget_member_type, H5Tget_nmembers, H5Tget_sign, H5Tget_size, H5Tset_cset, H5Tset_size,
-    H5Tset_strpad, H5T_C_S1, H5T_NATIVE_UCHAR, H5T_SGN_NONE,
+    H5Tget_member_type, H5Tget_nmembers, H5Tget_sign, H5Tget_size, H5Tis_variable_str, H5Treclaim,
+    H5Tset_cset, H5Tset_size, H5Tset_strpad, H5T_C_S1, H5T_NATIVE_UCHAR, H5T_SGN_NONE,
+    H5T_VARIABLE,
 };
 use insar_core::{
     canonical_nisar_mosaic_filename, canonical_nisar_mosaic_stem, format_nisar_frame_span_token,
@@ -58,8 +60,9 @@ use thiserror::Error;
 use crate::nisar_multilevel_subset::{
     copy_dataset_hyperslab_raw, copy_metadata_group_recursive, copy_object_attributes,
     detect_science_band, ensure_group_path, read_scalar_string, rebuild_dimension_scales,
-    resolve_ancestor_projection_epsg, unproject_xy_to_lonlat, write_fixed_ascii_list_with_source,
-    write_scalar_string_preserving_kind,
+    resolve_ancestor_projection_epsg, try_promote_no_clobber_once, unproject_xy_to_lonlat,
+    write_fixed_ascii_list_with_source, write_scalar_string_preserving_kind,
+    NoClobberPromoteOutcome,
 };
 
 const MAX_UNION_GRID_PIXELS: usize = 250_000_000;
@@ -1052,6 +1055,252 @@ pub(crate) fn write_str_attr(obj_id: hid_t, name: &str, value: &str) -> Result<(
         H5Tclose(tid);
     }
     Ok(())
+}
+
+fn read_str_attr(obj_id: hid_t, name: &str) -> Option<String> {
+    let cname = CString::new(name).ok()?;
+    let _h5_lock = hdf5_sys::LOCK.lock();
+    unsafe {
+        if H5Aexists(obj_id, cname.as_ptr()) <= 0 {
+            return None;
+        }
+        let aid = H5Aopen(obj_id, cname.as_ptr(), H5P_DEFAULT);
+        if aid < 0 {
+            return None;
+        }
+        let tid = H5Aget_type(aid);
+        if tid < 0 {
+            H5Aclose(aid);
+            return None;
+        }
+        let result = if H5Tget_class(tid) == H5T_class_t::H5T_STRING {
+            if H5Tis_variable_str(tid) > 0 {
+                let mut ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+                let mem_tid = H5Tcopy(*H5T_C_S1);
+                if mem_tid >= 0 {
+                    let _ = H5Tset_size(mem_tid, H5T_VARIABLE);
+                    let _ = H5Tset_cset(mem_tid, H5T_cset_t::H5T_CSET_UTF8);
+                    let rc = H5Aread(
+                        aid,
+                        mem_tid,
+                        (&mut ptr as *mut *mut std::os::raw::c_char) as *mut c_void,
+                    );
+                    let parsed = if rc >= 0 && !ptr.is_null() {
+                        std::ffi::CStr::from_ptr(ptr)
+                            .to_str()
+                            .ok()
+                            .map(|v| v.trim_end_matches('\0').trim().to_owned())
+                    } else {
+                        None
+                    };
+                    if rc >= 0 && !ptr.is_null() {
+                        let sid = H5Aget_space(aid);
+                        if sid >= 0 {
+                            let _ = H5Treclaim(
+                                mem_tid,
+                                sid,
+                                H5P_DEFAULT,
+                                (&mut ptr as *mut *mut std::os::raw::c_char) as *mut c_void,
+                            );
+                            H5Sclose(sid);
+                        }
+                    }
+                    H5Tclose(mem_tid);
+                    parsed
+                } else {
+                    None
+                }
+            } else {
+                let size = H5Tget_size(tid);
+                if size > 0 && size <= 65_536 {
+                    let mut buf = vec![0u8; size];
+                    let rc = H5Aread(aid, tid, buf.as_mut_ptr() as *mut c_void);
+                    if rc >= 0 {
+                        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                        std::str::from_utf8(&buf[..end])
+                            .ok()
+                            .map(|v| v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        H5Tclose(tid);
+        H5Aclose(aid);
+        result
+    }
+}
+
+fn canonicalize_bbox_for_identity(bbox: [f64; 4]) -> [String; 4] {
+    let [west, south, east, north] = bbox;
+    let norm = |v: f64| {
+        if !v.is_finite() {
+            "nan".to_owned()
+        } else {
+            let clean = if v == 0.0 { 0.0 } else { v };
+            format!("{clean:.6}")
+        }
+    };
+    [
+        norm(west.min(east)),
+        norm(south.min(north)),
+        norm(west.max(east)),
+        norm(south.max(north)),
+    ]
+}
+
+struct MosaicIdentityInput<'a> {
+    product_level: &'a str,
+    band: &'a str,
+    sorted_frames: &'a [u32],
+    source_granule_ids: &'a [String],
+    aoi_bbox_wgs84: Option<[f64; 4]>,
+    merged_epsg: Option<i64>,
+    datasets_mosaicked: &'a [String],
+    axis_checks: &'a [(String, usize, f64, f64)],
+}
+
+fn compute_mosaic_identity_digest(input: &MosaicIdentityInput<'_>) -> String {
+    let mut sorted_granules = input.source_granule_ids.to_vec();
+    sorted_granules.sort();
+    let mut sorted_datasets = input.datasets_mosaicked.to_vec();
+    sorted_datasets.sort();
+    sorted_datasets.dedup();
+    let mut sorted_axes: Vec<(String, usize, String, String)> = input
+        .axis_checks
+        .iter()
+        .map(|(path, len, first, last)| {
+            let f = if *first == 0.0 { 0.0 } else { *first };
+            let l = if *last == 0.0 { 0.0 } else { *last };
+            (path.clone(), *len, format!("{f:.6}"), format!("{l:.6}"))
+        })
+        .collect();
+    sorted_axes.sort();
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "product_level": input.product_level,
+        "band": input.band,
+        "frames": input.sorted_frames,
+        "source_granules": sorted_granules,
+        "aoi_bbox_wgs84": input.aoi_bbox_wgs84.map(canonicalize_bbox_for_identity),
+        "merged_epsg": input.merged_epsg,
+        "datasets": sorted_datasets,
+        "axes": sorted_axes,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn derive_mosaic_collision_filename(
+    base_filename: &str,
+    digest_hex: &str,
+    attempt: Option<usize>,
+) -> String {
+    const MAX_MOSAIC_STEM_LEN: usize = 192;
+    let suffix = &digest_hex[..digest_hex.len().min(8)];
+    let lower = base_filename.to_ascii_lowercase();
+    let (raw_stem, ext) = if lower.ends_with(".hdf5") {
+        (&base_filename[..base_filename.len() - 5], ".hdf5")
+    } else if lower.ends_with(".h5") {
+        (&base_filename[..base_filename.len() - 3], ".h5")
+    } else {
+        (base_filename, ".h5")
+    };
+    let mut stem = raw_stem.to_owned();
+    if stem.len() > MAX_MOSAIC_STEM_LEN {
+        stem.truncate(MAX_MOSAIC_STEM_LEN);
+        stem = stem.trim_end_matches(['.', '_', '-']).to_owned();
+    }
+    if stem.is_empty() {
+        stem = "NISAR_MOSAIC_SUBSET".to_owned();
+    }
+    match attempt {
+        Some(n) => format!("{stem}-{suffix}-{n}{ext}"),
+        None => format!("{stem}-{suffix}{ext}"),
+    }
+}
+
+fn read_existing_mosaic_identity(path: &Path) -> Option<String> {
+    let file = H5File::open(path).ok()?;
+    read_str_attr(file.id(), "eostage_mosaic_identity")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn try_reuse_matching_mosaic(
+    candidate_path: &Path,
+    expected_identity: &str,
+) -> Result<Option<u64>, String> {
+    check_target_not_symlink(candidate_path)?;
+    let meta = match fs::symlink_metadata(candidate_path) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return Ok(None);
+    }
+    if read_existing_mosaic_identity(candidate_path).as_deref() == Some(expected_identity) {
+        return Ok(Some(meta.len()));
+    }
+    Ok(None)
+}
+
+fn promote_mosaic_no_clobber(
+    part_path: &Path,
+    output_dir: &Path,
+    preferred_filename: &str,
+    identity_digest: &str,
+    output_bytes: u64,
+) -> Result<(PathBuf, String, u64, bool), NisarL2MosaicError> {
+    let try_slot =
+        |filename: String| -> Result<Option<(PathBuf, String, u64, bool)>, NisarL2MosaicError> {
+            validate_safe_filename(&filename).map_err(NisarL2MosaicError::UnsafePath)?;
+            let candidate_path = output_dir.join(&filename);
+            check_target_not_symlink(&candidate_path).map_err(NisarL2MosaicError::UnsafePath)?;
+            match try_promote_no_clobber_once(part_path, &candidate_path)
+                .map_err(NisarL2MosaicError::Io)?
+            {
+                NoClobberPromoteOutcome::Promoted => {
+                    Ok(Some((candidate_path, filename, output_bytes, true)))
+                }
+                NoClobberPromoteOutcome::TargetExists => {
+                    if let Some(existing_bytes) =
+                        try_reuse_matching_mosaic(&candidate_path, identity_digest)
+                            .map_err(NisarL2MosaicError::UnsafePath)?
+                    {
+                        let _ = fs::remove_file(part_path);
+                        return Ok(Some((candidate_path, filename, existing_bytes, false)));
+                    }
+                    Ok(None)
+                }
+            }
+        };
+
+    if let Some(res) = try_slot(preferred_filename.to_owned())? {
+        return Ok(res);
+    }
+    let collision_first =
+        derive_mosaic_collision_filename(preferred_filename, identity_digest, None);
+    if collision_first != preferred_filename {
+        if let Some(res) = try_slot(collision_first)? {
+            return Ok(res);
+        }
+    }
+    for attempt in 2..=200_usize {
+        let collision_n =
+            derive_mosaic_collision_filename(preferred_filename, identity_digest, Some(attempt));
+        if let Some(res) = try_slot(collision_n)? {
+            return Ok(res);
+        }
+    }
+    Err(NisarL2MosaicError::Io(
+        "exhausted non-clobbering mosaic output filenames".to_owned(),
+    ))
 }
 
 pub(crate) fn write_u8_attr(obj_id: hid_t, name: &str, value: u8) -> Result<(), String> {
@@ -3222,6 +3471,16 @@ pub fn execute_nisar_l2_mosaic(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
+            let mosaic_identity_digest = compute_mosaic_identity_digest(&MosaicIdentityInput {
+                product_level: &primary_level,
+                band: &primary_band,
+                sorted_frames: &sorted_frames_for_name,
+                source_granule_ids: &source_granule_ids,
+                aoi_bbox_wgs84: req.aoi_bbox_wgs84,
+                merged_epsg: merged_epsg_opt,
+                datasets_mosaicked: &datasets_mosaicked,
+                axis_checks: &expected_axis_checks,
+            });
             let gunw_json =
                 serde_json::to_string(&gunw_phase_offsets).unwrap_or_else(|_| "[]".to_owned());
             for obj_id in [dst.id(), dst_ident.id()] {
@@ -3238,6 +3497,7 @@ pub fn execute_nisar_l2_mosaic(
                     "eostage_mosaic_anchor_reason",
                     &anchor_order.selection_reason,
                 );
+                let _ = write_str_attr(obj_id, "eostage_mosaic_identity", &mosaic_identity_digest);
                 let _ = write_str_attr(obj_id, "eostage_mosaic_gunw_offsets_json", &gunw_json);
             }
             if dst_ident.dataset("frameNumber").is_err() {
@@ -3362,23 +3622,38 @@ pub fn execute_nisar_l2_mosaic(
         }
     }
 
-    // Re-verify non-symlink invariants right before atomic rename.
+    // Re-verify non-symlink invariants right before collision-safe promotion.
     check_target_not_symlink(&target_path).map_err(NisarL2MosaicError::UnsafePath)?;
     let part_meta =
         verify_regular_non_symlink(&part_path).map_err(NisarL2MosaicError::UnsafePath)?;
-    let output_bytes = part_meta.len();
-    if output_bytes == 0 {
+    let staged_bytes = part_meta.len();
+    if staged_bytes == 0 {
         return Err(NisarL2MosaicError::Io(
             "mosaic staging file is unexpectedly empty".to_owned(),
         ));
     }
-    fs::rename(&part_path, &target_path)
-        .map_err(|err| NisarL2MosaicError::Io(format!("atomic rename failed: {err}")))?;
+    let mosaic_identity_digest = compute_mosaic_identity_digest(&MosaicIdentityInput {
+        product_level: &primary_level,
+        band: &primary_band,
+        sorted_frames: &sorted_frames_for_name,
+        source_granule_ids: &source_granule_ids,
+        aoi_bbox_wgs84: req.aoi_bbox_wgs84,
+        merged_epsg: merged_epsg_opt,
+        datasets_mosaicked: &datasets_mosaicked,
+        axis_checks: &expected_axis_checks,
+    });
+    let (final_path, final_filename, output_bytes, _promoted_new) = promote_mosaic_no_clobber(
+        &part_path,
+        &req.output_dir,
+        &output_filename,
+        &mosaic_identity_digest,
+        staged_bytes,
+    )?;
     part_guard.disarm();
 
     Ok(NisarL2MosaicResult {
-        output_path: target_path,
-        output_filename,
+        output_path: final_path,
+        output_filename: final_filename,
         output_bytes,
         band: primary_band,
         product_level: primary_level,
@@ -3396,14 +3671,111 @@ pub fn execute_nisar_l2_mosaic(
     })
 }
 
+type ManifestMemberDigestKey = (String, u32, Option<String>);
+type ManifestGroupDigestKey = (String, Option<String>, Vec<ManifestMemberDigestKey>);
+
+fn compute_multiframe_manifest_digest(manifest: &insar_core::NisarMultiframeManifest) -> String {
+    let mut groups: Vec<ManifestGroupDigestKey> = manifest
+        .groups
+        .iter()
+        .map(|g| {
+            let mut members: Vec<ManifestMemberDigestKey> = g
+                .members
+                .iter()
+                .map(|m| (m.granule_id.clone(), m.frame, m.output_file.clone()))
+                .collect();
+            members.sort();
+            (g.group_id.clone(), g.mosaic_output_file.clone(), members)
+        })
+        .collect();
+    groups.sort();
+    let payload = serde_json::json!({
+        "schema_version": manifest.schema_version,
+        "product_level": manifest.product_level,
+        "band": manifest.band,
+        "product_class": manifest.product_class,
+        "bbox_wgs84": canonicalize_bbox_for_identity(manifest.bbox_wgs84),
+        "groups": groups,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn manifest_is_compatible_same_run(
+    existing: &insar_core::NisarMultiframeManifest,
+    incoming: &insar_core::NisarMultiframeManifest,
+) -> bool {
+    if existing.product_level != incoming.product_level
+        || existing.band != incoming.band
+        || existing.product_class != incoming.product_class
+        || canonicalize_bbox_for_identity(existing.bbox_wgs84)
+            != canonicalize_bbox_for_identity(incoming.bbox_wgs84)
+    {
+        return false;
+    }
+    let existing_groups: BTreeMap<&str, &insar_core::NisarMultiframeManifestGroup> = existing
+        .groups
+        .iter()
+        .map(|g| (g.group_id.as_str(), g))
+        .collect();
+    let mut incoming_groups: BTreeMap<&str, &insar_core::NisarMultiframeManifestGroup> = incoming
+        .groups
+        .iter()
+        .map(|g| (g.group_id.as_str(), g))
+        .collect();
+    if existing_groups.len() != incoming_groups.len() {
+        return false;
+    }
+    for (gid, ex_group) in &existing_groups {
+        let Some(in_group) = incoming_groups.remove(gid) else {
+            return false;
+        };
+        if let (Some(old_m), Some(new_m)) = (
+            ex_group.mosaic_output_file.as_deref(),
+            in_group.mosaic_output_file.as_deref(),
+        ) {
+            if old_m != new_m {
+                return false;
+            }
+        }
+        let ex_members: BTreeMap<&str, Option<&str>> = ex_group
+            .members
+            .iter()
+            .map(|m| (m.granule_id.as_str(), m.output_file.as_deref()))
+            .collect();
+        let in_members: BTreeMap<&str, Option<&str>> = in_group
+            .members
+            .iter()
+            .map(|m| (m.granule_id.as_str(), m.output_file.as_deref()))
+            .collect();
+        if ex_members.len() != in_members.len() {
+            return false;
+        }
+        for (mid, old_out) in ex_members {
+            let Some(new_out) = in_members.get(mid) else {
+                return false;
+            };
+            if let (Some(old_file), Some(new_file)) = (old_out, *new_out) {
+                if old_file != new_file {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Writes `multiframe_manifest.json` atomically via an exclusively created unique temp file.
+///
+/// Updates an existing `multiframe_manifest.json` only when it belongs to the same run
+/// (matching product level, band, class, bbox, groups, and compatible output filenames).
+/// When an unrelated manifest already occupies `multiframe_manifest.json`, preserves it
+/// intact and writes a collision-safe `multiframe_manifest-<8hex>.json`.
 pub fn write_multiframe_manifest(
     output_dir: &Path,
     manifest: &insar_core::NisarMultiframeManifest,
 ) -> Result<PathBuf, String> {
     ensure_real_dir(output_dir)?;
-    let target = output_dir.join("multiframe_manifest.json");
-    check_target_not_symlink(&target)?;
     let (tmp_path, mut tmp_file) = create_exclusive_temp_file(output_dir, "multiframe_manifest")?;
     let mut guard = PartGuard::new(tmp_path.clone());
     let json = serde_json::to_vec_pretty(manifest)
@@ -3414,11 +3786,52 @@ pub fn write_multiframe_manifest(
         .and_then(|_| tmp_file.sync_all())
         .map_err(|err| format!("write manifest temp failed: {err}"))?;
     drop(tmp_file);
-    check_target_not_symlink(&target)?;
     verify_regular_non_symlink(&tmp_path)?;
-    fs::rename(&tmp_path, &target).map_err(|err| format!("rename manifest failed: {err}"))?;
-    guard.disarm();
-    Ok(target)
+
+    let digest = compute_multiframe_manifest_digest(manifest);
+    let suffix = &digest[..8];
+    let try_manifest_slot = |filename: String| -> Result<Option<PathBuf>, String> {
+        validate_safe_filename(&filename)?;
+        let candidate = output_dir.join(&filename);
+        check_target_not_symlink(&candidate)?;
+        match try_promote_no_clobber_once(&tmp_path, &candidate)? {
+            NoClobberPromoteOutcome::Promoted => Ok(Some(candidate)),
+            NoClobberPromoteOutcome::TargetExists => {
+                check_target_not_symlink(&candidate)?;
+                let existing_matches = fs::read(&candidate)
+                    .ok()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<insar_core::NisarMultiframeManifest>(&bytes).ok()
+                    })
+                    .is_some_and(|existing| manifest_is_compatible_same_run(&existing, manifest));
+                if existing_matches {
+                    fs::rename(&tmp_path, &candidate)
+                        .map_err(|err| format!("rename manifest failed: {err}"))?;
+                    Ok(Some(candidate))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    };
+
+    if let Some(path) = try_manifest_slot("multiframe_manifest.json".to_owned())? {
+        guard.disarm();
+        return Ok(path);
+    }
+    if let Some(path) = try_manifest_slot(format!("multiframe_manifest-{suffix}.json"))? {
+        guard.disarm();
+        return Ok(path);
+    }
+    for attempt in 2..=200_usize {
+        if let Some(path) =
+            try_manifest_slot(format!("multiframe_manifest-{suffix}-{attempt}.json"))?
+        {
+            guard.disarm();
+            return Ok(path);
+        }
+    }
+    Err("exhausted non-clobbering multiframe manifest filenames".to_owned())
 }
 
 #[cfg(test)]
@@ -5409,6 +5822,249 @@ mod tests {
             f32::MAX,
             "overflowing f64 _FillValue must not erase valid f32::MAX"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mosaic_collision_preserves_existing_different_aoi_and_dataset_mosaics() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("mosaic_collision_preserve");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let g73 = "NISAR_L2_PR_GCOV_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001";
+        let g74 = "NISAR_L2_PR_GCOV_037_163_D_074_2005_DHDH_A_20261206T225818_20261206T225853_P05036_N_F_J_001";
+
+        let write_pair = |tag: &str, x_start: f64, ds_names: &[&str], seed: f32| {
+            let p73 = dir.join(format!("{tag}_73.h5"));
+            let p74 = dir.join(format!("{tag}_74.h5"));
+            let x: Vec<f64> = (0..4).map(|i| x_start + i as f64 * 10.0).collect();
+            let y73: Vec<f64> = (0..4).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+            let y74: Vec<f64> = (2..6).map(|i| 3_250_000.0 - i as f64 * 10.0).collect();
+            for (path, gid, fnum, y, times, offset) in [
+                (
+                    &p73,
+                    g73,
+                    73u32,
+                    &y73,
+                    (
+                        "2026-12-06T22:57:43.000000000",
+                        "2026-12-06T22:58:18.000000000",
+                    ),
+                    0.0f32,
+                ),
+                (
+                    &p74,
+                    g74,
+                    74u32,
+                    &y74,
+                    (
+                        "2026-12-06T22:58:18.000000000",
+                        "2026-12-06T22:58:53.000000000",
+                    ),
+                    10.0f32,
+                ),
+            ] {
+                let f = H5File::create(path).unwrap();
+                let grp = write_basic_nisar_meta(&f, "LSAR", "GCOV", gid, fnum, 32646, times);
+                write_axes(&grp, &x, y);
+                for (ds_idx, ds_name) in ds_names.iter().enumerate() {
+                    let vals: Vec<f32> = (0..16)
+                        .map(|k| seed + offset + ds_idx as f32 * 100.0 + k as f32)
+                        .collect();
+                    grp.new_dataset::<f32>()
+                        .shape([4, 4])
+                        .create(*ds_name)
+                        .unwrap()
+                        .write_raw(&vals)
+                        .unwrap();
+                }
+            }
+            vec![p73, p74]
+        };
+
+        // Run 1: canonical mosaic for AOI 1 + HHHH.
+        let inputs_1 = write_pair("run1", 500_000.0, &["HHHH"], 1.0);
+        let res1 = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: inputs_1.clone(),
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![g73.to_owned(), g74.to_owned()],
+            aoi_bbox_wgs84: Some([94.0, 29.0, 94.5, 29.5]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .unwrap();
+        assert!(res1.output_filename.ends_with("_MOSAIC_SUBSET.h5"));
+        let res1_bytes_before = fs::read(&res1.output_path).unwrap();
+
+        // Run 1 repeated with identical identity reuses the canonical file safely.
+        let res1_repeat = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: inputs_1,
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![g73.to_owned(), g74.to_owned()],
+            aoi_bbox_wgs84: Some([94.0, 29.0, 94.5, 29.5]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .unwrap();
+        assert_eq!(res1_repeat.output_path, res1.output_path);
+        assert_eq!(res1_repeat.output_filename, res1.output_filename);
+        assert_eq!(fs::read(&res1.output_path).unwrap(), res1_bytes_before);
+
+        // Run 2: same frames, different AOI crop -> preserves Run 1, writes *_MOSAIC_SUBSET-<8hex>.h5.
+        let inputs_2 = write_pair("run2", 500_200.0, &["HHHH"], 200.0);
+        let res2 = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: inputs_2,
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![g73.to_owned(), g74.to_owned()],
+            aoi_bbox_wgs84: Some([94.2, 29.1, 94.7, 29.6]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .unwrap();
+        assert_ne!(res2.output_path, res1.output_path);
+        assert!(res2.output_filename.contains("_MOSAIC_SUBSET-"));
+        assert!(res2.output_filename.ends_with(".h5"));
+        let res2_stem_suffix = res2
+            .output_filename
+            .split("_MOSAIC_SUBSET-")
+            .nth(1)
+            .and_then(|s| s.strip_suffix(".h5"))
+            .unwrap();
+        assert_eq!(res2_stem_suffix.len(), 8);
+        assert!(res2_stem_suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            fs::read(&res1.output_path).unwrap(),
+            res1_bytes_before,
+            "first mosaic must remain byte-for-byte intact after different AOI run"
+        );
+        let res2_bytes_before = fs::read(&res2.output_path).unwrap();
+
+        // Run 3: same frames + same AOI bbox as Run 1, different dataset selection -> preserves Run 1 & Run 2.
+        let inputs_3 = write_pair("run3", 500_000.0, &["HHHH", "HVHV"], 500.0);
+        let res3 = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: inputs_3,
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![73, 74],
+            source_granule_ids: vec![g73.to_owned(), g74.to_owned()],
+            aoi_bbox_wgs84: Some([94.0, 29.0, 94.5, 29.5]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .unwrap();
+        assert_ne!(res3.output_path, res1.output_path);
+        assert_ne!(res3.output_path, res2.output_path);
+        assert!(res3.output_filename.contains("_MOSAIC_SUBSET-"));
+        assert_eq!(fs::read(&res1.output_path).unwrap(), res1_bytes_before);
+        assert_eq!(fs::read(&res2.output_path).unwrap(), res2_bytes_before);
+
+        // Verify distinct payload survived in each mosaic file.
+        let f1 = H5File::open(&res1.output_path).unwrap();
+        let f2 = H5File::open(&res2.output_path).unwrap();
+        let f3 = H5File::open(&res3.output_path).unwrap();
+        assert_eq!(
+            f1.dataset("science/LSAR/GCOV/grids/frequencyA/HHHH")
+                .unwrap()
+                .read_raw::<f32>()
+                .unwrap()[0],
+            1.0
+        );
+        assert_eq!(
+            f2.dataset("science/LSAR/GCOV/grids/frequencyA/HHHH")
+                .unwrap()
+                .read_raw::<f32>()
+                .unwrap()[0],
+            200.0
+        );
+        assert_eq!(
+            f3.dataset("science/LSAR/GCOV/grids/frequencyA/HHHH")
+                .unwrap()
+                .read_raw::<f32>()
+                .unwrap()[0],
+            500.0
+        );
+        assert!(f3
+            .dataset("science/LSAR/GCOV/grids/frequencyA/HVHV")
+            .is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_multiframe_manifest_preserves_unrelated_manifest_and_updates_same_run() {
+        let dir = temp_dir("manifest_collision_preserve");
+        let f73 = "NISAR_L1_PR_RSLC_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001";
+        let f74 = "NISAR_L1_PR_RSLC_037_163_D_074_2005_DHDH_A_20261206T225818_20261206T225853_P05036_N_F_J_001";
+        let groups = insar_core::group_same_pass_adjacent_frames(&[f73.to_owned(), f74.to_owned()]);
+        let g = &groups[0];
+
+        let make_manifest = |bbox: [f64; 4], out73: Option<&str>, out74: Option<&str>| {
+            insar_core::NisarMultiframeManifest {
+                schema_version: insar_core::NisarMultiframeManifest::SCHEMA_VERSION,
+                product_level: "RSLC".to_owned(),
+                band: "L".to_owned(),
+                product_class: insar_core::NisarProductClass::L1,
+                bbox_wgs84: bbox,
+                groups: vec![insar_core::NisarMultiframeManifestGroup {
+                    group_id: g.group_id.clone(),
+                    cycle: g.cycle,
+                    track: g.track,
+                    direction: g.direction,
+                    frames: g.frames.clone(),
+                    frame_span_token: g.frame_span_token.clone(),
+                    pass_date: g.pass_date.clone(),
+                    status: "pass_grouped_separate".to_owned(),
+                    mosaic_output_file: None,
+                    diagnostic: None,
+                    members: vec![
+                        insar_core::NisarMultiframeManifestMember {
+                            granule_id: f73.to_owned(),
+                            frame: 73,
+                            output_file: out73.map(ToOwned::to_owned),
+                        },
+                        insar_core::NisarMultiframeManifestMember {
+                            granule_id: f74.to_owned(),
+                            frame: 74,
+                            output_file: out74.map(ToOwned::to_owned),
+                        },
+                    ],
+                }],
+            }
+        };
+
+        let first = make_manifest([94.0, 29.0, 95.0, 30.0], Some("f73_SUBSET.h5"), None);
+        let p1 = write_multiframe_manifest(&dir, &first).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "multiframe_manifest.json");
+
+        // Same run completing second member updates multiframe_manifest.json in place.
+        let first_updated = make_manifest(
+            [94.0, 29.0, 95.0, 30.0],
+            Some("f73_SUBSET.h5"),
+            Some("f74_SUBSET.h5"),
+        );
+        let p1_upd = write_multiframe_manifest(&dir, &first_updated).unwrap();
+        assert_eq!(p1_upd, p1);
+        let p1_bytes = fs::read(&p1).unwrap();
+
+        // Different pol run (same bbox/frames, collision-suffixed output filenames) preserves p1!
+        let second = make_manifest(
+            [94.0, 29.0, 95.0, 30.0],
+            Some("f73_SUBSET-deadbeef.h5"),
+            Some("f74_SUBSET-cafebabe.h5"),
+        );
+        let p2 = write_multiframe_manifest(&dir, &second).unwrap();
+        assert_ne!(p2, p1);
+        let p2_name = p2.file_name().unwrap().to_string_lossy();
+        assert!(p2_name.starts_with("multiframe_manifest-"));
+        assert!(p2_name.ends_with(".json"));
+        assert_eq!(fs::read(&p1).unwrap(), p1_bytes);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

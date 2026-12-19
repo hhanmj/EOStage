@@ -2543,3 +2543,213 @@ fn unified_sar_truncated_reuse_with_unknown_total_preserves_truncated_flag() {
     assert!(frozen.search_stats.unwrap().truncated);
     service.shutdown().unwrap();
 }
+
+#[test]
+fn fourteen_day_stale_nisar_and_catalogue_source_views_refresh_and_retire_across_restarts() {
+    let db = TempStore::new();
+    let stale_at = "2026-12-04T08:00:00Z";
+    {
+        let mut store = TaskStore::open(&db.0).unwrap();
+        // Seed 14-day-old NISAR L-Band RSLC (Provisional) batch + source_view.
+        let nisar_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-nisar-14d".to_owned(),
+            provider_id: "asf.nasa.earthdata".to_owned(),
+            created_at: stale_at.to_owned(),
+            aoi_name: "派镇, 米林市, 林芝市".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "sar.nisar.l.rslc.provisional.v1",
+                "provider_id": "asf.nasa.earthdata",
+                "native_collection_id": "C2853145197-ASF",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: vec![SnapshotItem {
+                item_id: "nisar-old-14d".to_owned(),
+                provider_id: "asf.nasa.earthdata".to_owned(),
+                display_name: "NISAR Old 14d".to_owned(),
+                acquisition_datetime: Some("2026-11-20T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: nisar_batch,
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-nisar-14d".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 100,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        store
+            .record_source_view_success(
+                "science.nisar.l.rslc.provisional.v1",
+                "batch-nisar-14d",
+                None,
+                stale_at,
+            )
+            .unwrap();
+
+        // Seed 14-day-old HLS catalogue batch + source_view.
+        let hls_batch = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-hls-14d".to_owned(),
+            provider_id: "microsoft.planetary-computer".to_owned(),
+            created_at: stale_at.to_owned(),
+            aoi_name: "派镇, 米林市, 林芝市".to_owned(),
+            aoi_geojson: Some(aoi()),
+            query: json!({
+                "logical_dataset": "optical.hls.l30.v2",
+                "provider_id": "microsoft.planetary-computer",
+                "native_collection_id": "hls2-l30",
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: vec![SnapshotItem {
+                item_id: "hls-old-14d".to_owned(),
+                provider_id: "microsoft.planetary-computer".to_owned(),
+                display_name: "HLS Old 14d".to_owned(),
+                acquisition_datetime: Some("2026-11-20T00:00:00Z".to_owned()),
+                footprint_geojson: Some(aoi()),
+                metadata: Map::new(),
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            }],
+        };
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: hls_batch,
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-hls-14d".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 100,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })
+            .unwrap();
+        store
+            .record_source_view_success("science.hls.l30.v2", "batch-hls-14d", None, stale_at)
+            .unwrap();
+    }
+
+    let service = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+
+    // Before re-searching, genuine 14-day-old history stays visible.
+    let initial_views = service.source_views().unwrap();
+    let initial_nisar = initial_views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(initial_nisar.batch_id.as_deref(), Some("batch-nisar-14d"));
+    assert_eq!(initial_nisar.searched_at.as_deref(), Some(stale_at));
+    let initial_hls = initial_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(initial_hls.batch_id.as_deref(), Some("batch-hls-14d"));
+    assert_eq!(initial_hls.searched_at.as_deref(), Some(stale_at));
+
+    // 1. Fresh unified live search with bypass_cache=true updates searched_at to now.
+    let mut fresh_hls_req = request();
+    fresh_hls_req.request_id = "fresh-hls-search-after-14d".to_owned();
+    service
+        .search_start_with_options(fresh_hls_req, true)
+        .unwrap();
+    let terminal = wait_terminal(&service, "fresh-hls-search-after-14d");
+    assert_eq!(terminal.stage, SearchProgressStage::Done, "{terminal:?}");
+    let refreshed_views = service.source_views().unwrap();
+    let refreshed_hls = refreshed_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_ne!(refreshed_hls.batch_id.as_deref(), Some("batch-hls-14d"));
+    assert_ne!(refreshed_hls.searched_at.as_deref(), Some(stale_at));
+    assert!(refreshed_hls.searched_at.is_some());
+
+    // 2. Retiring NISAR L-Band source_view (used when Validated takes nisar_products route)
+    //    must fail closed on invalid input, decline mismatched expected batch, and cleanly clear matching stale view.
+    assert!(service.retire_source_view("   ", None, None).is_err());
+    assert!(service
+        .retire_source_view("science.nisar.l.rslc.provisional.v1", Some(" "), None)
+        .is_err());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            None,
+            Some("not-rfc3339"),
+        )
+        .is_err());
+    assert!(!service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("wrong-batch-id"),
+            None,
+        )
+        .unwrap());
+    assert!(service
+        .retire_source_view(
+            "science.nisar.l.rslc.provisional.v1",
+            Some("batch-nisar-14d"),
+            None,
+        )
+        .unwrap());
+    let post_retire_nisar = service
+        .source_views()
+        .unwrap()
+        .into_iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(post_retire_nisar.batch_id, None);
+    assert_eq!(post_retire_nisar.searched_at, None);
+    service.shutdown().unwrap();
+
+    // 3. Reopening the service on the same SQLite database must NOT resurrect the 14-day-old NISAR batch
+    //    and must keep the refreshed HLS timestamp.
+    let restarted = Arc::new(ApplicationService::with_catalogue_fixture_business_runtime(
+        ApplicationServiceConfig::business_store(&db.0),
+        Arc::new(NoAsf),
+        Arc::new(Catalog {
+            queries: Mutex::new(Vec::new()),
+            response: fixture(),
+        }),
+        Arc::new(NoDownload),
+    ));
+    let restarted_views = restarted.source_views().unwrap();
+    let restarted_nisar = restarted_views
+        .iter()
+        .find(|v| v.resource_id == "science.nisar.l.rslc.provisional.v1")
+        .unwrap();
+    assert_eq!(restarted_nisar.batch_id, None);
+    assert_eq!(restarted_nisar.searched_at, None);
+    let restarted_hls = restarted_views
+        .iter()
+        .find(|v| v.resource_id == "science.hls.l30.v2")
+        .unwrap();
+    assert_eq!(restarted_hls.batch_id, refreshed_hls.batch_id);
+    assert_eq!(restarted_hls.searched_at, refreshed_hls.searched_at);
+    restarted.shutdown().unwrap();
+}

@@ -735,6 +735,26 @@ pub fn map_odata_records(
     request_count: u64,
     remote_exhausted: bool,
 ) -> ProviderResult<CatalogSearchResponse> {
+    map_odata_records_with_aoi(
+        records,
+        facts,
+        matched_count,
+        next_cursor,
+        request_count,
+        remote_exhausted,
+        None,
+    )
+}
+
+pub fn map_odata_records_with_aoi(
+    records: &[Value],
+    facts: &Sentinel2SearchFacts,
+    matched_count: Option<u64>,
+    next_cursor: Option<String>,
+    request_count: u64,
+    remote_exhausted: bool,
+    exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
+) -> ProviderResult<CatalogSearchResponse> {
     let fetched_record_count = records.len() as u64;
     let mut groups: Vec<Vec<ProviderProduct>> = Vec::new();
     let mut indices = HashMap::<String, usize>::new();
@@ -781,6 +801,15 @@ pub fn map_odata_records(
             }));
         }
     }
+    let unique_provider_product_count = products.len() as u64;
+    if let Some(aoi) = exact_aoi {
+        products.retain(|product| {
+            product
+                .footprint_geojson
+                .as_ref()
+                .is_some_and(|footprint| aoi.intersects_footprint(footprint))
+        });
+    }
     let exact_matched_count = products.len() as u64;
     let working_set_satisfied = facts
         .result_limit
@@ -808,7 +837,7 @@ pub fn map_odata_records(
             mapped_record_count,
             profile_filtered_record_count: 0,
             exact_duplicate_record_count,
-            unique_provider_product_count: exact_matched_count,
+            unique_provider_product_count,
             exact_matched_count,
             returned_count,
             remote_exhausted,

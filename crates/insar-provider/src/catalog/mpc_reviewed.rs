@@ -61,6 +61,7 @@ impl MpcReviewedCatalogClient {
         let query = &insar_core::clamp_catalogue_search_query(query);
         let class = exact_class(query)?;
         let normalized = normalize_query(query)?;
+        let (request_query, exact) = super::stac::compact_complex_request_aoi(&normalized)?;
         if class == PlanetaryComputerReviewedAssetClass::Sentinel2L2aBandCog {
             return Err(error(
                 "STAC_IDENTITY_MISMATCH",
@@ -68,16 +69,22 @@ impl MpcReviewedCatalogClient {
             ));
         }
         match class {
-            PlanetaryComputerReviewedAssetClass::Sentinel1GrdCog => self
-                .sentinel1_grd
-                .search_with_mapper(&normalized, cancelled, |_, product| {
-                    validate_product(class, product)
-                }),
-            PlanetaryComputerReviewedAssetClass::CopDemGlo30Cog => self
-                .copdem_glo30
-                .search_with_mapper(&normalized, cancelled, |_, product| {
-                    validate_product(class, product)
-                }),
+            PlanetaryComputerReviewedAssetClass::Sentinel1GrdCog => {
+                self.sentinel1_grd.search_with_mapper_exact(
+                    &request_query,
+                    cancelled,
+                    exact.as_ref(),
+                    |_, product| validate_product(class, product),
+                )
+            }
+            PlanetaryComputerReviewedAssetClass::CopDemGlo30Cog => {
+                self.copdem_glo30.search_with_mapper_exact(
+                    &request_query,
+                    cancelled,
+                    exact.as_ref(),
+                    |_, product| validate_product(class, product),
+                )
+            }
             PlanetaryComputerReviewedAssetClass::Sentinel2L2aBandCog => {
                 unreachable!("Sentinel-2 band delivery is never a reviewed search route")
             }
@@ -99,6 +106,7 @@ impl MpcReviewedCatalogClient {
         let query = &insar_core::clamp_catalogue_search_query(query);
         let class = exact_class(query)?;
         let normalized = normalize_query(query)?;
+        let (request_query, exact) = super::stac::compact_complex_request_aoi(&normalized)?;
         if class == PlanetaryComputerReviewedAssetClass::Sentinel2L2aBandCog {
             return Err(error(
                 "STAC_IDENTITY_MISMATCH",
@@ -113,10 +121,11 @@ impl MpcReviewedCatalogClient {
             }
         };
         let mut budget = transport.search_budget();
-        transport.search_streaming(
-            &normalized,
+        transport.search_streaming_exact(
+            &request_query,
             cancelled,
             &mut budget,
+            exact.as_ref(),
             |_, product| validate_product(class, product),
             sink,
         )
@@ -394,5 +403,167 @@ mod tests {
             .filters
             .insert("cloud_cover_lte".to_owned(), Value::from(10));
         assert!(normalize_query(&undeclared).is_err());
+    }
+
+    #[test]
+    fn mpc_reviewed_20000_vertex_concave_polygon_compacts_to_bbox_and_filters_locally() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let segments = 20_000usize;
+        let mut ring = Vec::with_capacity(segments + 6);
+        for i in 0..=segments {
+            let x = 94.0 + (i as f64) / (segments as f64);
+            let y = 29.0 + if i % 2 == 0 { 0.0 } else { 0.002 };
+            ring.push(serde_json::json!([x, y]));
+        }
+        ring.push(serde_json::json!([95.0, 29.4]));
+        ring.push(serde_json::json!([94.4, 29.4]));
+        ring.push(serde_json::json!([94.4, 30.0]));
+        ring.push(serde_json::json!([94.0, 30.0]));
+        ring.push(serde_json::json!([94.0, 29.0]));
+
+        let aoi = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [ring]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let query = CatalogSearchQuery {
+            logical_dataset: MPC_COPDEM_GLO30_LOGICAL_DATASET.to_owned(),
+            provider_id: PLANETARY_COMPUTER_REVIEWED_PROVIDER_ID.to_owned(),
+            native_collection_id: MPC_COPDEM_GLO30_COLLECTION_ID.to_owned(),
+            aoi_geojson: Some(aoi),
+            cursor: None,
+            result_limit: Some(10),
+            filters: Map::from_iter([(
+                "datetime".to_owned(),
+                serde_json::json!({
+                    "start": "2024-01-01T00:00:00Z",
+                    "end": "2024-01-02T00:00:00Z"
+                }),
+            )]),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let payload = serde_json::json!({
+            "type": "FeatureCollection",
+            "stac_version": "1.0.0",
+            "features": [
+                {
+                    "type": "Feature",
+                    "stac_version": "1.0.0",
+                    "id": "COP30_NOTCH_CORNER_ONLY",
+                    "collection": MPC_COPDEM_GLO30_COLLECTION_ID,
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[94.55, 29.55], [94.9, 29.55], [94.9, 29.9], [94.55, 29.9], [94.55, 29.55]]]
+                    },
+                    "properties": {
+                        "datetime": "2024-01-01T12:00:00Z"
+                    },
+                    "assets": {
+                        "data": {
+                            "href": "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/COP30_NOTCH_CORNER_ONLY.tif",
+                            "type": "image/tiff; application=geotiff",
+                            "roles": ["data"]
+                        }
+                    }
+                },
+                {
+                    "type": "Feature",
+                    "stac_version": "1.0.0",
+                    "id": "COP30_INSIDE_REAL_AOI",
+                    "collection": MPC_COPDEM_GLO30_COLLECTION_ID,
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[94.05, 29.5], [94.35, 29.5], [94.35, 29.9], [94.05, 29.9], [94.05, 29.5]]]
+                    },
+                    "properties": {
+                        "datetime": "2024-01-01T12:00:00Z"
+                    },
+                    "assets": {
+                        "data": {
+                            "href": "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/COP30_INSIDE_REAL_AOI.tif",
+                            "type": "image/tiff; application=geotiff",
+                            "roles": ["data"]
+                        }
+                    }
+                }
+            ],
+            "links": []
+        })
+        .to_string();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut buf = vec![0_u8; 8192];
+            let read = stream.read(&mut buf).unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..read]).to_string();
+            let body_pos = req_str.find("\r\n\r\n").unwrap() + 4;
+            let req_body: Value = serde_json::from_str(&req_str[body_pos..]).unwrap();
+            assert_eq!(req_body["intersects"]["type"], "Polygon");
+            assert_eq!(
+                req_body["intersects"]["coordinates"][0]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                5
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/geo+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let client = MpcReviewedCatalogClient {
+            sentinel1_grd: reviewed_transport(
+                PlanetaryComputerReviewedAssetClass::Sentinel1GrdCog,
+                ProviderNetworkPolicy::system(),
+            )
+            .unwrap()
+            .loopback_for_test(
+                &endpoint,
+                StacTransportLimits {
+                    request_timeout: Duration::from_secs(5),
+                    overall_timeout: Duration::from_secs(10),
+                    max_pages: 4,
+                    max_records: 100,
+                    max_page_bytes: 1024 * 1024,
+                    max_total_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap(),
+            copdem_glo30: reviewed_transport(
+                PlanetaryComputerReviewedAssetClass::CopDemGlo30Cog,
+                ProviderNetworkPolicy::system(),
+            )
+            .unwrap()
+            .loopback_for_test(
+                &endpoint,
+                StacTransportLimits {
+                    request_timeout: Duration::from_secs(5),
+                    overall_timeout: Duration::from_secs(10),
+                    max_pages: 4,
+                    max_records: 100,
+                    max_page_bytes: 1024 * 1024,
+                    max_total_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap(),
+        };
+
+        let response = client.search_catalog(&query, &|| false).unwrap();
+        server.join().unwrap();
+        assert_eq!(response.products.len(), 1);
+        assert_eq!(response.products[0].product_id, "COP30_INSIDE_REAL_AOI");
     }
 }

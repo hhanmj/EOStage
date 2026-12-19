@@ -2162,9 +2162,15 @@ export type DesktopApplicationBridge = {
   unified?: DesktopUnifiedBridge;
 };
 
+export type RetireSourceViewOptions = {
+  expectedBatchId?: string | null;
+  cutoffAt?: string | null;
+};
+
 export type DesktopUnifiedBridge = {
   listSources(): Promise<SourceDescriptor[]>;
   sourceViews(): Promise<SourceView[]>;
+  retireSourceView?(resourceId: string, options?: RetireSourceViewOptions): Promise<boolean | void>;
   searchStart(request: UnifiedSearchRequest, options?: { bypassCache?: boolean }): Promise<SearchProgress>;
   searchProgress(requestId: string): Promise<SearchProgress | null>;
   searchCancel(requestId: string): Promise<boolean>;

@@ -22,7 +22,6 @@ use crate::catalog::{
 const MAX_CATALOG_RESULTS: u64 = 10_000;
 const SPLIT_WINDOW_DAYS: i64 = 180;
 const ARCHIVE_START: &str = "2014-10-01T00:00:00Z";
-const CMR_MAX_TRANSPORT_VERTICES: usize = 96;
 const CMR_MAX_TRANSPORT_PARTS: usize = 8;
 const CMR_TARGET_TILE_LONGITUDE_SPAN: f64 = 30.0;
 const CMR_TARGET_TILE_LATITUDE_SPAN: f64 = 20.0;
@@ -463,12 +462,10 @@ pub(crate) fn catalogue_spatial_plan(
                 "authoritative_envelope_invalid",
             )
         })?;
-    let is_simple_safe_polygon = geometry.0.len() == 1
-        && geometry.0[0].interiors().is_empty()
-        && geometry.0[0].exterior().0.len() <= CMR_MAX_TRANSPORT_VERTICES
-        && wrapped_envelope
-            .as_ref()
-            .is_some_and(|envelope| envelope.request_windows.len() == 1);
+    let is_simple_safe_polygon = crate::catalog::spatial::is_simple_convex_le5_polygon(&geometry)
+        && wrapped_envelope.as_ref().is_some_and(|envelope| {
+            !envelope.crosses_antimeridian && envelope.request_windows.len() == 1
+        });
 
     let (parts, mode, requires_exact_post_filter) = if is_simple_safe_polygon {
         (vec![geometry.0[0].clone()], "cmr_exact_polygon", false)
@@ -662,21 +659,36 @@ mod catalogue_spatial_plan_tests {
     }
 
     #[test]
-    fn simple_safe_polygon_uses_exact_cmr_transport() {
-        let aoi = object(json!({
+    fn simple_rect_uses_exact_cmr_and_concave_polygon_uses_conservative_bbox_with_exact_post_filter(
+    ) {
+        let rect_aoi = object(json!({
             "type": "Polygon",
             "coordinates": [[[106.0, 29.0], [107.0, 29.0], [107.0, 30.0], [106.0, 30.0], [106.0, 29.0]]]
         }));
+        let rect_plan = catalogue_spatial_plan(&rect_aoi).expect("simple rect exact plan");
+        assert_eq!(rect_plan.mode, "cmr_exact_polygon");
+        assert!(!rect_plan.requires_exact_post_filter);
 
-        let plan = catalogue_spatial_plan(&aoi).expect("simple exact plan");
-
-        assert_eq!(plan.mode, "cmr_exact_polygon");
-        assert!(!plan.requires_exact_post_filter);
+        let concave_aoi = object(json!({
+            "type": "Polygon",
+            "coordinates": [[
+                [106.0, 29.0],
+                [108.0, 29.0],
+                [108.0, 30.0],
+                [107.0, 30.0],
+                [107.0, 31.0],
+                [106.0, 31.0],
+                [106.0, 29.0]
+            ]]
+        }));
+        let plan = catalogue_spatial_plan(&concave_aoi).expect("conservative bbox plan");
+        assert_eq!(plan.mode, "cmr_conservative_bbox_exact_post_filter");
+        assert!(plan.requires_exact_post_filter);
         assert_eq!(plan.transport_part_count, 1);
         assert_eq!(plan.transport_vertex_counts, vec![5]);
         assert_eq!(plan.canonical_polygon_count, 1);
         assert_eq!(plan.canonical_ring_count, 1);
-        assert_eq!(plan.canonical_vertex_count, 5);
+        assert_eq!(plan.canonical_vertex_count, 7);
         assert!(plan.canonical_geometry.is_some());
     }
 
@@ -1950,9 +1962,38 @@ fn plan_aoi_wkt(
     bbox: Option<&BBox>,
 ) -> (Option<String>, AoiPlanMode) {
     if let Some(geometry) = geometry {
-        let wkt = multipolygon_wkt(geometry);
-        if !wkt.is_empty() {
-            return (Some(wkt), AoiPlanMode::Exact);
+        if crate::catalog::spatial::is_exact_axis_aligned_rect_geometry(geometry) {
+            let wkt = multipolygon_wkt(geometry);
+            if !wkt.is_empty() {
+                return (Some(wkt), AoiPlanMode::Exact);
+            }
+        }
+        if let Some(envelope) = wrapped_aoi_envelope(geometry) {
+            if envelope.request_windows.len() == 1 {
+                return (
+                    Some(bbox_wkt(&envelope.request_windows[0])),
+                    AoiPlanMode::Bbox,
+                );
+            }
+            if !envelope.request_windows.is_empty() {
+                let rects = MultiPolygon(
+                    envelope
+                        .request_windows
+                        .iter()
+                        .map(|win| rectangle_polygon(win.west, win.south, win.east, win.north))
+                        .collect(),
+                );
+                let wkt = multipolygon_wkt(&rects);
+                if !wkt.is_empty() {
+                    return (Some(wkt), AoiPlanMode::Bbox);
+                }
+            }
+        }
+        if let Some(bbox) = bbox {
+            return (Some(bbox_wkt(bbox)), AoiPlanMode::Bbox);
+        }
+        if let Some(bbox) = bbox_from_geometry(geometry) {
+            return (Some(bbox_wkt(&bbox)), AoiPlanMode::Bbox);
         }
         return (None, AoiPlanMode::None);
     }

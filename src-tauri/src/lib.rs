@@ -2505,6 +2505,7 @@ fn run_desktop_with_application_service(
             commands::application_create_companion_orbit_task,
             commands::application_list_sources,
             commands::application_source_views,
+            commands::application_retire_source_view,
             commands::application_provider_capabilities,
             commands::application_effective_capability,
             commands::application_search_start,

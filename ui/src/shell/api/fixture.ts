@@ -1222,6 +1222,34 @@ class FixtureDatabase {
     return this.sourceViews.get(resourceId);
   }
 
+  public retireSourceView(
+    resourceId: string,
+    options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+  ): boolean {
+    const existing = this.sourceViews.get(resourceId);
+    if (!existing) return false;
+    if (existing.pending_request_id) return false;
+    if (options?.expectedBatchId && existing.batch_id && existing.batch_id !== options.expectedBatchId) {
+      return false;
+    }
+    if (options?.cutoffAt && existing.searched_at) {
+      const searchedMs = Date.parse(existing.searched_at);
+      const cutoffMs = Date.parse(options.cutoffAt);
+      if (Number.isFinite(searchedMs) && Number.isFinite(cutoffMs) && searchedMs > cutoffMs) {
+        return false;
+      }
+    }
+    this.sourceViews.set(resourceId, {
+      ...existing,
+      batch_id: null,
+      item_count: 0,
+      searched_at: null,
+      pending_request_id: null,
+      last_error: null,
+    });
+    return true;
+  }
+
   public searchStart(params: SearchStartParams): SearchProgress {
     const reqId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const outcome = (params as any).simulate_outcome || this.nextSearchOutcome;
@@ -1619,6 +1647,13 @@ export async function getSourceViews(): Promise<SourceView[]> {
 
 export async function getSourceView(resourceId: string): Promise<SourceView | undefined> {
   return getDb().getSourceView(resourceId);
+}
+
+export async function retireSourceView(
+  resourceId: string,
+  options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+): Promise<boolean> {
+  return getDb().retireSourceView(resourceId, options);
 }
 
 export async function searchStart(

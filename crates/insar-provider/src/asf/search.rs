@@ -526,6 +526,8 @@ impl<T: MetadataTransport> AsfProvider<T> {
         }
         let mut mapped = map_and_aggregate_sar_features(&query.dataset, &features);
         super::coverage::prioritize_sar_products(&mut mapped.products, query, plan.requested_limit);
+        super::coverage::filter_sar_products_by_exact_aoi(&mut mapped.products, query);
+        let filtered_unique_count = mapped.products.len() as u64;
         mapped.products.truncate(plan.requested_limit as usize);
         let returned_count = mapped.products.len() as u64;
         let response = SarRemoteSearchResponse {
@@ -548,13 +550,11 @@ impl<T: MetadataTransport> AsfProvider<T> {
                     mapping_error_count.saturating_add(mapped.mapping_error_count),
                 ),
                 aggregated_asset_record_count: Some(mapped.aggregated_asset_record_count),
-                unique_provider_product_count: Some(mapped.unique_provider_product_count),
+                unique_provider_product_count: Some(filtered_unique_count),
                 asset_count: Some(mapped.asset_count),
                 identity_conflict_count: Some(mapped.identity_conflict_count),
                 page_size: Some(super::legacy_cmr::LEGACY_CMR_PAGE_SIZE),
-                truncated: Some(
-                    stopped_by_ceiling || returned_count < mapped.unique_provider_product_count,
-                ),
+                truncated: Some(stopped_by_ceiling || returned_count < filtered_unique_count),
                 item_errors: mapped.item_errors,
                 warnings: Vec::new(),
             },
@@ -644,62 +644,105 @@ impl<T: MetadataTransport> AsfProvider<T> {
                 Some(total_count),
             ));
         }
+        let exact_aoi = super::coverage::prepare_exact_aoi_filter(&request.query);
         let mut source = "ASF";
         let mut metadata_request_count = 0_u64;
-        let features = if plan.requested_was_unbounded && total_count == Some(0) {
-            source = "ASF_BATCH";
-            Vec::new()
-        } else if plan.requested_was_unbounded {
-            source = "ASF_BATCH";
-            self.split_sar_search(
-                &request.query,
-                &plan,
-                ALL_RESULTS_BATCH_LIMIT,
-                total_count,
-                cancelled,
-                progress,
-                &mut metadata_request_count,
-                Vec::new(),
-                MAX_SAR_BATCH_SPLIT_REQUESTS,
-            )?
-        } else if plan.query_limit > DIRECT_RESPONSE_LIMIT {
-            source = "ASF_BATCH";
-            self.split_sar_search(
-                &request.query,
-                &plan,
-                SPLIT_WINDOW_LIMIT,
-                total_count,
-                cancelled,
-                progress,
-                &mut metadata_request_count,
-                Vec::new(),
-                MAX_FINITE_SAR_METADATA_REQUESTS,
-            )?
-        } else {
-            metadata_request_count = metadata_request_count.saturating_add(1);
-            let direct = self.transport.asf_geojson(&plan.params, cancelled);
-            match direct {
-                Ok(value) => {
-                    let rows = raw_features(&value);
-                    let direct_mapped =
-                        map_and_aggregate_sar_features(&request.query.dataset, &rows);
-                    progress(SarSearchProviderProgress::work(
-                        SarSearchProviderProgressStage::ProviderResponse,
-                        metadata_request_count,
-                        1,
-                        rows.len() as u64,
-                        direct_mapped.mapped_record_count,
-                        direct_mapped.unique_provider_product_count,
-                        (!plan.requested_was_unbounded).then_some(plan.requested_limit),
-                        total_count,
-                    ));
-                    let expected = plan
-                        .query_limit
-                        .min(total_count.unwrap_or(plan.query_limit));
-                    let truncated = plan.requested_limit >= SPLIT_THRESHOLD
-                        && rows.len() < plan.requested_limit as usize
-                        && rows.len() < expected as usize;
-                    if truncated {
+        let (features, raw_fetched_count) =
+            if plan.requested_was_unbounded && total_count == Some(0) {
+                source = "ASF_BATCH";
+                (Vec::new(), 0)
+            } else if plan.requested_was_unbounded {
+                source = "ASF_BATCH";
+                self.split_sar_search(
+                    &request.query,
+                    &plan,
+                    ALL_RESULTS_BATCH_LIMIT,
+                    total_count,
+                    cancelled,
+                    progress,
+                    &mut metadata_request_count,
+                    Vec::new(),
+                    MAX_SAR_BATCH_SPLIT_REQUESTS,
+                    exact_aoi.as_ref(),
+                    false,
+                )?
+            } else if plan.query_limit > DIRECT_RESPONSE_LIMIT {
+                source = "ASF_BATCH";
+                self.split_sar_search(
+                    &request.query,
+                    &plan,
+                    SPLIT_WINDOW_LIMIT,
+                    total_count,
+                    cancelled,
+                    progress,
+                    &mut metadata_request_count,
+                    Vec::new(),
+                    MAX_FINITE_SAR_METADATA_REQUESTS,
+                    exact_aoi.as_ref(),
+                    false,
+                )?
+            } else {
+                metadata_request_count = metadata_request_count.saturating_add(1);
+                let direct = self.transport.asf_geojson(&plan.params, cancelled);
+                match direct {
+                    Ok(value) => {
+                        let rows = raw_features(&value);
+                        let row_count = rows.len() as u64;
+                        let mut direct_mapped =
+                            map_and_aggregate_sar_features(&request.query.dataset, &rows);
+                        if let Some(prepared) = exact_aoi.as_ref() {
+                            super::coverage::filter_sar_products_with_prepared_aoi(
+                                &mut direct_mapped.products,
+                                prepared,
+                            );
+                        }
+                        let direct_admitted_count = direct_mapped.products.len();
+                        progress(SarSearchProviderProgress::work(
+                            SarSearchProviderProgressStage::ProviderResponse,
+                            metadata_request_count,
+                            1,
+                            row_count,
+                            direct_mapped.mapped_record_count,
+                            u64::try_from(direct_admitted_count).unwrap_or(u64::MAX),
+                            (!plan.requested_was_unbounded).then_some(plan.requested_limit),
+                            total_count,
+                        ));
+                        let expected = plan
+                            .query_limit
+                            .min(total_count.unwrap_or(plan.query_limit));
+                        let raw_saturated = rows.len() >= plan.query_limit as usize;
+                        let direct_short = direct_admitted_count < plan.requested_limit as usize;
+                        let truncated = (plan.requested_limit >= SPLIT_THRESHOLD
+                            && direct_short
+                            && rows.len() < expected as usize)
+                            || (exact_aoi.is_some()
+                                && direct_short
+                                && (raw_saturated
+                                    || total_count.is_some_and(|total| row_count < total)));
+                        if truncated {
+                            source = "ASF_BATCH";
+                            self.split_sar_search(
+                                &request.query,
+                                &plan,
+                                SPLIT_WINDOW_LIMIT,
+                                total_count,
+                                cancelled,
+                                progress,
+                                &mut metadata_request_count,
+                                rows,
+                                MAX_FINITE_SAR_METADATA_REQUESTS.saturating_sub(1),
+                                exact_aoi.as_ref(),
+                                raw_saturated,
+                            )?
+                        } else {
+                            (rows, row_count)
+                        }
+                    }
+                    Err(error) if error.code == "DL001" => return Err(error),
+                    Err(error)
+                        if plan.requested_limit >= SPLIT_THRESHOLD
+                            && is_split_recoverable_error(&error) =>
+                    {
                         source = "ASF_BATCH";
                         self.split_sar_search(
                             &request.query,
@@ -709,50 +752,42 @@ impl<T: MetadataTransport> AsfProvider<T> {
                             cancelled,
                             progress,
                             &mut metadata_request_count,
-                            rows,
+                            Vec::new(),
                             MAX_FINITE_SAR_METADATA_REQUESTS.saturating_sub(1),
+                            exact_aoi.as_ref(),
+                            false,
                         )?
-                    } else {
-                        rows
                     }
+                    Err(_error) if plan.requested_limit >= SPLIT_THRESHOLD => {
+                        source = "ASF_BATCH";
+                        self.split_sar_search(
+                            &request.query,
+                            &plan,
+                            SPLIT_WINDOW_LIMIT,
+                            total_count,
+                            cancelled,
+                            progress,
+                            &mut metadata_request_count,
+                            Vec::new(),
+                            MAX_FINITE_SAR_METADATA_REQUESTS.saturating_sub(1),
+                            exact_aoi.as_ref(),
+                            false,
+                        )?
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.code == "DL001" => return Err(error),
-                Err(error)
-                    if plan.requested_limit >= SPLIT_THRESHOLD
-                        && is_split_recoverable_error(&error) =>
-                {
-                    source = "ASF_BATCH";
-                    self.split_sar_search(
-                        &request.query,
-                        &plan,
-                        SPLIT_WINDOW_LIMIT,
-                        total_count,
-                        cancelled,
-                        progress,
-                        &mut metadata_request_count,
-                        Vec::new(),
-                        MAX_FINITE_SAR_METADATA_REQUESTS.saturating_sub(1),
-                    )?
-                }
-                Err(_error) if plan.requested_limit >= SPLIT_THRESHOLD => {
-                    source = "ASF_BATCH";
-                    self.split_sar_search(
-                        &request.query,
-                        &plan,
-                        SPLIT_WINDOW_LIMIT,
-                        total_count,
-                        cancelled,
-                        progress,
-                        &mut metadata_request_count,
-                        Vec::new(),
-                        MAX_FINITE_SAR_METADATA_REQUESTS.saturating_sub(1),
-                    )?
-                }
-                Err(error) => return Err(error),
-            }
-        };
+            };
         check_cancelled(cancelled)?;
         let mut mapped = map_and_aggregate_sar_features(&request.query.dataset, &features);
+        super::coverage::prioritize_sar_products(
+            &mut mapped.products,
+            &request.query,
+            plan.requested_limit,
+        );
+        if let Some(prepared) = exact_aoi.as_ref() {
+            super::coverage::filter_sar_products_with_prepared_aoi(&mut mapped.products, prepared);
+        }
+        let fetched_record_count = raw_fetched_count.max(mapped.fetched_record_count);
         if !plan.requested_was_unbounded {
             let admitted = u64::try_from(mapped.products.len())
                 .unwrap_or(u64::MAX)
@@ -761,19 +796,14 @@ impl<T: MetadataTransport> AsfProvider<T> {
                 SarSearchProviderProgressStage::AdmittingResults,
                 metadata_request_count,
                 metadata_request_count,
-                mapped.fetched_record_count,
+                fetched_record_count,
                 mapped.mapped_record_count,
                 admitted,
                 Some(plan.requested_limit),
                 total_count,
             ));
         }
-        let unique_provider_product_count = mapped.unique_provider_product_count;
-        super::coverage::prioritize_sar_products(
-            &mut mapped.products,
-            &request.query,
-            plan.requested_limit,
-        );
+        let unique_provider_product_count = mapped.products.len() as u64;
         mapped.products.truncate(plan.requested_limit as usize);
         let returned_count = mapped.products.len() as u64;
         // Slice 3(a): without a remote total, a window filled at the 10,000
@@ -782,7 +812,7 @@ impl<T: MetadataTransport> AsfProvider<T> {
             || total_count.map_or(
                 !plan.requested_was_unbounded
                     && plan.requested_limit >= insar_core::SEARCH_SAFETY_CAP
-                    && features.len() as u64 >= plan.query_limit,
+                    && raw_fetched_count >= plan.query_limit,
                 |matched| returned_count < matched,
             );
         let response = SarRemoteSearchResponse {
@@ -793,12 +823,12 @@ impl<T: MetadataTransport> AsfProvider<T> {
                 query_limit: plan.query_limit,
                 metadata_request_count: Some(metadata_request_count),
                 total_count,
-                candidate_count: features.len() as u64,
+                candidate_count: raw_fetched_count,
                 returned_count,
                 source: source.to_string(),
                 cmr_enriched: None,
                 matched_count: total_count,
-                fetched_record_count: Some(mapped.fetched_record_count),
+                fetched_record_count: Some(fetched_record_count),
                 replayed_record_count: Some(mapped.replayed_record_count),
                 mapped_record_count: Some(mapped.mapped_record_count),
                 mapping_error_count: Some(mapped.mapping_error_count),
@@ -838,14 +868,26 @@ impl<T: MetadataTransport> AsfProvider<T> {
         metadata_request_count: &mut u64,
         seed_rows: Vec<AsfRawFeature>,
         max_requests: usize,
-    ) -> ProviderResult<Vec<AsfRawFeature>> {
+        exact_aoi: Option<&crate::catalog::spatial::PreparedCatalogueAoi>,
+        direct_was_saturated: bool,
+    ) -> ProviderResult<(Vec<AsfRawFeature>, u64)> {
         let now = (self.now)();
-        let windows = split_query_windows_for_dataset(
+        let mut windows = split_query_windows_for_dataset(
             &query.dataset,
             query.start.as_deref(),
             query.end.as_deref(),
             &now,
         )?;
+        if direct_was_saturated
+            && exact_aoi.is_some()
+            && !plan.requested_was_unbounded
+            && windows.len() == 1
+        {
+            let subwindows = bisect_window(&windows[0])?;
+            if !subwindows.is_empty() {
+                windows = subwindows;
+            }
+        }
         let windows = if plan.requested_was_unbounded {
             windows
         } else {
@@ -862,12 +904,36 @@ impl<T: MetadataTransport> AsfProvider<T> {
             plan.requested_limit
         } as usize;
         let fetch_budget = plan.query_limit.max(plan.requested_limit) as usize;
-        let mut merged = seed_rows;
-        let mut raw_fetched_count = merged.len() as u64;
+        let mut raw_fetched_count = seed_rows.len() as u64;
+        let mut merged = if let Some(prepared) = exact_aoi {
+            seed_rows
+                .into_iter()
+                .filter(|feature| {
+                    feature
+                        .geometry
+                        .as_ref()
+                        .is_some_and(|footprint| prepared.intersects_footprint(footprint))
+                })
+                .collect()
+        } else {
+            seed_rows
+        };
         let mut request_count = 0;
         while let Some(window) = queue.pop_front() {
             check_cancelled(cancelled)?;
-            if !plan.requested_was_unbounded && merged.len() >= fetch_budget {
+            let mut admitted_now = map_and_aggregate_sar_features(&query.dataset, &merged);
+            if let Some(prepared) = exact_aoi {
+                super::coverage::filter_sar_products_with_prepared_aoi(
+                    &mut admitted_now.products,
+                    prepared,
+                );
+            }
+            let admitted_count = if exact_aoi.is_some() {
+                admitted_now.products.len()
+            } else {
+                merged.len()
+            };
+            if !plan.requested_was_unbounded && admitted_count >= fetch_budget {
                 break;
             }
             if request_count >= max_requests {
@@ -880,7 +946,7 @@ impl<T: MetadataTransport> AsfProvider<T> {
                 break;
             }
             request_count += 1;
-            let remaining_budget = fetch_budget.saturating_sub(merged.len()) as u64;
+            let remaining_budget = fetch_budget.saturating_sub(admitted_count) as u64;
             let limit = batch_limit.min(if plan.requested_was_unbounded {
                 target as u64
             } else {
@@ -910,9 +976,8 @@ impl<T: MetadataTransport> AsfProvider<T> {
                         *metadata_request_count,
                         request_count as u64,
                         raw_fetched_count,
-                        map_and_aggregate_sar_features(&query.dataset, &merged).mapped_record_count,
-                        map_and_aggregate_sar_features(&query.dataset, &merged)
-                            .unique_provider_product_count,
+                        admitted_now.mapped_record_count,
+                        u64::try_from(admitted_now.products.len()).unwrap_or(u64::MAX),
                         (!plan.requested_was_unbounded).then_some(plan.requested_limit),
                         total_count,
                     ));
@@ -920,19 +985,19 @@ impl<T: MetadataTransport> AsfProvider<T> {
                 }
                 Err(error) => return Err(error),
             };
-            raw_fetched_count = raw_fetched_count.saturating_add(rows.len() as u64);
-            let admitted_before = map_and_aggregate_sar_features(&query.dataset, &merged);
+            let window_raw_len = rows.len();
+            raw_fetched_count = raw_fetched_count.saturating_add(window_raw_len as u64);
             progress(SarSearchProviderProgress::work(
                 SarSearchProviderProgressStage::ProviderResponse,
                 *metadata_request_count,
                 request_count as u64,
                 raw_fetched_count,
-                admitted_before.mapped_record_count,
-                admitted_before.unique_provider_product_count,
+                admitted_now.mapped_record_count,
+                u64::try_from(admitted_now.products.len()).unwrap_or(u64::MAX),
                 (!plan.requested_was_unbounded).then_some(plan.requested_limit),
                 total_count,
             ));
-            let saturated = rows.len() >= limit as usize;
+            let saturated = window_raw_len >= limit as usize;
             if saturated && plan.requested_was_unbounded {
                 let subwindows = bisect_window(&window)?;
                 if !subwindows.is_empty() {
@@ -944,25 +1009,45 @@ impl<T: MetadataTransport> AsfProvider<T> {
                         *metadata_request_count,
                         request_count as u64,
                         raw_fetched_count,
-                        admitted_before.mapped_record_count,
-                        admitted_before.unique_provider_product_count,
+                        admitted_now.mapped_record_count,
+                        u64::try_from(admitted_now.products.len()).unwrap_or(u64::MAX),
                         None,
                         total_count,
                     ));
                     continue;
                 }
             }
-            merged.extend(rows.into_iter().take(remaining_budget as usize));
-            let fetched = map_and_aggregate_sar_features(&query.dataset, &merged)
-                .products
-                .len()
-                .min(target);
+            let window_admitted_count = if let Some(prepared) = exact_aoi {
+                let kept: Vec<AsfRawFeature> = rows
+                    .into_iter()
+                    .filter(|feature| {
+                        feature
+                            .geometry
+                            .as_ref()
+                            .is_some_and(|footprint| prepared.intersects_footprint(footprint))
+                    })
+                    .collect();
+                let count = kept.len();
+                merged.extend(kept);
+                count
+            } else {
+                let taken = window_raw_len.min(remaining_budget as usize);
+                merged.extend(rows.into_iter().take(remaining_budget as usize));
+                taken
+            };
+            let mut admitted = map_and_aggregate_sar_features(&query.dataset, &merged);
+            if let Some(prepared) = exact_aoi {
+                super::coverage::filter_sar_products_with_prepared_aoi(
+                    &mut admitted.products,
+                    prepared,
+                );
+            }
+            let fetched = admitted.products.len().min(target);
             let progress_total = if plan.requested_was_unbounded {
                 total_count
             } else {
                 Some(plan.requested_limit)
             };
-            let admitted = map_and_aggregate_sar_features(&query.dataset, &merged);
             if progress_total.is_some() || plan.requested_was_unbounded {
                 progress(SarSearchProviderProgress::work(
                     SarSearchProviderProgressStage::AdmittingResults,
@@ -978,8 +1063,30 @@ impl<T: MetadataTransport> AsfProvider<T> {
             if fetched >= target {
                 break;
             }
+            if saturated
+                && !plan.requested_was_unbounded
+                && exact_aoi.is_some()
+                && (window_admitted_count == 0 || queue.is_empty())
+            {
+                let subwindows = bisect_window(&window)?;
+                if !subwindows.is_empty() {
+                    for subwindow in subwindows {
+                        queue.push_back(subwindow);
+                    }
+                    progress(SarSearchProviderProgress::work(
+                        SarSearchProviderProgressStage::SplittingTransport,
+                        *metadata_request_count,
+                        request_count as u64,
+                        raw_fetched_count,
+                        admitted.mapped_record_count,
+                        u64::try_from(fetched).unwrap_or(u64::MAX),
+                        Some(plan.requested_limit),
+                        total_count,
+                    ));
+                }
+            }
         }
-        Ok(merged)
+        Ok((merged, raw_fetched_count))
     }
 
     pub fn search(

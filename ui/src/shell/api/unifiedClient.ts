@@ -103,6 +103,17 @@ function defaultInvoke(): InvokeFn {
         return unified.listSources();
       case "application_source_views":
         return unified.sourceViews();
+      case "application_retire_source_view": {
+        if (!unified.retireSourceView) return false;
+        const retireOptions =
+          args?.expectedBatchId !== undefined || args?.cutoffAt !== undefined
+            ? {
+                ...(args?.expectedBatchId ? { expectedBatchId: args.expectedBatchId as string } : {}),
+                ...(args?.cutoffAt ? { cutoffAt: args.cutoffAt as string } : {}),
+              }
+            : undefined;
+        return unified.retireSourceView(args?.resourceId as string, retireOptions);
+      }
       case "application_search_start":
         return args?.bypassCache
           ? unified.searchStart(args?.request as UnifiedSearchRequest, { bypassCache: true })
@@ -235,6 +246,19 @@ export class UnifiedClient {
     // Route reconciliation must observe its own read snapshot instead of
     // inheriting an older in-flight response that a new search may supersede.
     return options?.fresh ? read() : this.deduplicateInFlight("application_source_views", read);
+  }
+
+  public async retireSourceView(
+    resourceId: string,
+    options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+  ): Promise<boolean> {
+    if (!resourceId || !resourceId.trim()) return false;
+    const result = await this.invoke("application_retire_source_view", {
+      resourceId,
+      ...(options?.expectedBatchId ? { expectedBatchId: options.expectedBatchId } : {}),
+      ...(options?.cutoffAt ? { cutoffAt: options.cutoffAt } : {}),
+    });
+    return result !== false;
   }
 
   public async searchStart(

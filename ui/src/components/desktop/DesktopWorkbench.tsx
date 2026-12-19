@@ -307,6 +307,7 @@ import { asfFullSceneTaskItemFromScene } from "@/lib/asfFullSceneTask";
 import {
   listSources,
   getSourceViews,
+  retireSourceView,
   searchStart,
   getSearchProgress,
   getBatchPage,
@@ -1417,6 +1418,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, [availableSources, activeResourceId]);
   const [sourceViews, setSourceViews] = useState<SourceView[]>([]);
   const sourceViewsRef = useRef<SourceView[]>([]);
+  const sourceViewReadRevisionRef = useRef<number>(0);
+  const settlementActiveReqRef = useRef<string | null>(null);
+  const startupSourceViewRevisionRef = useRef<number>(0);
   const agentKnownSourceViewsRef = useRef<SourceView[]>([]);
   const agentKnownSourceViewsInitializedRef = useRef(false);
   useEffect(() => {
@@ -1604,7 +1608,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           nonBatchScenesActiveRef.current &&
           scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"))
         ) {
-          nonBatchScenesActiveRef.current = false;
+          setNonBatchScenesActive(false);
           checkedScenesRef.current.clear();
           setScenes([]);
           setBatchTotalCount(0);
@@ -1619,7 +1623,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             scenesRef.current.length > 0 &&
             !scenesRef.current.some((s) => s.scene_id.startsWith("wayback::"))
           ) {
-            nonBatchScenesActiveRef.current = false;
+            setNonBatchScenesActive(false);
             checkedScenesRef.current.clear();
             setScenes([]);
             setBatchTotalCount(0);
@@ -1793,6 +1797,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const checkedScenesRef = useRef(new Map<string, SceneRow>());
   const displayedBatchRef = useRef<string | null>(null);
   const nonBatchScenesActiveRef = useRef<boolean>(false);
+  const [nonBatchScenesActive, setNonBatchScenesActiveState] = useState<boolean>(false);
+  const setNonBatchScenesActive = useCallback((next: boolean) => {
+    nonBatchScenesActiveRef.current = next;
+    setNonBatchScenesActiveState(next);
+  }, []);
   const checkedScenes = useMemo(() => {
     const current = new Map(scenes.map((scene) => [scene.scene_id, scene]));
     return Array.from(checkedSceneIds, (id) => current.get(id) ?? checkedScenesRef.current.get(id))
@@ -2605,7 +2614,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setDownloadBusy(false);
       setBatchCreating(false);
     }
-    nonBatchScenesActiveRef.current = false;
+    setNonBatchScenesActive(false);
     displayedBatchRef.current = page.batch_id;
     setTaskOutcomeNotice(null);
     setInlineToolResult(null);
@@ -2629,7 +2638,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // Populate scenes produced by direct open-geodata or GEE routes without a backend batch.
   const activateNonBatchSceneList = useCallback((nextScenes: SceneRow[]) => {
     geodataResultVersionRef.current += 1;
-    nonBatchScenesActiveRef.current = true;
+    sourceViewReadRevisionRef.current += 1;
+    setNonBatchScenesActive(true);
     displayedBatchRef.current = null;
     checkedScenesRef.current.clear();
     setCheckedSceneIds(new Set());
@@ -2637,13 +2647,134 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setExcludedSceneIds(new Set());
     setScenes(nextScenes);
     setBatchTotalCount(nextScenes.length);
+    setBatchDelivery(null);
+    setPageWaitingAt(null);
+    setLoadingMore(false);
+    setLoadMoreError(null);
+    setSourceViewLoading(false);
+    setSourceViewError(null);
     setSelectedSceneId(nextScenes[0]?.scene_id ?? null);
+  }, [setNonBatchScenesActive]);
+
+  const captureStaleRetirementContext = useCallback((resourceId: string) => {
+    const cutoffAt = new Date().toISOString();
+    const prevView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
+    const clearedEntry = clearedSourceBatchesRef.current.get(resourceId);
+    const clearedBatchId = clearedEntry
+      ? clearedEntry.slice(0, clearedEntry.lastIndexOf(":"))
+      : null;
+    return {
+      expectedBatchId: prevView?.batch_id ?? clearedBatchId ?? null,
+      cutoffAt,
+    };
   }, []);
+
+  const retireStaleSourceViewForResource = useCallback(
+    async (
+      resourceId: string,
+      options?: { expectedBatchId?: string | null; cutoffAt?: string | null },
+    ): Promise<{ ok: boolean; retired: boolean; errorMessage?: string }> => {
+      sourceViewReadRevisionRef.current += 1;
+      const prevView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
+      const clearedEntry = clearedSourceBatchesRef.current.get(resourceId);
+      const clearedBatchId = clearedEntry
+        ? clearedEntry.slice(0, clearedEntry.lastIndexOf(":"))
+        : null;
+      const expectedBatchId = options?.expectedBatchId ?? prevView?.batch_id ?? clearedBatchId ?? null;
+      const prevRevision = prevView?.revision ?? 0;
+      const provisionalClearedKey =
+        expectedBatchId && !prevView?.pending_request_id
+          ? `${expectedBatchId}:${prevRevision}`
+          : null;
+
+      if (provisionalClearedKey) {
+        // Keep client-side navigation protected until backend confirms or declines retirement.
+        clearedSourceBatchesRef.current.set(resourceId, provisionalClearedKey);
+      }
+
+      if (expectedBatchId && !prevView?.pending_request_id) {
+        const updateViews = (views: SourceView[]): SourceView[] =>
+          views.map((view) =>
+            view.resource_id === resourceId &&
+            !view.pending_request_id &&
+            view.batch_id === expectedBatchId
+              ? {
+                  ...view,
+                  batch_id: null,
+                  item_count: 0,
+                  searched_at: null,
+                  last_error: null,
+                }
+              : view,
+          );
+        sourceViewsRef.current = updateViews(sourceViewsRef.current);
+        setSourceViews((prev) => updateViews(prev));
+        agentKnownSourceViewsRef.current = updateViews(agentKnownSourceViewsRef.current);
+      }
+
+      try {
+        const retired = await retireSourceView(resourceId, {
+          expectedBatchId,
+          cutoffAt: options?.cutoffAt ?? null,
+        });
+        if (retired === false) {
+          if (
+            provisionalClearedKey &&
+            clearedSourceBatchesRef.current.get(resourceId) === provisionalClearedKey
+          ) {
+            clearedSourceBatchesRef.current.delete(resourceId);
+          }
+          const reconcileRevision = ++sourceViewReadRevisionRef.current;
+          try {
+            const rawViews = await getSourceViews({ fresh: true });
+            if (reconcileRevision === sourceViewReadRevisionRef.current) {
+              agentKnownSourceViewsRef.current = rawViews;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const visibleViews = filterVisibleSourceViews(rawViews);
+              sourceViewsRef.current = visibleViews;
+              setSourceViews(visibleViews);
+            }
+          } catch (reconcileError) {
+            console.warn("[DesktopWorkbench] Failed to reconcile declined source-view retirement:", {
+              resourceId,
+              expectedBatchId,
+              error: formatBridgeErrorValue(reconcileError) || String(reconcileError),
+            });
+          }
+          return { ok: true, retired: false };
+        }
+        if (nonBatchScenesActiveRef.current || activeResourceIdRef.current !== resourceId) {
+          clearedSourceBatchesRef.current.delete(resourceId);
+        }
+        sourceViewReadRevisionRef.current += 1;
+        return { ok: true, retired: true };
+      } catch (error) {
+        const detail = formatBridgeErrorValue(error);
+        console.warn("[DesktopWorkbench] Failed to persist retired stale source view:", {
+          resourceId,
+          expectedBatchId,
+          error: detail || String(error),
+        });
+        if (provisionalClearedKey) {
+          clearedSourceBatchesRef.current.set(resourceId, provisionalClearedKey);
+        }
+        const noticeText = detail && detail !== "[object Object]"
+          ? `${translate("mapWorkbench.desktop.actionFailed")}（${detail}）`
+          : translate("mapWorkbench.desktop.actionFailed");
+        if (activeResourceIdRef.current === resourceId) {
+          setTaskOutcomeNotice({ tone: "danger", text: noticeText });
+        }
+        return { ok: false, retired: false, errorMessage: noticeText };
+      }
+    },
+    [translate, filterVisibleSourceViews],
+  );
 
   // Drop the old source immediately, before any request for the next source.
   const beginResultTransition = useCallback((preserveDownloadConfirmation = false) => {
     sourceSwitchGenerationRef.current += 1;
     searchRunTokenRef.current += 1;
+    sourceViewReadRevisionRef.current += 1;
     searchingRef.current = false;
     geodataResultVersionRef.current += 1;
     geePreviewGenerationRef.current += 1;
@@ -2653,7 +2784,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     rowRefreshGenerationRef.current += 1;
     loadMoreGenerationRef.current += 1;
     loadMoreInFlightRef.current = false;
-    nonBatchScenesActiveRef.current = false;
+    setNonBatchScenesActive(false);
     displayedBatchRef.current = null;
     checkedScenesRef.current.clear();
     setScenes([]);
@@ -2694,6 +2825,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }, []);
 
   const resetStaleBatchForResource = useCallback((resourceId: string) => {
+    sourceViewReadRevisionRef.current += 1;
     const currView = sourceViewsRef.current.find((view) => view.resource_id === resourceId);
     if (currView?.batch_id) {
       clearedSourceBatchesRef.current.set(
@@ -2987,7 +3119,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     let mounted = true;
     let polling = false;
     let consecutivePollErrors = 0;
+    let consecutiveSettlementErrors = 0;
     let trackedErrorReqId: string | null = null;
+    const MAX_SEARCH_POLL_RETRIES = 5;
 
     const poller = new UnifiedPoller({
       onPollSearch: async () => {
@@ -2996,14 +3130,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (trackedErrorReqId !== reqId) {
           trackedErrorReqId = reqId;
           consecutivePollErrors = 0;
+          consecutiveSettlementErrors = 0;
         }
         polling = true;
         const isCurrent = () => mounted && activeSearchIdRef.current === reqId
           && activeResourceIdRef.current === activeResourceId;
+        let inTerminalSettlement = false;
+        let lastPolledResourceId: string | null = null;
+        let preserveTerminalFailureMessage = false;
         try {
           const p = await getSearchProgress(reqId);
-          consecutivePollErrors = 0;
+          lastPolledResourceId = p.resource_id;
           if (!isCurrent()) return;
+          if (!p.terminal) {
+            consecutivePollErrors = 0;
+          }
           setSearchProgress(p);
           if (p.resource_id === activeResourceIdRef.current && (!p.terminal || p.stage === "done")) setSearchError(null);
           // #22 B slice 5: once page 1 is readable the loading batch is shown
@@ -3013,8 +3154,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             setBatchDelivery((previous) => deliveryFromProgress(previous, p));
             if (loadingBatchRef.current?.batchId !== live.batchId) {
               const next = { resourceId: activeResourceId, ...live };
+              const liveReadRevision = ++sourceViewReadRevisionRef.current;
               const page = await getBatchPage(live.batchId, 0, 0, RESULT_PAGE_SIZE);
-              if (!isCurrent()) return;
+              if (!isCurrent() || liveReadRevision !== sourceViewReadRevisionRef.current) return;
               loadingBatchRef.current = next;
               setLoadingBatch(next);
               applyFirstBatchPage(page);
@@ -3030,104 +3172,137 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
           }
           if (p.terminal) {
+            inTerminalSettlement = true;
             poller.stopSearch();
-            setSearching(false);
-            const shownLoading = loadingBatchRef.current;
-            const settleShownBatch = async (views: SourceView[]) => {
-              sourceViewsRef.current = views;
-              const currView = views.find((v) => v.resource_id === p.resource_id);
-              if (!currView?.batch_id) return;
-              const frozenRequest = searchRequestsRef.current.get(reqId);
-              if (frozenRequest && (!p.batch_id || currView.batch_id === p.batch_id)) {
-                const targetBatchId = currView.batch_id;
-                setBatchSearchRequests((prev) => {
-                  const next = new Map(prev);
-                  next.set(targetBatchId, frozenRequest);
-                  return next;
-                });
-                searchRequestsRef.current.delete(reqId);
-              }
-              if (!isCurrent() || activeResourceIdRef.current !== p.resource_id || (p.batch_id && currView.batch_id !== p.batch_id)) return;
-              if (shownLoading?.batchId === currView.batch_id) {
-                await refreshSettledBatch(currView.batch_id, currView.revision ?? 0,
-                  () => isCurrent() && activeResourceIdRef.current === p.resource_id);
-                return;
-              }
-              const page = await getBatchPage(currView.batch_id, currView.revision ?? 0);
-              if (!isCurrent() || activeResourceIdRef.current !== p.resource_id) return;
-              applyFirstBatchPage(page);
-            };
-            if (p.stage === "done") {
-              const rawViews = await getSourceViews();
-              agentKnownSourceViewsRef.current = rawViews;
-              agentKnownSourceViewsInitializedRef.current = true;
-              const views = filterVisibleSourceViews(rawViews);
-              if (!isCurrent()) return;
-              sourceViewsRef.current = views;
-              setSourceViews(views);
-              await settleShownBatch(views);
-            } else if (p.stage === "cancelled") {
-              // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
-              const rawViews = await getSourceViews();
-              agentKnownSourceViewsRef.current = rawViews;
-              agentKnownSourceViewsInitializedRef.current = true;
-              const views = filterVisibleSourceViews(rawViews);
-              if (!isCurrent()) return;
-              sourceViewsRef.current = views;
-              setSourceViews(views);
-              if (p.batch_id) await settleShownBatch(views);
-            } else if (p.stage === "failed") {
-              // The per-code text is more specific than the backend's generic
-              // terminal message, so try the code alone first, passing bounded context.
-              const byCode = p.error?.code
-                ? formatBridgeErrorValue({ code: p.error.code, context: p.error.message_zh })
-                : "";
-              if (p.resource_id === activeResourceIdRef.current) {
-                const isOpticalFailover =
-                  p.resource_id === "science.sentinel-2.l2a.v1" ||
-                  p.resource_id === "science.sentinel-2.l1c.v1" ||
-                  p.resource_id === "science.landsat.c2-l2.v1";
-                if (isOpticalFailover && trySilentOpticalFallback(p.resource_id)) {
-                  // 静默切换备用光学源重试中，暂不暴露失败横幅
-                } else {
-                  setSearchError(
-                    byCode && byCode !== "[object Object]"
-                      ? byCode
-                      : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
+            const sourceViewRevision = ++sourceViewReadRevisionRef.current;
+            settlementActiveReqRef.current = reqId;
+            try {
+              const shownLoading = loadingBatchRef.current;
+              const settleShownBatch = async (views: SourceView[]) => {
+                if (!isCurrent() || sourceViewRevision !== sourceViewReadRevisionRef.current) return;
+                sourceViewsRef.current = views;
+                const currView = views.find((v) => v.resource_id === p.resource_id);
+                if (!currView?.batch_id) return;
+                const frozenRequest = searchRequestsRef.current.get(reqId);
+                if (frozenRequest && (!p.batch_id || currView.batch_id === p.batch_id)) {
+                  const targetBatchId = currView.batch_id;
+                  setBatchSearchRequests((prev) => {
+                    const next = new Map(prev);
+                    next.set(targetBatchId, frozenRequest);
+                    return next;
+                  });
+                  searchRequestsRef.current.delete(reqId);
+                }
+                if (
+                  !isCurrent() ||
+                  activeResourceIdRef.current !== p.resource_id ||
+                  sourceViewRevision !== sourceViewReadRevisionRef.current ||
+                  (p.batch_id && currView.batch_id !== p.batch_id)
+                ) {
+                  return;
+                }
+                if (shownLoading?.batchId === currView.batch_id) {
+                  await refreshSettledBatch(
+                    currView.batch_id,
+                    currView.revision ?? 0,
+                    () =>
+                      isCurrent() &&
+                      activeResourceIdRef.current === p.resource_id &&
+                      sourceViewRevision === sourceViewReadRevisionRef.current,
                   );
-                  if (!p.batch_id) {
-                    resetStaleBatchForResource(p.resource_id);
+                  return;
+                }
+                const page = await getBatchPage(currView.batch_id, currView.revision ?? 0);
+                if (
+                  !isCurrent() ||
+                  activeResourceIdRef.current !== p.resource_id ||
+                  sourceViewRevision !== sourceViewReadRevisionRef.current
+                ) {
+                  return;
+                }
+                applyFirstBatchPage(page);
+              };
+              const refreshAndSettleTerminal = async (settleBatch: boolean) => {
+                const rawViews = await getSourceViews({ fresh: true });
+                if (!isCurrent() || sourceViewRevision !== sourceViewReadRevisionRef.current) return;
+                agentKnownSourceViewsRef.current = rawViews;
+                agentKnownSourceViewsInitializedRef.current = true;
+                const views = filterVisibleSourceViews(rawViews);
+                sourceViewsRef.current = views;
+                setSourceViews(views);
+                if (settleBatch) {
+                  await settleShownBatch(views);
+                }
+              };
+              if (p.stage === "done") {
+                await refreshAndSettleTerminal(true);
+              } else if (p.stage === "cancelled") {
+                // #22 B slice 5: rows kept by the cancel stay, marked possibly incomplete.
+                await refreshAndSettleTerminal(Boolean(p.batch_id));
+              } else if (p.stage === "failed") {
+                // The per-code text is more specific than the backend's generic
+                // terminal message, so try the code alone first, passing bounded context.
+                const byCode = p.error?.code
+                  ? formatBridgeErrorValue({ code: p.error.code, context: p.error.message_zh })
+                  : "";
+                if (p.resource_id === activeResourceIdRef.current) {
+                  const isOpticalFailover =
+                    p.resource_id === "science.sentinel-2.l2a.v1" ||
+                    p.resource_id === "science.sentinel-2.l1c.v1" ||
+                    p.resource_id === "science.landsat.c2-l2.v1";
+                  if (isOpticalFailover && trySilentOpticalFallback(p.resource_id)) {
+                    // 静默切换备用光学源重试中，暂不暴露失败横幅
+                  } else {
+                    setSearchError(
+                      byCode && byCode !== "[object Object]"
+                        ? byCode
+                        : p.error?.message_zh || p.message_zh || translate("mapWorkbench.desktop.searchUnsuccessful"),
+                    );
+                    preserveTerminalFailureMessage = true;
+                    if (!p.batch_id) {
+                      resetStaleBatchForResource(p.resource_id);
+                    }
                   }
                 }
+                await refreshAndSettleTerminal(Boolean(p.batch_id));
               }
-              const rawViews = await getSourceViews();
-              agentKnownSourceViewsRef.current = rawViews;
-              agentKnownSourceViewsInitializedRef.current = true;
-              const views = filterVisibleSourceViews(rawViews);
-              if (!isCurrent()) return;
-              sourceViewsRef.current = views;
-              setSourceViews(views);
-              if (p.batch_id) await settleShownBatch(views);
-            }
-            if (isCurrent()) {
-              activeSearchIdRef.current = null;
-              loadingBatchRef.current = null;
-              setLoadingBatch(null);
+              if (isCurrent()) {
+                consecutivePollErrors = 0;
+                consecutiveSettlementErrors = 0;
+                setSearching(false);
+                activeSearchIdRef.current = null;
+                loadingBatchRef.current = null;
+                setLoadingBatch(null);
+              }
+            } finally {
+              if (settlementActiveReqRef.current === reqId) {
+                settlementActiveReqRef.current = null;
+              }
             }
           }
         } catch (error) {
           if (!isCurrent()) return;
-          consecutivePollErrors += 1;
+          if (inTerminalSettlement) {
+            consecutiveSettlementErrors += 1;
+          } else {
+            consecutivePollErrors += 1;
+          }
           console.warn("Search progress or result refresh error:", error);
-          if (searchRequestsRef.current.get(reqId)?.resource_id === activeResourceIdRef.current) {
+          const targetResource =
+            lastPolledResourceId ?? searchRequestsRef.current.get(reqId)?.resource_id;
+          if (!preserveTerminalFailureMessage && targetResource === activeResourceIdRef.current) {
             setSearchError(translate("mapWorkbench.desktop.loadMoreFailed"));
           }
-          if (consecutivePollErrors >= 5) {
+          const retryCount = inTerminalSettlement
+            ? consecutiveSettlementErrors
+            : consecutivePollErrors;
+          if (retryCount >= MAX_SEARCH_POLL_RETRIES) {
             poller.stopSearch();
             setSearching(false);
             activeSearchIdRef.current = null;
             loadingBatchRef.current = null;
             setLoadingBatch(null);
+            searchRequestsRef.current.delete(reqId);
           } else {
             poller.startSearch(reqId);
           }
@@ -3211,7 +3386,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     () =>
       createStartupEffect({
         listSources,
-        getSourceViews,
+        getSourceViews: () => {
+          startupSourceViewRevisionRef.current = ++sourceViewReadRevisionRef.current;
+          return getSourceViews();
+        },
         getPreferredActiveResourceId: async () => {
           const fromBridge = await getPreferredActiveResourceId().catch(() => null);
           return fromBridge || readPersistedWorkbenchResourceId();
@@ -3252,12 +3430,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         },
         getBatchPage: async (batchId, revision, page, pageSize) => {
           const generation = loadMoreGenerationRef.current;
-          if (sourceSwitchGenerationRef.current !== 0 || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
+          if (
+            sourceSwitchGenerationRef.current !== 0 ||
+            startupSourceViewRevisionRef.current !== sourceViewReadRevisionRef.current ||
+            activeResourceIdRef.current !== startupTargetResourceIdRef.current
+          ) {
             throw new Error("Startup batch view changed");
           }
           const result = await getBatchPage(batchId, revision, page, pageSize);
-          if (sourceSwitchGenerationRef.current !== 0 || loadMoreGenerationRef.current !== generation
-            || activeResourceIdRef.current !== startupTargetResourceIdRef.current) {
+          if (
+            sourceSwitchGenerationRef.current !== 0 ||
+            startupSourceViewRevisionRef.current !== sourceViewReadRevisionRef.current ||
+            loadMoreGenerationRef.current !== generation ||
+            activeResourceIdRef.current !== startupTargetResourceIdRef.current
+          ) {
             throw new Error("Startup batch view changed");
           }
           return result;
@@ -3270,7 +3456,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         getFixtureWorkingAoi,
         getFixtureStorageRoot,
         setAvailableSources,
-        setSourceViews,
+        setSourceViews: (views) => {
+          if (startupSourceViewRevisionRef.current !== sourceViewReadRevisionRef.current) {
+            return;
+          }
+          sourceViewsRef.current = views;
+          setSourceViews(views);
+        },
         setScenes,
         setRowStates,
         setWorkingGeometry,
@@ -3286,7 +3478,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setBurstStrategy,
         onBatchPage: (page) => {
           if (typeof page.batch_id === "string" && typeof page.total_count === "number") {
-            nonBatchScenesActiveRef.current = false;
+            setNonBatchScenesActive(false);
             displayedBatchRef.current = page.batch_id;
             setBatchTotalCount(page.total_count);
             setBatchDelivery(deliveryFromPage(page as BatchPageResult));
@@ -3620,6 +3812,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   // source. Load that selected source once its batch becomes known.
   useEffect(() => {
     if (sourceSwitchGenerationRef.current === 0 || displayedBatchRef.current !== null
+      || nonBatchScenesActiveRef.current || searchingRef.current || activeSearchIdRef.current
       || sourceViewLoading || sourceViewError) return;
     if (!sourceViews.some((view) => view.resource_id === activeResourceId && view.batch_id)) return;
     void handleSelectSource(activeResourceId).catch(() => {});
@@ -4525,7 +4718,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             activeSearchIdRef.current = null;
             if (resolvedBatchId) {
-              const views = await getSourceViews();
+              const views = await getSourceViews({ fresh: true });
               if (!isCurrentSearch()) {
                 finishSearchBusy();
                 return false;
@@ -5330,6 +5523,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           const actionSuffix = isExplicitDownload ? "download" : "search";
           const keyword = `${geeAsset}|${effectiveStartDate || ""}..${effectiveEndDate || ""}${bandToken}|${actionSuffix}`;
 
+          const staleRetirementCtx = captureStaleRetirementContext(effectiveResourceId);
           const res: any = await queryOpenGeodata({
             dataset: "gee_catalog",
             bbox: [resolvedAoi.west, resolvedAoi.south, resolvedAoi.east, resolvedAoi.north],
@@ -5483,6 +5677,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              const postActivateResultVersion = geodataResultVersionRef.current;
+              const retireOutcome = await retireStaleSourceViewForResource(
+                effectiveResourceId,
+                staleRetirementCtx,
+              );
+              const isPostActivateCtx = () =>
+                canUpdateActiveView() &&
+                geodataResultVersionRef.current === postActivateResultVersion;
+              if (!isPostActivateCtx()) {
+                finishSearchBusy();
+                return false;
+              }
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -5521,7 +5727,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 count: mapped.length,
               });
               setInlineToolResult({ ok: true, message: summaryMsg });
-              setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+              if (retireOutcome.ok) {
+                setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+              }
               setFailoverBanner(null);
               finishSearchBusy();
               return true;
@@ -5867,6 +6075,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             isAwsOpenGeodataDataset ||
             usesCompositeRowIdentity ||
             dedicatedDataset === "gem_active_faults";
+          const staleRetirementCtx = captureStaleRetirementContext(effectiveResourceId);
           const res: any = await queryOpenGeodata({
             dataset: dedicatedDataset,
             bbox: [resolvedAoi.west, resolvedAoi.south, resolvedAoi.east, resolvedAoi.north],
@@ -6106,6 +6315,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 toolOptions: { ...toolOpts },
               };
               activateNonBatchSceneList(mapped);
+              const postActivateResultVersion = geodataResultVersionRef.current;
+              const retireOutcome = await retireStaleSourceViewForResource(
+                effectiveResourceId,
+                staleRetirementCtx,
+              );
+              const isPostActivateCtx = () =>
+                canUpdateActiveView() &&
+                geodataResultVersionRef.current === postActivateResultVersion;
+              if (!isPostActivateCtx()) {
+                finishSearchBusy();
+                return false;
+              }
               const nextRows = new Map<string, RowTaskState>();
               for (const sc of mapped) {
                 const meta = (sc.native_metadata || {}) as Record<string, unknown>;
@@ -6188,15 +6409,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                       count: mapped.length,
                       hint: authHint,
                     });
-              if (isCurrentSearch() && isCurrentResultContext()) {
+              if (isPostActivateCtx()) {
                 setInlineToolResult({ ok: true, message: summaryMsg });
-                if (
-                  (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
-                  isSourceSearchOnly(effectiveResourceId)
-                ) {
-                  setTaskOutcomeNotice(null);
-                } else {
-                  setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+                if (retireOutcome.ok) {
+                  if (
+                    (effectiveResourceId === "science.usgs.declass.v1" && mapped.length > 0) ||
+                    isSourceSearchOnly(effectiveResourceId)
+                  ) {
+                    setTaskOutcomeNotice(null);
+                  } else {
+                    setTaskOutcomeNotice({ tone: "neutral", text: summaryMsg });
+                  }
                 }
               }
               finishSearchBusy();
@@ -8668,8 +8891,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         };
       });
       const rowMap = new Map(rows.map((r) => [r.scene_id, r]));
-      nonBatchScenesActiveRef.current = true;
+      setNonBatchScenesActive(true);
       displayedBatchRef.current = null;
+      setBatchDelivery(null);
       setScenes(rows);
       setBatchTotalCount(rows.length);
       setSearchError(null);
@@ -11388,7 +11612,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
     let cancelled = false;
     const resourceId = activeResourceIdRef.current;
-    const loadView = async (batch: { batch_id: string; revision: number }) => {
+    const loadView = async (batch: { batch_id: string; revision: number }, sourceViewRevision: number) => {
       const generation = sourceSwitchGenerationRef.current;
       const searchGeneration = searchRunTokenRef.current;
       const page = await getBatchPage(batch.batch_id, batch.revision, 0, RESULT_PAGE_SIZE);
@@ -11396,6 +11620,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         cancelled ||
         generation !== sourceSwitchGenerationRef.current ||
         searchGeneration !== searchRunTokenRef.current ||
+        sourceViewRevision !== sourceViewReadRevisionRef.current ||
         activeResourceIdRef.current !== resourceId
       ) {
         return;
@@ -11406,13 +11631,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
 
     void (async () => {
+      if (settlementActiveReqRef.current) return;
       const searchGeneration = searchRunTokenRef.current;
+      const sourceViewRevision = ++sourceViewReadRevisionRef.current;
       try {
         const rawViews = await getSourceViews({ fresh: true });
         if (
           cancelled ||
           activeResourceIdRef.current !== resourceId ||
-          searchGeneration !== searchRunTokenRef.current
+          searchGeneration !== searchRunTokenRef.current ||
+          sourceViewRevision !== sourceViewReadRevisionRef.current
         ) return;
         const previousBatch = batchFor(resourceId);
         const views = filterVisibleSourceViews(rawViews);
@@ -11435,17 +11663,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           previousBatch.revision !== nextBatch.revision;
         const displayedBatchMissing = displayedBatchRef.current !== nextBatch.batch_id;
         if (!sourceViewChanged && !displayedBatchMissing && scenesRef.current.length > 0) return;
-        await loadView(nextBatch);
+        await loadView(nextBatch, sourceViewRevision);
       } catch {
         if (
           cancelled ||
           activeResourceIdRef.current !== resourceId ||
-          searchGeneration !== searchRunTokenRef.current
+          searchGeneration !== searchRunTokenRef.current ||
+          sourceViewRevision !== sourceViewReadRevisionRef.current ||
+          searchingRef.current ||
+          Boolean(activeSearchIdRef.current)
         ) return;
         const current = batchFor(resourceId);
         if (!current?.batch_id || nonBatchScenesActiveRef.current) return;
         if (displayedBatchRef.current === current.batch_id && scenesRef.current.length > 0) return;
-        await loadView(current).catch(() => {});
+        await loadView(current, sourceViewRevision).catch(() => {});
       }
     })();
 
@@ -13184,6 +13415,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               onTriggerSearch={() => void handleTriggerSearch({ bypassCache: true })}
               onRefreshSearch={() => void handleTriggerSearch({ bypassCache: true })}
               activeSourceView={activeSourceView}
+              nonBatchScenesActive={nonBatchScenesActive}
               frozenSearchRequest={activeSourceView?.batch_id ? batchSearchRequests.get(activeSourceView.batch_id) ?? null : null}
               demSource={demSource}
               onDemSourceChange={(nextDem) => {
@@ -14696,7 +14928,6 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   (aoiGeometry as any)?.bbox?.[3] ?? workingAoi?.north ?? 0,
                 ],
                 granule_ids: targetSceneIds,
-                concat_adjacent_frames: false,
               }).catch(() => undefined);
             }
             if (

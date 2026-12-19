@@ -2222,6 +2222,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending external task must be created");
 
@@ -2282,6 +2283,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("duplicate submit must reuse the pending row");
     assert!(duplicate.already_recorded);
@@ -2319,6 +2321,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2366,6 +2369,7 @@ fn pending_subset_deduplication_includes_aoi_frequency_and_layers() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             })
             .unwrap()
     };
@@ -2406,6 +2410,7 @@ fn two_scene_background_submission_creates_one_two_item_task() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .collect::<Vec<_>>();
     let recorded = service
@@ -2476,6 +2481,7 @@ fn background_download_error_marks_store_row_failed_with_message() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending task must be created");
     // A failed background download must mark the Store row Failed with the
@@ -2540,6 +2546,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending task must be created");
     // Simulate the user cancelling the row in Download Center.
@@ -2581,6 +2588,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2630,6 +2638,7 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             })
             .expect("stale pending task must be created");
     }
@@ -3120,6 +3129,7 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: Some(cache_key_a.to_owned()),
+            mosaic_adjacent_frames: false,
         })
         .unwrap();
 
@@ -3155,6 +3165,7 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: Some(cache_key_b.to_owned()),
+            mosaic_adjacent_frames: false,
         })
         .unwrap();
     service
