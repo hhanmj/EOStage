@@ -102,6 +102,9 @@ export interface DesktopActivityRailProps {
   >;
   onUpdateChecked?: (result: AppUpdateCheckResultView) => void;
   onStartAppUpdate?: (result: AppUpdateCheckResultView) => void;
+  availableUpdate?: AppUpdateCheckResultView | null;
+  updateNotificationUnread?: boolean;
+  onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   accountStatus?: EOStageAccountStatus | null;
   onOpenLogin?: () => void;
   onOpenBilling?: (tab?: "balance" | "usage") => void;
@@ -236,6 +239,9 @@ export function DesktopActivityRail({
   onCheckAppUpdate,
   onUpdateChecked,
   onStartAppUpdate,
+  availableUpdate = null,
+  updateNotificationUnread,
+  onOpenUpdateDialog,
   accountStatus,
   onOpenLogin,
   onOpenBilling,
@@ -1978,6 +1984,9 @@ export function DesktopActivityRail({
         onNotificationClick={onNotificationClick}
         onMarkAllRead={onMarkAllRead}
         onClearRead={onClearRead}
+        availableUpdate={availableUpdate}
+        updateNotificationUnread={updateNotificationUnread}
+        onOpenUpdateDialog={onOpenUpdateDialog}
       />
     </nav>
   );

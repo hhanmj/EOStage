@@ -253,9 +253,10 @@ test("AboutEOStageModal ignores explicit { stale: true } coordinated check resul
   assert.equal(view.queryByTestId("about-update-status"), null);
 });
 
-test("SettingsModal General Settings hosts the auto-download & install updates switch and persists cleanly", async () => {
+test("SettingsModal General Settings hosts decoupled auto-check (default ON) and auto-download (default OFF) switches across locales", async () => {
   const base = createWorkbenchTestDesktopShellBridge();
   registerTestDesktopShellBridge(base);
+  window.localStorage.removeItem("eostage.update.autoCheck.v1");
   window.localStorage.removeItem("eostage.update.autoDownloadInstall.v1");
 
   const view = render(
@@ -266,15 +267,30 @@ test("SettingsModal General Settings hosts the auto-download & install updates s
 
   const section = await view.findByTestId("update-settings-section");
   assert.ok(section);
-  const autoSwitch = view.getByTestId("settings-auto-update-switch");
-  assert.equal(autoSwitch.getAttribute("aria-checked"), "false");
+  const autoCheckSwitch = view.getByTestId("settings-auto-check-updates-switch");
+  assert.equal(autoCheckSwitch.getAttribute("aria-checked"), "true");
+  assert.ok(section.textContent?.includes("自动检查更新"));
 
-  fireEvent.click(autoSwitch);
-  assert.equal(autoSwitch.getAttribute("aria-checked"), "true");
+  const autoDownloadSwitch = view.getByTestId("settings-auto-update-switch");
+  assert.equal(autoDownloadSwitch.getAttribute("aria-checked"), "false");
+  assert.ok(section.textContent?.includes("自动下载并安装更新"));
+
+  fireEvent.click(autoCheckSwitch);
+  assert.equal(autoCheckSwitch.getAttribute("aria-checked"), "false");
+  assert.equal(window.localStorage.getItem("eostage.update.autoCheck.v1"), "0");
+  // Toggling auto-check must leave auto-download unaffected
+  assert.equal(autoDownloadSwitch.getAttribute("aria-checked"), "false");
+
+  fireEvent.click(autoCheckSwitch);
+  assert.equal(autoCheckSwitch.getAttribute("aria-checked"), "true");
+  assert.equal(window.localStorage.getItem("eostage.update.autoCheck.v1"), "1");
+
+  fireEvent.click(autoDownloadSwitch);
+  assert.equal(autoDownloadSwitch.getAttribute("aria-checked"), "true");
   assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "1");
 
-  fireEvent.click(autoSwitch);
-  assert.equal(autoSwitch.getAttribute("aria-checked"), "false");
+  fireEvent.click(autoDownloadSwitch);
+  assert.equal(autoDownloadSwitch.getAttribute("aria-checked"), "false");
   assert.equal(window.localStorage.getItem("eostage.update.autoDownloadInstall.v1"), "0");
 });
 

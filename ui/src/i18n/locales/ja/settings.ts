@@ -181,6 +181,8 @@ export const settings: Messages["settings"] = {
   },
   updates: {
     title: "ソフトウェアアップデート",
+    autoCheckTitle: "アップデートを自動的に確認",
+    autoCheckDescription: "公式リリースの更新を定期的に確認し、新しいバージョンが見つかった場合は通知のみを行います（自動ダウンロードはしません）。",
     autoDownloadTitle: "アップデートを自動的にダウンロードしてインストール",
     autoDownloadDescription: "新しいバージョンを検出するとバックグラウンドでダウンロードし、インストーラーを起動します（既定ではオフ）。",
   },

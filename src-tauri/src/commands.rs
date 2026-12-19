@@ -5442,8 +5442,9 @@ pub async fn shell_download_and_apply_app_update(
 ) -> Result<crate::app_update::AppUpdateInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    let exit_app = app.clone();
     let current_version = app.package_info().version.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let application = app.state::<AgentHostState>().application().clone();
@@ -5458,7 +5459,21 @@ pub async fn shell_download_and_apply_app_update(
         })
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+
+    if result.should_exit {
+        // Delay exit briefly on Tauri's managed async runtime so the IPC reply
+        // flushes cleanly before closing the app for the Windows NSIS handoff.
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            })
+            .await;
+            exit_app.exit(0);
+        });
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]

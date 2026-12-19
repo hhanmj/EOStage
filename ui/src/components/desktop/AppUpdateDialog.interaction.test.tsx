@@ -643,3 +643,106 @@ test("AppUpdateDialog standalone mode syncs completion and failure to remounted 
     );
   });
 });
+
+test("AppUpdateDialog renders theme-aware EOStage logo in Light & Dark modes and shows clean macOS DMG & Windows auto-exit feedback", async () => {
+  const root = document.documentElement;
+  root.classList.remove("dark");
+  root.removeAttribute("data-theme");
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  let nextStrategy: "macos_installer" | "windows_installer" = "macos_installer";
+  let nextShouldExit = false;
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: async (req) => ({
+        downloaded_path:
+          nextStrategy === "windows_installer"
+            ? "/tmp/updates/EOStage_0.2.0_x64-setup.exe"
+            : "/tmp/updates/EOStage_0.2.0_aarch64.dmg",
+        sha256: req.expected_sha256 ?? "a".repeat(64),
+        size_bytes: 52_000_000,
+        launched: true,
+        should_exit: nextShouldExit,
+        install_strategy: nextStrategy,
+        message_zh: "ok",
+      }),
+    },
+  });
+
+  // 1. Light mode logo + macOS DMG hint in zh-CN
+  const macView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.1",
+          install_strategy: "macos_installer",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+  const logoLight = macView.getByTestId("update-dialog-logo");
+  assert.equal(logoLight.getAttribute("data-theme-mode"), "light");
+  assert.equal((logoLight as HTMLElement).style.color, "rgb(20, 20, 19)");
+
+  // Switch to Dark theme and verify SVG symbol turns crisp light ink (#F5F5F3) instead of blank dark square
+  await act(async () => {
+    root.classList.add("dark");
+  });
+  await waitFor(() => {
+    const logoDark = macView.getByTestId("update-dialog-logo");
+    assert.equal(logoDark.getAttribute("data-theme-mode"), "dark");
+    assert.equal((logoDark as HTMLElement).style.color, "rgb(245, 245, 243)");
+  });
+
+  await act(async () => {
+    fireEvent.click(macView.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    const status = macView.getByTestId("update-dialog-status");
+    assert.equal(
+      status.textContent,
+      "已打开安装包，请拖入「应用程序」替换并重新启动",
+    );
+    assert.ok(!status.textContent?.includes("失败"));
+  });
+  macView.unmount();
+
+  // 2. Windows detached installer launch with should_exit=true -> green auto-exit banner, never false error
+  nextStrategy = "windows_installer";
+  nextShouldExit = true;
+  const winView = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open={true}
+        update={sampleUpdate({
+          latest_version: "v0.1.2",
+          installer_asset_name: "EOStage_0.1.2_x64-setup.exe",
+          installer_download_url:
+            "https://github.com/hhanmj/EOStage/releases/download/v0.1.2/EOStage_0.1.2_x64-setup.exe",
+          install_strategy: "windows_installer",
+        })}
+        onClose={() => {}}
+        onSkipVersion={() => {}}
+      />
+    </I18nProvider>,
+  );
+
+  await act(async () => {
+    fireEvent.click(winView.getByTestId("update-dialog-download-btn"));
+  });
+  await waitFor(() => {
+    const status = winView.getByTestId("update-dialog-status");
+    assert.ok(status.textContent?.includes("自动退出"));
+    assert.ok(!status.textContent?.includes("失败"));
+    assert.equal(
+      (winView.getByTestId("update-dialog-download-btn") as HTMLButtonElement).disabled,
+      true,
+    );
+  });
+  root.classList.remove("dark");
+});

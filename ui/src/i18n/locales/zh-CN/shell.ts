@@ -907,6 +907,11 @@ export const shell = {
     downloadFailed: "下载或启动安装程序失败，请尝试前往发布页手动下载。",
     downloadedFallback: "安装包已校验保存至本机，请运行安装包覆盖安装当前版本。",
     launchedSuccess: "安装包校验通过并已启动安装程序，请按系统提示完成更新。",
+    launchedWindowsExit: "安装包校验通过并已启动安装程序，EOStage 将自动退出以便完成更新。",
+    launchedMacosDmg: "已打开安装包，请拖入「应用程序」替换并重新启动",
     alreadyInProgress: "正在下载并校验安装包，请勿重复提交。",
+    notificationBadge: "更新",
+    notificationTitle: "发现新版本 {version}",
+    notificationDetail: "点击查看更新详情并安装新版本",
   },
 } as const;

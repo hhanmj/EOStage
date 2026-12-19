@@ -909,6 +909,11 @@ export const shell: Messages["shell"] = {
     downloadFailed: "Failed to download or launch the installer. Try opening the release page instead.",
     downloadedFallback: "Installer verified and saved locally. Run it to overwrite or reinstall this version.",
     launchedSuccess: "Installer verified and launched. Follow the system installer prompt to finish updating.",
+    launchedWindowsExit: "Installer verified and launched. EOStage will close automatically to finish updating.",
+    launchedMacosDmg: "Installer verified and launched. Drag EOStage into Applications to replace and relaunch.",
     alreadyInProgress: "An update download is already in progress.",
+    notificationBadge: "Update",
+    notificationTitle: "New version {version} available",
+    notificationDetail: "Click to view release details and install update",
   },
 };

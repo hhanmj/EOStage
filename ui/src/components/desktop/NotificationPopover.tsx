@@ -10,6 +10,12 @@ import {
   type NotificationItem,
 } from "@/shell/api/notificationBell";
 import {
+  type AppUpdateCheckResultView,
+  formatReleaseDate,
+  formatVersionDisplay,
+  normalizeVersionTag,
+} from "@/shell/api/appUpdateUi";
+import {
   RELEASE_CHANGELOG_ENTRIES,
   hasUnreadReleaseNotice,
   markReleaseChangelogSeen,
@@ -40,6 +46,9 @@ export interface NotificationPopoverProps {
   onClearRead?: () => void;
   onPinnedChange?: (pinned: boolean) => void;
   initialTab?: NotificationFilterTab;
+  availableUpdate?: AppUpdateCheckResultView | null;
+  updateNotificationUnread?: boolean;
+  onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
 }
 
 export function NotificationPopover({
@@ -58,6 +67,9 @@ export function NotificationPopover({
   onClearRead,
   onPinnedChange,
   initialTab,
+  availableUpdate = null,
+  updateNotificationUnread,
+  onOpenUpdateDialog,
 }: NotificationPopoverProps) {
   const { t, locale } = useI18n();
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -66,6 +78,7 @@ export function NotificationPopover({
   const [pinned, setPinned] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [localReadUpdateVersion, setLocalReadUpdateVersion] = useState<string>("");
   const [changelogUnread, setChangelogUnread] = useState<boolean>(() =>
     hasUnreadReleaseNotice()
   );
@@ -138,6 +151,31 @@ export function NotificationPopover({
   }, [open, onClose, triggerRef, isSideDrawer, pinned, moreOpen, filterOpen]);
 
   const unreadSet = useMemo(() => new Set(unreadIds), [unreadIds]);
+
+  const updateVersionNorm = normalizeVersionTag(availableUpdate?.latest_version);
+  const updateDisplayVersion = availableUpdate?.has_update
+    ? formatVersionDisplay(availableUpdate.latest_version)
+    : "";
+  const hasDiscoverableUpdate = Boolean(
+    availableUpdate?.has_update && updateVersionNorm && updateDisplayVersion
+  );
+  const effectiveUpdateUnread = hasDiscoverableUpdate
+    ? updateNotificationUnread !== undefined
+      ? updateNotificationUnread
+      : localReadUpdateVersion !== updateVersionNorm
+    : false;
+  const displayUnreadCount =
+    unreadCount +
+    (updateNotificationUnread === undefined && effectiveUpdateUnread ? 1 : 0);
+  const showUpdateItem = Boolean(
+    hasDiscoverableUpdate &&
+      kindFilter !== "completed" &&
+      (tab === "all" || (tab === "unread" && effectiveUpdateUnread))
+  );
+  const updateDateText = useMemo(
+    () => formatReleaseDate(availableUpdate?.published_at, locale),
+    [availableUpdate?.published_at, locale]
+  );
 
   const filteredItems = useMemo(() => {
     return notifications.filter((item) => {
@@ -236,9 +274,12 @@ export function NotificationPopover({
               <button
                 type="button"
                 data-testid="notification-mark-all-read"
-                disabled={unreadCount === 0 || !onMarkAllRead}
+                disabled={displayUnreadCount === 0 || !onMarkAllRead}
                 onClick={() => {
                   setMoreOpen(false);
+                  if (updateVersionNorm) {
+                    setLocalReadUpdateVersion(updateVersionNorm);
+                  }
                   onMarkAllRead?.();
                 }}
                 className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-xs text-[#18181b] hover:bg-[#f4f4f5] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer dark:text-[#f4f4f5] dark:hover:bg-[#27272a]"
@@ -328,7 +369,7 @@ export function NotificationPopover({
             )}
           >
             <span>未读</span>
-            <span className="text-[#a1a1aa] dark:text-[#71717a]">{unreadCount}</span>
+            <span className="text-[#a1a1aa] dark:text-[#71717a]">{displayUnreadCount}</span>
           </button>
           <button
             type="button"
@@ -451,7 +492,7 @@ export function NotificationPopover({
               );
             })}
           </div>
-        ) : filteredItems.length === 0 ? (
+        ) : filteredItems.length === 0 && !showUpdateItem ? (
           <div
             data-spring-item=""
             className={cn(
@@ -464,7 +505,7 @@ export function NotificationPopover({
               size="page"
               visual={<EmptyStateIcon name="bell" size={48} neutral />}
               title={
-                tab === "unread" && notifications.length > 0
+                tab === "unread" && (notifications.length > 0 || hasDiscoverableUpdate)
                   ? "已读完全部通知"
                   : t("shell.titlebar.noNotifications")
               }
@@ -473,6 +514,50 @@ export function NotificationPopover({
           </div>
         ) : (
           <div className="flex flex-col gap-0.5 p-1.5">
+            {showUpdateItem && availableUpdate && (
+              <button
+                key={`app-update-${updateVersionNorm}`}
+                type="button"
+                data-spring-item=""
+                data-testid="notification-update-item"
+                onMouseEnter={(e) => notifHighlight.activateElement(e.currentTarget)}
+                onFocus={(e) => notifHighlight.activateElement(e.currentTarget)}
+                onClick={() => {
+                  setLocalReadUpdateVersion(updateVersionNorm);
+                  if (!pinned) onClose();
+                  onOpenUpdateDialog?.(availableUpdate);
+                }}
+                className="relative z-10 flex w-full items-start gap-2.5 rounded-[8px] px-2.5 py-2.5 text-left text-xs transition-colors cursor-pointer outline-none"
+              >
+                <span className="mt-0.5 shrink-0 rounded-full bg-sp-success-bg px-1.5 py-0.5 text-xs font-semibold text-sp-success-text">
+                  {t("shell.appUpdate.notificationBadge")}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div
+                    className={cn(
+                      "truncate text-sp-text",
+                      effectiveUpdateUnread ? "font-semibold" : "font-medium opacity-85"
+                    )}
+                  >
+                    {t("shell.appUpdate.notificationTitle", { version: updateDisplayVersion })}
+                  </div>
+                  <div className="mt-0.5 text-xs leading-snug text-sp-text-muted break-words">
+                    {t("shell.appUpdate.notificationDetail")}
+                  </div>
+                  {updateDateText && (
+                    <div className="mt-0.5 font-mono text-xs tabular-nums text-sp-text-muted">
+                      {updateDateText}
+                    </div>
+                  )}
+                </div>
+                {effectiveUpdateUnread && (
+                  <span
+                    className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-sp-accent"
+                    aria-label={t("shell.titlebar.unread")}
+                  />
+                )}
+              </button>
+            )}
             {filteredItems.map((item) => {
               const isUnread = unreadSet.has(item.id);
               const meta = getNotificationKindMeta(item.kind);
