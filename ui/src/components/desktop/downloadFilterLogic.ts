@@ -861,7 +861,7 @@ function combinedBurstStatus(statuses: readonly TaskLifecycleStatus[]): TaskLife
   if (statuses.some((s) => s === "interrupted")) return "interrupted";
   if (statuses.some((s) => s === "paused")) return "paused";
   if (statuses.some((s) => s === "queued")) return "queued";
-  if (statuses.length > 0 && statuses.every((s) => s === "cancelled")) return "cancelled";
+  if (statuses.some((s) => s === "cancelled")) return "cancelled";
   return statuses[0] ?? "queued";
 }
 
@@ -1087,17 +1087,16 @@ export function computeBurstDisplayCounts(input: {
       unit: "scenes",
     };
   }
-  // Multi-page task: never clamp total to page-0 length!
+  // Multi-page task: never clamp total to page-0 length and never estimate
+  // completed Burst scenes as floor(completedFiles / 2) (which would miscount
+  // 1 file from Burst A + 1 file from Burst B as 1 completed Burst).
   const groupedBurstItems = groupedSceneItems!.filter((item) => item.is_burst_asset);
   const allObservedArePairs =
     groupedBurstItems.length > 0 &&
     groupedBurstItems.every((item) => item.burst_member_count === 2);
-  if (allObservedArePairs && itemsCount % 2 === 0) {
+  if (taskStatus === "completed" && allObservedArePairs && itemsCount % 2 === 0) {
     return {
-      done:
-        taskStatus === "completed"
-          ? itemsCount / 2
-          : Math.floor(fallbackDone / 2),
+      done: itemsCount / 2,
       total: itemsCount / 2,
       unit: "scenes",
     };

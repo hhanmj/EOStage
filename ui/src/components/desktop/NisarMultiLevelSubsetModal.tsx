@@ -316,22 +316,25 @@ function MultiframeInfoTooltip({
   ariaLabel,
   content,
   testId,
+  open,
+  onOpenChange,
 }: {
   ariaLabel: string;
   content: string;
   testId: string;
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
 }) {
   const tooltipId = useId();
-  const [open, setOpen] = useState(false);
 
   return (
     <span
       className="relative inline-flex shrink-0 items-center"
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
+      onMouseEnter={() => onOpenChange(true)}
+      onMouseLeave={() => onOpenChange(false)}
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setOpen(false);
+          onOpenChange(false);
         }
       }}
     >
@@ -344,14 +347,14 @@ function MultiframeInfoTooltip({
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          setOpen((prev) => !prev);
+          onOpenChange(!open);
         }}
-        onFocus={() => setOpen(true)}
+        onFocus={() => onOpenChange(true)}
         onKeyDown={(e) => {
           if (e.key === "Escape" && open) {
             e.preventDefault();
             e.stopPropagation();
-            setOpen(false);
+            onOpenChange(false);
           }
         }}
         className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
@@ -501,6 +504,7 @@ export function NisarMultiLevelSubsetModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [resultNote, setResultNote] = useState<string | null>(null);
   const [mosaicAdjacentFrames, setMosaicAdjacentFrames] = useState(true);
+  const [openMultiframeTooltip, setOpenMultiframeTooltip] = useState<"l2" | "rslc" | null>(null);
 
   const adjacentFrameGroups = useMemo(() => {
     const candidateIds = scenes
@@ -536,13 +540,20 @@ export function NisarMultiLevelSubsetModal({
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !submitBusy) {
+      if (ev.key !== "Escape") return;
+      if (openMultiframeTooltip !== null) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        setOpenMultiframeTooltip(null);
+        return;
+      }
+      if (!submitBusy) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, submitBusy]);
+  }, [onClose, submitBusy, openMultiframeTooltip]);
 
   // Instant (<50 ms) client-side AOI proportional volume & intersection estimate
   const instantEstimate = useMemo(() => {
@@ -1255,6 +1266,10 @@ export function NisarMultiLevelSubsetModal({
                         ariaLabel={t("panels.nisarMultiframe.infoAria")}
                         content={t("panels.nisarMultiframe.l2Tooltip")}
                         testId="nisar-multiframe-l2-tooltip"
+                        open={openMultiframeTooltip === "l2"}
+                        onOpenChange={(next) =>
+                          setOpenMultiframeTooltip((prev) => (next ? "l2" : prev === "l2" ? null : prev))
+                        }
                       />
                     </span>
                     <span
@@ -1309,6 +1324,10 @@ export function NisarMultiLevelSubsetModal({
                         ariaLabel={t("panels.nisarMultiframe.infoAria")}
                         content={t("panels.nisarMultiframe.rslcTooltip")}
                         testId="nisar-multiframe-rslc-tooltip"
+                        open={openMultiframeTooltip === "rslc"}
+                        onOpenChange={(next) =>
+                          setOpenMultiframeTooltip((prev) => (next ? "rslc" : prev === "rslc" ? null : prev))
+                        }
                       />
                     </span>
                     <span

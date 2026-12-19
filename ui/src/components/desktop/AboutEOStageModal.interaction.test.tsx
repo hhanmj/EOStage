@@ -415,7 +415,7 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   assert.ok(slot.className.includes("h-10"));
   assert.equal(slot.nextElementSibling === actionGrid, true);
 
-  // update_available state with long message keeps action button unclipped
+  // update_available state with long message keeps ALL action buttons unclipped
   fireEvent.click(view.getByTestId("about-check-update-btn"));
   const dlBtn = await view.findByTestId("about-download-update-btn");
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
@@ -425,6 +425,16 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   const statusBar = view.getByTestId("about-update-status");
   assert.ok(statusBar.className.includes("min-w-0"));
   assert.equal(statusBar.className.includes("overflow-hidden"), false);
+  const msgSpan = statusBar.querySelector("span") as HTMLElement;
+  assert.ok(msgSpan.className.includes("min-w-0"));
+  assert.ok(msgSpan.className.includes("flex-1"));
+  assert.ok(msgSpan.className.includes("truncate"));
+  const statusButtons = Array.from(statusBar.querySelectorAll("button"));
+  assert.equal(statusButtons.length, 2);
+  for (const btn of statusButtons) {
+    assert.ok(btn.className.includes("shrink-0"), `button missing shrink-0: ${btn.className}`);
+    assert.ok(btn.className.includes("whitespace-nowrap"), `button missing whitespace-nowrap: ${btn.className}`);
+  }
   assert.ok(dlBtn.className.includes("shrink-0"));
   assert.ok(dlBtn.className.includes("whitespace-nowrap"));
 
@@ -439,4 +449,13 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
   assert.equal(slot.nextElementSibling === actionGrid, true);
+  const errStatusBar = view.getByTestId("about-update-status");
+  const errMsgSpan = errStatusBar.querySelector("span") as HTMLElement;
+  assert.ok(errMsgSpan.className.includes("min-w-0"));
+  assert.ok(errMsgSpan.className.includes("flex-1"));
+  assert.ok(errMsgSpan.className.includes("truncate"));
+  for (const btn of Array.from(errStatusBar.querySelectorAll("button"))) {
+    assert.ok(btn.className.includes("shrink-0"));
+    assert.ok(btn.className.includes("whitespace-nowrap"));
+  }
 });

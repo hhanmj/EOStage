@@ -993,6 +993,7 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
   f74.dataset = "nisar_l2_gslc";
 
   let capturedMosaicFlag: boolean | undefined;
+  let modalCloseCount = 0;
   const view = render(
     <NisarMultiLevelSubsetModal
       productLevel="GSLC"
@@ -1005,7 +1006,9 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
         capturedMosaicFlag = mosaicAdjacentFrames;
         return { ok: true, queued: true };
       }}
-      onClose={() => {}}
+      onClose={() => {
+        modalCloseCount += 1;
+      }}
       onSubmitted={() => {}}
     />,
   );
@@ -1023,6 +1026,16 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
   assert.match(l2Tooltip.textContent ?? "", /multiframe_manifest\.json/);
   fireEvent.keyDown(l2TooltipBtn, { key: "Escape" });
   assert.equal(view.queryByRole("tooltip") === null, true);
+  assert.equal(modalCloseCount, 0);
+  // Window Escape while tooltip is opened via hover closes tooltip WITHOUT closing modal.
+  fireEvent.mouseEnter(l2TooltipBtn.parentElement!);
+  assert.ok(view.getByRole("tooltip") !== null);
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(view.queryByRole("tooltip") === null, true);
+  assert.equal(modalCloseCount, 0);
+  // Pressing Escape again with no open tooltip closes the modal.
+  fireEvent.keyDown(window, { key: "Escape" });
+  assert.equal(modalCloseCount, 1);
   // Clicking the info icon opens the tooltip without toggling the checkbox.
   fireEvent.click(l2TooltipBtn);
   assert.ok(view.getByRole("tooltip") !== null);

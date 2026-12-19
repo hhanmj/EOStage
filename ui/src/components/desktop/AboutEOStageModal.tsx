@@ -360,7 +360,7 @@ export function AboutEOStageModal({
                 ) : updateState.status === "checking" ? (
                   <div
                     aria-live="polite"
-                    className="flex h-full w-full items-center gap-2 rounded-sp-sm border border-transparent bg-sp-surface/50 px-3 text-xs text-sp-text-muted transition-colors duration-fast ease-sp"
+                    className="flex h-full w-full min-w-0 items-center gap-2 rounded-sp-sm border border-transparent bg-sp-surface/50 px-3 text-xs text-sp-text-muted transition-colors duration-fast ease-sp"
                   >
                     <Loader2 className="h-3 w-3 animate-spin shrink-0" />
                     <span className="truncate">{t("shell.about.checkUpdate")}…</span>

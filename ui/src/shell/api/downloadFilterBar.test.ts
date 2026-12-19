@@ -1273,7 +1273,23 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
   assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "resume"), []);
   assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "cancel"), []);
 
-  // Multi-page Burst task (132 raw items = 66 logical Bursts) never truncates to page 0 (100 items = 50 pairs).
+  // .tiff completed + .xml cancelled must NEVER report completed; retry targets only .xml.
+  const cancelledPair = groupBurstCompanionItems([
+    {
+      ...mapped[0]!,
+      status: "completed",
+    },
+    {
+      ...mapped[1]!,
+      status: "cancelled",
+    },
+  ]);
+  assert.equal(cancelledPair[0]!.status, "cancelled");
+  assert.deepEqual(eligibleMemberIdsForAction(cancelledPair[0]!, "retry"), ["burst-item-xml"]);
+
+  // Multi-page Burst task (132 raw items = 66 logical Bursts):
+  // when only 2 raw files completed (e.g. Burst A .tiff + Burst B .tiff), NEVER
+  // misreport floor(2/2) = 1 completed Burst scene — honestly report 2/132 files!
   const page0Raw = Array.from({ length: 100 }, (_, idx) => {
     const burstIndex = Math.floor(idx / 2);
     const isXml = idx % 2 === 1;
@@ -1284,17 +1300,18 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
       burst_group_key: gid,
       is_burst_asset: true,
       asset_basenames: [isXml ? "3.xml" : "3.tiff"],
-      status: "queued" as const,
+      status: !isXml && burstIndex < 2 ? ("completed" as const) : ("queued" as const),
       done_bytes: 0,
       total_bytes: isXml ? null : 100_000_000,
     };
   });
   const page0Grouped = groupBurstCompanionItems(page0Raw);
   assert.equal(page0Grouped.length, 50);
+  assert.equal(page0Grouped.filter((item) => item.status === "completed").length, 0);
   assert.deepEqual(
     computeBurstDisplayCounts({
       itemsCount: 132,
-      completedItemsCount: 0,
+      completedItemsCount: 2,
       taskStatus: "running",
       itemsUnit: null,
       isOrbitTask: false,
@@ -1303,7 +1320,22 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
       groupedSceneItems: page0Grouped,
       hiddenCount: 32,
     }),
-    { done: 0, total: 66, unit: "scenes" },
+    { done: 2, total: 132, unit: "files" },
+  );
+  // Once the entire multi-page task is completed, exact pair total (66/66 scenes) is known.
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 132,
+      completedItemsCount: 132,
+      taskStatus: "completed",
+      itemsUnit: null,
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: page0Raw,
+      groupedSceneItems: page0Grouped,
+      hiddenCount: 32,
+    }),
+    { done: 66, total: 66, unit: "scenes" },
   );
   // Non-uniform member count safely falls back to full file count instead of a wrong division.
   assert.deepEqual(

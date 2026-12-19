@@ -3561,3 +3561,140 @@ test("Sentinel-1 Burst grouped row Retry targets ONLY failed companion member, a
     clearTestDesktopShellBridge();
   }
 });
+
+test("Sentinel-1 Burst pair with completed .tiff and cancelled .xml never reports completed and exposes Retry for .xml only", async () => {
+  const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_CANC-BURST";
+  const invokedActions: Array<{ itemId: string; action: string }> = [];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision: number }) => ({
+        ok: true,
+        page: {
+          task_id: "s1-burst-cancel-pair-1",
+          revision: req.expected_revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: 121_300_000,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 121_300_000,
+              total_bytes: 121_300_000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: `/downloads/${canonicalId}/3.tiff`,
+              failure: null,
+              finished_at: "2026-12-18T10:00:00Z",
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-cancel-tiff",
+                provider_id: "asf.catalog",
+                display_name: "3.tiff",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {
+                  dataset: "SLC-BURST",
+                  product_family: "BURST",
+                  product_id: canonicalId,
+                  asset_basename: "3.tiff",
+                  burst_asset_policy: "all",
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+            {
+              ordinal: 1,
+              checked: true,
+              status: "cancelled" as const,
+              bytes_completed: 0,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: `/downloads/${canonicalId}/3.xml`,
+              failure: null,
+              finished_at: null,
+              retryable: true,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-cancel-xml",
+                provider_id: "asf.catalog",
+                display_name: "3.xml",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {
+                  dataset: "SLC-BURST",
+                  product_family: "BURST",
+                  product_id: canonicalId,
+                  asset_basename: "3.xml",
+                  burst_asset_policy: "all",
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  try {
+    const burstTask = makeParentSarTask({
+      task_id: "s1-burst-cancel-pair-1",
+      name: "Sentinel-1 (2个产品)",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SLC-BURST",
+      status: "cancelled",
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 0,
+      done_bytes: 121_300_000,
+      total_bytes: 121_300_000,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={burstTask}
+          onItemAction={async (_task, item, action) => {
+            if (item.item_id) invokedActions.push({ itemId: item.item_id, action });
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("burst-pair-badge") !== null);
+    });
+    const listItem = view.container.querySelector('[role="listitem"]') as HTMLElement;
+    assert.ok(listItem);
+    assert.equal((listItem.textContent || "").includes("已完成"), false);
+    assert.ok((listItem.textContent || "").includes("已取消"));
+
+    fireEvent.click(view.getByRole("button", { name: `重试 ${canonicalId}` }));
+    await waitFor(() => {
+      assert.equal(invokedActions.length, 1);
+    });
+    assert.deepEqual(invokedActions, [{ itemId: "burst-cancel-xml", action: "retry" }]);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});
