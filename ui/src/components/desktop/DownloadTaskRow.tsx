@@ -1647,7 +1647,7 @@ export function DownloadTaskRow({
                           return extSummary ? (
                             <span
                               data-testid="burst-pair-badge"
-                              className="shrink-0 rounded-sp-xs bg-sp-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-sp-text-muted border border-sp-line whitespace-nowrap"
+                              className="shrink-0 rounded-sp-xs bg-sp-surface px-1.5 py-0.5 font-mono text-xs leading-none text-sp-text-muted border border-sp-line whitespace-nowrap"
                               title={item.asset_basenames?.join(", ")}
                             >
                               {extSummary}

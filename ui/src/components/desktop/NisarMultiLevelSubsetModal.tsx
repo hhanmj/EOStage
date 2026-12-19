@@ -365,7 +365,7 @@ function MultiframeInfoTooltip({
         <span
           id={tooltipId}
           role="tooltip"
-          className="pointer-events-none absolute left-1/2 bottom-full z-50 mb-1.5 w-64 -translate-x-1/2 rounded-lg border border-sp-line bg-sp-card px-2.5 py-2 text-[11px] font-normal leading-relaxed text-sp-text-secondary shadow-overlay"
+          className="pointer-events-none absolute left-1/2 bottom-full z-50 mb-1.5 w-64 -translate-x-1/2 rounded-lg border border-sp-line bg-sp-card px-2.5 py-2 text-xs font-normal leading-relaxed text-sp-text-secondary shadow-overlay"
         >
           {content}
         </span>

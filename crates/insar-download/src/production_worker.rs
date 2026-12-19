@@ -385,8 +385,6 @@ struct NisarSubsetV2PlanningFixtureRuntime {
 const NISAR_SUBSET_PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
 #[cfg(feature = "nisar-subset-production")]
 const NISAR_SUBSET_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
-#[cfg(feature = "nisar-subset-production")]
-const NISAR_SUBSET_SPEED_EWMA_ALPHA: f64 = 0.35;
 
 #[cfg(feature = "nisar-subset-production")]
 struct NisarSubsetTransferProgressReporter<'a> {
@@ -544,18 +542,17 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
                 .saturating_sub(self.last_rate_sample_bytes);
             let sample_elapsed = now.saturating_duration_since(self.last_rate_sample_at);
             if sample_bytes > 0 {
-                let instant_bps = sample_bytes as f64 / sample_elapsed.as_secs_f64().max(0.05);
-                let smoothed = match self.smoothed_bps {
-                    Some(prev) if sample_elapsed <= Duration::from_secs(5) => {
-                        prev * (1.0 - NISAR_SUBSET_SPEED_EWMA_ALPHA)
-                            + instant_bps * NISAR_SUBSET_SPEED_EWMA_ALPHA
-                    }
-                    _ => instant_bps,
-                };
-                self.smoothed_bps = Some(smoothed);
-                self.last_rate_sample_at = now;
-                self.last_rate_sample_bytes = self.observed_bytes;
-                smoothed
+                let (bps, reset_window) = crate::stream_health::sample_nisar_ewma_bps(
+                    sample_bytes,
+                    sample_elapsed,
+                    self.smoothed_bps,
+                );
+                if reset_window {
+                    self.smoothed_bps = Some(bps);
+                    self.last_rate_sample_at = now;
+                    self.last_rate_sample_bytes = self.observed_bytes;
+                }
+                bps
             } else {
                 self.smoothed_bps.unwrap_or(0.0)
             }
@@ -6472,6 +6469,22 @@ mod tests {
             );
             assert_eq!(updates.borrow().len(), 3);
             assert_eq!(updates.borrow()[2].bytes_per_second, 0.0);
+
+            // Fast sub-50ms 256 KiB emit must not cap speed to ~5 MiB/s or reset rate window prematurely.
+            let before_fast = std::time::Instant::now() - std::time::Duration::from_millis(5);
+            reporter.last_rate_sample_at = before_fast;
+            reporter.last_rate_sample_bytes = reporter.observed_bytes;
+            reporter.smoothed_bps = None;
+            reporter.observe(256 * 1024);
+            assert_eq!(updates.borrow().len(), 4);
+            assert!(
+                updates.borrow()[3].bytes_per_second > 20.0 * 1024.0 * 1024.0,
+                "expected high-speed sub-50ms emission to exceed 20 MiB/s, got {}",
+                updates.borrow()[3].bytes_per_second
+            );
+            // Rate window must remain open until >= 250ms has elapsed.
+            assert_eq!(reporter.last_rate_sample_at, before_fast);
+            assert!(reporter.smoothed_bps.is_none());
         }
     }
 

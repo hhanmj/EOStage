@@ -8,7 +8,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_NO_BYTE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
-pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const NISAR_RANGE_STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const NISAR_RATE_SAMPLE_WINDOW: Duration = Duration::from_millis(250);
+pub(crate) const NISAR_SPEED_EWMA_ALPHA: f64 = 0.35;
+
+/// Computes EWMA throughput using an independent sampling window so fast
+/// sub-50 ms progress emissions (e.g. 256 KiB chunks at 50+ MiB/s) never clamp
+/// elapsed time and under-report speed. Returns `(bytes_per_second, reset_window)`.
+pub(crate) fn sample_nisar_ewma_bps(
+    window_bytes: u64,
+    elapsed: Duration,
+    prev_bps: Option<f64>,
+) -> (f64, bool) {
+    if elapsed >= NISAR_RATE_SAMPLE_WINDOW {
+        let instant_bps = window_bytes as f64 / elapsed.as_secs_f64();
+        let bps = match prev_bps {
+            Some(prev) if elapsed <= NISAR_RANGE_STALL_SPEED_RESET_INTERVAL => {
+                prev * (1.0 - NISAR_SPEED_EWMA_ALPHA) + instant_bps * NISAR_SPEED_EWMA_ALPHA
+            }
+            _ => instant_bps,
+        };
+        (bps, true)
+    } else {
+        let estimate =
+            prev_bps.unwrap_or_else(|| window_bytes as f64 / elapsed.as_secs_f64().max(1e-6));
+        (estimate, false)
+    }
+}
 const WATCHDOG_POLL_TIMEOUT_MSG: &str = "watchdog poll interval elapsed";
 
 /// Tracks sustained 0-byte stalls on an active HTTP response body stream so a
@@ -621,5 +648,50 @@ mod tests {
             dropped_at.elapsed()
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn stall_speed_reset_intervals_keep_http_at_2s_and_nisar_range_at_5s() {
+        assert_eq!(STALL_SPEED_RESET_INTERVAL, Duration::from_secs(2));
+        assert_eq!(
+            NISAR_RANGE_STALL_SPEED_RESET_INTERVAL,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn sample_nisar_ewma_bps_keeps_50_mib_per_sec_accurate_on_sub_50ms_emissions() {
+        let target_bps = 50.0 * 1024.0 * 1024.0;
+        let chunk_bytes: u64 = 256 * 1024;
+        // Simulate 256 KiB emissions every 5 ms (50 MiB/s) across 600 ms.
+        let mut window_bytes: u64 = 0;
+        let mut window_elapsed = Duration::ZERO;
+        let mut smoothed_bps: Option<f64> = None;
+        let mut emitted = Vec::new();
+        for _ in 0..120 {
+            window_bytes += chunk_bytes;
+            window_elapsed += Duration::from_millis(5);
+            let (bps, reset_window) =
+                sample_nisar_ewma_bps(window_bytes, window_elapsed, smoothed_bps);
+            emitted.push(bps);
+            if reset_window {
+                smoothed_bps = Some(bps);
+                window_bytes = 0;
+                window_elapsed = Duration::ZERO;
+            }
+        }
+        assert!(emitted.len() == 120);
+        // Must stay near 50 MiB/s and never collapse to the old 5 MiB/s (256 KiB / 50 ms) cap.
+        let last_bps = *emitted.last().unwrap();
+        assert!(
+            last_bps > target_bps * 0.9 && last_bps < target_bps * 1.1,
+            "expected ~50 MiB/s ({target_bps:.0} B/s), got {last_bps:.0} B/s"
+        );
+        for bps in emitted {
+            assert!(
+                bps > target_bps * 0.85,
+                "sub-50ms emission under-reported speed: {bps:.0} B/s (target {target_bps:.0} B/s)"
+            );
+        }
     }
 }

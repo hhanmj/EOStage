@@ -3554,14 +3554,14 @@ export function TaskDetailView({
                         className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
-                          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
                             <span className="font-mono font-semibold text-sp-text truncate" title={deliveredFilePath ?? readableSceneName}>
                               {fileLabel}
                             </span>
                             {assetBasename && (
                               <span
                                 data-testid={`burst-detail-basename-${entry.item.item_id}`}
-                                className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface-muted px-1.5 py-0.5 font-mono text-[10px] leading-none text-sp-text-muted whitespace-nowrap"
+                                className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface-muted px-2 py-0 font-mono text-xs leading-5 text-sp-text-muted whitespace-nowrap"
                               >
                                 {assetBasename}
                               </span>
