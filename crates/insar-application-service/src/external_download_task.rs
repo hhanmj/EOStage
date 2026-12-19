@@ -1109,11 +1109,43 @@ fn is_v2_nisar_subset_item(item: &insar_core::SnapshotItem) -> bool {
             .contains_key("nisar_subset_prepared_intent_v2_envelope")
 }
 
+fn may_have_nisar_range_workspace(record: &insar_store::StoredTask) -> bool {
+    if record
+        .snapshot
+        .provider_id
+        .to_ascii_lowercase()
+        .contains("nisar")
+    {
+        return true;
+    }
+    if record.snapshot.operation.as_ref().is_some_and(|op| {
+        op.kind.to_ascii_lowercase().contains("nisar")
+            || op
+                .approved_worker_operation
+                .to_ascii_lowercase()
+                .contains("nisar")
+    }) {
+        return true;
+    }
+    record.snapshot.candidates.iter().any(|item| {
+        is_v2_nisar_subset_item(item)
+            || item.provider_id.to_ascii_lowercase().contains("nisar")
+            || item
+                .metadata
+                .get("delivery_kind")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.to_ascii_lowercase().contains("nisar"))
+    })
+}
+
 pub(crate) fn cleanup_cancelled_task_temporary_workspaces(
     record: &insar_store::StoredTask,
     command: &insar_core::StoreTaskCommand,
     has_active_recovery_dep: bool,
 ) {
+    if !may_have_nisar_range_workspace(record) {
+        return;
+    }
     let cancel_all = matches!(command.kind, insar_core::TaskStateCommandKind::CancelTask);
     if record.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
         for item in &record.snapshot.candidates {
@@ -1181,6 +1213,9 @@ pub(crate) fn cleanup_cancelled_task_temporary_workspaces(
 }
 
 pub(crate) fn cleanup_deleted_task_temporary_workspaces(record: &insar_store::StoredTask) {
+    if !may_have_nisar_range_workspace(record) {
+        return;
+    }
     if record.snapshot.provider_id == "open_geodata.nisar_hdf5_subset" {
         for item in &record.snapshot.candidates {
             if let Some(cache_key) = item
@@ -1726,6 +1761,118 @@ mod tests {
         assert_eq!(stalled_row.bytes_per_second, 0.0);
 
         let _ = service.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_nisar_cancelled_or_deleted_tasks_never_touch_insar_nisar_range_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("insar-skip-nisar-cleanup-{}", uuid::Uuid::new_v4()));
+        let output_root = dir.join("output");
+        let nisar_range_parent = output_root.join(".insar-nisar-range");
+
+        let make_stored_task =
+            |task_id: &str, provider_id: &str, op_kind: &str, worker_op: &str| {
+                let item_id = format!("{task_id}:item-1");
+                let runtime = insar_core::TaskRuntimeSnapshot {
+                    task_id: task_id.to_owned(),
+                    status: insar_core::TaskLifecycleStatus::Cancelled,
+                    revision: 1,
+                    updated_at: "2026-12-19T00:00:00Z".to_owned(),
+                    selected_item_ids: vec![item_id.clone()],
+                    checked_item_ids: vec![item_id.clone()],
+                    active_item_ids: vec![],
+                    paused_item_ids: vec![],
+                    queued_item_ids: vec![],
+                    completed_item_ids: vec![],
+                    failed_item_ids: vec![],
+                    skipped_item_ids: vec![],
+                    cancelled_item_ids: vec![item_id.clone()],
+                    task_paused: false,
+                    page_index: 0,
+                    page_size: 1,
+                    concurrency: 1,
+                };
+                runtime.validate().expect("runtime valid");
+                let snapshot = insar_core::FrozenTaskSnapshot {
+                    schema_version: 1,
+                    task_id: task_id.to_owned(),
+                    batch_id: format!("batch-{task_id}"),
+                    provider_id: provider_id.to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Test".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    candidates: vec![insar_core::SnapshotItem {
+                        item_id,
+                        provider_id: provider_id.to_owned(),
+                        display_name: "item".to_owned(),
+                        acquisition_datetime: None,
+                        footprint_geojson: None,
+                        metadata: serde_json::Map::new(),
+                        payload: serde_json::Map::new(),
+                        asset_access: None,
+                        execution_policy: None,
+                    }],
+                    initial_selected_item_ids: vec![format!("{task_id}:item-1")],
+                    output_root: output_root.clone(),
+                    layout: insar_core::DownloadLayout::Direct,
+                    operation: (!op_kind.is_empty()).then(|| insar_core::TaskOperationDescriptor {
+                        operation_id: format!("{task_id}:{worker_op}"),
+                        kind: op_kind.to_owned(),
+                        phase: "download".to_owned(),
+                        region_id: "standalone".to_owned(),
+                        approved_worker_operation: worker_op.to_owned(),
+                        payload: serde_json::Map::new(),
+                    }),
+                    orbit_association: None,
+                };
+                insar_store::StoredTask { snapshot, runtime }
+            };
+
+        let cancel_cmd = insar_core::StoreTaskCommand {
+            kind: insar_core::TaskStateCommandKind::CancelTask,
+            item_ids: vec![],
+        };
+
+        for (task_id, provider_id, op_kind, worker_op) in [
+            ("dem-task-standalone-1", "compat.dem", "dem", "dem_download"),
+            ("task-orbit-1", "sentinel1.orbit", "orbit", "orbit_download"),
+            (
+                "task-gacos-1",
+                "gacos.webform",
+                "gacos",
+                "gacos_manual_request",
+            ),
+            ("task-s1-1", "asf.sentinel1", "", ""),
+        ] {
+            let ws_dir = nisar_range_parent.join(task_id);
+            std::fs::create_dir_all(&ws_dir).unwrap();
+            let stored = make_stored_task(task_id, provider_id, op_kind, worker_op);
+            assert!(!may_have_nisar_range_workspace(&stored));
+            cleanup_cancelled_task_temporary_workspaces(&stored, &cancel_cmd, false);
+            assert!(
+                ws_dir.exists(),
+                "non-NISAR cancel must not touch .insar-nisar-range for {task_id}"
+            );
+            cleanup_deleted_task_temporary_workspaces(&stored);
+            assert!(
+                ws_dir.exists(),
+                "non-NISAR delete must not touch .insar-nisar-range for {task_id}"
+            );
+        }
+
+        // NISAR task still cleans up its unlocked .insar-nisar-range workspace.
+        let nisar_ws = nisar_range_parent.join("task-nisar-v1");
+        std::fs::create_dir_all(&nisar_ws).unwrap();
+        let nisar_stored = make_stored_task("task-nisar-v1", "asf.nisar", "", "");
+        assert!(may_have_nisar_range_workspace(&nisar_stored));
+        cleanup_cancelled_task_temporary_workspaces(&nisar_stored, &cancel_cmd, false);
+        assert!(
+            !nisar_ws.exists(),
+            "NISAR cancel must still clean up its unlocked .insar-nisar-range workspace"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

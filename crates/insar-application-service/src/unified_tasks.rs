@@ -1158,7 +1158,7 @@ impl ApplicationService {
                 };
                 let mut current_rev = revision;
                 let mut last_err = None;
-                let mut completed_snapshot = None;
+                let mut completed_state = None;
                 for attempt in 0..6 {
                     let request = StoreUpdateTaskRequest {
                         task_id: task_id.clone(),
@@ -1171,9 +1171,9 @@ impl ApplicationService {
                         occurred_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     };
-                    match self.update_download_task_with_free_space_probe(&request, probe) {
-                        Ok(snapshot) => {
-                            completed_snapshot = Some(snapshot);
+                    match self.apply_download_task_update_with_free_space_probe(&request, probe) {
+                        Ok(state) => {
+                            completed_state = Some(state);
                             break;
                         }
                         Err(err)
@@ -1271,20 +1271,15 @@ impl ApplicationService {
                         }
                     }
                 }
-                let snapshot = match completed_snapshot {
-                    Some(s) => s,
+                let (revision, status) = match completed_state {
+                    Some(Some(state)) => state,
+                    Some(None) => return Err(invalid("任务状态暂不可用")),
                     None => return Err(task_error(last_err.expect("attempt failed"))),
                 };
-                let task = snapshot
-                    .core
-                    .tasks
-                    .into_iter()
-                    .find(|task| task.task_id == task_id)
-                    .ok_or_else(|| invalid("任务状态暂不可用"))?;
                 TaskRef {
                     task_id,
-                    revision: task.revision,
-                    status: task.status,
+                    revision,
+                    status,
                     created: false,
                     warning: None,
                 }

@@ -99,6 +99,7 @@ export const downloads = {
     fixtureFolderHint: "演示模式下不触达本地文件系统",
     openFolder: "打开目录",
     cancel: "取消",
+    cancelling: "取消中…",
     pause: "暂停",
     resume: "继续",
     open: "打开",

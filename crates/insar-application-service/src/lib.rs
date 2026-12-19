@@ -12754,6 +12754,15 @@ impl ApplicationService {
         request: &StoreUpdateTaskRequest,
         probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
+        let _ = self.apply_download_task_update_with_free_space_probe(request, probe)?;
+        self.with_business_runtime(Self::snapshot_from_runtime)
+    }
+
+    pub(crate) fn apply_download_task_update_with_free_space_probe(
+        &self,
+        request: &StoreUpdateTaskRequest,
+        probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
+    ) -> Result<Option<(u64, TaskLifecycleStatus)>, ApplicationServiceError> {
         let read_reacquire = || {
             self.with_business_runtime(|runtime| {
                 let store = runtime
@@ -12769,7 +12778,15 @@ impl ApplicationService {
         if reacquire {
             match read_reacquire()? {
                 ReacquireEventStatus::Committed => {
-                    return self.with_business_runtime(Self::snapshot_from_runtime)
+                    return self.with_business_runtime(|runtime| {
+                        let store = runtime
+                            .store
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        Ok(store
+                            .load_task_record(&request.task_id)?
+                            .map(|record| (record.runtime.revision, record.runtime.status)))
+                    });
                 }
                 ReacquireEventStatus::Conflict => {
                     return Err(ApplicationServiceError::from(StoreError::AlreadyExists))
@@ -12793,7 +12810,15 @@ impl ApplicationService {
             }
             if let Err(error) = self.ensure_task_session_for_admission(&request.task_id) {
                 if reacquire && matches!(read_reacquire(), Ok(ReacquireEventStatus::Committed)) {
-                    return self.with_business_runtime(Self::snapshot_from_runtime);
+                    return self.with_business_runtime(|runtime| {
+                        let store = runtime
+                            .store
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        Ok(store
+                            .load_task_record(&request.task_id)?
+                            .map(|record| (record.runtime.revision, record.runtime.status)))
+                    });
                 }
                 return Err(error);
             }
@@ -12809,33 +12834,45 @@ impl ApplicationService {
                 | TaskStateCommandKind::RetryItems
                 | TaskStateCommandKind::ReacquireItems
         );
-        let outcome = self.mutate_business_store(|store| {
-            let updated = if retry_command {
-                store.update_task_and_clear_orbit_rechecks(request)?
-            } else {
-                store.update_task(request)?
-            };
-            if matches!(&request.command.kind, TaskStateCommandKind::ResumeTask)
-                && !updated.runtime.paused_item_ids.is_empty()
-            {
-                let digest = Sha256::digest(request.event_id.as_bytes());
-                let event_hash = format!("{digest:x}");
-                store.update_task(&StoreUpdateTaskRequest {
-                    task_id: request.task_id.clone(),
-                    expected_revision: updated.runtime.revision,
-                    command: StoreTaskCommand {
-                        kind: TaskStateCommandKind::ResumeItems,
-                        item_ids: updated.runtime.paused_item_ids.clone(),
-                    },
-                    event_id: format!(
-                        "resume-items-{}-{}",
-                        updated.runtime.revision,
-                        &event_hash[..16]
-                    ),
-                    occurred_at: request.occurred_at.clone(),
-                })?;
-            }
-            Ok(())
+        let outcome = self.with_business_runtime(|runtime| {
+            let result = {
+                let mut store = runtime
+                    .store
+                    .lock()
+                    .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                let mut updated = if retry_command {
+                    store.update_task_and_clear_orbit_rechecks(request)?
+                } else {
+                    store.update_task(request)?
+                };
+                if matches!(&request.command.kind, TaskStateCommandKind::ResumeTask)
+                    && !updated.runtime.paused_item_ids.is_empty()
+                {
+                    let digest = Sha256::digest(request.event_id.as_bytes());
+                    let event_hash = format!("{digest:x}");
+                    updated = store.update_task(&StoreUpdateTaskRequest {
+                        task_id: request.task_id.clone(),
+                        expected_revision: updated.runtime.revision,
+                        command: StoreTaskCommand {
+                            kind: TaskStateCommandKind::ResumeItems,
+                            item_ids: updated.runtime.paused_item_ids.clone(),
+                        },
+                        event_id: format!(
+                            "resume-items-{}-{}",
+                            updated.runtime.revision,
+                            &event_hash[..16]
+                        ),
+                        occurred_at: request.occurred_at.clone(),
+                    })?;
+                }
+                Ok::<_, ApplicationServiceError>((updated.runtime.revision, updated.runtime.status))
+            }?;
+            runtime
+                .scheduler
+                .as_ref()
+                .expect("business runtime guard established scheduler availability")
+                .wake();
+            Ok(Some(result))
         });
         if outcome.is_ok()
             && matches!(

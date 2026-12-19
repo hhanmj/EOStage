@@ -34,11 +34,6 @@ import {
   type HlsBandPreset,
   type Sentinel2BandPreset,
 } from "@/lib/sentinel2BandSelection";
-import { setPreciseOrbitPreference } from "@/lib/preciseOrbitPreferences";
-import {
-  setSavedCompanionGacosPreference,
-  setSavedCompanionOrbitPreference,
-} from "@/lib/companionDownloadLogic";
 import {
   beginDownloadDestinationConfirmation,
   downloadDestinationConfirmationReducer,
@@ -251,6 +246,8 @@ export interface DownloadDestinationConfirmationProps {
     demExportSarscape?: boolean;
     outputDir: string;
   }) => Promise<void>;
+  /** When true, the regular `onConfirm` branch owns deferred companion execution (non-blocking handoff). */
+  deferCompanionsToOnConfirm?: boolean;
   duplicateMatches?: { scene_id: string; path: string; size_bytes?: number }[];
   precheckResult?: ExistingDownloadPrecheckResult | null;
   precheckLoading?: boolean;
@@ -278,6 +275,7 @@ export function DownloadDestinationConfirmation({
   onConfirmNisarSubset,
   onConfirmOpticalDelivery,
   onConfirmSarCompanions,
+  deferCompanionsToOnConfirm = false,
   duplicateMatches,
   precheckResult,
   precheckLoading,
@@ -586,7 +584,7 @@ export function DownloadDestinationConfirmation({
               }
             : undefined,
         );
-        if (onConfirmSarCompanions && showSentinel1Companions) {
+        if (onConfirmSarCompanions && showSentinel1Companions && !deferCompanionsToOnConfirm) {
           const includeOrbit = state.draft.acquisition.frozenParameters.download_orbit === true;
           const includeGacos = state.draft.acquisition.frozenParameters.request_gacos === true;
           await onConfirmSarCompanions({
@@ -1038,13 +1036,6 @@ export function DownloadDestinationConfirmation({
                 onChange={(event) => {
                   const enabled = event.target.checked;
                   dispatch({ type: "companion_orbit_changed", enabled });
-                  const sourceKey = typeof state.draft.acquisition.frozenParameters.source_key === "string"
-                    ? state.draft.acquisition.frozenParameters.source_key
-                    : "";
-                  if (sourceKey) {
-                    setPreciseOrbitPreference(sourceKey, enabled);
-                    setSavedCompanionOrbitPreference(sourceKey, enabled);
-                  }
                 }}
               />
               <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
@@ -1071,12 +1062,6 @@ export function DownloadDestinationConfirmation({
                 onChange={(event) => {
                   const enabled = event.target.checked;
                   dispatch({ type: "companion_gacos_changed", enabled });
-                  const sourceKey = typeof state.draft.acquisition.frozenParameters.source_key === "string"
-                    ? state.draft.acquisition.frozenParameters.source_key
-                    : "";
-                  if (sourceKey) {
-                    setSavedCompanionGacosPreference(sourceKey, enabled);
-                  }
                 }}
               />
               <span>{t("panels.downloadDestination.companionGacosWithZtd", { label: t("panels.downloadDestination.companionGacos") })}</span>

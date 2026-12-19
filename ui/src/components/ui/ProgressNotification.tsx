@@ -18,6 +18,7 @@ import { lookupSubsetSizeEstimate } from "@/lib/subsetSizeEstimateRegistry";
 import { isDownloadSpeedStale, isNisarSubsetTaskLike } from "@/shell/api/taskCardLogic";
 import { formatBytes } from "@/shell/api/rowProjection";
 import { stripInternalDiagnosticSuffix } from "@/shell/api/resultListLogic";
+import { t } from "@/i18n";
 
 export const DOWNLOAD_TOAST_AUTO_DISMISS_MS = 2000;
 export const PROGRESS_TOAST_EXIT_MS = 260;
@@ -41,7 +42,7 @@ export interface ProgressNotificationHostProps {
   onDismissTaskNotification?: (taskId: string) => void;
   onDismissPreparation?: (id: string) => void;
   onOpenTask?: (taskId: string) => void;
-  onCancelTask?: (task: ApplicationTask) => void;
+  onCancelTask?: (task: ApplicationTask) => void | Promise<void>;
   onOpenDownloads?: () => void;
 }
 
@@ -56,7 +57,7 @@ interface ProjectedCard {
   detailLine: string;
   etaLine: string;
   reassureLine: string;
-  onCancel?: () => void;
+  onCancel?: () => void | Promise<void>;
   onDismiss?: () => void;
   onAutoDismissCleanup?: () => void;
   onOpen?: () => void;
@@ -90,7 +91,17 @@ export function ProgressNotificationHost({
   const [autoDismissedPhases, setAutoDismissedPhases] = useState<Set<string>>(() => new Set());
   const [exitingCardIds, setExitingCardIds] = useState<Set<string>>(() => new Set());
   const [pausedCardIds, setPausedCardIds] = useState<Set<string>>(() => new Set());
+  const [cancellingCardIds, setCancellingCardIds] = useState<Set<string>>(() => new Set());
   const [dragState, setDragState] = useState<{ id: string; startX: number; offsetX: number } | null>(null);
+  const cancellingCardIdsRef = useRef<Set<string>>(cancellingCardIds);
+  cancellingCardIdsRef.current = cancellingCardIds;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Track start times, active->terminal transitions, and per-session ETA baselines
   // in state synchronized via useEffect (never mutating refs during render) and prune
@@ -744,6 +755,7 @@ export function ProgressNotificationHost({
   );
 
   const resumeCardTimer = useCallback((cardId: string) => {
+    if (cancellingCardIdsRef.current.has(cardId)) return;
     setPausedCardIds((prev) => {
       if (!prev.has(cardId)) return prev;
       const copy = new Set(prev);
@@ -751,6 +763,46 @@ export function ProgressNotificationHost({
       return copy;
     });
   }, []);
+
+  const handleCancelCard = useCallback(
+    (cardId: string, onCancel: () => void | Promise<void>) => {
+      if (cancellingCardIdsRef.current.has(cardId)) return;
+      pauseCardTimer(cardId);
+      setCancellingCardIds((prev) => {
+        if (prev.has(cardId)) return prev;
+        const copy = new Set(prev);
+        copy.add(cardId);
+        return copy;
+      });
+      let pending: void | Promise<void>;
+      try {
+        pending = onCancel();
+      } catch {
+        // Caller surfaces real error feedback; re-enable button below.
+        setCancellingCardIds((prev) => {
+          if (!prev.has(cardId)) return prev;
+          const copy = new Set(prev);
+          copy.delete(cardId);
+          return copy;
+        });
+        return;
+      }
+      void Promise.resolve(pending)
+        .catch(() => {
+          // Caller surfaces real error feedback; re-enable button below.
+        })
+        .finally(() => {
+          if (!mountedRef.current) return;
+          setCancellingCardIds((prev) => {
+            if (!prev.has(cardId)) return prev;
+            const copy = new Set(prev);
+            copy.delete(cardId);
+            return copy;
+          });
+        });
+    },
+    [pauseCardTimer]
+  );
 
   useEffect(() => {
     const activeMap = new Map(cards.map((c) => [c.id, c]));
@@ -970,15 +1022,20 @@ export function ProgressNotificationHost({
                 )}
 
                 <div className="flex items-center gap-1 shrink-0">
-                  {card.status === "running" && card.onCancel && (
-                    <button
-                      type="button"
-                      onClick={card.onCancel}
-                      className="text-[12px] font-medium text-sp-text-muted hover:text-sp-text px-1.5 py-0.5 rounded hover:bg-sp-hover cursor-pointer transition-colors"
-                    >
-                      取消
-                    </button>
-                  )}
+                  {card.status === "running" && card.onCancel && (() => {
+                    const isCancelling = cancellingCardIds.has(card.id);
+                    return (
+                      <button
+                        type="button"
+                        disabled={isCancelling}
+                        aria-busy={isCancelling}
+                        onClick={() => handleCancelCard(card.id, card.onCancel!)}
+                        className="text-[12px] font-medium text-sp-text-muted hover:text-sp-text px-1.5 py-0.5 rounded hover:bg-sp-hover cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-sp-text-muted"
+                      >
+                        {isCancelling ? t("downloads.task.cancelling") : t("downloads.task.cancel")}
+                      </button>
+                    );
+                  })()}
                   {card.onDismiss && (
                     <button
                       type="button"
