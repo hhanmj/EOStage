@@ -1720,24 +1720,91 @@ impl NisarSubsetScienceAccountingV2 {
 }
 
 /// Verified completed science range bytes recorded in `science-checkpoint-v2.json`
-/// for the matching physical plan, or `0` when absent or unreadable. Never
-/// consults sparse `ranges.part` logical file length (`metadata().len()`).
+/// for the matching task, item, and physical plan, or `0` when absent,
+/// unparsable, tampered, or failing canonical digest / range-binding invariants.
+/// Never consults sparse `ranges.part` logical file length (`metadata().len()`).
 pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
     workspace: &Hdf5RangeWorkspaceV1,
+    work: &DownloadWork,
     physical_plan: &NisarSubsetPhysicalExecutionPlanV2,
 ) -> u64 {
     let Ok(Some(raw)) = workspace.load_science_checkpoint_v2() else {
         return 0;
     };
-    let Ok(checkpoint) = serde_json::from_str::<NisarSubsetScienceCheckpointV2>(&raw) else {
+    let Ok(checkpoint) = parse_checkpoint_canonical_json(&raw) else {
         return 0;
     };
-    if checkpoint.physical_plan_sha256 != physical_plan.physical_plan_sha256() {
+    let Ok(planned_ranges) = physical_plan.execution_transfer_ranges() else {
+        return 0;
+    };
+    let Ok(recomputed_sha256) = checkpoint.recompute_sha256() else {
+        return 0;
+    };
+    if checkpoint.checkpoint_contract != SCIENCE_CHECKPOINT_CONTRACT_V2
+        || checkpoint.schema_version != SCIENCE_CHECKPOINT_SCHEMA_VERSION_V2
+        || checkpoint.task_id != work.task.task_id
+        || checkpoint.item_id != work.item.item_id
+        || checkpoint.prepared_intent_sha256 != physical_plan.prepared_intent_sha256()
+        || checkpoint.final_plan_sha256 != physical_plan.final_plan_sha256()
+        || checkpoint.physical_plan_sha256 != physical_plan.physical_plan_sha256()
+        || checkpoint.inventory_sha256 != physical_plan.inventory_sha256()
+        || checkpoint.inventory_evidence_sha256 != physical_plan.inventory_evidence_sha256()
+        || checkpoint.source_graph_sha256 != physical_plan.source_graph_sha256()
+        || checkpoint.source_product_identity != *physical_plan.source_product_identity()
+        || checkpoint.source_asset_identity != *physical_plan.source_asset_identity()
+        || checkpoint.source_validator != *physical_plan.source_validator()
+        || checkpoint.source_validator_sha256 != physical_plan.source_validator_sha256()
+        || checkpoint.source_size != physical_plan.source_size()
+        || checkpoint.planned_ranges != planned_ranges
+        || !valid_sha256(&checkpoint.lineage_key_sha256)
+        || !valid_sha256(&checkpoint.execution_binding_sha256)
+        || !valid_sha256(&checkpoint.part_identity_sha256)
+        || !valid_sha256(&checkpoint.checkpoint_sha256)
+        || recomputed_sha256 != checkpoint.checkpoint_sha256
+        || checkpoint.completed_ranges.len() > checkpoint.planned_ranges.len()
+    {
         return 0;
     }
-    checkpoint.completed_ranges.iter().fold(0_u64, |acc, r| {
-        acc.saturating_add(r.end_exclusive.saturating_sub(r.start))
-    })
+    let mut completed_bytes = 0_u64;
+    let mut previous_index = None;
+    let mut seen_leader_indices = std::collections::BTreeSet::new();
+    for completed in &checkpoint.completed_ranges {
+        let index = usize::from(completed.index);
+        let Some(planned) = checkpoint.planned_ranges.get(index) else {
+            return 0;
+        };
+        let request_count_valid = match completed.coalesced_with_range_index {
+            Some(leader_idx) => {
+                completed.request_count == 0
+                    && leader_idx < completed.index
+                    && seen_leader_indices.contains(&leader_idx)
+            }
+            None => {
+                seen_leader_indices.insert(completed.index);
+                completed.request_count > 0
+            }
+        };
+        if previous_index.is_some_and(|previous| previous >= completed.index)
+            || completed.start != planned.start()
+            || completed.end_exclusive != planned.end_exclusive()
+            || !request_count_valid
+            || !valid_sha256(&completed.response_sha256)
+            || !completed
+                .allocated_range_evidence
+                .covers_exactly(completed.start, completed.end_exclusive)
+        {
+            return 0;
+        }
+        previous_index = Some(completed.index);
+        let Ok(len) = planned.len() else {
+            return 0;
+        };
+        let Some(next_total) = completed_bytes.checked_add(len) else {
+            return 0;
+        };
+        completed_bytes = next_total;
+    }
+    completed_bytes
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

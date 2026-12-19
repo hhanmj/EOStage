@@ -16584,3 +16584,103 @@ fn discovery_failure_persist_error_is_surfaced_in_planning_diagnostic() {
     assert!(diag.contains("discovery_persist_error="), "{diag}");
     let _ = std::fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn verified_completed_science_bytes_rejects_tampered_or_mismatched_checkpoint() {
+    let (case, intent, bootstrap, source_path) = concrete_fixture(
+        "verified-bytes-tampered-checkpoint",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let mut work = work(&case, &intent);
+    let completed = plan_and_freeze_nisar_subset_v2_with(
+        &work,
+        &WorkerControl::default(),
+        bootstrap.as_ref(),
+        |ready, _| Ok(ready.proposed_plan),
+    )
+    .unwrap();
+    embed_nisar_subset_plan_v2_envelope(&mut work.item.metadata, completed.frozen_plan()).unwrap();
+    let physical = completed.physical_execution_plan();
+    let responses = exact_science_responses(&source_path, physical, 0);
+    let server = ScienceServer::new(responses);
+    let strong_etag = physical.source_validator().value.clone();
+    let initial_asset =
+        science_asset_with_bearer(&server.url_root, physical, &strong_etag, "tok-valid");
+    let anchor = ScienceCheckpointAnchorFixture::default();
+    let authority = science_authority(
+        bootstrap.as_ref(),
+        &initial_asset,
+        &work,
+        &completed,
+        &anchor,
+    );
+    let executor = crate::nisar_science_transfer_v2::NisarSubsetScienceRangeExecutorV2::new(
+        science_http(),
+        initial_asset,
+    )
+    .unwrap();
+    let result = executor
+        .execute_with_progress(
+            &work,
+            &completed,
+            &authority,
+            &WorkerControl::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert!(result.complete());
+    let _ = server.finish();
+
+    let ws = bootstrap.science_workspace_v2();
+    let real_bytes =
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws, &work, physical,
+        );
+    assert!(
+        real_bytes > 0,
+        "valid canonical checkpoint must credit bytes"
+    );
+
+    let raw = ws.load_science_checkpoint_v2().unwrap().unwrap();
+    // 1) Wrong task_id / item_id must credit 0 bytes even with valid checkpoint digest.
+    let mut wrong_work = work.clone();
+    wrong_work.item.item_id = "different-item".to_owned();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws,
+            &wrong_work,
+            physical,
+        ),
+        0
+    );
+
+    // 2) Tampered checkpoint_sha256 (matching plan SHA) must credit 0 bytes.
+    let mut tampered: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    tampered["checkpoint_sha256"] = serde_json::Value::String("0".repeat(64));
+    ws.persist_science_checkpoint_v2(&serde_json::to_string(&tampered).unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws, &work, physical,
+        ),
+        0
+    );
+
+    // 3) Forged unverified/zero-evidence range (matching plan SHA) must credit 0 bytes.
+    let mut forged: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    if let Some(first) = forged["completed_ranges"]
+        .as_array_mut()
+        .and_then(|arr| arr.first_mut())
+    {
+        first["response_sha256"] = serde_json::Value::String("bad".to_owned());
+    }
+    ws.persist_science_checkpoint_v2(&serde_json::to_string(&forged).unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::nisar_science_transfer_v2::verified_completed_science_bytes_from_checkpoint_v2(
+            ws, &work, physical,
+        ),
+        0
+    );
+}
