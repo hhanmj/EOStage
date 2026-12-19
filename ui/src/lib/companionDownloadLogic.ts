@@ -674,3 +674,20 @@ export function estimateGacosRequests(
     spatialBlocks,
   };
 }
+
+/**
+ * 合并主任务警告与多个配套下载警告（如精密轨道、GACOS、参考 DEM），保持顺序、去重且不互相覆盖。
+ */
+export function mergeCompanionWarnings(
+  parts: ReadonlyArray<string | null | undefined>
+): string | null {
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const part of parts) {
+    const trimmed = typeof part === "string" ? part.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ordered.push(trimmed);
+  }
+  return ordered.length > 0 ? ordered.join("；") : null;
+}

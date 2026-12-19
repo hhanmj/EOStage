@@ -6585,6 +6585,16 @@ pub fn inspect_runtime_components() -> Result<RuntimeComponentsReport, String> {
 pub(crate) fn inspect_runtime_components_with(
     inputs: &insar_gis::RuntimeRootInputs,
 ) -> Result<RuntimeComponentsReport, String> {
+    inspect_runtime_components_with_probe(inputs, insar_gis::probe_gis_runtime_libraries)
+}
+
+pub(crate) fn inspect_runtime_components_with_probe<F>(
+    inputs: &insar_gis::RuntimeRootInputs,
+    mut load_probe: F,
+) -> Result<RuntimeComponentsReport, String>
+where
+    F: FnMut(&std::path::Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
     let Ok(roots) = discover_component_execution_roots_with(inputs) else {
         // Current/legacy alias with no separate non-legacy anchor: fail closed
         // directly in memory without probing any filesystem path.
@@ -6594,9 +6604,10 @@ pub(crate) fn inspect_runtime_components_with(
     let Some(primary) = iter.next() else {
         return Ok(disabled_alias_runtime_components_report());
     };
-    let mut report = inspect_runtime_components_at(&primary)?;
+    let mut report = inspect_runtime_components_at_with_probe(&primary, &mut load_probe)?;
     for sec_root in iter {
-        if let Ok(sec_report) = inspect_runtime_components_at(&sec_root) {
+        if let Ok(sec_report) = inspect_runtime_components_at_with_probe(&sec_root, &mut load_probe)
+        {
             merge_runtime_component_reports(&mut report, &sec_report);
         }
     }
@@ -6606,6 +6617,16 @@ pub(crate) fn inspect_runtime_components_with(
 pub fn inspect_runtime_components_at(
     root: &std::path::Path,
 ) -> Result<RuntimeComponentsReport, String> {
+    inspect_runtime_components_at_with_probe(root, insar_gis::probe_gis_runtime_libraries)
+}
+
+pub(crate) fn inspect_runtime_components_at_with_probe<F>(
+    root: &std::path::Path,
+    mut load_probe: F,
+) -> Result<RuntimeComponentsReport, String>
+where
+    F: FnMut(&std::path::Path, &insar_gis::NativeGisRuntimeIdentity) -> Result<(), String>,
+{
     let current_exe = std::env::current_exe().ok();
     let root = root.to_path_buf();
 
@@ -6673,7 +6694,11 @@ pub fn inspect_runtime_components_at(
                 }
                 let all_present = expected_files > 0 && existing_files == expected_files;
                 let closure_check = insar_gis::validate_gis_runtime_dir(&gis_dir);
-                let is_ready = all_present && closure_check.is_ok();
+                let load_check = match &closure_check {
+                    Ok(validated_id) => load_probe(&gis_dir, validated_id),
+                    Err(_) => Ok(()),
+                };
+                let is_ready = all_present && closure_check.is_ok() && load_check.is_ok();
                 components.push(RuntimeComponentItem {
                     id: "native-gis-runtime".to_string(),
                     name: "Native GIS 高级地理信息引擎".to_string(),
@@ -6692,6 +6717,8 @@ pub fn inspect_runtime_components_at(
                         format!("包含 GDAL/PROJ 私有动态库与投影定义 ({existing_files} 个文件)")
                     } else if let Err(reason) = closure_check {
                         format!("运行时完整性校验未通过: {reason}")
+                    } else if let Err(loader_reason) = load_check {
+                        loader_reason
                     } else {
                         format!("运行时文件不完整: 已找到 {existing_files}/{expected_files} 个文件")
                     },
@@ -17102,7 +17129,8 @@ mod extension_hub_and_component_install_tests {
             discover_runtime_root_opt_with(&inputs),
             Some(legacy_root.clone())
         );
-        let report = inspect_runtime_components_with(&inputs).expect("inspect legacy");
+        let report =
+            inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).expect("inspect legacy");
         let gis_item = report
             .components
             .iter()
@@ -17118,7 +17146,7 @@ mod extension_hub_and_component_install_tests {
         assert_eq!(egm96_item.status, "ready");
         assert!(egm96_item.verified);
 
-        let engine = LazyNativeGisEngine::discover_product_with(&inputs);
+        let engine = LazyNativeGisEngine::discover_product_with_probe(&inputs, |_, _| Ok(()));
         assert!(engine.is_discovered());
         assert_eq!(
             engine.runtime_identity().map(|i| i.root()),
@@ -17129,12 +17157,36 @@ mod extension_hub_and_component_install_tests {
             Some(legacy_root.join("runtime/vertical-grids").as_path())
         );
 
-        let geodata_engine = crate::geodata_tools::discover_native_gis_engine_with(&inputs);
+        let geodata_engine =
+            crate::geodata_tools::discover_native_gis_engine_with_probe(&inputs, |_, _| Ok(()));
         assert!(geodata_engine.is_discovered());
         assert_eq!(
             geodata_engine.runtime_identity().map(|i| i.root()),
             Some(legacy_root.join("runtime/gis").as_path())
         );
+
+        // With the REAL loadability probe, fake dylib bytes report partial/unverified
+        // and fail fast before DEM download.
+        let real_report = inspect_runtime_components_with(&inputs).expect("real probe inspect");
+        let real_gis = real_report
+            .components
+            .iter()
+            .find(|c| c.id == "native-gis-runtime")
+            .unwrap();
+        assert_eq!(real_gis.status, "partial", "detail: {}", real_gis.detail);
+        assert!(!real_gis.verified);
+        assert!(
+            real_gis.detail.contains("动态库加载失败"),
+            "detail: {}",
+            real_gis.detail
+        );
+        assert!(
+            !real_gis.detail.contains(&base.display().to_string()),
+            "detail must not leak host path: {}",
+            real_gis.detail
+        );
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+        assert!(!crate::geodata_tools::discover_native_gis_engine_with(&inputs).is_discovered());
 
         // Tampering a legacy GIS file (same length) makes BOTH fallback and direct inspect reject it
         let mut tampered = b"LEGACY_GDAL_DYLIB_FIXTURE_BYTES".to_vec();
@@ -17183,7 +17235,7 @@ mod extension_hub_and_component_install_tests {
             discover_runtime_root_opt_with(&inputs),
             Some(user_root.clone())
         );
-        let report = inspect_runtime_components_with(&inputs).unwrap();
+        let report = inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).unwrap();
         let gis_item = report
             .components
             .iter()
@@ -17347,8 +17399,13 @@ mod extension_hub_and_component_install_tests {
                 initial_lazy,
             );
 
-        // 1. Hot-refresh discovers the validated legacy root and marks DEM conversion executable
-        assert!(state.refresh_native_gis_runtime_for(&inputs));
+        // 0. Real loadability probe rejects fake dylib bytes during hot-refresh
+        assert!(!state.refresh_native_gis_runtime_for(&inputs));
+
+        // 1. Closure-only hot-refresh discovers the validated legacy root and marks DEM conversion executable
+        assert!(state.refresh_native_gis_runtime_with(
+            LazyNativeGisEngine::discover_product_with_probe(&inputs, |_, _| Ok(())),
+        ));
         let cap_legacy = state
             .effective_capability("capability.dem.user-local.convert.v1")
             .unwrap()
@@ -17523,7 +17580,7 @@ mod extension_hub_and_component_install_tests {
         tampered[0] = b'X';
         std::fs::write(user_root.join("runtime/gis/bin/libgdal.bin"), &tampered).unwrap();
 
-        let report = inspect_runtime_components_with(&inputs).unwrap();
+        let report = inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).unwrap();
         let gis_item = report
             .components
             .iter()
@@ -17688,7 +17745,8 @@ mod extension_hub_and_component_install_tests {
             discover_runtime_root_result_with(&alias_with_env_inputs).unwrap(),
             alt_env_root
         );
-        let env_report = inspect_runtime_components_with(&alias_with_env_inputs).unwrap();
+        let env_report =
+            inspect_runtime_components_with_probe(&alias_with_env_inputs, |_, _| Ok(())).unwrap();
         for cid in ["native-gis-runtime", "vertical-grid-egm96"] {
             let item = env_report.components.iter().find(|c| c.id == cid).unwrap();
             assert_eq!(
@@ -17699,7 +17757,8 @@ mod extension_hub_and_component_install_tests {
         }
         let expected_env_gis = alt_env_root.join("runtime/gis");
         let expected_env_grids = alt_env_root.join("runtime/vertical-grids");
-        let lazy_env_engine = LazyNativeGisEngine::discover_product_with(&alias_with_env_inputs);
+        let lazy_env_engine =
+            LazyNativeGisEngine::discover_product_with_probe(&alias_with_env_inputs, |_, _| Ok(()));
         assert!(lazy_env_engine.is_discovered());
         assert_eq!(
             lazy_env_engine.runtime_identity().map(|id| id.root()),
@@ -17709,8 +17768,10 @@ mod extension_hub_and_component_install_tests {
             lazy_env_engine.vertical_grid_root(),
             Some(expected_env_grids.as_path())
         );
-        let geodata_env_engine =
-            crate::geodata_tools::discover_native_gis_engine_with(&alias_with_env_inputs);
+        let geodata_env_engine = crate::geodata_tools::discover_native_gis_engine_with_probe(
+            &alias_with_env_inputs,
+            |_, _| Ok(()),
+        );
         assert!(geodata_env_engine.is_discovered());
         assert_eq!(
             geodata_env_engine.runtime_identity().map(|id| id.root()),
@@ -17721,8 +17782,9 @@ mod extension_hub_and_component_install_tests {
             Some(expected_env_grids.as_path())
         );
         let geodata_env_coord =
-            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with(
+            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with_probe(
                 &alias_with_env_inputs,
+                |_, _| Ok(()),
             );
         assert!(geodata_env_coord.is_discovered());
         assert_eq!(
@@ -17748,12 +17810,16 @@ mod extension_hub_and_component_install_tests {
             discover_runtime_root_opt_with(&alias_with_exe_inputs),
             Some(alt_exe_root.clone())
         );
-        let lazy_exe_engine = LazyNativeGisEngine::discover_product_with(&alias_with_exe_inputs);
-        let geodata_exe_engine =
-            crate::geodata_tools::discover_native_gis_engine_with(&alias_with_exe_inputs);
+        let lazy_exe_engine =
+            LazyNativeGisEngine::discover_product_with_probe(&alias_with_exe_inputs, |_, _| Ok(()));
+        let geodata_exe_engine = crate::geodata_tools::discover_native_gis_engine_with_probe(
+            &alias_with_exe_inputs,
+            |_, _| Ok(()),
+        );
         let geodata_exe_coord =
-            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with(
+            crate::geodata_tools::discover_native_gis_engine_for_coordinate_with_probe(
                 &alias_with_exe_inputs,
+                |_, _| Ok(()),
             );
         let expected_exe_gis = alt_exe_root.join("runtime/gis");
         assert!(lazy_exe_engine.is_discovered());
@@ -17785,7 +17851,7 @@ mod extension_hub_and_component_install_tests {
             legacy_roots: vec![legacy_1.clone()],
         };
         assert_eq!(discover_runtime_root_opt_with(&dev_inputs), Some(dev_repo));
-        let dev_report = inspect_runtime_components_with(&dev_inputs).unwrap();
+        let dev_report = inspect_runtime_components_with_probe(&dev_inputs, |_, _| Ok(())).unwrap();
         assert_eq!(
             dev_report
                 .components
@@ -17795,7 +17861,10 @@ mod extension_hub_and_component_install_tests {
                 .status,
             "ready"
         );
-        assert!(LazyNativeGisEngine::discover_product_with(&dev_inputs).is_discovered());
+        assert!(
+            LazyNativeGisEngine::discover_product_with_probe(&dev_inputs, |_, _| Ok(()))
+                .is_discovered()
+        );
 
         // m2: direct mutation target guard rejects legacy targets
         assert!(inputs
@@ -17876,7 +17945,7 @@ mod extension_hub_and_component_install_tests {
 
         // Both inspect AND CLI execution discovery resolve the user-installed binaries
         // and the sibling DuckDB spatial extension from user_root.
-        let report = inspect_runtime_components_with(&inputs).unwrap();
+        let report = inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).unwrap();
         for cid in ["native-gis-runtime", "whitebox-cli", "duckdb-cli"] {
             let item = report.components.iter().find(|c| c.id == cid).unwrap();
             assert_eq!(item.status, "ready", "expected {cid} ready");

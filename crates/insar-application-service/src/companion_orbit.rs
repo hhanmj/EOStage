@@ -23,26 +23,57 @@ fn burst_parent_scene_from_url(url: &str) -> Option<String> {
     Some(scene.scene_id)
 }
 
+fn parse_parent_slc_scene_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let stem = trimmed.strip_suffix("-SLC").unwrap_or(trimmed);
+    insar_core::parse_sentinel1_identifier(stem)
+        .ok()
+        .filter(|scene| scene.product_type == "SLC")
+        .map(|scene| scene.scene_id)
+}
+
 /// Orbit scheduled-fetch S4 (review finding 6): the parent scene id from the
-/// frozen identity — the parent product's scene id carried in the asset
-/// metadata (`scene_id`, cloned from the parent when the burst task froze),
-/// with the parent's `ASF::SLC-BURST::{scene}` item id in
-/// `payload.source_item_id` as the fallback. Identity is authoritative; the
-/// URL is only a cross-check.
+/// frozen identity — direct `metadata.scene_id` / `payload.source_item_id`
+/// (`ASF::SLC-BURST::{scene}`), plus the authoritative ASF UMM
+/// `InputGranules` array carried in real `SLC-BURST` records where
+/// `metadata.scene_id` is the burst ID (`S1_*_BURST`). Fails closed if
+/// identity fields name conflicting distinct parent SLC scenes; the official
+/// asset URL remains a mandatory cross-check.
 fn burst_parent_scene_from_identity(item: &SnapshotItem) -> Option<String> {
-    let candidates = [
+    let mut resolved = std::collections::BTreeSet::new();
+    for name in [
         item.metadata.get("scene_id").and_then(Value::as_str),
         item.payload
             .get("source_item_id")
             .and_then(Value::as_str)
             .and_then(|source| source.strip_prefix("ASF::SLC-BURST::")),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .find_map(|name| insar_core::parse_sentinel1_identifier(name).ok())
-        .filter(|scene| scene.product_type == "SLC")
-        .map(|scene| scene.scene_id)
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(scene_id) = parse_parent_slc_scene_id(name) {
+            resolved.insert(scene_id);
+        }
+    }
+    if let Some(input_granules) = item
+        .metadata
+        .get("native_metadata")
+        .and_then(|v| v.get("raw_authority"))
+        .and_then(|v| v.get("umm"))
+        .and_then(|v| v.get("InputGranules"))
+        .and_then(Value::as_array)
+    {
+        for entry in input_granules.iter().filter_map(Value::as_str) {
+            if let Some(scene_id) = parse_parent_slc_scene_id(entry) {
+                resolved.insert(scene_id);
+            }
+        }
+    }
+    if resolved.len() == 1 {
+        resolved.into_iter().next()
+    } else {
+        None
+    }
 }
 
 /// Orbit scheduled-fetch S4 (review finding 3): what the companion builder
@@ -767,17 +798,14 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Review finding 2: re-issuing `Some(true)` against a live reused task
-    /// never errors — the reuse check runs before the explicit-request
-    /// refusals — and the TaskRef carries the orbit warning: the reused
-    /// task's companion state (created then or not) rides along as
-    /// 「已复用现有任务，精密轨道未附带」 when no companion exists.
+    /// Re-issuing explicit `Some(true)` against a live reused task whose
+    /// `-orbit` companion is missing auto-attaches it without failing or
+    /// duplicating the main task; a third call stays idempotent.
     #[test]
-    fn reusing_with_explicit_orbit_never_errors_and_warns() {
+    fn reusing_with_explicit_orbit_auto_attaches_missing_companion_idempotently() {
         let root = s4_root("reuse-explicit");
         let app = s4_service(&root.join("tasks.sqlite3"), true, true);
         s4_seed(&app, true);
-        // Create the task once with the companion declined (no companion).
         let mut declined = s4_options();
         declined.include_precise_orbit = Some(false);
         let first = app
@@ -789,8 +817,6 @@ mod tests {
             )
             .unwrap();
         assert!(first.created);
-        // Re-issue with Some(true): the task is reused, never an error, and
-        // the ref carries the typed reuse warning.
         let mut explicit = s4_options();
         explicit.include_precise_orbit = Some(true);
         let second = app
@@ -798,27 +824,46 @@ mod tests {
                 "s4-source-batch".to_owned(),
                 0,
                 vec!["product-0".to_owned()],
-                explicit,
+                explicit.clone(),
             )
             .expect("re-issuing Some(true) against a live task never errors");
         assert!(!second.created);
         assert_eq!(first.task_id, second.task_id);
-        assert_eq!(
-            second.warning.as_deref(),
-            Some("已复用现有任务，精密轨道未附带"),
-            "the reuse names why no companion rides along"
+        assert!(
+            second.warning.is_none(),
+            "auto-attach succeeded cleanly: {second:?}"
         );
+        let companion_id = format!("{}-orbit", second.task_id);
+        let third = app
+            .create_task(
+                "s4-source-batch".to_owned(),
+                0,
+                vec!["product-0".to_owned()],
+                explicit,
+            )
+            .expect("third call stays idempotent");
+        assert!(!third.created);
+        assert_eq!(first.task_id, third.task_id);
+        assert!(third.warning.is_none());
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let companion = store
+                .load_task(&companion_id)?
+                .expect("missing companion must be attached on explicit reuse");
+            assert_eq!(companion.snapshot.candidates.len(), 1);
+            Ok(())
+        })
+        .unwrap();
         app.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Review finding 2: the reuse check runs before the Some(true)
-    /// refusals — re-issuing `Some(true)` against a live task never errors
-    /// even when the orbit capability is unavailable.
+    /// Re-issuing `Some(true)` against a live task when orbit capability is
+    /// unavailable still reuses the task without error and surfaces a truthful
+    /// capability-unavailable warning.
     #[test]
     fn reusing_with_explicit_orbit_and_unavailable_capability_still_reuses() {
         let root = s4_root("reuse-explicit-no-capability");
-        // Create the task while the capability is available.
         {
             let app = s4_service(&root.join("tasks.sqlite3"), true, true);
             s4_seed(&app, true);
@@ -835,8 +880,6 @@ mod tests {
             assert!(first.created);
             app.shutdown().unwrap();
         }
-        // Reopen with the orbit capability unavailable: re-issuing Some(true)
-        // against the live task must reuse it, not refuse.
         let app = s4_service(&root.join("tasks.sqlite3"), false, true);
         let mut explicit = s4_options();
         explicit.include_precise_orbit = Some(true);
@@ -851,7 +894,7 @@ mod tests {
         assert!(!second.created);
         assert_eq!(
             second.warning.as_deref(),
-            Some("已复用现有任务，精密轨道未附带"),
+            Some("精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道"),
         );
         app.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -987,6 +1030,209 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn real_asf_burst_parent(
+        burst_id: &str,
+        url_parent_scene: &str,
+        input_granules: &[&str],
+        acquisition: &str,
+    ) -> SnapshotItem {
+        let parent_key = format!("ASF::SLC-BURST::{burst_id}");
+        let assets = ["7.tiff", "7.xml"]
+            .into_iter()
+            .map(|file| {
+                let asset_key = format!("{burst_id}:{file}");
+                insar_core::ProviderAsset {
+                    stable_asset_key: Some(
+                        insar_core::stable_asset_key(&parent_key, &asset_key).unwrap(),
+                    ),
+                    asset_key: Some(asset_key),
+                    access_descriptor: None,
+                    role: if file.ends_with(".tiff") {
+                        insar_core::AssetRole::Primary
+                    } else {
+                        insar_core::AssetRole::Metadata
+                    },
+                    native_roles: vec!["USE SERVICE API".to_owned()],
+                    url: Some(format!(
+                        "https://sentinel1-burst.asf.alaska.edu/{url_parent_scene}/IW2/VV/{file}"
+                    )),
+                    file_name: Some(file.to_owned()),
+                    media_type: Some(if file.ends_with(".tiff") {
+                        "image/tiff".to_owned()
+                    } else {
+                        "application/xml".to_owned()
+                    }),
+                    size_bytes: if file.ends_with(".tiff") {
+                        Some(152_200_664)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
+        SnapshotItem {
+            item_id: parent_key,
+            provider_id: "asf.catalog".to_owned(),
+            display_name: burst_id.to_owned(),
+            acquisition_datetime: Some(acquisition.to_owned()),
+            footprint_geojson: None,
+            metadata: Map::from_iter([
+                (
+                    "provider".to_owned(),
+                    Value::String("asf.catalog".to_owned()),
+                ),
+                ("dataset".to_owned(), Value::String("SLC-BURST".to_owned())),
+                (
+                    "product_family".to_owned(),
+                    Value::String("BURST".to_owned()),
+                ),
+                ("scene_id".to_owned(), Value::String(burst_id.to_owned())),
+                ("assets".to_owned(), serde_json::to_value(&assets).unwrap()),
+                (
+                    "native_metadata".to_owned(),
+                    serde_json::json!({
+                        "raw_authority": {
+                            "umm": {
+                                "InputGranules": input_granules,
+                            }
+                        }
+                    }),
+                ),
+            ]),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    #[test]
+    fn real_asf_burst_resolves_parent_slc_from_input_granules_and_attaches_orbit() {
+        let root = s4_root("real-asf-burst-input-granules");
+        let app = s4_service(&root.join("tasks.sqlite3"), true, false);
+        let burst_a = "S1_053831_IW2_20260929T111433_VV_25AD-BURST";
+        let parent_a = "S1D_IW_SLC__1SDV_20260929T111411_20260929T111438_004792_008FC8_25AD";
+        let burst_b = "S1_053831_IW2_20261011T111433_VV_0FAB-BURST";
+        let parent_b = "S1D_IW_SLC__1SDV_20261011T111412_20261011T111439_004967_0095F5_0FAB";
+        seed_burst_batch(
+            &app,
+            vec![
+                real_asf_burst_parent(
+                    burst_a,
+                    parent_a,
+                    &[&format!("{parent_a}-SLC")],
+                    "2026-09-29T11:14:34Z",
+                ),
+                real_asf_burst_parent(
+                    burst_b,
+                    parent_b,
+                    &[&format!("{parent_b}-SLC")],
+                    "2026-10-11T11:14:34Z",
+                ),
+            ],
+        );
+        let mut options = s4_options();
+        options.include_precise_orbit = Some(true);
+        options.layout = DownloadLayout::Direct;
+        let task = app
+            .create_task(
+                "s4-burst-batch".to_owned(),
+                0,
+                vec![
+                    format!("ASF::SLC-BURST::{burst_a}"),
+                    format!("ASF::SLC-BURST::{burst_b}"),
+                ],
+                options,
+            )
+            .expect("real ASF SLC-BURST task and companion orbit should succeed");
+        assert!(task.created);
+        assert!(
+            task.warning.is_none(),
+            "unexpected warning on valid real burst batch: {task:?}"
+        );
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let companion = store
+                .load_task(&format!("{}-orbit", task.task_id))?
+                .expect("companion orbit task must be created");
+            let mut orbit_ids = companion
+                .snapshot
+                .candidates
+                .iter()
+                .map(|item| item.item_id.clone())
+                .collect::<Vec<_>>();
+            orbit_ids.sort();
+            assert_eq!(orbit_ids, vec![parent_a.to_owned(), parent_b.to_owned()]);
+            Ok(())
+        })
+        .unwrap();
+        app.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn real_asf_burst_mismatch_or_conflict_emits_truthful_non_capability_warning() {
+        let root = s4_root("real-asf-burst-mismatch");
+        let app = s4_service(&root.join("tasks.sqlite3"), true, false);
+        let burst_mismatch = "S1_053831_IW2_20260929T111433_VV_25AD-BURST";
+        let parent_a = "S1D_IW_SLC__1SDV_20260929T111411_20260929T111438_004792_008FC8_25AD";
+        let parent_b = "S1D_IW_SLC__1SDV_20261011T111412_20261011T111439_004967_0095F5_0FAB";
+        let burst_conflict = "S1_053831_IW2_20261011T111433_VV_0FAB-BURST";
+        seed_burst_batch(
+            &app,
+            vec![
+                real_asf_burst_parent(
+                    burst_mismatch,
+                    parent_a,
+                    &[&format!("{parent_b}-SLC")],
+                    "2026-09-29T11:14:34Z",
+                ),
+                real_asf_burst_parent(
+                    burst_conflict,
+                    parent_b,
+                    &[&format!("{parent_a}-SLC"), &format!("{parent_b}-SLC")],
+                    "2026-10-11T11:14:34Z",
+                ),
+            ],
+        );
+        let mut options = s4_options();
+        options.include_precise_orbit = Some(true);
+        options.layout = DownloadLayout::Direct;
+        let task = app
+            .create_task(
+                "s4-burst-batch".to_owned(),
+                0,
+                vec![
+                    format!("ASF::SLC-BURST::{burst_mismatch}"),
+                    format!("ASF::SLC-BURST::{burst_conflict}"),
+                ],
+                options,
+            )
+            .expect("main burst task should still be created");
+        assert!(task.created);
+        let warning = task.warning.as_deref().expect("must emit warning");
+        assert!(
+            !warning.contains("精密轨道下载能力当前不可用"),
+            "must not mislabel parse/mismatch failure as capability unavailable: {warning}"
+        );
+        assert!(
+            warning.contains("V3_APPLICATION_INVALID_REQUEST"),
+            "warning should carry truthful error code: {warning}"
+        );
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            assert!(
+                store
+                    .load_task(&format!("{}-orbit", task.task_id))?
+                    .is_none(),
+                "mismatched/conflicting InputGranules must fail closed"
+            );
+            Ok(())
+        })
+        .unwrap();
+        app.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A Burst task with bursts from two parent scenes creates one companion

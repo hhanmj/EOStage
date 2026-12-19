@@ -649,6 +649,98 @@ unsafe fn load_library_with_product_search_path(path: &Path) -> Result<Library, 
     Library::new(path)
 }
 
+fn sanitized_loader_failure(label: &str, error: &libloading::Error) -> String {
+    let raw = error.to_string();
+    // Search after common OS loader missing-dependency markers first so we
+    // surface the missing dependency basename (e.g. libsimdjson.36.dylib)
+    // rather than the top-level library being opened, and never emit full
+    // host filesystem paths.
+    let marker_slice = [
+        "Library not loaded:",
+        "cannot open shared object file:",
+        "dependent library",
+    ]
+    .iter()
+    .find_map(|marker| raw.find(marker).map(|idx| &raw[idx + marker.len()..]));
+    let missing_lib = marker_slice.and_then(|tail| {
+        tail.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | ')' | '('))
+            .find(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                lower.ends_with(".dylib") || lower.ends_with(".dll") || lower.contains(".so")
+            })
+            .and_then(|tok| Path::new(tok).file_name().and_then(|n| n.to_str()))
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= 96
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+            })
+    });
+    match missing_lib {
+        Some(lib) => format!(
+            "{label} 动态库加载失败（缺少依赖 {lib} 或库已损坏），请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+        ),
+        None => format!(
+            "{label} 动态库加载失败（缺少系统依赖或库已损坏），请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+        ),
+    }
+}
+
+/// Probe that both `proj_library` and `gdal_library` in `manifest` can
+/// actually be loaded by the host OS dynamic linker. Failures are NEVER cached
+/// so reinstalling the runtime or repairing system libraries recovers cleanly.
+/// Returns a sanitized error message without full host filesystem paths.
+pub fn probe_runtime_libraries(
+    root: &Path,
+    manifest: &NativeGisRuntimeManifest,
+) -> Result<(), String> {
+    let proj_path = root.join(&manifest.proj_library);
+    let gdal_path = root.join(&manifest.gdal_library);
+    let canonical_key = (
+        Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
+        fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
+    );
+    if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.contains_key(&canonical_key) {
+            return Ok(());
+        }
+    }
+    #[cfg(windows)]
+    let _proj_dll_dir = {
+        let parent = proj_path.parent().ok_or_else(|| {
+            sanitized_loader_failure("PROJ", &libloading::Error::IncompatibleSize)
+        })?;
+        ProductDllDirectory::add(parent).map_err(|_| {
+            "PROJ 动态库目录无法注册，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+                .to_owned()
+        })?
+    };
+    #[cfg(windows)]
+    let _gdal_dll_dir = {
+        let proj_parent = proj_path.parent();
+        let gdal_parent = gdal_path.parent();
+        if let Some(parent) = gdal_parent.filter(|p| Some(*p) != proj_parent) {
+            Some(ProductDllDirectory::add(parent).map_err(|_| {
+                "GDAL 动态库目录无法注册，请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+                    .to_owned()
+            })?)
+        } else {
+            None
+        }
+    };
+    let proj = unsafe { load_library_with_product_search_path(&proj_path) }
+        .map_err(|error| sanitized_loader_failure("PROJ", &error))?;
+    let gdal = unsafe { load_library_with_product_search_path(&gdal_path) }
+        .map_err(|error| sanitized_loader_failure("GDAL", &error))?;
+    drop(gdal);
+    drop(proj);
+    Ok(())
+}
+
 pub(crate) fn validate_manifest(
     root: &Path,
     manifest: &NativeGisRuntimeManifest,

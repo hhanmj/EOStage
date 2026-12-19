@@ -232,10 +232,23 @@ impl RuntimeRootInputs {
 
     /// Shared GIS + vertical-grid root discovery for `NativeGisEngine` and
     /// `LazyNativeGisEngine`. Preserves non-legacy env/exe/user precedence,
-    /// rejects legacy env/exe overrides, full-validates every selected GIS
-    /// root, and falls back to a validated whole-root legacy install only when
-    /// current and non-legacy anchors have zero components.
+    /// rejects legacy env/exe overrides, full-validates AND loadability-probes
+    /// every selected GIS root, and falls back to a validated whole-root legacy
+    /// install only when current and non-legacy anchors have zero components.
     pub fn discover_gis_product_roots(&self) -> Option<(PathBuf, PathBuf)> {
+        self.discover_gis_product_roots_with_probe(probe_gis_runtime_libraries)
+    }
+
+    /// Variant of [`Self::discover_gis_product_roots`] accepting an explicit
+    /// dynamic-library loadability probe (used by manifest-closure tests that
+    /// exercise synthetic stub payloads).
+    pub fn discover_gis_product_roots_with_probe<F>(
+        &self,
+        mut load_probe: F,
+    ) -> Option<(PathBuf, PathBuf)>
+    where
+        F: FnMut(&Path, &super::NativeGisRuntimeIdentity) -> Result<(), String>,
+    {
         let mut gis_candidates = Vec::new();
         let mut grid_candidates = Vec::new();
         let push_product = |gis: &mut Vec<PathBuf>, grids: &mut Vec<PathBuf>, root: &Path| {
@@ -302,7 +315,10 @@ impl RuntimeRootInputs {
             .iter()
             .filter(|dir| dir.join("manifest.json").is_file())
         {
-            if validate_gis_runtime_dir(candidate_gis).is_err() {
+            let Ok(identity) = validate_gis_runtime_dir(candidate_gis) else {
+                continue;
+            };
+            if load_probe(candidate_gis, &identity).is_err() {
                 continue;
             }
             if let Ok(selected_grid_root) =
@@ -315,8 +331,12 @@ impl RuntimeRootInputs {
         if let Some(legacy_root) = self.readonly_legacy_root() {
             let legacy_gis = legacy_root.join("runtime/gis");
             if legacy_gis.join("manifest.json").is_file() {
-                let legacy_grids = super::vertical_grid_root_for_runtime(&legacy_gis);
-                return Some((legacy_gis, legacy_grids));
+                if let Ok(identity) = validate_gis_runtime_dir(&legacy_gis) {
+                    if load_probe(&legacy_gis, &identity).is_ok() {
+                        let legacy_grids = super::vertical_grid_root_for_runtime(&legacy_gis);
+                        return Some((legacy_gis, legacy_grids));
+                    }
+                }
             }
         }
 
@@ -451,6 +471,25 @@ pub fn validate_gis_runtime_dir(gis_dir: &Path) -> Result<super::NativeGisRuntim
         super::runtime::validate_manifest(gis_dir, identity.manifest()).map_err(|e| e.to_string())
     })
     .map(|()| identity)
+}
+
+/// Probe dynamic-library loadability (`proj_library` + `gdal_library`) for an
+/// already manifest-validated `runtime/gis` directory. Never caches failures.
+pub fn probe_gis_runtime_libraries(
+    gis_dir: &Path,
+    identity: &super::NativeGisRuntimeIdentity,
+) -> Result<(), String> {
+    super::runtime::probe_runtime_libraries(gis_dir, identity.manifest())
+}
+
+/// Full manifest closure, host runtime-ID, AND live dynamic-library loadability
+/// validation for a `runtime/gis` directory. Never caches loadability failures.
+pub fn probe_gis_runtime_loadable(
+    gis_dir: &Path,
+) -> Result<super::NativeGisRuntimeIdentity, String> {
+    let identity = validate_gis_runtime_dir(gis_dir)?;
+    probe_gis_runtime_libraries(gis_dir, &identity)?;
+    Ok(identity)
 }
 
 fn is_valid_tiff_header(path: &Path) -> bool {
@@ -836,12 +875,12 @@ mod tests {
 
         assert_eq!(inputs.readonly_legacy_root(), Some(legacy_root.clone()));
         let (gis, grids) = inputs
-            .discover_gis_product_roots()
+            .discover_gis_product_roots_with_probe(|_, _| Ok(()))
             .expect("legacy GIS and grids should be discovered");
         assert_eq!(gis, legacy_gis);
         assert_eq!(grids, legacy_grids);
 
-        let lazy = LazyNativeGisEngine::discover_product_with(&inputs);
+        let lazy = LazyNativeGisEngine::discover_product_with_probe(&inputs, |_, _| Ok(()));
         assert!(lazy.is_discovered());
         assert_eq!(
             lazy.runtime_identity().map(|id| id.root()),
@@ -849,15 +888,20 @@ mod tests {
         );
         assert_eq!(lazy.vertical_grid_root(), Some(legacy_grids.as_path()));
 
-        // Real NativeGisEngine::discover_product_with reaches dynamic-library load
-        // against the selected legacy root (not the "unavailable" early exit).
+        // With the REAL production loadability probe, fake dylib bytes are
+        // rejected before LazyNativeGisEngine can report discovered.
+        assert_eq!(inputs.discover_gis_product_roots(), None);
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+
+        // Real NativeGisEngine::discover_product_with fails cleanly when
+        // dynamic-library probing rejects the fake dylib bytes.
         let err = NativeGisEngine::discover_product_result_with(&inputs)
             .err()
             .expect("fake dylib bytes cannot dlopen");
         assert!(
-            !err.to_string()
+            err.to_string()
                 .contains("product-owned native GIS runtime is unavailable"),
-            "NativeGisEngine must select legacy and attempt runtime load, got: {err}"
+            "NativeGisEngine must fail closed on unloadable runtime, got: {err}"
         );
 
         let _ = fs::remove_dir_all(&base);
@@ -1185,7 +1229,7 @@ mod tests {
         };
         assert_eq!(inputs_alt.readonly_legacy_root(), None);
         assert_eq!(
-            inputs_alt.discover_gis_product_roots(),
+            inputs_alt.discover_gis_product_roots_with_probe(|_, _| Ok(())),
             Some((alt_gis, alt_grids))
         );
 
@@ -1218,6 +1262,138 @@ mod tests {
             legacy_roots: vec![legacy_root],
         };
         assert_eq!(inputs_corrupt_env.discover_gis_product_roots(), None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn real_loadability_probe_rejects_corrupt_shared_library_without_leaking_paths() {
+        let base = temp_root("corrupt-shared-lib-probe");
+        let user_root = base.join("appdata/EOStage");
+        let lib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else if cfg!(windows) {
+            "dll"
+        } else {
+            "so"
+        };
+        let gis = user_root.join("runtime/gis");
+        let bin = gis.join("bin");
+        let proj = gis.join("share/proj");
+        let gdal = gis.join("share/gdal");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&gdal).unwrap();
+
+        let gdal_name = format!("libgdal.{lib_ext}");
+        let proj_name = format!("libproj.{lib_ext}");
+        let gdal_bytes = b"NOT_A_REAL_GDAL_SHARED_LIBRARY";
+        let proj_bytes = b"NOT_A_REAL_PROJ_SHARED_LIBRARY";
+        let proj_db_bytes = b"SQLite format 3\0PROJ_DB_FIXTURE";
+        let gdal_data_bytes = b"GDAL_DATA_FIXTURE";
+
+        fs::write(bin.join(&gdal_name), gdal_bytes).unwrap();
+        fs::write(bin.join(&proj_name), proj_bytes).unwrap();
+        fs::write(proj.join("proj.db"), proj_db_bytes).unwrap();
+        fs::write(gdal.join("pcs.csv"), gdal_data_bytes).unwrap();
+
+        let manifest = json!({
+            "schema_version": 1,
+            "runtime_id": host_runtime_id(),
+            "gdal_version": "3.10.0",
+            "proj_version": "9.5.0",
+            "gdal_library": format!("bin/{gdal_name}"),
+            "proj_library": format!("bin/{proj_name}"),
+            "gdal_data_dir": "share/gdal",
+            "proj_data_dir": "share/proj",
+            "drivers": ["GTiff", "ENVI"],
+            "proj_network": "disabled",
+            "files": [
+                {
+                    "relative_path": format!("bin/{gdal_name}"),
+                    "bytes": gdal_bytes.len(),
+                    "sha256": sha256_hex(gdal_bytes)
+                },
+                {
+                    "relative_path": format!("bin/{proj_name}"),
+                    "bytes": proj_bytes.len(),
+                    "sha256": sha256_hex(proj_bytes)
+                },
+                {
+                    "relative_path": "share/proj/proj.db",
+                    "bytes": proj_db_bytes.len(),
+                    "sha256": sha256_hex(proj_db_bytes)
+                },
+                {
+                    "relative_path": "share/gdal/pcs.csv",
+                    "bytes": gdal_data_bytes.len(),
+                    "sha256": sha256_hex(gdal_data_bytes)
+                }
+            ]
+        });
+        fs::write(
+            gis.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        write_valid_grid_dir(&user_root);
+
+        // Manifest closure itself passes...
+        assert!(validate_gis_runtime_dir(&gis).is_ok());
+        // ...but the real dynamic-library probe MUST fail closed with a sanitized message.
+        let err = probe_gis_runtime_loadable(&gis)
+            .expect_err("corrupt shared library must fail loadability probe");
+        assert!(
+            err.contains("动态库加载失败"),
+            "expected Chinese loader diagnostic, got: {err}"
+        );
+        assert!(
+            !err.contains(&base.display().to_string()),
+            "sanitized loader diagnostic must not leak host path: {err}"
+        );
+
+        let inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("app/EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root,
+            legacy_roots: Vec::new(),
+        };
+        assert_eq!(inputs.discover_gis_product_roots(), None);
+        assert!(!LazyNativeGisEngine::discover_product_with(&inputs).is_discovered());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unloadable_higher_priority_candidate_falls_through_to_loadable_user_root() {
+        let base = temp_root("fallback-after-load-probe-fail");
+        let exe_root = base.join("portable-app");
+        let user_root = base.join("appdata/EOStage");
+        let exe_gis = write_valid_gis_dir(&exe_root, &host_runtime_id());
+        write_valid_grid_dir(&exe_root);
+        let user_gis = write_valid_gis_dir(&user_root, &host_runtime_id());
+        let user_grids = write_valid_grid_dir(&user_root);
+
+        let inputs = RuntimeRootInputs {
+            env_override: None,
+            executable: Some(exe_root.join("EOStage")),
+            current_dir: Some(base.join("work")),
+            user_root,
+            legacy_roots: Vec::new(),
+        };
+
+        let mut probed = Vec::new();
+        let selected = inputs.discover_gis_product_roots_with_probe(|dir, _| {
+            probed.push(dir.to_path_buf());
+            if dir == exe_gis {
+                Err("GDAL 动态库加载失败".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(probed, vec![exe_gis, user_gis.clone()]);
+        assert_eq!(selected, Some((user_gis, user_grids)));
 
         let _ = fs::remove_dir_all(&base);
     }
