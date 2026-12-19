@@ -10,6 +10,7 @@ mod frozen_task_graph;
 pub mod generated;
 mod longitude_envelope;
 mod network_policy;
+mod nisar_multiframe;
 mod nisar_subset;
 mod nisar_subset_plan_v2;
 mod operation_contract;
@@ -62,10 +63,12 @@ pub use longitude_envelope::{
 pub use network_policy::{
     all_follow_global_source_overrides, default_source_overrides, dns_name_matches,
     normalize_dns_name, resolve_channel_proxy, resolve_global_proxy,
-    resolve_legacy_or_v2_network_mode_and_overrides, ChannelProxyPolicies, GlobalProxyMode,
-    ManualProxy, NetworkProxySettingsView, NetworkSourceChannel, ParsedNetworkProxyFile,
-    ProviderNetworkPolicy, ProxyPolicy, ResolvedProxyPolicy, SourceProxyOverride,
+    resolve_legacy_or_v2_network_mode_and_overrides, resolve_overseas_boundary_proxy,
+    ChannelProxyPolicies, GlobalProxyMode, ManualProxy, NetworkProxySettingsView,
+    NetworkSourceChannel, ParsedNetworkProxyFile, ProviderNetworkPolicy, ProxyPolicy,
+    ResolvedProxyPolicy, SourceProxyOverride,
 };
+pub use nisar_multiframe::*;
 pub use nisar_subset::*;
 pub use nisar_subset_plan_v2::*;
 pub use operation_contract::{
@@ -79,9 +82,9 @@ pub use path_plan::{
 };
 pub use polygonal_topology::{
     canonicalized_authoritative_polygonal_geojson, polygonal_geojson_map,
-    unioned_authoritative_polygonal_geojson, validated_authoritative_polygonal_bbox,
-    validated_authoritative_polygonal_geojson, validated_polygonal_bbox,
-    validated_polygonal_geojson, ValidatedAuthoritativePolygonalGeometry,
+    unioned_authoritative_polygonal_geojson, validated_already_canonical_polygonal_geojson,
+    validated_authoritative_polygonal_bbox, validated_authoritative_polygonal_geojson,
+    validated_polygonal_bbox, validated_polygonal_geojson, ValidatedAuthoritativePolygonalGeometry,
 };
 pub use product_identity::canonical_product_key;
 pub use provider::{CatalogProvider, DataProvider, ProviderResult};

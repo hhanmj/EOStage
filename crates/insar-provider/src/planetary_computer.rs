@@ -403,7 +403,7 @@ impl PlanetaryComputerLandsatClient {
         // An oversized AOI is sent as one compact envelope; the original
         // canonical AOI then decides admission. The one bounded page asks for
         // the full page so the cap can fill with exact hits.
-        let compact = crate::catalog::spatial::compact_oversized_request_aoi(aoi_geojson);
+        let compact = crate::catalog::spatial::compact_non_rect_request_aoi(aoi_geojson);
         let (request_aoi, request_limit) = match &compact {
             Some(compact) => (&compact.request_geojson, MAX_SEARCH_FEATURES as u64),
             None => (aoi_geojson, requested_limit),
@@ -641,7 +641,7 @@ impl PlanetaryComputerLandsatClient {
             .stac_origin
             .join(STAC_SEARCH_PATH)
             .map_err(|_| map_err(config_error()))?;
-        let compact = crate::catalog::spatial::compact_oversized_request_aoi(aoi_geojson);
+        let compact = crate::catalog::spatial::compact_non_rect_request_aoi(aoi_geojson);
         let per_page_limit = query.result_limit.unwrap_or(250).min(250);
         let (request_aoi, request_limit) = match &compact {
             Some(compact) => (&compact.request_geojson, MAX_SEARCH_FEATURES as u64),

@@ -384,7 +384,7 @@ fn fingerprint_binds_effective_spatial_clause_not_feature_metadata() {
 }
 
 #[test]
-fn multipolygon_uses_or_of_polygon_intersects_without_bbox_substitution() {
+fn multipolygon_projects_to_single_conservative_bbox_intersects() {
     let mut query = valid_query();
     query.aoi_geojson = serde_json::from_value(json!({
         "type": "MultiPolygon",
@@ -407,7 +407,7 @@ fn multipolygon_uses_or_of_polygon_intersects_without_bbox_substitution() {
     .unwrap()
     .1
     .into_owned();
-    assert_eq!(decoded.matches("OData.CSC.Intersects").count(), 2);
-    assert!(decoded.contains(" or "));
+    assert_eq!(decoded.matches("OData.CSC.Intersects").count(), 1);
+    assert!(decoded.contains("POLYGON((110 30,113 30,113 31,110 31,110 30))"));
     assert!(!decoded.contains("MULTIPOLYGON"));
 }

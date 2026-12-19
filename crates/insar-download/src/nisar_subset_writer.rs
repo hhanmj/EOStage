@@ -2210,6 +2210,20 @@ pub enum NisarSubsetSourceDependencyGraphBuildErrorV2 {
     GraphInvalid,
 }
 
+impl NisarSubsetSourceDependencyGraphBuildErrorV2 {
+    /// Returns a fixed static diagnostic code without interpolating HDF5
+    /// paths, node names, or other dynamic text.
+    pub const fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::EvidenceInvalid => "dependency_evidence_invalid",
+            Self::SelectionMismatch => "dependency_selection_mismatch",
+            Self::MissingDependency(_) => "missing_dependency",
+            Self::ConflictingNode(_) => "conflicting_dependency_node",
+            Self::GraphInvalid => "dependency_graph_invalid",
+        }
+    }
+}
+
 fn metadata_path_is_selected_or_shared(path: &str, selected: &[NisarSubsetFrequency]) -> bool {
     let mut frequency_a = false;
     let mut frequency_b = false;

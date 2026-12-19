@@ -307,6 +307,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_open_geodata_query",
         "application_nisar_subset_submit_background",
         "application_nisar_subset_submit_background_batch",
+        "application_nisar_write_multiframe_manifest",
         "geodata_fetch_preview_data_url",
         "inspect_local_pmtiles",
         "read_local_pmtiles_tile",

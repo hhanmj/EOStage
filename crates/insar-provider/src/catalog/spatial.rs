@@ -3,7 +3,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use geo::{
     coordinate_position::{CoordPos, CoordinatePosition},
     line_intersection::{line_intersection, LineIntersection},
-    Area, BooleanOps, BoundingRect, Coord, Line, MultiPolygon, Polygon, Rect,
+    Area, BooleanOps, BoundingRect, Coord, Intersects, Line, MultiPolygon, Polygon, Rect,
 };
 use insar_core::{
     align_polygonal_to_longitude_domain, align_polygonal_to_longitude_reference,
@@ -105,6 +105,73 @@ impl PreparedCatalogueAoi {
             for fp_poly in aligned_footprint.as_slice() {
                 if polygon_pair_has_positive_overlap(aoi_poly, fp_poly) == Some(true) {
                     return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn intersects_linestrings(&self, lines: &[Vec<[f64; 2]>]) -> bool {
+        if lines.is_empty() || self.polygons.is_empty() {
+            return false;
+        }
+        for line in lines {
+            for pair in line.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite()
+                {
+                    continue;
+                }
+                let raw_dx = b[0] - a[0];
+                let shift_b = if raw_dx.abs() > 180.0 {
+                    -(raw_dx / 360.0).round() * 360.0
+                } else {
+                    0.0
+                };
+                let x0 = a[0];
+                let y0 = a[1];
+                let x1 = b[0] + shift_b;
+                let y1 = b[1];
+                let seg_min_x = x0.min(x1);
+                let seg_max_x = x0.max(x1);
+                let seg_min_y = y0.min(y1);
+                let seg_max_y = y0.max(y1);
+                let raw_k_min = (self.display_west - seg_max_x) / 360.0;
+                let raw_k_max = (self.display_east - seg_min_x) / 360.0;
+                if !raw_k_min.is_finite()
+                    || !raw_k_max.is_finite()
+                    || raw_k_min.abs() > 1_000_000.0
+                    || raw_k_max.abs() > 1_000_000.0
+                {
+                    continue;
+                }
+                let k_min = raw_k_min.ceil() as i64;
+                let k_max = raw_k_max.floor() as i64;
+                if k_min > k_max || k_max.saturating_sub(k_min) > 4 {
+                    continue;
+                }
+                for k in k_min..=k_max {
+                    let shift = (k as f64) * 360.0;
+                    let sx0 = x0 + shift;
+                    let sx1 = x1 + shift;
+                    let s_min_x = sx0.min(sx1);
+                    let s_max_x = sx0.max(sx1);
+                    let segment = Line::new(Coord { x: sx0, y: y0 }, Coord { x: sx1, y: y1 });
+                    for aoi_poly in &self.polygons {
+                        if let Some(rect) = aoi_poly.rect {
+                            if s_max_x < rect.min().x
+                                || s_min_x > rect.max().x
+                                || seg_max_y < rect.min().y
+                                || seg_min_y > rect.max().y
+                            {
+                                continue;
+                            }
+                        }
+                        if segment.intersects(&aoi_poly.single) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -494,6 +561,32 @@ pub(crate) fn compact_oversized_request_aoi(aoi: &Map<String, Value>) -> Option<
     if size <= COMPACT_REQUEST_AOI_BYTES {
         return None;
     }
+    compact_to_bbox_with_exact(aoi)
+}
+
+/// Project any non-rectangular, multi-part, high-vertex, or antimeridian AOI
+/// to one conservative request bounding box while returning the exact
+/// canonical `PreparedCatalogueAoi` for local positive-area filtering.
+pub(crate) fn compact_non_rect_request_aoi(aoi: &Map<String, Value>) -> Option<CompactRequestAoi> {
+    let is_single_rect = matches!(
+        (
+            aoi.get("type").and_then(Value::as_str),
+            aoi.get("coordinates").and_then(Value::as_array),
+        ),
+        (Some("Polygon"), Some(rings))
+            if rings.len() == 1
+                && rings
+                    .first()
+                    .and_then(Value::as_array)
+                    .is_some_and(|ring| super::stac::is_exact_axis_aligned_bbox_ring(ring))
+    );
+    if is_single_rect {
+        return None;
+    }
+    compact_to_bbox_with_exact(aoi)
+}
+
+fn compact_to_bbox_with_exact(aoi: &Map<String, Value>) -> Option<CompactRequestAoi> {
     let canonical = authoritative_catalogue_geometry(aoi)?;
     let exact = PreparedCatalogueAoi::new(&canonical)?;
     let request_geojson = bounded_catalogue_request_tiles(&canonical, 180.0, 90.0, 1)?
@@ -648,6 +741,73 @@ pub(crate) fn dense_disjoint_china_like_aoi_for_test() -> Map<String, Value> {
     let aoi = aoi.as_object().expect("fixture is an object").clone();
     assert!(serde_json::to_vec(&aoi).unwrap().len() > COMPACT_REQUEST_AOI_BYTES);
     aoi
+}
+
+pub(crate) fn is_exact_axis_aligned_rect_geometry(geometry: &MultiPolygon<f64>) -> bool {
+    if geometry.0.len() != 1 || !geometry.0[0].interiors().is_empty() {
+        return false;
+    }
+    let coords = &geometry.0[0].exterior().0;
+    if coords.len() != 5 || coords[0] != coords[4] {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for coord in &coords[..4] {
+        if !coord.x.is_finite() || !coord.y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(coord.x);
+        max_x = max_x.max(coord.x);
+        min_y = min_y.min(coord.y);
+        max_y = max_y.max(coord.y);
+    }
+    min_x < max_x
+        && (max_x - min_x) <= 180.0
+        && min_y < max_y
+        && coords[..4]
+            .iter()
+            .all(|c| (c.x == min_x || c.x == max_x) && (c.y == min_y || c.y == max_y))
+}
+
+pub(crate) fn is_simple_convex_le5_polygon(geometry: &MultiPolygon<f64>) -> bool {
+    if geometry.0.len() != 1 || !geometry.0[0].interiors().is_empty() {
+        return false;
+    }
+    let coords = &geometry.0[0].exterior().0;
+    if !(4..=5).contains(&coords.len()) || coords.first() != coords.last() {
+        return false;
+    }
+    let n = coords.len() - 1;
+    let mut sign = 0_i8;
+    for i in 0..n {
+        let a = coords[i];
+        let b = coords[(i + 1) % n];
+        let c = coords[(i + 2) % n];
+        let cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+        if !cross.is_finite() || cross == 0.0 {
+            return false;
+        }
+        let cur = if cross > 0.0 { 1 } else { -1 };
+        if sign == 0 {
+            sign = cur;
+        } else if sign != cur {
+            return false;
+        }
+    }
+    sign != 0
+}
+
+pub(crate) fn is_single_convex_le5_non_antimeridian_geojson(aoi: &Map<String, Value>) -> bool {
+    let Some(geometry) = authoritative_catalogue_geometry(aoi) else {
+        return false;
+    };
+    is_simple_convex_le5_polygon(&geometry)
+        && wrapped_aoi_envelope(&geometry).is_some_and(|envelope| {
+            !envelope.crosses_antimeridian && envelope.request_windows.len() == 1
+        })
 }
 
 #[cfg(test)]
@@ -884,5 +1044,46 @@ mod tests {
             !prepared.intersects_footprint(strictly_outside.as_object().unwrap()),
             "completely disjoint scene outside AOI must be excluded"
         );
+    }
+
+    #[test]
+    fn intersects_linestrings_aligns_antimeridian_crossing_segments_to_aoi_domain() {
+        let east_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.7, -18.0], [180.0, -18.0], [180.0, -17.0], [179.7, -17.0], [179.7, -18.0]]]
+        });
+        let west_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[-180.0, -18.0], [-179.7, -18.0], [-179.7, -17.0], [-180.0, -17.0], [-180.0, -18.0]]]
+        });
+        let crossing_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.5, -18.0], [-179.5, -18.0], [-179.5, -17.0], [179.5, -17.0], [179.5, -18.0]]]
+        });
+
+        let prepared_east = PreparedCatalogueAoi::from_geojson(east_aoi.as_object().unwrap())
+            .expect("east antimeridian-edge AOI");
+        let prepared_west = PreparedCatalogueAoi::from_geojson(west_aoi.as_object().unwrap())
+            .expect("west antimeridian-edge AOI");
+        let prepared_crossing =
+            PreparedCatalogueAoi::from_geojson(crossing_aoi.as_object().unwrap())
+                .expect("antimeridian-crossing AOI");
+
+        let fault_ew = [vec![[179.6, -17.5], [-179.7, -17.3]]];
+        let fault_we = [vec![[-179.7, -17.5], [179.6, -17.3]]];
+        let fault_seam = [vec![[180.0, -17.5], [180.0, -17.3]]];
+        let fault_disjoint_lon = [vec![[178.0, -17.5], [178.5, -17.3]]];
+        let fault_disjoint_lat = [vec![[179.6, -10.5], [-179.7, -10.3]]];
+
+        assert!(prepared_east.intersects_linestrings(&fault_ew));
+        assert!(prepared_west.intersects_linestrings(&fault_ew));
+        assert!(prepared_crossing.intersects_linestrings(&fault_ew));
+        assert!(prepared_east.intersects_linestrings(&fault_we));
+        assert!(prepared_west.intersects_linestrings(&fault_we));
+        assert!(prepared_west.intersects_linestrings(&fault_seam));
+        assert!(!prepared_east.intersects_linestrings(&fault_disjoint_lon));
+        assert!(!prepared_east.intersects_linestrings(&fault_disjoint_lat));
+        assert!(!prepared_west.intersects_linestrings(&fault_disjoint_lat));
+        assert!(!prepared_crossing.intersects_linestrings(&fault_disjoint_lat));
     }
 }

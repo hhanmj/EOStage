@@ -20,18 +20,7 @@ fn transport_page_size(result_limit: Option<u64>) -> u64 {
 }
 pub const CDSE_SENTINEL2_MAX_NEXT_LINK_BYTES: usize = 8 * 1024;
 pub const CDSE_SENTINEL2_MAX_CURSOR_BYTES: usize = 24 * 1024;
-const MAX_POLYGONS: usize = 32;
-const MAX_RINGS: usize = 128;
-const MAX_POSITIONS: usize = 4096;
-const MAX_PRODUCTION_POSITIONS: usize = 48;
 const MAX_ENCODED_QUERY_BYTES: usize = 16 * 1024;
-
-fn max_positions_for_use(use_case: RouteUse) -> usize {
-    match use_case {
-        RouteUse::OfflineFixture => MAX_POSITIONS,
-        RouteUse::Production => MAX_PRODUCTION_POSITIONS,
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sentinel2SearchFacts {
@@ -539,13 +528,6 @@ pub(crate) fn decode_sentinel2_search_facts_for_use(
     })
 }
 
-#[derive(Default)]
-struct GeometryLimits {
-    polygons: usize,
-    rings: usize,
-    positions: usize,
-}
-
 fn number(value: &Value, axis: &str) -> ProviderResult<f64> {
     let number = value
         .as_f64()
@@ -579,12 +561,51 @@ fn decimal(value: f64) -> String {
     rendered
 }
 
-fn polygon_wkt(
+#[derive(Default)]
+struct GeometryValidation {
+    min_lon: f64,
+    min_lat: f64,
+    max_lon: f64,
+    max_lat: f64,
+    any_point: bool,
+    ring_count: usize,
+    polygon_count: usize,
+    vertex_count: usize,
+    is_multipolygon: bool,
+    has_feature_wrapper: bool,
+}
+
+impl GeometryValidation {
+    fn new() -> Self {
+        Self {
+            min_lon: f64::INFINITY,
+            min_lat: f64::INFINITY,
+            max_lon: f64::NEG_INFINITY,
+            max_lat: f64::NEG_INFINITY,
+            any_point: false,
+            ring_count: 0,
+            polygon_count: 0,
+            vertex_count: 0,
+            is_multipolygon: false,
+            has_feature_wrapper: false,
+        }
+    }
+
+    fn record(&mut self, lon: f64, lat: f64) {
+        self.min_lon = self.min_lon.min(lon);
+        self.min_lat = self.min_lat.min(lat);
+        self.max_lon = self.max_lon.max(lon);
+        self.max_lat = self.max_lat.max(lat);
+        self.any_point = true;
+        self.vertex_count += 1;
+    }
+}
+
+fn validate_polygon_coordinates(
     coordinates: &Value,
-    limits: &mut GeometryLimits,
-    max_positions: usize,
-) -> ProviderResult<String> {
-    limits.polygons += 1;
+    validation: &mut GeometryValidation,
+) -> ProviderResult<()> {
+    validation.polygon_count += 1;
     let rings = coordinates
         .as_array()
         .filter(|rings| !rings.is_empty())
@@ -595,16 +616,8 @@ fn polygon_wkt(
                 "rings",
             )
         })?;
-    let mut encoded_rings = Vec::with_capacity(rings.len());
     for ring in rings {
-        limits.rings += 1;
-        if limits.rings > MAX_RINGS {
-            return Err(query_error(
-                "CDSE_ODATA_AOI_TOO_COMPLEX",
-                "Sentinel-2 AOI 过于复杂",
-                "rings",
-            ));
-        }
+        validation.ring_count += 1;
         let positions = ring
             .as_array()
             .filter(|positions| !positions.is_empty())
@@ -615,16 +628,7 @@ fn polygon_wkt(
                     "positions",
                 )
             })?;
-        let mut encoded_positions = Vec::with_capacity(positions.len());
         for position in positions {
-            limits.positions += 1;
-            if limits.positions > max_positions {
-                return Err(query_error(
-                    "CDSE_ODATA_AOI_TOO_COMPLEX",
-                    "Sentinel-2 AOI 过于复杂",
-                    "positions",
-                ));
-            }
             let values = position
                 .as_array()
                 .filter(|values| values.len() == 2)
@@ -635,33 +639,28 @@ fn polygon_wkt(
                         "position",
                     )
                 })?;
-            encoded_positions.push(format!(
-                "{} {}",
-                decimal(number(&values[0], "longitude")?),
-                decimal(number(&values[1], "latitude")?)
-            ));
+            let lon = number(&values[0], "longitude")?;
+            let lat = number(&values[1], "latitude")?;
+            validation.record(lon, lat);
         }
-        encoded_rings.push(format!("({})", encoded_positions.join(",")));
     }
-    Ok(format!("POLYGON({})", encoded_rings.join(",")))
+    Ok(())
 }
 
-fn collect_polygon_wkts(
+fn collect_validated_bounds(
     value: &Value,
-    limits: &mut GeometryLimits,
-    max_positions: usize,
-    output: &mut Vec<String>,
+    validation: &mut GeometryValidation,
 ) -> ProviderResult<()> {
     let object = value
         .as_object()
         .ok_or_else(|| query_error("CDSE_ODATA_AOI_INVALID", "Sentinel-2 AOI 无效", "geometry"))?;
     match object.get("type").and_then(Value::as_str) {
-        Some("Polygon") => output.push(polygon_wkt(
+        Some("Polygon") => validate_polygon_coordinates(
             object.get("coordinates").unwrap_or(&Value::Null),
-            limits,
-            max_positions,
-        )?),
+            validation,
+        ),
         Some("MultiPolygon") => {
+            validation.is_multipolygon = true;
             for polygon in object
                 .get("coordinates")
                 .and_then(Value::as_array)
@@ -673,16 +672,16 @@ fn collect_polygon_wkts(
                     )
                 })?
             {
-                output.push(polygon_wkt(polygon, limits, max_positions)?);
+                validate_polygon_coordinates(polygon, validation)?;
             }
+            Ok(())
         }
-        Some("Feature") => collect_polygon_wkts(
-            object.get("geometry").unwrap_or(&Value::Null),
-            limits,
-            max_positions,
-            output,
-        )?,
+        Some("Feature") => {
+            validation.has_feature_wrapper = true;
+            collect_validated_bounds(object.get("geometry").unwrap_or(&Value::Null), validation)
+        }
         Some("FeatureCollection") => {
+            validation.has_feature_wrapper = true;
             for feature in object
                 .get("features")
                 .and_then(Value::as_array)
@@ -694,25 +693,106 @@ fn collect_polygon_wkts(
                     )
                 })?
             {
-                collect_polygon_wkts(feature, limits, max_positions, output)?;
+                collect_validated_bounds(feature, validation)?;
             }
+            Ok(())
         }
-        _ => {
-            return Err(query_error(
-                "CDSE_ODATA_AOI_INVALID",
-                "Sentinel-2 AOI 必须为多边形",
-                "type",
-            ))
-        }
+        _ => Err(query_error(
+            "CDSE_ODATA_AOI_INVALID",
+            "Sentinel-2 AOI 必须为多边形",
+            "type",
+        )),
     }
-    if limits.polygons > MAX_POLYGONS {
+}
+
+fn bbox_wkt(west: f64, south: f64, east: f64, north: f64) -> String {
+    let w = decimal(west);
+    let s = decimal(south);
+    let e = decimal(east);
+    let n = decimal(north);
+    format!("POLYGON(({w} {s},{e} {s},{e} {n},{w} {n},{w} {s}))")
+}
+
+fn single_ring_wkt_if_simple_convex(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    match object.get("type").and_then(Value::as_str) {
+        Some("Feature") => return single_ring_wkt_if_simple_convex(object.get("geometry")?),
+        Some("FeatureCollection") => {
+            let features = object.get("features")?.as_array()?;
+            if features.len() != 1 {
+                return None;
+            }
+            return single_ring_wkt_if_simple_convex(&features[0]);
+        }
+        Some("Polygon") => {}
+        _ => return None,
+    }
+    let rings = object.get("coordinates")?.as_array()?;
+    if rings.len() != 1 {
+        return None;
+    }
+    let ring = rings[0].as_array()?;
+    if !(4..=5).contains(&ring.len()) {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(ring.len());
+    for pos in ring {
+        let coords = pos.as_array()?;
+        let lon = coords.first()?.as_f64()?;
+        let lat = coords.get(1)?.as_f64()?;
+        if !lon.is_finite() || !lat.is_finite() {
+            return None;
+        }
+        pairs.push(format!("{} {}", decimal(lon), decimal(lat)));
+    }
+    Some(format!("POLYGON(({}))", pairs.join(",")))
+}
+
+fn project_aoi_to_conservative_bbox_wkts(
+    aoi_geojson: &Map<String, Value>,
+) -> ProviderResult<(Vec<String>, GeometryValidation)> {
+    let mut validation = GeometryValidation::new();
+    let aoi_value = Value::Object(aoi_geojson.clone());
+    collect_validated_bounds(&aoi_value, &mut validation)?;
+    if validation.polygon_count == 0 || !validation.any_point {
         return Err(query_error(
-            "CDSE_ODATA_AOI_TOO_COMPLEX",
-            "Sentinel-2 AOI 过于复杂",
-            "polygons",
+            "CDSE_ODATA_AOI_INVALID",
+            "Sentinel-2 AOI 必须包含多边形",
+            "empty",
         ));
     }
-    Ok(())
+    if !validation.is_multipolygon
+        && validation.polygon_count == 1
+        && validation.ring_count == 1
+        && validation.vertex_count <= 5
+        && crate::catalog::spatial::is_single_convex_le5_non_antimeridian_geojson(aoi_geojson)
+    {
+        if let Some(simple_wkt) = single_ring_wkt_if_simple_convex(&aoi_value) {
+            return Ok((vec![simple_wkt], validation));
+        }
+    }
+    if let Some(canonical) = crate::catalog::spatial::authoritative_catalogue_geometry(aoi_geojson)
+    {
+        if let Some(envelope) = insar_core::wrapped_aoi_envelope(&canonical) {
+            if !envelope.request_windows.is_empty() {
+                let wkts = envelope
+                    .request_windows
+                    .into_iter()
+                    .map(|win| bbox_wkt(win.west, win.south, win.east, win.north))
+                    .collect();
+                return Ok((wkts, validation));
+            }
+        }
+    }
+    Ok((
+        vec![bbox_wkt(
+            validation.min_lon,
+            validation.min_lat,
+            validation.max_lon,
+            validation.max_lat,
+        )],
+        validation,
+    ))
 }
 
 fn expand_for_use(use_case: RouteUse) -> &'static str {
@@ -722,6 +802,40 @@ fn expand_for_use(use_case: RouteUse) -> &'static str {
         // are resolved later from the frozen product UUID, so an optional Asset
         // response can never reject or widen a downloadable search result.
         RouteUse::Production => "Attributes",
+    }
+}
+
+fn strip_feature_metadata_for_fingerprint(value: &Value) -> Value {
+    let Some(obj) = value.as_object() else {
+        return Value::Null;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("Feature") => obj
+            .get("geometry")
+            .map(strip_feature_metadata_for_fingerprint)
+            .unwrap_or(Value::Null),
+        Some("FeatureCollection") => {
+            let geoms = obj
+                .get("features")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(strip_feature_metadata_for_fingerprint)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if geoms.len() == 1 {
+                geoms.into_iter().next().unwrap_or(Value::Null)
+            } else {
+                Value::Array(geoms)
+            }
+        }
+        Some(kind @ ("Polygon" | "MultiPolygon")) => serde_json::json!({
+            "type": kind,
+            "coordinates": obj.get("coordinates").cloned().unwrap_or(Value::Null)
+        }),
+        _ => Value::Null,
     }
 }
 
@@ -757,6 +871,13 @@ fn fingerprint(
                 .collect::<Vec<_>>()
                 .join(","),
         );
+    }
+    if let Some(aoi) = query.aoi_geojson.as_ref() {
+        let stripped = strip_feature_metadata_for_fingerprint(&Value::Object(aoi.clone()));
+        if let Ok(serialized) = serde_json::to_string(&stripped) {
+            canonical.push_str("|aoi=");
+            canonical.push_str(&serialized);
+        }
     }
     Sha256::digest(canonical.as_bytes())
         .iter()
@@ -876,18 +997,30 @@ pub(super) fn can_replan_aoi(query: &CatalogSearchQuery, error: &ContractError) 
         )
 }
 
-/// The application uses the same request planner to distinguish compact AOI
-/// transport statistics from ordinary OData totals. It never trusts a response
-/// flag to opt a simple query out of its existing required-total contract.
-pub fn requires_compact_aoi_transport(query: &CatalogSearchQuery, use_case: RouteUse) -> bool {
-    build_odata_request_for_use(query, use_case).is_err_and(|error| {
-        can_replan_aoi(query, &error)
-            && query
-                .aoi_geojson
-                .as_ref()
-                .and_then(crate::catalog::spatial::authoritative_catalogue_geometry)
-                .is_some()
-    })
+/// The application uses the same request planner to distinguish compact/tiled AOI
+/// spatial transport from ordinary single-box OData totals. Multi-polygon,
+/// holed, dense (>16 positions), or wide/antimeridian AOIs use the bounded
+/// tile planner and return exact-filtered results without relying on remote
+/// OData `$count` equality.
+pub fn requires_compact_aoi_transport(query: &CatalogSearchQuery, _use_case: RouteUse) -> bool {
+    if query.cursor.is_some() {
+        return false;
+    }
+    let Some(aoi_geojson) = query.aoi_geojson.as_ref() else {
+        return false;
+    };
+    let mut validation = GeometryValidation::new();
+    if collect_validated_bounds(&Value::Object(aoi_geojson.clone()), &mut validation).is_err() {
+        return false;
+    }
+    let complex_shape = validation.polygon_count > 1
+        || validation.ring_count > 1
+        || validation.vertex_count > 16
+        || validation.is_multipolygon;
+    let wide_or_wrapped = (validation.max_lon - validation.min_lon) > 30.0
+        || (validation.max_lat - validation.min_lat) > 20.0;
+    (complex_shape || wide_or_wrapped)
+        && crate::catalog::spatial::authoritative_catalogue_geometry(aoi_geojson).is_some()
 }
 
 pub fn build_odata_request(query: &CatalogSearchQuery) -> ProviderResult<ODataRequest> {
@@ -910,21 +1043,7 @@ pub fn build_odata_request_for_use(
             "missing",
         )
     })?;
-    let mut limits = GeometryLimits::default();
-    let mut polygons = Vec::new();
-    collect_polygon_wkts(
-        &Value::Object(aoi_geojson.clone()),
-        &mut limits,
-        max_positions_for_use(use_case),
-        &mut polygons,
-    )?;
-    if polygons.is_empty() {
-        return Err(query_error(
-            "CDSE_ODATA_AOI_INVALID",
-            "Sentinel-2 AOI 必须包含多边形",
-            "empty",
-        ));
-    }
+    let (polygons, _validation) = project_aoi_to_conservative_bbox_wkts(aoi_geojson)?;
     let mut intersects = polygons
         .iter()
         .map(|polygon| format!("OData.CSC.Intersects(area=geography'SRID=4326;{polygon}')"))
@@ -1241,11 +1360,10 @@ mod tests {
     }
 
     #[test]
-    fn production_route_marks_dense_polygon_over_48_positions_for_compact_aoi_transport_while_offline_fixture_allows_up_to_4096(
-    ) {
-        let mut ring = (0..60)
+    fn dense_polygon_projects_to_conservative_bbox_for_all_routes_and_marks_compact_transport() {
+        let mut ring = (0..20_000)
             .map(|i| {
-                let angle = i as f64 * std::f64::consts::TAU / 60.0;
+                let angle = i as f64 * std::f64::consts::TAU / 20_000.0;
                 let lon = ((117.0 + 0.5 * angle.cos()) * 10_000.0).round() / 10_000.0;
                 let lat = ((31.8 + 0.5 * angle.sin()) * 10_000.0).round() / 10_000.0;
                 json!([lon, lat])
@@ -1268,17 +1386,16 @@ mod tests {
         }))
         .expect("valid Sentinel-2 query");
 
-        let prod_err = build_odata_request_for_use(&query, RouteUse::Production)
-            .expect_err("61-position polygon must exceed MAX_PRODUCTION_POSITIONS (48)");
-        assert_eq!(prod_err.code, "CDSE_ODATA_AOI_TOO_COMPLEX");
-        assert_eq!(
-            prod_err.debug_context.get("reason").and_then(Value::as_str),
-            Some("positions")
+        let prod_req = build_odata_request_for_use(&query, RouteUse::Production).expect(
+            "20k-vertex polygon must project to conservative bbox without complexity error",
         );
+        assert!(prod_req.path_and_query().len() < 1024);
         assert!(requires_compact_aoi_transport(&query, RouteUse::Production));
 
-        assert!(build_odata_request_for_use(&query, RouteUse::OfflineFixture).is_ok());
-        assert!(!requires_compact_aoi_transport(
+        let fixture_req = build_odata_request_for_use(&query, RouteUse::OfflineFixture)
+            .expect("20k-vertex polygon must succeed in offline fixture route");
+        assert!(fixture_req.path_and_query().len() < 1024);
+        assert!(requires_compact_aoi_transport(
             &query,
             RouteUse::OfflineFixture
         ));

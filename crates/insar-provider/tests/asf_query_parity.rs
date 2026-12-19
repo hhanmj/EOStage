@@ -791,10 +791,13 @@ fn complex_authoritative_aoi_remains_exact_for_remote_post_projection() {
 
     let plan = plan_asf_query(&query).expect("complex authoritative AOI remains searchable");
 
-    assert_eq!(plan.aoi_mode, AoiPlanMode::Exact);
-    let wkt = plan.params.get("intersectsWith").expect("exact AOI WKT");
-    assert!(wkt.starts_with("MULTIPOLYGON ("));
-    assert!(wkt.len() > 12_000);
+    assert_eq!(plan.aoi_mode, AoiPlanMode::Bbox);
+    let wkt = plan
+        .params
+        .get("intersectsWith")
+        .expect("conservative bbox WKT");
+    assert!(wkt.starts_with("POLYGON(("), "unexpected wkt={wkt}");
+    assert!(wkt.len() < 512, "len={} wkt={wkt}", wkt.len());
     assert_eq!(
         query.aoi_geojson.as_ref().unwrap()["type"],
         "MultiPolygon",

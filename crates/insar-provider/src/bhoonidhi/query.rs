@@ -12,7 +12,6 @@ use super::{BHOONIDHI_COLLECTION_ID, BHOONIDHI_PROVIDER_ID};
 pub const BHOONIDHI_CURSOR_VERSION: &str = "bhoonidhi-cursor-v1";
 pub const BHOONIDHI_MAX_CURSOR_BYTES: usize = 24 * 1024;
 pub const BHOONIDHI_MAX_PAGE_SIZE: u64 = 500;
-pub const BHOONIDHI_MAX_AOI_POSITIONS: usize = 16 * 1024;
 pub const BHOONIDHI_MAX_AOI_DEPTH: usize = 64;
 pub const BHOONIDHI_MAX_FILTER_DEPTH: usize = 32;
 
@@ -72,12 +71,7 @@ fn cursor_error(reason: &str) -> ContractError {
 }
 
 fn query_error(reason: &str) -> ContractError {
-    let message_zh = match reason {
-        "aoi_too_complex" | "aoi_too_deep" => {
-            "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选"
-        }
-        _ => "Bhoonidhi S-RSLC 目录查询无效",
-    };
+    let message_zh = "Bhoonidhi S-RSLC 目录查询无效";
     error("BHOONIDHI_QUERY_INVALID", message_zh, reason)
 }
 
@@ -279,19 +273,19 @@ fn collect_coordinates(
     field: &str,
     depth: usize,
 ) -> ProviderResult<()> {
-    if depth > BHOONIDHI_MAX_AOI_DEPTH {
-        return Err(query_error("aoi_too_deep"));
-    }
-    let values = value.as_array().ok_or_else(|| query_error(field))?;
-    if values.len() >= 2 && values[0].is_number() && values[1].is_number() {
-        positions.push(coordinate_pair(value, field)?);
-        if positions.len() > BHOONIDHI_MAX_AOI_POSITIONS {
-            return Err(query_error("aoi_too_complex"));
+    let mut stack = vec![(value, depth)];
+    while let Some((current, current_depth)) = stack.pop() {
+        if current_depth > BHOONIDHI_MAX_AOI_DEPTH {
+            return Err(query_error("aoi_too_deep"));
         }
-        return Ok(());
-    }
-    for value in values {
-        collect_coordinates(value, positions, field, depth + 1)?;
+        let values = current.as_array().ok_or_else(|| query_error(field))?;
+        if values.len() >= 2 && values[0].is_number() && values[1].is_number() {
+            positions.push(coordinate_pair(current, field)?);
+            continue;
+        }
+        for child in values.iter().rev() {
+            stack.push((child, current_depth + 1));
+        }
     }
     Ok(())
 }
@@ -1103,24 +1097,60 @@ mod tests {
     }
 
     #[test]
-    fn complex_polygon_aoi_returns_clear_chinese_guidance() {
+    fn complex_20000_vertex_concave_polygon_projects_to_conservative_bbox() {
         let mut q = query();
-        let mut ring: Vec<Value> = (0..(BHOONIDHI_MAX_AOI_POSITIONS + 10))
-            .map(|i| {
-                let t = (i as f64) * 0.0001;
-                json!([78.0 + t, 30.0 + (i % 5) as f64 * 0.001])
-            })
-            .collect();
-        ring.push(ring[0].clone());
+        let segments = 20_000usize;
+        let mut ring: Vec<Value> = Vec::with_capacity(segments + 6);
+        for i in 0..=segments {
+            let x = 94.0 + (i as f64) / (segments as f64);
+            let y = 29.0 + if i % 2 == 0 { 0.0 } else { 0.002 };
+            ring.push(json!([x, y]));
+        }
+        ring.push(json!([95.0, 29.4]));
+        ring.push(json!([94.4, 29.4]));
+        ring.push(json!([94.4, 30.0]));
+        ring.push(json!([94.0, 30.0]));
+        ring.push(json!([94.0, 29.0]));
         q.aoi_geojson = json!({
             "type": "Polygon",
             "coordinates": [ring]
         })
         .as_object()
         .cloned();
-        let err = build_search_request(&q).unwrap_err();
-        assert_eq!(err.code, "BHOONIDHI_QUERY_INVALID");
-        assert_eq!(err.debug_context["reason"], "aoi_too_complex");
-        assert!(err.user_message.contains("顶点过多"));
+        let request =
+            build_search_request(&q).expect("20k-vertex concave polygon must project to bbox");
+        assert_eq!(request.body()["bbox"], json!([94.0, 29.0, 95.0, 30.0]));
+        let body_bytes = serde_json::to_vec(request.body()).expect("serialize body");
+        assert!(
+            body_bytes.len() < 4096,
+            "remote body must carry compact bbox only"
+        );
+    }
+
+    #[test]
+    fn malformed_and_out_of_range_aoi_remains_fail_closed() {
+        let mut nan_like = query();
+        nan_like.aoi_geojson = json!({
+            "type": "Polygon",
+            "coordinates": [[[200.0, 20.0], [201.0, 20.0], [201.0, 21.0], [200.0, 20.0]]]
+        })
+        .as_object()
+        .cloned();
+        assert_eq!(
+            build_search_request(&nan_like).unwrap_err().code,
+            "BHOONIDHI_QUERY_INVALID"
+        );
+
+        let mut empty = query();
+        empty.aoi_geojson = json!({
+            "type": "FeatureCollection",
+            "features": []
+        })
+        .as_object()
+        .cloned();
+        assert_eq!(
+            build_search_request(&empty).unwrap_err().code,
+            "BHOONIDHI_QUERY_INVALID"
+        );
     }
 }

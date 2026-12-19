@@ -31,6 +31,7 @@ import {
   isTemporarySystemDownloadPath,
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
+import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
 import type { SceneRow } from "@/shell/api/types";
 
 export interface NisarBackgroundSubsetRequest {
@@ -81,7 +82,10 @@ export interface NisarMultiLevelSubsetModalProps {
    * immediately. Must NEVER execute the download inline.
    */
   onSubmitBackgroundSubset?: (req: NisarBackgroundSubsetRequest) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
-  onSubmitBackgroundBatchSubset?: (req: { requests: NisarBackgroundSubsetRequest[] }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
+  onSubmitBackgroundBatchSubset?: (req: {
+    requests: NisarBackgroundSubsetRequest[];
+    mosaicAdjacentFrames?: boolean;
+  }) => Promise<{ ok: boolean; queued?: boolean; error?: string }>;
   onClose: () => void;
   onSubmitted: () => Promise<void> | void;
 }
@@ -433,6 +437,28 @@ export function NisarMultiLevelSubsetModal({
   const [submitBusy, setSubmitBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [resultNote, setResultNote] = useState<string | null>(null);
+  const [mosaicAdjacentFrames, setMosaicAdjacentFrames] = useState(true);
+
+  const adjacentFrameGroups = useMemo(() => {
+    const candidateIds = scenes
+      .map((sc) => sc.scene_id || sc.product_id || "")
+      .filter((id) => id.length > 0);
+    return groupSamePassAdjacentFrames(candidateIds);
+  }, [scenes]);
+  const hasAdjacentGroups = adjacentFrameGroups.length > 0;
+  const hasL2MosaicGroups = useMemo(
+    () => adjacentFrameGroups.some((group) => group.canSeamlessMosaic),
+    [adjacentFrameGroups],
+  );
+  const isL1Level = useMemo(
+    () => ["RSLC", "RIFG", "RUNW", "ROFF"].includes(level),
+    [level],
+  );
+  const adjacentGroupSummaryLabel = useMemo(() => {
+    return adjacentFrameGroups
+      .map((g) => g.frames.map((f) => `F${String(f).padStart(3, "0")}`).join("+"))
+      .join(" / ");
+  }, [adjacentFrameGroups]);
 
   const firstH5Url = useMemo(
     () => (scenes.length > 0 ? extractNisarSubsetDownloadUrl(scenes[0]) : ""),
@@ -812,7 +838,10 @@ export function NisarMultiLevelSubsetModal({
     let queued: string[] = [];
     if (onSubmitBackgroundBatchSubset) {
       try {
-        const res = await onSubmitBackgroundBatchSubset({ requests });
+        const res = await onSubmitBackgroundBatchSubset({
+          requests,
+          mosaicAdjacentFrames: hasL2MosaicGroups && mosaicAdjacentFrames,
+        });
         if (!res || res.ok !== true || res.queued !== true) {
           throw new Error(res?.error || "AOI 裁剪任务提交失败");
         }
@@ -1135,6 +1164,51 @@ export function NisarMultiLevelSubsetModal({
               </div>
             </div>
 
+            {/* Same-pass adjacent-frame grouping / L2 seamless mosaic option */}
+            {hasAdjacentGroups && hasL2MosaicGroups && (
+              <div
+                data-testid="nisar-multiframe-l2-card"
+                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex flex-col gap-1.5"
+              >
+                <label className="flex items-start gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="nisar-multiframe-mosaic-toggle"
+                    checked={mosaicAdjacentFrames}
+                    onChange={(e) => setMosaicAdjacentFrames(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="flex flex-col gap-0.5 min-w-0">
+                    <span className="font-semibold text-sp-text">
+                      同过境相邻 Frame 自动裁剪并无缝拼接为单个 HDF5
+                    </span>
+                    <span className="text-sp-text-muted">
+                      已检测到 {adjacentFrameGroups.length} 组相邻帧（
+                      <span className="font-mono text-sp-text-secondary">
+                        {adjacentGroupSummaryLabel}
+                      </span>
+                      ）。{mosaicAdjacentFrames
+                        ? "将输出保留官方命名的 *_MOSAIC_SUBSET.h5（跨 UTM 带或格网不一致时自动回退为分景 _SUBSET.h5 并附带清单）。"
+                        : "已选择保留各自独立的分景 _SUBSET.h5 文件。"}
+                    </span>
+                  </span>
+                </label>
+              </div>
+            )}
+            {hasAdjacentGroups && !hasL2MosaicGroups && isL1Level && (
+              <div
+                data-testid="nisar-multiframe-l1-banner"
+                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex items-start gap-2 text-xs"
+              >
+                <Layers className="w-3.5 h-3.5 text-sp-text-secondary shrink-0 mt-0.5" />
+                <span className="text-sp-text-secondary">
+                  检测到同过境跨 Frame 组（
+                  <span className="font-mono text-sp-text">{adjacentGroupSummaryLabel}</span>
+                  ），将按过境自动归组裁剪并输出配套清单（<span className="font-mono">multiframe_manifest.json</span>）。
+                </span>
+              </div>
+            )}
+
             {/* Output folder */}
             <div className="rounded-xl border border-sp-line bg-sp-card p-3.5 flex flex-col gap-1.5">
               <span className="text-xs font-semibold text-sp-text">成果保存目录 (_SUBSET.h5)</span>
@@ -1189,7 +1263,15 @@ export function NisarMultiLevelSubsetModal({
         {/* Footer */}
         <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-t border-sp-line bg-sp-canvas shrink-0">
           <div className="text-xs text-sp-text-muted">
-            输出独立自包含 <span className="font-mono text-sp-text">*_SUBSET.h5</span>，完整保留轨道、Identification 与裁剪坐标维度。
+            {hasL2MosaicGroups && mosaicAdjacentFrames ? (
+              <>
+                输出独立自包含 <span className="font-mono text-sp-text">*_MOSAIC_SUBSET.h5</span>，完整保留轨道、Identification 与合并坐标维度。
+              </>
+            ) : (
+              <>
+                输出独立自包含 <span className="font-mono text-sp-text">*_SUBSET.h5</span>，完整保留轨道、Identification 与裁剪坐标维度。
+              </>
+            )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button

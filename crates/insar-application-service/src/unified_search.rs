@@ -770,18 +770,6 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
     let code = error.code();
     let provider_guidance: Option<String> = match error {
         ApplicationServiceError::Provider(source)
-            if source.code == "BHOONIDHI_QUERY_INVALID"
-                && matches!(
-                    source.debug_context.get("reason").and_then(Value::as_str),
-                    Some("aoi_too_complex" | "aoi_too_deep")
-                ) =>
-        {
-            Some(
-                "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选"
-                    .to_owned(),
-            )
-        }
-        ApplicationServiceError::Provider(source)
             if source.code == "BHOONIDHI_RESPONSE_INVALID" =>
         {
             let msg = match source.debug_context.get("reason").and_then(Value::as_str) {
@@ -2250,30 +2238,21 @@ mod error_tests {
     }
 
     #[test]
-    fn search_error_surfaces_bhoonidhi_complex_polygon_guidance() {
+    fn search_error_maps_bhoonidhi_query_invalid_without_vertex_rejection() {
         let mut ctx = serde_json::Map::new();
         ctx.insert(
             "reason".to_owned(),
-            serde_json::Value::String("aoi_too_complex".to_owned()),
+            serde_json::Value::String("datetime".to_owned()),
         );
         let provider_err = insar_core::ContractError::new(
             "BHOONIDHI_QUERY_INVALID",
-            "研究区多边形边界顶点过多（超过 Bhoonidhi 接口上限），请改用矩形或简化多边形框选",
+            "Bhoonidhi S-RSLC 目录查询无效",
             ctx,
         )
         .expect("safe provider error");
         let typed = search_error(&ApplicationServiceError::Provider(provider_err));
         assert_eq!(typed.code, "BHOONIDHI_QUERY_INVALID");
-        assert!(typed.message_zh.contains("研究区多边形边界顶点过多"));
-
-        let generic_err = insar_core::ContractError::new(
-            "BHOONIDHI_QUERY_INVALID",
-            "other",
-            serde_json::Map::new(),
-        )
-        .expect("safe generic error");
-        let generic_typed = search_error(&ApplicationServiceError::Provider(generic_err));
-        assert_eq!(generic_typed.message_zh, "检索失败，请查看错误码与诊断");
+        assert_eq!(typed.message_zh, "检索失败，请查看错误码与诊断");
     }
 
     #[test]

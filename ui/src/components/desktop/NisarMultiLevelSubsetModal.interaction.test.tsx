@@ -979,3 +979,75 @@ test("Rapid double-click on RSLC submit button dispatches only once while in fli
   assert.doesNotMatch(view.container.textContent ?? "", /NISAR 裁剪任务尚未进入可调度状态/);
   cleanup();
 });
+
+test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and forward choice on submit", async () => {
+  const f73 = makeNisarScene(1);
+  f73.scene_id =
+    "NISAR_L2_PR_GSLC_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001";
+  f73.product_id = f73.scene_id;
+  f73.dataset = "nisar_l2_gslc";
+  const f74 = makeNisarScene(2);
+  f74.scene_id =
+    "NISAR_L2_PR_GSLC_037_163_D_074_2005_DHDH_A_20261206T225818_20261206T225853_P05036_N_F_J_001";
+  f74.product_id = f74.scene_id;
+  f74.dataset = "nisar_l2_gslc";
+
+  let capturedMosaicFlag: boolean | undefined;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GSLC"
+      band="L"
+      scenes={[f73, f74]}
+      aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
+      aoiLabel="Nyingchi"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async ({ mosaicAdjacentFrames }) => {
+        capturedMosaicFlag = mosaicAdjacentFrames;
+        return { ok: true, queued: true };
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.ok(view.getByTestId("nisar-multiframe-l2-card") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
+  const toggle = view.getByTestId("nisar-multiframe-mosaic-toggle") as HTMLInputElement;
+  assert.equal(toggle.checked, true);
+
+  fireEvent.click(toggle);
+  assert.equal(toggle.checked, false);
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => {
+    assert.equal(capturedMosaicFlag, false);
+  });
+});
+
+test("Item 95: L1 adjacent same-pass frames show pass-grouped banner without L2 mosaic toggle", () => {
+  const f16 = makeNisarScene(1);
+  f16.scene_id =
+    "NISAR_L1_PR_RSLC_037_112_A_016_4005_DHDH_A_20261206T225743_P05036_N_P_J_001";
+  f16.product_id = f16.scene_id;
+  const f17 = makeNisarScene(2);
+  f17.scene_id =
+    "NISAR_L1_PR_RSLC_037_112_A_017_4005_DHDH_A_20261206T225818_P05036_N_P_J_001";
+  f17.product_id = f17.scene_id;
+
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="L"
+      scenes={[f16, f17]}
+      aoiBbox={{ west: 94.0, south: 29.0, east: 95.0, north: 30.0, crs: "EPSG:4326" }}
+      aoiLabel="Nyingchi"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitRslcBatch={async () => {}}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+
+  assert.ok(view.getByTestId("nisar-multiframe-l1-banner") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
+  assert.ok(view.getByText(/F016\+F017/) !== null);
+});

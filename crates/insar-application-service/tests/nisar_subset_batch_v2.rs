@@ -2210,6 +2210,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending external task must be created");
 
@@ -2270,6 +2271,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("duplicate submit must reuse the pending row");
     assert!(duplicate.already_recorded);
@@ -2307,6 +2309,7 @@ fn pending_external_download_task_is_visible_with_estimated_subset_bytes() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2354,6 +2357,7 @@ fn pending_subset_deduplication_includes_aoi_frequency_and_layers() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             })
             .unwrap()
     };
@@ -2394,6 +2398,7 @@ fn two_scene_background_submission_creates_one_two_item_task() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .collect::<Vec<_>>();
     let recorded = service
@@ -2464,6 +2469,7 @@ fn background_download_error_marks_store_row_failed_with_message() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending task must be created");
     // A failed background download must mark the Store row Failed with the
@@ -2528,6 +2534,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
             band: None,
             product_level: None,
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .expect("pending task must be created");
     // Simulate the user cancelling the row in Download Center.
@@ -2569,6 +2576,7 @@ fn user_cancelled_pending_task_is_never_resurrected_to_completed() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             },
             &recorded.task_id,
             std::path::Path::new(&saved),
@@ -2618,6 +2626,7 @@ fn startup_recovery_marks_stale_pending_external_rows_failed() {
                 band: None,
                 product_level: None,
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             })
             .expect("stale pending task must be created");
     }
@@ -3099,6 +3108,7 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: Some(cache_key_a.to_owned()),
+            mosaic_adjacent_frames: false,
         })
         .unwrap();
 
@@ -3134,6 +3144,7 @@ fn cancelling_queued_and_deleting_failed_external_nisar_subset_cleans_cache() {
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: Some(cache_key_b.to_owned()),
+            mosaic_adjacent_frames: false,
         })
         .unwrap();
     service
@@ -3317,6 +3328,7 @@ fn start_newly_confirmed_task_is_idempotent_when_queued_or_running_and_fails_clo
             band: Some("L".to_owned()),
             product_level: Some("GSLC".to_owned()),
             cache_key: None,
+            mosaic_adjacent_frames: false,
         })
         .unwrap();
     service
@@ -3522,13 +3534,32 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
         }
     }
 
+    struct WorkerReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for WorkerReleaseGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut released) = lock.lock() {
+                *released = true;
+                cvar.notify_all();
+            }
+        }
+    }
+
     let database = TempStore::new("replay-after-plan-attach");
     freeze_source(&database.0);
     let output_root = std::env::temp_dir().join(format!(
         "insar-nisar-replay-plan-attach-{}",
         std::process::id()
     ));
-    let service = fixture_service(&database.0);
+    let (tx, rx) = mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker = Arc::new(ClaimingWorker {
+        claims: tx,
+        release: Arc::clone(&release),
+    });
+    let service = fixture_service_with_worker(&database.0, worker);
+    // Declare guard AFTER service so Rust drops it BEFORE service::Drop joins the worker thread.
+    let _release_guard = WorkerReleaseGuard(Arc::clone(&release));
 
     let prepared = service
         .prepare_nisar_subset_batch_v2(&prepare_request(
@@ -3556,35 +3587,16 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
         created_at: "2026-09-05T00:05:00Z".to_owned(),
     };
     service.confirm_nisar_subset_batch_task_v2(&req).unwrap();
+    service.start_newly_confirmed_task(&task_id).unwrap();
 
-    // Advance task to Running with ITEM_1 active, then attach the worker's frozen execution plan.
+    // Hold ITEM_1 inside ClaimingWorker so it remains deterministically Running while we attach and replay.
+    let claimed_item = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(claimed_item, ITEM_1);
     {
         let mut store = TaskStore::open(&database.0).unwrap();
-        for (expected_revision, kind, item_ids, event_suffix) in [
-            (0, TaskStateCommandKind::ResumeTask, vec![], "resume-task"),
-            (
-                1,
-                TaskStateCommandKind::ResumeItems,
-                vec![ITEM_1.to_owned()],
-                "resume-item",
-            ),
-            (
-                2,
-                TaskStateCommandKind::ActivateItems,
-                vec![ITEM_1.to_owned()],
-                "activate-item",
-            ),
-        ] {
-            store
-                .update_task(&StoreUpdateTaskRequest {
-                    task_id: task_id.clone(),
-                    expected_revision,
-                    command: StoreTaskCommand { kind, item_ids },
-                    event_id: format!("{task_id}:{event_suffix}"),
-                    occurred_at: "2026-09-05T00:05:01Z".to_owned(),
-                })
-                .unwrap();
-        }
+        let stored = store.load_task_record(&task_id).unwrap().unwrap();
+        assert_eq!(stored.runtime.status, TaskLifecycleStatus::Running);
+        assert_eq!(stored.runtime.active_item_ids, vec![ITEM_1.to_owned()]);
         let plan = NisarSubsetPlanV2::build_from_prepared_intent(
             intent.clone(),
             replay_fixture_graph(),
@@ -3601,7 +3613,7 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
                 task_id: task_id.clone(),
                 item_id: ITEM_1.to_owned(),
                 prepared_intent_sha256: intent.canonical_intent_sha256.clone(),
-                expected_revision: 3,
+                expected_revision: stored.runtime.revision,
                 occurred_at: "2026-09-05T00:05:02Z".to_owned(),
                 plan,
             })
@@ -3637,7 +3649,7 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
     let mut mismatch_aoi = prepare_request(vec![ITEM_1.to_owned()], rectangle(2.0, 2.0, 6.0, 6.0));
     mismatch_aoi.expected_workbench_revision = req.expected_workbench_revision;
     let mismatch_pol = NisarPrepareSubsetBatchV2Request {
-        selected_polarizations: vec!["HH".to_owned()],
+        selected_polarizations: vec!["HH".to_owned(), "HV".to_owned()],
         ..prepare_request(vec![ITEM_1.to_owned()], rectangle(1.0, 1.0, 5.0, 5.0))
     };
     let mismatch_freq = NisarPrepareSubsetBatchV2Request {
@@ -3652,6 +3664,10 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
         ("frequency", mismatch_freq),
     ] {
         let bad_prepared = service.prepare_nisar_subset_batch_v2(&bad_prepare).unwrap();
+        assert_ne!(
+            bad_prepared.intents[0].intent.canonical_intent_sha256, intent.canonical_intent_sha256,
+            "mismatched {label} test fixture must produce a distinct intent hash"
+        );
         let mut bad_req = req.clone();
         bad_req.items = bad_prepared
             .intents
@@ -3671,6 +3687,11 @@ fn confirm_batch_replay_succeeds_after_execution_plan_attached_and_rejects_ident
         );
     }
 
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
     service.shutdown().unwrap();
     let _ = fs::remove_dir_all(&output_root);
 }

@@ -2191,8 +2191,8 @@ Connection: close
 
     fn dense_l_shaped_admin_polygon_geojson() -> Map<String, Value> {
         // Concave L-shape inside [75.0, 18.0, 76.0, 19.0] (not tiled: 1° x 1°),
-        // omitting notch [75.4, 76.0] x [18.4, 19.0], with > BHOONIDHI_MAX_AOI_POSITIONS vertices.
-        let segments = super::super::query::BHOONIDHI_MAX_AOI_POSITIONS + 640;
+        // omitting notch [75.4, 76.0] x [18.4, 19.0], with 20,000+ vertices.
+        let segments = 20_000usize;
         let mut ring = Vec::with_capacity(segments + 6);
         for i in 0..=segments {
             let x = 75.0 + (i as f64) / (segments as f64);

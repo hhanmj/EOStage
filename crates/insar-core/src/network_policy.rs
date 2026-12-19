@@ -303,6 +303,26 @@ pub fn resolve_global_proxy<S: NetworkProxySettingsView + ?Sized>(
     )
 }
 
+/// Resolves the outbound proxy policy for overseas administrative-boundary
+/// providers (`nominatim`, `geoboundaries`). Under `GlobalProxyMode::Direct`
+/// (and `System`), overseas boundary requests default to `System` proxy
+/// (matching GEE & Bhoonidhi behavior; `reqwest` falls back cleanly to Direct
+/// when no OS/env proxy is active), while explicit `Manual` routes through
+/// the configured manual proxy. Domestic providers (DataV, Tianditu) remain
+/// strictly `Direct` and never call this resolver.
+pub fn resolve_overseas_boundary_proxy<S: NetworkProxySettingsView + ?Sized>(
+    settings: &S,
+) -> ResolvedProxyPolicy {
+    match settings.global_proxy_mode() {
+        GlobalProxyMode::Direct | GlobalProxyMode::System => ResolvedProxyPolicy::System,
+        GlobalProxyMode::Manual => resolve_mode_policy(
+            GlobalProxyMode::Manual,
+            settings.manual_proxy_url(),
+            ProxyPolicy::System,
+        ),
+    }
+}
+
 fn resolve_mode_policy(
     mode: GlobalProxyMode,
     proxy_url: &str,
@@ -952,6 +972,44 @@ mod tests {
         assert_eq!(
             ManualProxy::from_url("http://127.0.0.1:0").unwrap_err(),
             "invalid_proxy_port"
+        );
+    }
+
+    #[test]
+    fn overseas_boundary_proxy_routes_system_on_direct_and_honors_manual() {
+        let fresh = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({}));
+        assert_eq!(
+            resolve_overseas_boundary_proxy(&fresh),
+            ResolvedProxyPolicy::System
+        );
+
+        let system = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
+            "global_mode": "system",
+            "proxy_enabled": true
+        }));
+        assert_eq!(
+            resolve_overseas_boundary_proxy(&system),
+            ResolvedProxyPolicy::System
+        );
+
+        let manual = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
+            "global_mode": "manual",
+            "proxy_enabled": true,
+            "proxy_url": "http://127.0.0.1:7897"
+        }));
+        assert_eq!(
+            resolve_overseas_boundary_proxy(&manual),
+            ResolvedProxyPolicy::Manual("http://127.0.0.1:7897".to_owned())
+        );
+
+        let invalid_manual = ParsedNetworkProxyFile::from_json_value(&serde_json::json!({
+            "global_mode": "manual",
+            "proxy_enabled": true,
+            "proxy_url": "not-a-proxy-url"
+        }));
+        assert_eq!(
+            resolve_overseas_boundary_proxy(&invalid_manual),
+            ResolvedProxyPolicy::System
         );
     }
 }

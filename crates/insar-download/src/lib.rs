@@ -46,6 +46,7 @@ mod nisar_hdf5_dimension_scales;
 mod nisar_hdf5_validation;
 #[cfg(feature = "nisar-subset-live-acceptance")]
 mod nisar_isce3_oracle;
+pub mod nisar_l2_mosaic;
 #[cfg(feature = "nisar-subset-production")]
 mod nisar_live_admission;
 #[cfg(feature = "nisar-subset-live-acceptance")]
