@@ -2686,33 +2686,64 @@ fn read_response_bytes_with_stall_watchdog(
     let mut body = Vec::new();
     let mut buf = [0_u8; 64 * 1024];
     let mut last_stalled_emit_at = Instant::now();
+    let mut last_emit_at = Instant::now();
+    let mut emit_window_bytes: u64 = 0;
     let mut rate_window_started = Instant::now();
     let mut rate_window_bytes: u64 = 0;
+    let mut smoothed_bps: Option<f64> = None;
     loop {
         if cancel.is_some_and(|check| check()) {
             saw_cancel.store(true, Ordering::Relaxed);
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
         }
         match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let now = Instant::now();
-                last_stalled_emit_at = now;
-                watchdog.record_bytes(n, now);
-                body.extend_from_slice(&buf[..n]);
-                rate_window_bytes = rate_window_bytes.saturating_add(n as u64);
-                let elapsed = now.saturating_duration_since(rate_window_started);
-                if elapsed >= Duration::from_millis(350) {
+            Ok(0) => {
+                if emit_window_bytes > 0 {
                     if let Some(cb) = on_progress {
-                        let bps = (rate_window_bytes as f64) / elapsed.as_secs_f64().max(1e-3);
+                        let elapsed = Instant::now().saturating_duration_since(rate_window_started);
+                        let (bps, _) = crate::stream_health::sample_nisar_ewma_bps(
+                            rate_window_bytes,
+                            elapsed,
+                            smoothed_bps,
+                        );
                         cb(NisarMultilevelProgressEvent {
                             bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
                             bytes_per_second: bps,
                             stalled: false,
                         });
                     }
-                    rate_window_started = now;
-                    rate_window_bytes = 0;
+                }
+                break;
+            }
+            Ok(n) => {
+                let now = Instant::now();
+                last_stalled_emit_at = now;
+                watchdog.record_bytes(n, now);
+                body.extend_from_slice(&buf[..n]);
+                emit_window_bytes = emit_window_bytes.saturating_add(n as u64);
+                rate_window_bytes = rate_window_bytes.saturating_add(n as u64);
+                let emit_elapsed = now.saturating_duration_since(last_emit_at);
+                if emit_elapsed >= Duration::from_millis(350) || emit_window_bytes >= 256 * 1024 {
+                    let rate_elapsed = now.saturating_duration_since(rate_window_started);
+                    let (bps, reset_window) = crate::stream_health::sample_nisar_ewma_bps(
+                        rate_window_bytes,
+                        rate_elapsed,
+                        smoothed_bps,
+                    );
+                    if reset_window {
+                        smoothed_bps = Some(bps);
+                        rate_window_started = now;
+                        rate_window_bytes = 0;
+                    }
+                    if let Some(cb) = on_progress {
+                        cb(NisarMultilevelProgressEvent {
+                            bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
+                            bytes_per_second: bps,
+                            stalled: false,
+                        });
+                    }
+                    last_emit_at = now;
+                    emit_window_bytes = 0;
                 }
             }
             Err(ref err) if watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) => {
@@ -2722,7 +2753,7 @@ fn read_response_bytes_with_stall_watchdog(
                     || watchdog.is_stalled(now);
                 if timed_out_or_stalled
                     || last_stalled_emit_at.elapsed()
-                        >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
                 {
                     if let Some(cb) = on_progress {
                         cb(NisarMultilevelProgressEvent {
@@ -2732,8 +2763,11 @@ fn read_response_bytes_with_stall_watchdog(
                         });
                     }
                     last_stalled_emit_at = now;
+                    last_emit_at = now;
+                    emit_window_bytes = 0;
                     rate_window_started = now;
                     rate_window_bytes = 0;
+                    smoothed_bps = None;
                 }
                 if timed_out_or_stalled {
                     return Err(format!(

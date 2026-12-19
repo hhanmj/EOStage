@@ -378,6 +378,18 @@ export interface TaskSceneItem {
   orbit_recheck?: OrbitRecheckInfo | null;
   failure?: DownloadFailure | null;
   dem_deliverables?: DemDeliverable[] | null;
+  /** True when this row represents an ASF Sentinel-1 SLC-BURST asset (or grouped pair). */
+  is_burst_asset?: boolean;
+  /** Companion asset basenames (e.g. ["3.tiff", "3.xml"]) when grouped into one logical Burst row. */
+  asset_basenames?: string[];
+  /** Canonical Burst grouping key shared by the .tiff + .xml companion pair. */
+  burst_group_key?: string;
+  /** All Store item_ids represented by this row when companion files are grouped. */
+  member_item_ids?: string[];
+  /** Per-member lifecycle statuses keyed by Store item_id for action eligibility filtering. */
+  member_statuses?: Record<string, TaskLifecycleStatus>;
+  /** Count of underlying Store asset rows merged into this logical row. */
+  burst_member_count?: number;
 }
 
 export interface ApplicationTask {

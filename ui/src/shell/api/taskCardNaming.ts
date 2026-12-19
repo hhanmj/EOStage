@@ -77,6 +77,11 @@ export function humanTaskLabel(params: {
   const providerLower = (params.provider_id || "").trim().toLowerCase();
   const taskIdLower = (params.task_id || "").trim().toLowerCase();
 
+  const isBurstDataset =
+    rawUpper === "SLC-BURST" ||
+    rawUpper === "S1-BURST" ||
+    rawUpper.includes("SLC-BURST") ||
+    taskType.includes("burst");
   let datasetLabel = "";
   if (
     providerLower === "sentinel1.orbit" ||
@@ -112,6 +117,8 @@ export function humanTaskLabel(params: {
     }
   } else if (rawUpper.includes("NISAR") || taskType.startsWith("nisar") || rawLower === "bhoonidhi_sband_products") {
     datasetLabel = "NISAR";
+  } else if (isBurstDataset) {
+    datasetLabel = "Sentinel-1";
   } else if (
     rawUpper.includes("SENTINEL-1") ||
     rawUpper.includes("S1") ||
@@ -152,7 +159,7 @@ export function humanTaskLabel(params: {
 
   const count = params.scene_count ?? params.selected_count ?? 1;
   const countSuffix =
-    datasetLabel !== "NISAR" && count > 1
+    datasetLabel !== "NISAR" && !isBurstDataset && count > 1
       ? t("shared.taskCardNaming.productCountSuffix", { count })
       : "";
 

@@ -73,6 +73,7 @@ import {
   demDeliverableRoleI18nKey,
   extractDemDeliverables,
   extractPathBasename,
+  resolveDetailItemDisplayLabel,
   extractSnapshotItemQuicklookUrl,
   formatAcquisitionTimestamp,
   formatTaskBbox,
@@ -2319,8 +2320,14 @@ export function TaskDetailView({
       }
       if (!q) return true;
       const deliveredPath = resolveDeliveredFilePath(entry, outputDir);
+      const { readableSceneName, fileLabel } = resolveDetailItemDisplayLabel(entry, deliveredPath);
       const label = (extractPathBasename(deliveredPath) ?? entry.item.display_name ?? entry.item.item_id).toLowerCase();
-      return label.includes(q) || entry.item.item_id.toLowerCase().includes(q);
+      return (
+        label.includes(q) ||
+        fileLabel.toLowerCase().includes(q) ||
+        readableSceneName.toLowerCase().includes(q) ||
+        entry.item.item_id.toLowerCase().includes(q)
+      );
     });
   }, [pageItems, itemQuery, itemStatusFilter, outputDir]);
 
@@ -3531,13 +3538,11 @@ export function TaskDetailView({
                   {filteredPageItems.map((entry) => {
                     const canPreview = hasPreviewableQuicklook(entry.item);
                     const quicklookUrl = extractSnapshotItemQuicklookUrl(entry.item);
-                    const readableSceneName = formatReadableSceneId(
-                      entry.item.display_name,
-                      entry.item.metadata,
-                      entry.item.item_id,
-                    );
                     const deliveredFilePath = resolveDeliveredFilePath(entry, outputDir);
-                    const fileLabel = extractPathBasename(deliveredFilePath) ?? readableSceneName;
+                    const { readableSceneName, fileLabel, assetBasename } = resolveDetailItemDisplayLabel(
+                      entry,
+                      deliveredFilePath,
+                    );
                     const metaBadges = extractItemMetadataBadges(entry.item);
                     const itemCopyNameKey = `name:${entry.item.item_id}`;
                     const itemCopyPathKey = `path:${entry.item.item_id}`;
@@ -3549,9 +3554,19 @@ export function TaskDetailView({
                         className="rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2 min-w-0">
-                          <span className="font-mono font-semibold text-sp-text truncate" title={deliveredFilePath ?? readableSceneName}>
-                            {fileLabel}
-                          </span>
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="font-mono font-semibold text-sp-text truncate" title={deliveredFilePath ?? readableSceneName}>
+                              {fileLabel}
+                            </span>
+                            {assetBasename && (
+                              <span
+                                data-testid={`burst-detail-basename-${entry.item.item_id}`}
+                                className="shrink-0 rounded-sp-xs border border-sp-line bg-sp-surface-muted px-2 py-0 font-mono text-xs leading-5 text-sp-text-muted whitespace-nowrap"
+                              >
+                                {assetBasename}
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <button
                               type="button"

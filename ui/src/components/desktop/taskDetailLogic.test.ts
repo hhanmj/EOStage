@@ -8,6 +8,7 @@ import {
   escapeCsvCell,
   formatAcquisitionTimestamp,
   resolveDeliveredFilePath,
+  resolveDetailItemDisplayLabel,
 } from "./taskDetailLogic.ts";
 
 test("escapeCsvCell neutralizes spreadsheet formula injection triggers while leaving normal values untouched", () => {
@@ -96,4 +97,23 @@ test("buildTaskManifestCsvFileName treats astral Unicode code points as single c
   assert.equal(buildTaskManifestCsvFileName("foo😀"), "foo_-manifest.csv");
   assert.equal(buildTaskManifestCsvFileName("éabc"), "_abc-manifest.csv");
   assert.equal(buildTaskManifestCsvFileName("task-1"), "task-1-manifest.csv");
+});
+
+test("resolveDetailItemDisplayLabel derives canonical Burst scene ID for legacy rows while preserving basename", () => {
+  const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_LEGACY-BURST";
+  const deliveredPath = `/downloads/${canonicalId}/3.tiff`;
+  const result = resolveDetailItemDisplayLabel(
+    {
+      destination: deliveredPath,
+      item: {
+        item_id: "legacy-burst-tiff",
+        display_name: "3.tiff",
+        metadata: {},
+      },
+    },
+    deliveredPath,
+  );
+  assert.equal(result.readableSceneName, canonicalId);
+  assert.equal(result.fileLabel, canonicalId);
+  assert.equal(result.assetBasename, "3.tiff");
 });

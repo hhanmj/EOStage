@@ -835,6 +835,7 @@ export const shell: Messages["shell"] = {
     wechatQrAlt: "開発者 WeChat QR コード",
     wechatScanHint: "WeChat でスキャンして連絡",
     checkUpdate: "更新を確認",
+    updateIdleHint: "右上の「アップデートを確認」から最新バージョンを確認できます",
     openReleasePage: "リリースページを開く",
     authorTitle: "開発者ホーム",
     authorSubtitle: "github.com/hhanmj",

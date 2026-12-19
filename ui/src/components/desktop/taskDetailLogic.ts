@@ -6,7 +6,7 @@ import {
 } from "../../lib/sentinel2Catalog.ts";
 import type { ApplicationTask } from "../../shell/api/types.ts";
 import { formatTaskTimestamp, isGacosWebformTask } from "../../shell/api/taskLogic.ts";
-import { formatReadableSceneId } from "../../shell/api/sceneProgress.ts";
+import { formatReadableSceneId, isBurstPageEntry } from "../../shell/api/sceneProgress.ts";
 import { isCanonicalDemDatasetId } from "../../shell/api/taskCardNaming.ts";
 import {
   normalizeTaskDisplayName,
@@ -413,6 +413,44 @@ export function buildTaskManifestCsvFileName(taskId: string): string {
   return `${stem}-manifest.csv`;
 }
 
+export function resolveDetailItemDisplayLabel(
+  entry: {
+    destination?: string | null;
+    item: {
+      item_id: string;
+      display_name?: string | null;
+      metadata?: Record<string, unknown> | null;
+    };
+  },
+  deliveredFilePath: string | null,
+): { readableSceneName: string; fileLabel: string; assetBasename: string | null } {
+  const effectivePath = deliveredFilePath ?? entry.destination ?? null;
+  const readableSceneName = formatReadableSceneId(
+    entry.item.display_name,
+    entry.item.metadata,
+    entry.item.item_id,
+    effectivePath,
+  );
+  const pathBasename = extractPathBasename(deliveredFilePath);
+  if (isBurstPageEntry(entry.item.display_name, entry.item.metadata, effectivePath)) {
+    const assetBasename =
+      (typeof entry.item.metadata?.asset_basename === "string" && entry.item.metadata.asset_basename.trim()) ||
+      pathBasename ||
+      extractPathBasename(effectivePath) ||
+      null;
+    return {
+      readableSceneName,
+      fileLabel: readableSceneName,
+      assetBasename,
+    };
+  }
+  return {
+    readableSceneName,
+    fileLabel: pathBasename ?? readableSceneName,
+    assetBasename: null,
+  };
+}
+
 export function buildTaskManifestCsvContent(
   items: readonly ManifestCsvItemLike[],
   taskDestinationRoot?: string | null,
@@ -435,6 +473,7 @@ export function buildTaskManifestCsvContent(
       entry.item.display_name,
       entry.item.metadata,
       entry.item.item_id,
+      deliveredPath,
     );
     const filename = extractPathBasename(deliveredPath) ?? readableSceneName;
     const startedAt = formatTaskTimestamp(entry.started_at) ?? "";

@@ -835,6 +835,7 @@ export const shell: Messages["shell"] = {
     wechatQrAlt: "Author WeChat QR code",
     wechatScanHint: "Scan with WeChat to connect",
     checkUpdate: "Check updates",
+    updateIdleHint: "Click \"Check for Updates\" to check for a new version",
     openReleasePage: "Open release page",
     authorTitle: "Author Homepage",
     authorSubtitle: "github.com/hhanmj",

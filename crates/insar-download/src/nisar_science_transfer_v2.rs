@@ -3160,9 +3160,9 @@ impl NisarSubsetScienceRangeExecutorV2 {
                                         last_progress_at = std::time::Instant::now();
                                         last_stalled_emit_at = last_progress_at;
                                     } else if last_progress_at.elapsed()
-                                        >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
                                         && last_stalled_emit_at.elapsed()
-                                            >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                                            >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
                                     {
                                         transfer_progress(NisarScienceTransferProgressV2::Stalled);
                                         last_stalled_emit_at = std::time::Instant::now();
@@ -3764,9 +3764,10 @@ impl NisarSubsetScienceRangeExecutorV2 {
                     if stall_watchdog.is_enabled() && crate::stream_health::is_io_timeout(err) =>
                 {
                     let now = std::time::Instant::now();
-                    if last_byte_at.elapsed() >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                    if last_byte_at.elapsed()
+                        >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
                         && last_stalled_emit_at.elapsed()
-                            >= crate::stream_health::STALL_SPEED_RESET_INTERVAL
+                            >= crate::stream_health::NISAR_RANGE_STALL_SPEED_RESET_INTERVAL
                     {
                         transfer_progress(NisarScienceTransferProgressV2::Stalled);
                         last_stalled_emit_at = now;
