@@ -721,32 +721,59 @@ where
     run_with_hard_deadline_cancellable(deadline, timeout_code, cancelled, None, None, task)
 }
 
-struct TempFileActiveGuard(Option<Arc<AtomicBool>>);
+#[derive(Default)]
+struct TempFileLifecycleState {
+    active: bool,
+    aborted: bool,
+}
 
-impl TempFileActiveGuard {
-    fn activate(flag: Option<Arc<AtomicBool>>) -> Self {
-        if let Some(ref f) = flag {
-            f.store(true, Ordering::SeqCst);
+#[derive(Default)]
+struct TempFileLifecycle {
+    state: Mutex<TempFileLifecycleState>,
+    cvar: std::sync::Condvar,
+}
+
+impl TempFileLifecycle {
+    fn try_enter(self: &Arc<Self>) -> Result<TempFileLifecycleGuard, DirectFetchError> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.aborted {
+            return Err(DirectFetchError::Terminal(format!(
+                "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
+            )));
         }
-        Self(flag)
+        guard.active = true;
+        Ok(TempFileLifecycleGuard(Arc::clone(self)))
+    }
+
+    fn abort_and_wait(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.aborted = true;
+        while guard.active {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
-impl Drop for TempFileActiveGuard {
+struct TempFileLifecycleGuard(Arc<TempFileLifecycle>);
+
+impl Drop for TempFileLifecycleGuard {
     fn drop(&mut self) {
-        if let Some(ref f) = self.0 {
-            f.store(false, Ordering::SeqCst);
-        }
-    }
-}
-
-fn wait_for_temp_cleanup(temp_file_active: Option<&Arc<AtomicBool>>, max_wait: Duration) {
-    let Some(flag) = temp_file_active else {
-        return;
-    };
-    let end = Instant::now() + max_wait;
-    while flag.load(Ordering::Acquire) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(10));
+        let mut guard = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active = false;
+        self.0.cvar.notify_all();
     }
 }
 
@@ -755,7 +782,7 @@ fn run_with_hard_deadline_cancellable<T, E, F>(
     timeout_code: &str,
     attempt_cancelled: &Arc<AtomicBool>,
     user_cancelled: Option<&Arc<AtomicBool>>,
-    temp_file_active: Option<&Arc<AtomicBool>>,
+    temp_lifecycle: Option<&Arc<TempFileLifecycle>>,
     task: F,
 ) -> Result<T, E>
 where
@@ -765,6 +792,9 @@ where
 {
     if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         attempt_cancelled.store(true, Ordering::SeqCst);
+        if let Some(lc) = temp_lifecycle {
+            lc.abort_and_wait();
+        }
         return Err(E::from(format!(
             "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
         )));
@@ -779,7 +809,9 @@ where
             let res = task(Arc::clone(&worker_cancel));
             let cancelled_now = worker_cancel.load(Ordering::SeqCst)
                 || worker_user_cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
-            if !cancelled_now {
+            if cancelled_now {
+                drop(res);
+            } else {
                 let _ = tx.try_send(res);
             }
         })
@@ -788,7 +820,9 @@ where
     loop {
         if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             attempt_cancelled.store(true, Ordering::SeqCst);
-            wait_for_temp_cleanup(temp_file_active, Duration::from_secs(1));
+            if let Some(lc) = temp_lifecycle {
+                lc.abort_and_wait();
+            }
             return Err(E::from(format!(
                 "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
             )));
@@ -796,7 +830,9 @@ where
         let now = Instant::now();
         if now >= deadline {
             attempt_cancelled.store(true, Ordering::SeqCst);
-            wait_for_temp_cleanup(temp_file_active, Duration::from_secs(1));
+            if let Some(lc) = temp_lifecycle {
+                lc.abort_and_wait();
+            }
             return Err(E::from(format!(
                 "{timeout_code}: 更新网络操作超出总时间预算"
             )));
@@ -810,13 +846,17 @@ where
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if user_cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     attempt_cancelled.store(true, Ordering::SeqCst);
-                    wait_for_temp_cleanup(temp_file_active, Duration::from_secs(1));
+                    if let Some(lc) = temp_lifecycle {
+                        lc.abort_and_wait();
+                    }
                     return Err(E::from(format!(
                         "{UPDATE_DOWNLOAD_CANCELLED_CODE}: 已取消更新下载"
                     )));
                 }
                 attempt_cancelled.store(true, Ordering::SeqCst);
-                wait_for_temp_cleanup(temp_file_active, Duration::from_secs(1));
+                if let Some(lc) = temp_lifecycle {
+                    lc.abort_and_wait();
+                }
                 return Err(E::from(format!(
                     "{timeout_code}: 更新网络操作超出总时间预算"
                 )));
@@ -4437,9 +4477,12 @@ fn download_and_apply_app_update_inner_with_controls(
 
     struct StagedDownload {
         temp_path: PathBuf,
-        cleanup: TempFileCleanupGuard,
+        // Drop order matters (especially on Windows): close handle first, unlink .part second,
+        // then clear active & notify Condvar last.
         #[cfg(unix)]
         temp_file: File,
+        cleanup: TempFileCleanupGuard,
+        _lifecycle_guard: TempFileLifecycleGuard,
         #[cfg(unix)]
         pre_dev_ino: (u64, u64),
         written: u64,
@@ -4471,15 +4514,15 @@ fn download_and_apply_app_update_inner_with_controls(
             let progress_worker = progress_cb.map(Arc::clone);
             let progress_version = requested_version.clone();
             let progress_attempt_id = attempt_id.clone();
-            let temp_file_active = Arc::new(AtomicBool::new(false));
-            let temp_file_active_worker = Arc::clone(&temp_file_active);
+            let temp_lifecycle = Arc::new(TempFileLifecycle::default());
+            let temp_lifecycle_worker = Arc::clone(&temp_lifecycle);
 
             run_with_hard_deadline_cancellable(
                 deadline,
                 "UPDATE_DOWNLOAD_TIMEOUT",
                 &dl_cancel,
                 user_cancel_ref,
-                Some(&temp_file_active),
+                Some(&temp_lifecycle),
                 move |cancelled| {
                     let worker_uc = user_cancel_worker.as_deref();
                     let worker_cb = progress_worker.as_ref();
@@ -4608,6 +4651,11 @@ fn download_and_apply_app_update_inner_with_controls(
                     )?;
                     ensure_not_symlink(&stage_dir_w)?;
 
+                    // Atomically register temp-file lifecycle BEFORE creating/opening any .part file
+                    // so concurrent cancellation either aborts before creation or blocks on Condvar
+                    // until handle close + unlink finish cleanly.
+                    let lifecycle_guard = temp_lifecycle_worker.try_enter()?;
+                    check_user_cancelled(worker_uc)?;
                     let unique_suffix = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_nanos())
@@ -4617,6 +4665,7 @@ fn download_and_apply_app_update_inner_with_controls(
                         std::process::id(),
                         unique_suffix
                     ));
+                    let cleanup = TempFileCleanupGuard::new(temp_path.clone());
                     let mut temp_opts = OpenOptions::new();
                     temp_opts.read(true).write(true).create_new(true);
                     #[cfg(unix)]
@@ -4624,9 +4673,6 @@ fn download_and_apply_app_update_inner_with_controls(
                     let mut temp_file = temp_opts.open(&temp_path).map_err(|e| {
                         DirectFetchError::Terminal(format!("创建独占临时更新文件失败: {e}"))
                     })?;
-                    let _temp_active_guard =
-                        TempFileActiveGuard::activate(Some(Arc::clone(&temp_file_active_worker)));
-                    let cleanup = TempFileCleanupGuard::new(temp_path.clone());
 
                     let mut hasher = Sha256::new();
                     let mut written: u64 = 0;
@@ -4873,9 +4919,10 @@ fn download_and_apply_app_update_inner_with_controls(
                     }
                     Ok(StagedDownload {
                         temp_path,
-                        cleanup,
                         #[cfg(unix)]
                         temp_file,
+                        cleanup,
+                        _lifecycle_guard: lifecycle_guard,
                         #[cfg(unix)]
                         pre_dev_ino,
                         written,
@@ -8070,15 +8117,15 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     fn proxy_mode_stalled_body_stream_fails_cleanly_within_stall_budget() {
         let tmp = TestTempDir::new("upd-proxy-stall");
         let app = test_application(tmp.path());
-        if current_host_os_tag() != "macos" {
-            return;
-        }
+        let (asset_name, payload_bytes) = match current_host_os_tag() {
+            "macos" => ("EOStage_0.2.0_aarch64.dmg", build_valid_dmg_bytes()),
+            "windows" => ("EOStage_0.2.0_x64-setup.exe", vec![0x5Au8; 512]),
+            _ => return,
+        };
 
-        let dmg = build_valid_dmg_bytes();
-        let sha256 = format!("{:x}", Sha256::digest(&dmg));
-        let asset_name = "EOStage_0.2.0_aarch64.dmg";
-        let dmg_len = dmg.len();
-        let dmg_head_p2 = dmg[..32].to_vec();
+        let sha256 = format!("{:x}", Sha256::digest(&payload_bytes));
+        let payload_len = payload_bytes.len();
+        let payload_head = payload_bytes[..32.min(payload_bytes.len())].to_vec();
 
         let mut auto_settings = app.0.get_network_settings().expect("get network settings");
         auto_settings.global_mode = Some(insar_core::GlobalProxyMode::System);
@@ -8088,7 +8135,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             .save_network_settings(&auto_settings)
             .expect("save auto proxy mode");
 
-        // In Auto mode with Fixed proxy lookup, both metadata and download route via proxy;
+        // In System proxy mode with Fixed proxy lookup, both metadata and download route via proxy;
         // serve metadata on first accept and HTTP 200 + 32 bytes then stall on second accept cleanly.
         let stop_p2 = Arc::new(AtomicBool::new(false));
         let stop_p2_bg = Arc::clone(&stop_p2);
@@ -8111,7 +8158,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                                 "name": asset_name,
                                 "browser_download_url": format!("http://127.0.0.1:9/{asset_name}"),
                                 "digest": format!("sha256:{sha_p2}"),
-                                "size": dmg_len,
+                                "size": payload_len,
                             }]
                         })
                         .to_string();
@@ -8124,10 +8171,10 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                         let _ = stream.shutdown(std::net::Shutdown::Write);
                     } else {
                         let header = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
                         );
                         let _ = stream.write_all(header.as_bytes());
-                        let _ = stream.write_all(&dmg_head_p2);
+                        let _ = stream.write_all(&payload_head);
                         let _ = stream.flush();
                         let end = Instant::now() + Duration::from_secs(5);
                         while Instant::now() < end && !stop_p2_bg.load(Ordering::Acquire) {
@@ -8179,6 +8226,156 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             elapsed < Duration::from_secs(3),
             "proxy stall must abort within stall budget, took {elapsed:?}"
         );
+        assert_no_leftover_update_files(tmp.path());
+    }
+
+    #[test]
+    fn temp_file_lifecycle_blocks_cancellation_until_unlink_and_prevents_late_creation() {
+        let tmp = TestTempDir::new("upd-lifecycle-condvar");
+        let part_path = tmp.path().join(".part-sync-test.dmg");
+
+        // Case 1: Worker enters lifecycle before abort -> abort_and_wait blocks on Condvar until
+        // handle is closed and .part file is unlinked (even if worker holds it for >1s? Here 120ms).
+        let lc = Arc::new(TempFileLifecycle::default());
+        let lc_worker = Arc::clone(&lc);
+        let path_worker = part_path.clone();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let worker = std::thread::spawn(move || {
+            let _guard = lc_worker.try_enter().expect("enter before abort");
+            let _cleanup = TempFileCleanupGuard::new(path_worker.clone());
+            let _f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path_worker)
+                .expect("create .part file");
+            entered_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            // Reverse drop order: _f closes -> _cleanup unlinks -> _guard notifies Condvar.
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must enter lifecycle");
+        assert!(part_path.exists());
+        lc.abort_and_wait();
+        assert!(
+            !part_path.exists(),
+            "abort_and_wait must NOT return before .part file is unlinked"
+        );
+        worker.join().unwrap();
+
+        // Case 2: Cancel happens BEFORE worker enters lifecycle -> try_enter rejects without creating file.
+        let lc2 = Arc::new(TempFileLifecycle::default());
+        lc2.abort_and_wait();
+        let late_err = lc2
+            .try_enter()
+            .err()
+            .expect("late worker must be rejected after abort");
+        assert!(late_err
+            .into_message()
+            .contains(UPDATE_DOWNLOAD_CANCELLED_CODE));
+        assert!(!part_path.exists());
+    }
+
+    #[test]
+    fn cancel_during_verifying_phase_cleans_up_part_file_without_publish() {
+        let tmp = TestTempDir::new("upd-cancel-verifying");
+        let app = test_application(tmp.path());
+        if current_host_os_tag() != "macos" {
+            return;
+        }
+        let dmg = build_valid_dmg_bytes();
+        let sha256 = format!("{:x}", Sha256::digest(&dmg));
+        let asset_name = "EOStage_0.2.0_aarch64.dmg";
+        let dmg_len = dmg.len();
+        let dmg_clone = dmg.clone();
+
+        let dl_listener = TcpListener::bind("127.0.0.1:0").expect("bind dmg server");
+        let dl_port = dl_listener.local_addr().unwrap().port();
+        let dl_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = dl_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {dmg_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&dmg_clone);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let meta_listener = TcpListener::bind("127.0.0.1:0").expect("bind meta server");
+        let meta_port = meta_listener.local_addr().unwrap().port();
+        let sha_meta = sha256.clone();
+        let meta_handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = meta_listener.accept() {
+                drain_http_request_headers(&mut stream);
+                let payload = serde_json::json!({
+                    "tag_name": "v0.2.0",
+                    "html_url": "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+                    "body": "notes",
+                    "assets": [{
+                        "name": asset_name,
+                        "browser_download_url": format!("http://127.0.0.1:{dl_port}/{asset_name}"),
+                        "digest": format!("sha256:{sha_meta}"),
+                        "size": dmg_len,
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let cancel_on_verify = Arc::clone(&cancel_token);
+        let cb: AppUpdateProgressCallback = Arc::new(move |ev| {
+            if ev.phase == "verifying" {
+                cancel_on_verify.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let req = AppUpdateInstallRequest {
+            version: "v0.2.0".to_owned(),
+            attempt_id: Some("attempt-cancel-verify".to_owned()),
+            asset_name: Some(asset_name.to_owned()),
+            expected_sha256: Some(sha256),
+            launch_after_download: Some(false),
+        };
+        let in_flight = AtomicBool::new(false);
+        let err = download_and_apply_app_update_inner_with_controls(
+            &app,
+            tmp.path(),
+            "0.1.1",
+            &req,
+            &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
+            &in_flight,
+            true,
+            false,
+            MAX_INSTALLER_BYTES,
+            &SystemProxyLookup::Fixed(None),
+            Duration::from_secs(5),
+            Some("attempt-cancel-verify".to_owned()),
+            Some(cancel_token),
+            Some(cb),
+        )
+        .expect_err("cancel during verifying phase must abort without publishing");
+
+        let _ = meta_handle.join();
+        let _ = dl_handle.join();
+
+        assert!(
+            err.contains(UPDATE_DOWNLOAD_CANCELLED_CODE),
+            "expected cancellation code, got: {err}"
+        );
+        assert!(!in_flight.load(Ordering::SeqCst));
         assert_no_leftover_update_files(tmp.path());
     }
 
