@@ -332,6 +332,14 @@ export const errors: Messages["errors"] = {
     aoiFormatUnsupported: "未対応のベクターファイル形式です。GeoJSON、JSON、Shapefile（.shp または .zip）、KML、KMZ を選択してください。",
     aoiImportFailedFallback: "ベクターファイルをインポートまたは解析できませんでした。ファイル内容を確認して再試行してください。",
     aoiNormalizeFailedFallback: "ベクター範囲を正規化できませんでした。ポリゴンのトポロジを確認して再試行してください。",
+    localGisInvalidPath: "ファイルパスが無効です。",
+    localGisBridgeUnavailable: "現在のデスクトップ環境ではローカル GIS ファイルの読み取りインターフェースが提供されていません。",
+    localGisInvalidResponse: "ローカル GIS ファイルの読み取りから無効な結果が返されました。",
+    localGisReadFailed: "ローカル GIS ファイルを読み取れませんでした。",
+    localGisMapPreviewUnsupported: "このファイルは地図への直接オーバーレイに対応していません（チャット欄へドロップして AI 分析に利用できます）。",
+    localGisMissingWgs84Bbox: "このファイルには有効な WGS84 地理範囲がないため、地図に重ねて表示できません。",
+    localGisRasterPreviewMissing: "このラスターの地図プレビュー画像を生成できませんでした。",
+    localGisVectorGeometryMissing: "このベクターの地図ジオメトリを解析できませんでした。",
   },
   messageKeys: {
     shell: {

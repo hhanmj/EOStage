@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, type RefObject } from "react";
 import { LOCALES, t } from "@/i18n";
 import { MESSAGES } from "@/i18n/locales";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
@@ -341,35 +341,100 @@ export async function importVectorFromHtml5Files(
 type NativeDropRegistration = {
   id: string;
   priority: number;
+  containerRef?: RefObject<HTMLElement | null>;
 };
 
 const activeNativeDropTargets = new Map<string, NativeDropRegistration>();
 
-function isHighestPriorityNativeDropTarget(id: string): boolean {
-  const own = activeNativeDropTargets.get(id);
+function isHighestPriorityInSet(
+  id: string,
+  candidates: readonly NativeDropRegistration[],
+): boolean {
+  const own = candidates.find((item) => item.id === id);
   if (!own) return false;
-  for (const other of activeNativeDropTargets.values()) {
+  for (const other of candidates) {
     if (other.priority > own.priority) return false;
   }
   return true;
 }
 
+function resolveNativeDropTargetHit(
+  id: string,
+  payload: WorkbenchFileDropEvent,
+): boolean {
+  const own = activeNativeDropTargets.get(id);
+  if (!own) return false;
+  const all = Array.from(activeNativeDropTargets.values());
+  const pos = payload.position;
+  const hasValidPosition =
+    pos != null &&
+    typeof pos.x === "number" &&
+    typeof pos.y === "number" &&
+    Number.isFinite(pos.x) &&
+    Number.isFinite(pos.y);
+
+  if (hasValidPosition) {
+    const scale =
+      typeof payload.scaleFactor === "number" &&
+      Number.isFinite(payload.scaleFactor) &&
+      payload.scaleFactor > 0
+        ? payload.scaleFactor
+        : typeof window !== "undefined" &&
+            typeof window.devicePixelRatio === "number" &&
+            window.devicePixelRatio > 0
+          ? window.devicePixelRatio
+          : 1;
+    const cssX = pos.x / scale;
+    const cssY = pos.y / scale;
+    const bounded = all.filter((entry) => {
+      const el = entry.containerRef?.current;
+      if (!el || typeof el.getBoundingClientRect !== "function") return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    if (bounded.length > 0) {
+      const hits = bounded.filter((entry) => {
+        const rect = entry.containerRef!.current!.getBoundingClientRect();
+        return (
+          cssX >= rect.left &&
+          cssX <= rect.right &&
+          cssY >= rect.top &&
+          cssY <= rect.bottom
+        );
+      });
+      if (hits.length > 0) {
+        return isHighestPriorityInSet(id, hits);
+      }
+      // Position fell outside every bounded region: only allow unbounded fallbacks.
+      const fallbacks = all.filter((entry) => !bounded.includes(entry));
+      if (fallbacks.length === 0) return false;
+      return isHighestPriorityInSet(id, fallbacks);
+    }
+  }
+
+  return isHighestPriorityInSet(id, all);
+}
+
 export function useNativeVectorDropTarget({
   enabled,
   priority,
+  containerRef,
   onHoverChange,
   onPathsDropped,
 }: {
   enabled: boolean;
   priority: number;
+  containerRef?: RefObject<HTMLElement | null>;
   onHoverChange: (hovered: boolean) => void;
   onPathsDropped: (paths: readonly string[]) => void;
 }) {
   const targetId = useId();
   const hoverCbRef = useRef(onHoverChange);
   const dropCbRef = useRef(onPathsDropped);
+  const containerRefHolder = useRef(containerRef);
   hoverCbRef.current = onHoverChange;
   dropCbRef.current = onPathsDropped;
+  containerRefHolder.current = containerRef;
 
   useEffect(() => {
     if (!enabled) {
@@ -377,11 +442,15 @@ export function useNativeVectorDropTarget({
       hoverCbRef.current(false);
       return;
     }
-    activeNativeDropTargets.set(targetId, { id: targetId, priority });
+    activeNativeDropTargets.set(targetId, {
+      id: targetId,
+      priority,
+      containerRef: containerRefHolder.current,
+    });
     const unsub = subscribeDesktopHostEvent<WorkbenchFileDropEvent>(
       "workbench:file-drop",
       (payload) => {
-        if (!payload || !isHighestPriorityNativeDropTarget(targetId)) {
+        if (!payload || !resolveNativeDropTargetHit(targetId, payload)) {
           hoverCbRef.current(false);
           return;
         }
@@ -402,5 +471,5 @@ export function useNativeVectorDropTarget({
       hoverCbRef.current(false);
       unsub();
     };
-  }, [enabled, priority, targetId]);
+  }, [enabled, priority, targetId, containerRef]);
 }

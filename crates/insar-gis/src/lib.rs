@@ -69,6 +69,86 @@ pub use runtime_roots::{
 pub use vector::{import_vector, normalize_geojson_polygon_rings};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
 
+/// Open a regular local file read-only without following a final-component
+/// symlink or Windows reparse point.
+pub fn open_regular_file_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink()
+            || (sym_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or reparse point",
+            ));
+        }
+        if !sym_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or reparse point",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or non-regular file",
+            ));
+        }
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 pub const NATIVE_GIS_CONTRACT_VERSION: &str = "native_gis_v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +496,18 @@ impl NativeGisEngine {
             NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
         })?;
         stream_ops::inspect_raster_source(runtime, source)
+    }
+
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::inspect_raster_file_handle(runtime, file, path, max_mem_bytes)
     }
 
     pub fn convert_coordinate(
@@ -1093,6 +1185,16 @@ impl LazyNativeGisEngine {
 
     pub fn inspect_raster_source(&self, source: &str) -> Result<Value, NativeGisError> {
         self.engine()?.inspect_raster_source(source)
+    }
+
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?
+            .inspect_raster_file_handle(file, path, max_mem_bytes)
     }
 
     pub fn convert_coordinate(

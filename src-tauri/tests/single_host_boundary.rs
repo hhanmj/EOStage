@@ -332,6 +332,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_open_external_url",
         "application_aoi_import",
         "application_aoi_normalize",
+        "application_inspect_local_gis_file",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
         "application_admin_options",
@@ -663,6 +664,7 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
     for command in [
         "application_aoi_import",
         "application_aoi_normalize",
+        "application_inspect_local_gis_file",
         "application_admin_boundary_search",
         "application_admin_boundary_resolve",
         "application_admin_options",
