@@ -63,11 +63,11 @@ fn is_wgs84_crs_label(crs: &str) -> bool {
         return false;
     }
     let lc = trimmed.to_ascii_lowercase();
-    if let Some((head, _)) = lc.split_once('[') {
-        let top_keyword = head.trim();
-        // Projected, compound, vertical, local, engineering, and geocentric WKT
+    if let Some(delim_idx) = lc.find(['[', '(']) {
+        let top_keyword = lc[..delim_idx].trim();
+        // Projected, geocentric, compound, vertical, local, and engineering WKT
         // definitions can embed `GEOGCS["WGS 84", ...]` as a datum/base CRS.
-        // Only a top-level geographic CRS can be treated as WGS84 lon/lat.
+        // Only a top-level geographic CRS (`GEOGCS` / `GEOGCRS`) is allowed.
         if !matches!(top_keyword, "geogcs" | "geogcrs") {
             return false;
         }
@@ -75,24 +75,32 @@ fn is_wgs84_crs_label(crs: &str) -> bool {
             || lc.contains("crs84")
             || lc.contains("wgs 84")
             || lc.contains("wgs_1984")
-            || lc.contains("wgs84");
+            || lc.contains("wgs84")
+            || lc.contains("4490")
+            || lc.contains("cgcs2000")
+            || lc.contains("cgcs 2000");
     }
-    // Reject non-geographic short labels even when they mention WGS 84 (e.g. "WGS 84 / UTM zone 50N").
-    if lc.contains("utm")
-        || lc.contains("mercator")
-        || lc.contains("zone")
-        || lc.contains("gauss")
-        || lc.contains("albers")
-        || lc.contains("lambert")
-        || lc.contains("pseudo")
-    {
-        return false;
-    }
-    lc.contains("4326")
-        || lc.contains("crs84")
-        || lc.contains("wgs 84")
-        || lc.contains("wgs_1984")
-        || lc.contains("wgs84")
+    // Non-WKT short labels: strict allowlist only (never substring-match arbitrary text).
+    matches!(
+        lc.as_str(),
+        "epsg:4326"
+            | "epsg::4326"
+            | "urn:ogc:def:crs:epsg::4326"
+            | "urn:ogc:def:crs:epsg:6.9:4326"
+            | "ogc:crs84"
+            | "crs:84"
+            | "crs84"
+            | "urn:ogc:def:crs:ogc:1.3:crs84"
+            | "wgs84"
+            | "wgs 84"
+            | "wgs_1984"
+            | "wgs_84"
+            | "epsg:4490"
+            | "epsg::4490"
+            | "urn:ogc:def:crs:epsg::4490"
+            | "cgcs2000"
+            | "cgcs 2000"
+    )
 }
 
 fn declared_vector_crs(geojson: &Value) -> Option<String> {
@@ -320,7 +328,7 @@ pub fn inspect_local_gis_file(
         return error_result("文件路径无效");
     }
     let path = Path::new(trimmed);
-    let opened = match insar_gis::open_regular_file_readonly_nofollow(path) {
+    let mut opened = match insar_gis::open_regular_file_readonly_nofollow(path) {
         Ok(file) => file,
         Err(err) => {
             #[cfg(unix)]
@@ -356,7 +364,15 @@ pub fn inspect_local_gis_file(
 
     if RASTER_EXTENSIONS.contains(&ext.as_str()) {
         return inspect_raster_file(
-            engine, trimmed, path, &file_name, &ext, &ext_dot, size_bytes, request,
+            engine,
+            &mut opened,
+            trimmed,
+            path,
+            &file_name,
+            &ext,
+            &ext_dot,
+            size_bytes,
+            request,
         );
     }
     if VECTOR_EXTENSIONS.contains(&ext.as_str()) {
@@ -378,6 +394,7 @@ pub fn inspect_local_gis_file(
 #[allow(clippy::too_many_arguments)]
 fn inspect_raster_file(
     engine: Option<&LazyNativeGisEngine>,
+    opened_file: &mut std::fs::File,
     trimmed_path: &str,
     path: &Path,
     file_name: &str,
@@ -405,7 +422,7 @@ fn inspect_raster_file(
     let mut wgs84_bbox: Option<[f64; 4]> = None;
     let mut inspect_err: Option<String> = None;
 
-    match active_engine.inspect_raster_source(trimmed_path) {
+    match active_engine.inspect_raster_file_handle(opened_file, path, MAX_RASTER_PREVIEW_BYTES) {
         Ok(val) => {
             if let Some(meta) = val.get("metadata").and_then(Value::as_object) {
                 driver = meta
@@ -1098,6 +1115,8 @@ mod tests {
         let eng_wkt = r#"ENGCRS["WGS 84 site grid"]"#;
         let vert_wkt = r#"VERT_CS["WGS 84 ellipsoid height"]"#;
         let vert_wkt2 = r#"VERTCRS["WGS 84 ellipsoid height"]"#;
+        let geocc_paren_wkt = r#"GEOCCS("WGS 84",DATUM("WGS_1984"))"#;
+        let geocc_bracket_wkt = r#"GEOCCS["WGS 84",DATUM["WGS_1984"]]"#;
 
         for wkt in [
             proj_wkt,
@@ -1108,7 +1127,11 @@ mod tests {
             eng_wkt,
             vert_wkt,
             vert_wkt2,
+            geocc_paren_wkt,
+            geocc_bracket_wkt,
             "WGS 84 / UTM zone 50N",
+            "arbitrary text mentioning 4326",
+            "EPSG:3857 (derived from WGS 84)",
         ] {
             assert!(
                 !is_wgs84_crs_label(wkt),
@@ -1144,6 +1167,8 @@ mod tests {
         // Positive checks: genuine top-level geographic WGS84 definitions remain accepted.
         assert!(is_wgs84_crs_label("EPSG:4326"));
         assert!(is_wgs84_crs_label("OGC:CRS84"));
+        assert!(is_wgs84_crs_label("EPSG:4490"));
+        assert!(is_wgs84_crs_label("CGCS2000"));
         assert!(is_wgs84_crs_label(r#"GEOGCS["WGS 84",DATUM["WGS_1984"]]"#));
         assert!(is_wgs84_crs_label(
             r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984"]]"#

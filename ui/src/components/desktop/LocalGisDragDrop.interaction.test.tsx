@@ -741,3 +741,51 @@ test("DesktopAgentWorkbench ignores late Load-to-Map completion after session sw
     "stale Load-to-Map must not mutate error banner",
   );
 });
+
+test("newer PMTiles-only drop error cannot be cleared by an earlier drop finishing late", async () => {
+  const { runMixedMapDrop } = await import("../../lib/localGisDrop");
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  let batchGen = 0;
+  let currentError: string | null = null;
+
+  // Earlier drop (gen 1) starts and stays pending while succeeding later.
+  const firstBatchGen = (batchGen += 1);
+  const firstGis = deferred<string[]>();
+  const firstDone = runMixedMapDrop({
+    pmtilesTask: null,
+    otherTask: firstGis.promise,
+    isCurrent: () => batchGen === firstBatchGen,
+    onSettledError: (err) => {
+      currentError = err;
+    },
+  });
+
+  // Newer PMTiles-only drop (gen 2) bumps batchGen and fails.
+  const secondBatchGen = (batchGen += 1);
+  const secondPmTiles = deferred<string | null>();
+  const secondDone = runMixedMapDrop({
+    pmtilesTask: secondPmTiles.promise,
+    otherTask: Promise.resolve([]),
+    isCurrent: () => batchGen === secondBatchGen,
+    onSettledError: (err) => {
+      currentError = err;
+    },
+  });
+
+  secondPmTiles.resolve("pmtiles broken archive");
+  await secondDone;
+  assert.equal(currentError, "pmtiles broken archive");
+
+  // Earlier drop finishes late with success (no errors) -> MUST NOT clear gen 2's error!
+  firstGis.resolve([]);
+  await firstDone;
+  assert.equal(currentError, "pmtiles broken archive");
+});

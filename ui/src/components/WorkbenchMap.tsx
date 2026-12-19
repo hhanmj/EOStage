@@ -3236,15 +3236,26 @@ function WorkbenchMapComponent({
     onHoverChange: setNativeVectorDrag,
     onPathsDropped: (paths) => {
       const { pmtilesPath, remainingPaths, gisPaths } = partitionDroppedMapPaths(paths);
+      const batchGen = (mixedDropBatchGenRef.current += 1);
+      const isCurrentBatch = () => mixedDropBatchGenRef.current === batchGen;
       if (pmtilesPath && remainingPaths.length === 0) {
-        void inspectAndAttachLocalPmTilesRef.current(pmtilesPath);
+        setVectorImportBusy(true);
+        const pmtilesOnlyTask = inspectAndAttachLocalPmTilesRef.current(pmtilesPath, {
+          suppressErrorState: true,
+        });
+        void runMixedMapDrop({
+          pmtilesTask: pmtilesOnlyTask,
+          otherTask: Promise.resolve([]),
+          isCurrent: isCurrentBatch,
+          onSettledError: setVectorDropError,
+        }).finally(() => {
+          if (isCurrentBatch()) setVectorImportBusy(false);
+        });
         return;
       }
 
       const hasInspectBridge =
         typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
-      const batchGen = (mixedDropBatchGenRef.current += 1);
-      const isCurrentBatch = () => mixedDropBatchGenRef.current === batchGen;
       const pmtilesTask = pmtilesPath
         ? inspectAndAttachLocalPmTilesRef.current(pmtilesPath, { suppressErrorState: true })
         : null;

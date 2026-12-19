@@ -498,6 +498,18 @@ impl NativeGisEngine {
         stream_ops::inspect_raster_source(runtime, source)
     }
 
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        let runtime = self.runtime.as_deref().ok_or_else(|| {
+            NativeGisError::unavailable("product-owned native GIS runtime is unavailable")
+        })?;
+        stream_ops::inspect_raster_file_handle(runtime, file, path, max_mem_bytes)
+    }
+
     pub fn convert_coordinate(
         &self,
         request: &insar_core::ValidatedCoordinateInput,
@@ -1173,6 +1185,16 @@ impl LazyNativeGisEngine {
 
     pub fn inspect_raster_source(&self, source: &str) -> Result<Value, NativeGisError> {
         self.engine()?.inspect_raster_source(source)
+    }
+
+    pub fn inspect_raster_file_handle(
+        &self,
+        file: &mut std::fs::File,
+        path: &Path,
+        max_mem_bytes: u64,
+    ) -> Result<Value, NativeGisError> {
+        self.engine()?
+            .inspect_raster_file_handle(file, path, max_mem_bytes)
     }
 
     pub fn convert_coordinate(

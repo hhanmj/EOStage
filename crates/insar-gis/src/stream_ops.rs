@@ -1415,6 +1415,328 @@ fn raster_inspect_preview_driver_cstrings() -> [CString; 6] {
     ]
 }
 
+unsafe fn inspect_open_gdal_dataset(
+    runtime: &NativeGisRuntime,
+    guard: &GdalDatasetGuard,
+    source_label: &str,
+    resolved_gdal_path: String,
+    is_remote: bool,
+    size_bytes: Option<u64>,
+) -> Result<Value, NativeGisError> {
+    let width = runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?(guard.raw());
+    let height = runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?(guard.raw());
+    let count = runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?(guard.raw());
+    if width <= 0 || height <= 0 || count <= 0 {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "栅格尺寸或波段数无效",
+        ));
+    }
+    let get_projection = runtime.gdal_symbol::<GdalGetProjectionRef>(b"GDALGetProjectionRef\0")?;
+    let projection = get_projection(guard.raw());
+    let crs = if projection.is_null() || CStr::from_ptr(projection).to_bytes().is_empty() {
+        None
+    } else {
+        Some(CStr::from_ptr(projection).to_string_lossy().to_string())
+    };
+    let mut transform = [0.0f64; 6];
+    let transform_status = runtime.gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?(
+        guard.raw(),
+        transform.as_mut_ptr(),
+    );
+    let driver =
+        runtime.gdal_symbol::<GdalGetDatasetDriver>(b"GDALGetDatasetDriver\0")?(guard.raw());
+    let get_description = runtime.gdal_symbol::<GdalGetDescription>(b"GDALGetDescription\0")?;
+    let driver_name = if driver.is_null() {
+        String::new()
+    } else {
+        let desc = get_description(driver);
+        if desc.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(desc).to_string_lossy().to_string()
+        }
+    };
+    let get_band = runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
+    let get_type = runtime.gdal_symbol::<GdalGetRasterDataType>(b"GDALGetRasterDataType\0")?;
+    let get_nodata =
+        runtime.gdal_symbol::<GdalGetRasterNoDataValue>(b"GDALGetRasterNoDataValue\0")?;
+    let mut dtypes = Vec::new();
+    let mut nodata = None;
+    for band_index in 1..=count {
+        let band = get_band(guard.raw(), band_index);
+        if band.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "栅格波段不可读取",
+            ));
+        }
+        dtypes.push(gdal_data_type(get_type(band)));
+        if band_index == 1 {
+            let mut has_nodata = 0;
+            let value = get_nodata(band, &mut has_nodata);
+            if has_nodata != 0 {
+                nodata = Some(value);
+            }
+        }
+    }
+    let get_metadata_item = runtime.gdal_symbol::<GdalGetMetadataItem>(b"GDALGetMetadataItem\0")?;
+    let area_or_point_key = CString::new("AREA_OR_POINT").expect("static GDAL metadata key");
+    let area_or_point =
+        get_metadata_item(guard.raw(), area_or_point_key.as_ptr(), std::ptr::null());
+    let area_or_point = (!area_or_point.is_null())
+        .then(|| CStr::from_ptr(area_or_point).to_string_lossy().to_string());
+    let img_struct_dom = CString::new("IMAGE_STRUCTURE").expect("static GDAL metadata domain");
+    let layout_key = CString::new("LAYOUT").expect("static GDAL metadata key");
+    let comp_key = CString::new("COMPRESSION").expect("static GDAL metadata key");
+    let layout_ptr = get_metadata_item(guard.raw(), layout_key.as_ptr(), img_struct_dom.as_ptr());
+    let layout =
+        (!layout_ptr.is_null()).then(|| CStr::from_ptr(layout_ptr).to_string_lossy().to_string());
+    let comp_ptr = get_metadata_item(guard.raw(), comp_key.as_ptr(), img_struct_dom.as_ptr());
+    let compression =
+        (!comp_ptr.is_null()).then(|| CStr::from_ptr(comp_ptr).to_string_lossy().to_string());
+    let bounds = if transform_status == 0 {
+        let west = transform[0];
+        let north = transform[3];
+        let east = west + transform[1] * f64::from(width) + transform[2] * f64::from(height);
+        let south = north + transform[4] * f64::from(width) + transform[5] * f64::from(height);
+        Some([
+            west.min(east),
+            south.min(north),
+            west.max(east),
+            south.max(north),
+        ])
+    } else {
+        None
+    };
+    Ok(json!({
+        "ok": true,
+        "source": source_label,
+        "resolved_gdal_path": resolved_gdal_path,
+        "is_remote_stream": is_remote,
+        "size_bytes": size_bytes,
+        "readable": true,
+        "metadata": {
+            "driver": driver_name,
+            "width": width,
+            "height": height,
+            "count": count,
+            "dtype": dtypes,
+            "crs": crs,
+            "bounds": bounds,
+            "geotransform": (transform_status == 0).then_some(transform),
+            "pixel_size": (transform_status == 0).then_some([transform[1].abs(), transform[5].abs()]),
+            "nodata": nodata,
+            "area_or_point": area_or_point,
+            "layout": layout,
+            "compression": compression,
+        }
+    }))
+}
+
+/// Inspect a local raster strictly through an already-opened, verified no-follow
+/// `File` handle so a symlink swap after validation cannot redirect GDAL.
+pub(crate) fn inspect_raster_file_handle(
+    runtime: &NativeGisRuntime,
+    file: &mut fs::File,
+    path: &Path,
+    max_mem_bytes: u64,
+) -> Result<Value, NativeGisError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = file.metadata().map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法读取已打开栅格文件属性",
+        )
+    })?;
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "目标栅格文件为空或不是普通文件",
+        ));
+    }
+    let file_len = meta.len();
+    let cap_bytes = max_mem_bytes.min(MAX_PREVIEW_MEM_BYTES);
+    let _proj_context = runtime.create_proj_context()?;
+    let allowed_driver_names = raster_inspect_preview_driver_cstrings();
+    let allowed_driver_ptrs = [
+        allowed_driver_names[0].as_ptr(),
+        allowed_driver_names[1].as_ptr(),
+        allowed_driver_names[2].as_ptr(),
+        allowed_driver_names[3].as_ptr(),
+        allowed_driver_names[4].as_ptr(),
+        allowed_driver_names[5].as_ptr(),
+        std::ptr::null(),
+    ];
+    let source_label = path.to_string_lossy().into_owned();
+
+    if file_len > cap_bytes {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            file.seek(SeekFrom::Start(0)).map_err(|_| {
+                error(
+                    NativeGisErrorCode::DemInvalidRaster,
+                    "无法重置栅格文件读取位置",
+                )
+            })?;
+            let fd_path = format!("/dev/fd/{}", file.as_raw_fd());
+            let fd_c = CString::new(fd_path.as_str())
+                .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格文件描述符无效"))?;
+            unsafe {
+                configure_gdal_runtime_for_source(runtime, false)?;
+                let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+                let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+                let dataset = open(
+                    fd_c.as_ptr(),
+                    GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+                    allowed_driver_ptrs.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                if dataset.is_null() {
+                    return Err(error(
+                        NativeGisErrorCode::DemInvalidRaster,
+                        "目标源不是可读取的栅格或远程 COG",
+                    ));
+                }
+                let guard = GdalDatasetGuard::new(dataset, close);
+                return inspect_open_gdal_dataset(
+                    runtime,
+                    &guard,
+                    &source_label,
+                    fd_path,
+                    false,
+                    Some(file_len),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "预览栅格体积超出安全内存上限，拒绝直接读取",
+            ));
+        }
+    }
+
+    file.seek(SeekFrom::Start(0)).map_err(|_| {
+        error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "无法重置栅格文件读取位置",
+        )
+    })?;
+    let mut mem_buf = Vec::new();
+    file.take(cap_bytes + 1)
+        .read_to_end(&mut mem_buf)
+        .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "读取栅格文件字节失败"))?;
+    if mem_buf.is_empty() || (mem_buf.len() as u64) > cap_bytes {
+        return Err(error(
+            NativeGisErrorCode::DemInvalidRaster,
+            "预览栅格体积超出安全内存上限，拒绝直接读取",
+        ));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bin".to_owned());
+
+    unsafe {
+        configure_gdal_runtime_for_source(runtime, false)?;
+        let open = *runtime.gdal_symbol::<GdalOpenEx>(b"GDALOpenEx\0")?;
+        let close = *runtime.gdal_symbol::<GdalClose>(b"GDALClose\0")?;
+        let vsi_from_mem =
+            *runtime.gdal_symbol::<VsiFileFromMemBuffer>(b"VSIFileFromMemBuffer\0")?;
+        let vsi_close = *runtime.gdal_symbol::<VsiFCloseL>(b"VSIFCloseL\0")?;
+        let vsi_unlink = *runtime.gdal_symbol::<VsiUnlink>(b"VSIUnlink\0")?;
+        let seq = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+        let vsi_stem = format!("/vsimem/eostage_inspect_{}_{}", std::process::id(), seq);
+        let vsi_path = format!("{vsi_stem}.{ext}");
+        let vsi_c = CString::new(vsi_path.as_str()).map_err(|_| {
+            error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "内部内存栅格路径编码无效",
+            )
+        })?;
+        let fp = vsi_from_mem(
+            vsi_c.as_ptr(),
+            mem_buf.as_mut_ptr(),
+            mem_buf.len() as u64,
+            0,
+        );
+        if fp.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "无法挂载内存栅格缓冲区",
+            ));
+        }
+        let _ = vsi_close(fp);
+        let mut vsi_guards = vec![VsiMemBufferGuard {
+            vsi_c: vsi_c.clone(),
+            unlink_fn: vsi_unlink,
+            _buf: mem_buf,
+        }];
+        const MAX_SIDECAR_BYTES: u64 = 4 * 1024 * 1024;
+        for side_ext in ["jgw", "pgw", "wld", "tfw", "prj", "hdr"] {
+            let side_path = path.with_extension(side_ext);
+            if let Some(mut sf) =
+                open_file_readonly_nofollow_capped(&side_path, Some(MAX_SIDECAR_BYTES))
+            {
+                let mut side_buf = Vec::new();
+                if (&mut sf)
+                    .take(MAX_SIDECAR_BYTES + 1)
+                    .read_to_end(&mut side_buf)
+                    .is_ok()
+                    && !side_buf.is_empty()
+                    && (side_buf.len() as u64) <= MAX_SIDECAR_BYTES
+                {
+                    if let Ok(side_c) = CString::new(format!("{vsi_stem}.{side_ext}")) {
+                        let sfp = vsi_from_mem(
+                            side_c.as_ptr(),
+                            side_buf.as_mut_ptr(),
+                            side_buf.len() as u64,
+                            0,
+                        );
+                        if !sfp.is_null() {
+                            let _ = vsi_close(sfp);
+                            vsi_guards.push(VsiMemBufferGuard {
+                                vsi_c: side_c,
+                                unlink_fn: vsi_unlink,
+                                _buf: side_buf,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let dataset = open(
+            vsi_c.as_ptr(),
+            GDAL_OF_RASTER | GDAL_ACCESS_READ_ONLY,
+            allowed_driver_ptrs.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        if dataset.is_null() {
+            return Err(error(
+                NativeGisErrorCode::DemInvalidRaster,
+                "目标源不是可读取的栅格或远程 COG",
+            ));
+        }
+        let guard = GdalDatasetGuard::new(dataset, close);
+        inspect_open_gdal_dataset(
+            runtime,
+            &guard,
+            &source_label,
+            vsi_path,
+            false,
+            Some(file_len),
+        )
+    }
+}
+
 /// Inspect raster metadata (dimensions, CRS, bounds, band dtypes, nodata)
 /// using HTTP Range requests without downloading the full file.
 pub(crate) fn inspect_raster_source(
@@ -1459,127 +1781,19 @@ pub(crate) fn inspect_raster_source(
             ));
         }
         let guard = GdalDatasetGuard::new(dataset, close);
-        let width =
-            runtime.gdal_symbol::<GdalGetRasterXSize>(b"GDALGetRasterXSize\0")?(guard.raw());
-        let height =
-            runtime.gdal_symbol::<GdalGetRasterYSize>(b"GDALGetRasterYSize\0")?(guard.raw());
-        let count =
-            runtime.gdal_symbol::<GdalGetRasterCount>(b"GDALGetRasterCount\0")?(guard.raw());
-        if width <= 0 || height <= 0 || count <= 0 {
-            return Err(error(
-                NativeGisErrorCode::DemInvalidRaster,
-                "栅格尺寸或波段数无效",
-            ));
-        }
-        let get_projection =
-            runtime.gdal_symbol::<GdalGetProjectionRef>(b"GDALGetProjectionRef\0")?;
-        let projection = get_projection(guard.raw());
-        let crs = if projection.is_null() || CStr::from_ptr(projection).to_bytes().is_empty() {
-            None
-        } else {
-            Some(CStr::from_ptr(projection).to_string_lossy().to_string())
-        };
-        let mut transform = [0.0f64; 6];
-        let transform_status = runtime
-            .gdal_symbol::<GdalGetGeoTransform>(b"GDALGetGeoTransform\0")?(
-            guard.raw(),
-            transform.as_mut_ptr(),
-        );
-        let driver =
-            runtime.gdal_symbol::<GdalGetDatasetDriver>(b"GDALGetDatasetDriver\0")?(guard.raw());
-        let get_description = runtime.gdal_symbol::<GdalGetDescription>(b"GDALGetDescription\0")?;
-        let driver_name = if driver.is_null() {
-            String::new()
-        } else {
-            let desc = get_description(driver);
-            if desc.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(desc).to_string_lossy().to_string()
-            }
-        };
-        let get_band = runtime.gdal_symbol::<GdalGetRasterBand>(b"GDALGetRasterBand\0")?;
-        let get_type = runtime.gdal_symbol::<GdalGetRasterDataType>(b"GDALGetRasterDataType\0")?;
-        let get_nodata =
-            runtime.gdal_symbol::<GdalGetRasterNoDataValue>(b"GDALGetRasterNoDataValue\0")?;
-        let mut dtypes = Vec::new();
-        let mut nodata = None;
-        for band_index in 1..=count {
-            let band = get_band(guard.raw(), band_index);
-            if band.is_null() {
-                return Err(error(
-                    NativeGisErrorCode::DemInvalidRaster,
-                    "栅格波段不可读取",
-                ));
-            }
-            dtypes.push(gdal_data_type(get_type(band)));
-            if band_index == 1 {
-                let mut has_nodata = 0;
-                let value = get_nodata(band, &mut has_nodata);
-                if has_nodata != 0 {
-                    nodata = Some(value);
-                }
-            }
-        }
-        let get_metadata_item =
-            runtime.gdal_symbol::<GdalGetMetadataItem>(b"GDALGetMetadataItem\0")?;
-        let area_or_point_key = CString::new("AREA_OR_POINT").expect("static GDAL metadata key");
-        let area_or_point =
-            get_metadata_item(guard.raw(), area_or_point_key.as_ptr(), std::ptr::null());
-        let area_or_point = (!area_or_point.is_null())
-            .then(|| CStr::from_ptr(area_or_point).to_string_lossy().to_string());
-        let img_struct_dom = CString::new("IMAGE_STRUCTURE").expect("static GDAL metadata domain");
-        let layout_key = CString::new("LAYOUT").expect("static GDAL metadata key");
-        let comp_key = CString::new("COMPRESSION").expect("static GDAL metadata key");
-        let layout_ptr =
-            get_metadata_item(guard.raw(), layout_key.as_ptr(), img_struct_dom.as_ptr());
-        let layout = (!layout_ptr.is_null())
-            .then(|| CStr::from_ptr(layout_ptr).to_string_lossy().to_string());
-        let comp_ptr = get_metadata_item(guard.raw(), comp_key.as_ptr(), img_struct_dom.as_ptr());
-        let compression =
-            (!comp_ptr.is_null()).then(|| CStr::from_ptr(comp_ptr).to_string_lossy().to_string());
-        let bounds = if transform_status == 0 {
-            let west = transform[0];
-            let north = transform[3];
-            let east = west + transform[1] * f64::from(width) + transform[2] * f64::from(height);
-            let south = north + transform[4] * f64::from(width) + transform[5] * f64::from(height);
-            Some([
-                west.min(east),
-                south.min(north),
-                west.max(east),
-                south.max(north),
-            ])
-        } else {
-            None
-        };
         let size_bytes = if is_remote {
             None
         } else {
             fs::metadata(source.trim()).ok().map(|m| m.len())
         };
-        Ok(json!({
-            "ok": true,
-            "source": source.trim(),
-            "resolved_gdal_path": gdal_source,
-            "is_remote_stream": is_remote,
-            "size_bytes": size_bytes,
-            "readable": true,
-            "metadata": {
-                "driver": driver_name,
-                "width": width,
-                "height": height,
-                "count": count,
-                "dtype": dtypes,
-                "crs": crs,
-                "bounds": bounds,
-                "geotransform": (transform_status == 0).then_some(transform),
-                "pixel_size": (transform_status == 0).then_some([transform[1].abs(), transform[5].abs()]),
-                "nodata": nodata,
-                "area_or_point": area_or_point,
-                "layout": layout,
-                "compression": compression,
-            }
-        }))
+        inspect_open_gdal_dataset(
+            runtime,
+            &guard,
+            source.trim(),
+            gdal_source,
+            is_remote,
+            size_bytes,
+        )
     }
 }
 
