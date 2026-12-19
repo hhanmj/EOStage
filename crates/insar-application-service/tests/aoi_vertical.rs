@@ -778,7 +778,9 @@ fn kml_with_consecutive_duplicate_vertices_persists_working_aoi_across_restart()
         .as_object()
         .expect("normalized geometry object")
         .clone();
-    let bbox_obj = normalized["bbox"].as_object().expect("normalized bbox object");
+    let bbox_obj = normalized["bbox"]
+        .as_object()
+        .expect("normalized bbox object");
     let bbox = vec![
         bbox_obj["west"].as_f64().expect("west"),
         bbox_obj["south"].as_f64().expect("south"),

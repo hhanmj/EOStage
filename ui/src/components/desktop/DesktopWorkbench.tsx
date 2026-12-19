@@ -10936,11 +10936,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleSelectAdminBoundary = useCallback(async (
     boundaryGeojson: Record<string, unknown> | null,
     displayName: string,
-    bboxTuple: [number, number, number, number] | null
+    bboxTuple: [number, number, number, number] | null,
+    options?: { fromInline?: boolean },
   ) => {
     const caller = adminModalCallerRef.current;
     adminModalCallerRef.current = "workbench";
     const activeSid = caller === "agent" ? activeAgentSessionIdRef.current : null;
+    const resetInlineErrors = options?.fromInline !== true;
 
     if (!boundaryGeojson || !bboxTuple) {
       if (caller === "agent") {
@@ -10958,7 +10960,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         return;
       }
-      setAoiErrorResetRevision((revision) => revision + 1);
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
       const res = await clearWorkingAoi();
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.restoreEmptyFailed")));
       setWorkingAoiState(null);
@@ -10966,7 +10968,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
-      setAoiErrorResetRevision((revision) => revision + 1);
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
       return;
     }
     if (caller === "agent") {
@@ -10999,7 +11001,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return;
     }
-    setAoiErrorResetRevision((revision) => revision + 1);
+    if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
     try {
       const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary");
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAdminFailed")));
@@ -11019,7 +11021,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
-      setAoiErrorResetRevision((revision) => revision + 1);
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
       saveAoiSearchHistory({
         label: displayName,
         bbox,
@@ -13635,7 +13637,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               aoiLabel={aoiLabel}
               onReplaceAoi={(geojson, displayName, bboxTuple) => {
                 adminModalCallerRef.current = "workbench";
-                return handleSelectAdminBoundary(geojson, displayName, bboxTuple);
+                return handleSelectAdminBoundary(geojson, displayName, bboxTuple, { fromInline: true });
               }}
               onImportVectorSuccess={(geometry, bbox, label) => {
                 setWorkingGeometry(geometry);

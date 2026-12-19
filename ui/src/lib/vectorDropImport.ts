@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 import { LOCALES, t } from "@/i18n";
 import { MESSAGES } from "@/i18n/locales";
+import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import {
   previewAoiFile,
   previewAoiFileBundle,
@@ -73,19 +74,45 @@ function isGenericUnavailableText(text: string): boolean {
 
 export function vectorImportErrorMessage(err: unknown, fallback: string): string {
   if (typeof err === "string" && err.trim()) {
-    return isGenericUnavailableText(err) ? fallback : err;
+    return err.trim();
   }
   if (err instanceof Error && err.message.trim()) {
-    return isGenericUnavailableText(err.message) ? fallback : err.message;
+    return err.message.trim();
   }
   if (err && typeof err === "object") {
     const record = err as Record<string, unknown>;
+    const code = typeof record.code === "string" ? record.code.trim() : "";
     const rawMessage = typeof record.error === "string" ? record.error.trim() : typeof record.message === "string" ? record.message.trim() : "";
-    const message = rawMessage && !isGenericUnavailableText(rawMessage) ? rawMessage : "";
-    const context = typeof record.context === "string" ? record.context.trim() : "";
-    const strippedContext = context.replace(/^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:\s*/, "").trim();
-    const detail = message && strippedContext && strippedContext !== message ? `${message}：${strippedContext}` : message || strippedContext;
-    if (detail.trim()) return detail;
+    const rawContext = typeof record.context === "string" ? record.context.trim() : "";
+    const hasAoiContextPrefix = /^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:/.test(rawContext);
+
+    // Genuine IPC/backend unavailability must remain distinguishable from AOI geometry errors.
+    if (code === "V3_APPLICATION_UNAVAILABLE" && !hasAoiContextPrefix) {
+      return rawMessage || t("errors.messageKeys.application_service.unavailable");
+    }
+
+    if (code && rawContext) {
+      const formatted = formatBridgeErrorValue({ code, error: rawMessage, context: rawContext });
+      const isGeneric = LOCALES.some((locale) => formatted === MESSAGES[locale].errors.bridgeText.generic);
+      if (formatted && !isGeneric && !isGenericUnavailableText(formatted)) {
+        return formatted;
+      }
+    }
+    if (rawContext) {
+      const formatted = formatBridgeErrorValue({
+        code: code || "AOI_PREVIEW_INVALID",
+        error: rawMessage,
+        context: rawContext,
+      });
+      const isGeneric = LOCALES.some((locale) => formatted === MESSAGES[locale].errors.bridgeText.generic);
+      if (formatted && !isGeneric && !isGenericUnavailableText(formatted)) {
+        return formatted;
+      }
+      return fallback;
+    }
+    if (rawMessage && (!isGenericUnavailableText(rawMessage) || !code)) {
+      return rawMessage;
+    }
   }
   return fallback;
 }

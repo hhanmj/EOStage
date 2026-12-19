@@ -177,29 +177,34 @@ fn normalize_geojson_ring(ring: &mut Value) -> Result<(), NativeGisError> {
                 "GeoJSON Polygon 坐标无效",
             ));
         };
-        let (Some(x), Some(y)) = (
-            coords.first().and_then(Value::as_f64),
-            coords.get(1).and_then(Value::as_f64),
-        ) else {
+        if coords.len() < 2 {
             return Err(error(
                 NativeGisErrorCode::AoiGeometryInvalid,
                 "GeoJSON Polygon 坐标无效",
             ));
-        };
-        if !x.is_finite() || !y.is_finite() {
-            return Err(error(
-                NativeGisErrorCode::AoiGeometryInvalid,
-                "GeoJSON Polygon 坐标不是有限数值",
-            ));
         }
-        let xy = [normalize_zero(x), normalize_zero(y)];
+        let mut parsed_ordinates: Vec<f64> = Vec::with_capacity(coords.len());
+        for ordinate in coords {
+            let Some(val) = ordinate.as_f64() else {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "GeoJSON Polygon 坐标无效",
+                ));
+            };
+            if !val.is_finite() {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "GeoJSON Polygon 坐标不是有限数值",
+                ));
+            }
+            parsed_ordinates.push(normalize_zero(val));
+        }
+        let xy = [parsed_ordinates[0], parsed_ordinates[1]];
         if last_xy == Some(xy) {
             continue;
         }
         last_xy = Some(xy);
-        let mut entry = coords.clone();
-        entry[0] = json!(xy[0]);
-        entry[1] = json!(xy[1]);
+        let entry = parsed_ordinates.into_iter().map(|v| json!(v)).collect();
         normalized.push(Value::Array(entry));
     }
     if normalized.len() < 4 {
@@ -688,6 +693,8 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
     let mut polygon_depth = 0usize;
     let mut outer_depth = 0usize;
     let mut inner_depth = 0usize;
+    let mut outer_has_coords = false;
+    let mut inner_has_coords = false;
     let mut placemark_depth = 0usize;
     let mut capture_name = false;
     let mut name_text = String::new();
@@ -709,11 +716,32 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                     name_text.clear();
                 }
                 b"Polygon" => polygon_depth += 1,
-                b"outerBoundaryIs" if polygon_depth > 0 => outer_depth += 1,
-                b"innerBoundaryIs" if polygon_depth > 0 => inner_depth += 1,
+                b"outerBoundaryIs" if polygon_depth > 0 => {
+                    outer_depth += 1;
+                    outer_has_coords = false;
+                }
+                b"innerBoundaryIs" if polygon_depth > 0 => {
+                    inner_depth += 1;
+                    inner_has_coords = false;
+                }
                 b"coordinates" if polygon_depth > 0 && (outer_depth > 0 || inner_depth > 0) => {
                     coordinates = true;
                     text.clear();
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(event)) => match local_name(event.name().as_ref()) {
+                b"coordinates" if polygon_depth > 0 && (outer_depth > 0 || inner_depth > 0) => {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        "KML Polygon coordinates 为空",
+                    ));
+                }
+                b"outerBoundaryIs" | b"innerBoundaryIs" if polygon_depth > 0 => {
+                    return Err(error(
+                        NativeGisErrorCode::AoiGeometryInvalid,
+                        "KML Polygon boundary 为空",
+                    ));
                 }
                 _ => {}
             },
@@ -747,11 +775,33 @@ fn parse_kml(bytes: &[u8]) -> Result<Value, NativeGisError> {
                         .map(|name| json!({"name": name}))
                         .unwrap_or_else(|| json!({}));
                     polygon_rings.push(ring);
+                    if outer_depth > 0 {
+                        outer_has_coords = true;
+                    }
+                    if inner_depth > 0 {
+                        inner_has_coords = true;
+                    }
                     coordinates = false;
                     text.clear();
                 }
-                b"outerBoundaryIs" if outer_depth > 0 => outer_depth -= 1,
-                b"innerBoundaryIs" if inner_depth > 0 => inner_depth -= 1,
+                b"outerBoundaryIs" if outer_depth > 0 => {
+                    outer_depth -= 1;
+                    if outer_depth == 0 && !outer_has_coords {
+                        return Err(error(
+                            NativeGisErrorCode::AoiGeometryInvalid,
+                            "KML Polygon 外环缺少 coordinates",
+                        ));
+                    }
+                }
+                b"innerBoundaryIs" if inner_depth > 0 => {
+                    inner_depth -= 1;
+                    if inner_depth == 0 && !inner_has_coords {
+                        return Err(error(
+                            NativeGisErrorCode::AoiGeometryInvalid,
+                            "KML Polygon 内环缺少 coordinates",
+                        ));
+                    }
+                }
                 b"Polygon" if polygon_depth > 0 => {
                     polygon_depth -= 1;
                     if !polygon_rings.is_empty() {
@@ -793,22 +843,30 @@ fn local_name(value: &[u8]) -> &[u8] {
 fn parse_kml_coordinates(value: &str) -> Result<Vec<Value>, NativeGisError> {
     let mut coords: Vec<[f64; 2]> = Vec::new();
     for item in value.split_whitespace() {
-        let mut fields = item.split(',');
-        let x = fields.next().and_then(|value| value.parse::<f64>().ok());
-        let y = fields.next().and_then(|value| value.parse::<f64>().ok());
-        let (Some(x), Some(y)) = (x, y) else {
+        let fields: Vec<&str> = item.split(',').collect();
+        if fields.len() < 2 {
             return Err(error(
                 NativeGisErrorCode::AoiGeometryInvalid,
                 "KML coordinates 无效",
             ));
-        };
-        if !x.is_finite() || !y.is_finite() {
-            return Err(error(
-                NativeGisErrorCode::AoiGeometryInvalid,
-                "KML coordinates 不是有限数值",
-            ));
         }
-        push_deduped_point(&mut coords, x, y);
+        let mut parsed = Vec::with_capacity(fields.len());
+        for field in fields {
+            let Ok(number) = field.parse::<f64>() else {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "KML coordinates 无效",
+                ));
+            };
+            if !number.is_finite() {
+                return Err(error(
+                    NativeGisErrorCode::AoiGeometryInvalid,
+                    "KML coordinates 不是有限数值",
+                ));
+            }
+            parsed.push(number);
+        }
+        push_deduped_point(&mut coords, parsed[0], parsed[1]);
     }
     finalize_closed_ring(coords, "KML Polygon ring 点数不足")
 }

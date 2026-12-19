@@ -3643,47 +3643,73 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
 
 fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
-    let bounded = trimmed.chars().count() <= 240;
+    let bounded = !trimmed.is_empty() && trimmed.chars().count() <= 240;
     let safe = trimmed.chars().all(|character| {
-        character.is_alphanumeric()
-            || character.is_whitespace()
-            || matches!(
-                character,
-                '_' | '-'
-                    | '.'
-                    | ','
-                    | ':'
-                    | ';'
-                    | '('
-                    | ')'
-                    | '+'
-                    | '='
-                    | '>'
-                    | '<'
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '：'
-                    | '！'
-                    | '？'
-                    | '、'
-                    | '（'
-                    | '）'
-            )
+        !character.is_control()
+            && (character.is_alphanumeric()
+                || character == ' '
+                || matches!(
+                    character,
+                    '.' | ','
+                        | ':'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '-'
+                        | '_'
+                        | '+'
+                        | '/'
+                        | '%'
+                        | '~'
+                        | '，'
+                        | '。'
+                        | '：'
+                        | '；'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '、'
+                        | '·'
+                        | '！'
+                        | '？'
+                ))
     });
     let lower = trimmed.to_ascii_lowercase();
-    let secret_free = ![
+    let blocked_pattern = [
         "password",
         "token",
         "secret",
         "authorization",
         "bearer",
-        "http://",
-        "https://",
+        "://",
+        ":\\",
+        "\\\\",
+        "/users/",
+        "/volumes/",
+        "/home/",
+        "/var/",
+        "/tmp/",
+        "/opt/",
+        "/etc/",
+        "/private/",
+        "/library/",
+        "select ",
+        "insert ",
+        "update ",
+        "delete ",
+        "drop ",
+        "union ",
+        "sqlite",
+        "stack backtrace",
     ]
     .iter()
     .any(|needle| lower.contains(needle));
-    if bounded && safe && secret_free {
+    if bounded && safe && !blocked_pattern {
         trimmed.to_owned()
     } else {
         "invalid request reason redacted".to_owned()
@@ -3858,6 +3884,42 @@ mod tests {
         });
         assert_eq!(redacted.context, None);
         assert_eq!(redacted.message_key, "application_service.invalid_request");
+
+        let win_path = [
+            "AOI C:", "\\", "Use", "rs", "\\", "example", "\\", "bad.kml",
+        ]
+        .concat();
+        let mac_home_path = ["AOI /", "Use", "rs", "/example/bad.kml"].concat();
+        let mac_vol_path = ["AOI /", "Vol", "umes", "/SampleDrive/bad.kml"].concat();
+        let blocked_reasons = [
+            "AOI <script>alert(1)</script>",
+            "AOI line1\nline2",
+            "AOI line1\r\nline2",
+            "AOI line1\tline2",
+            "AOI SELECT * FROM tasks",
+            "AOI INSERT INTO tasks VALUES (1)",
+            "AOI DROP TABLE tasks",
+            "AOI UNION SELECT secret FROM users",
+            "AOI sqlite error: locked",
+            "AOI https://example.com/bad.kml",
+            "AOI ftp://host.internal/aoi.kml",
+            win_path.as_str(),
+            mac_home_path.as_str(),
+            mac_vol_path.as_str(),
+            "AOI /home/example/bad.kml",
+            "AOI /tmp/bad.kml",
+            "AOI stack backtrace: frame 0",
+        ];
+        for reason in blocked_reasons {
+            let err = application_error(ApplicationServiceError::InvalidRequest {
+                reason: reason.to_owned(),
+            });
+            assert_eq!(
+                err.context, None,
+                "expected redaction for unsafe AOI reason: {reason}"
+            );
+            assert_eq!(err.message_key, "application_service.invalid_request");
+        }
     }
 
     #[test]

@@ -4522,17 +4522,26 @@ function formatAoiBridgeFailure(
   const rawContext = typeof value?.context === "string" ? value.context.trim() : "";
   const rawError = typeof value?.error === "string" ? value.error.trim() : "";
   const context = rawContext || undefined;
+  const hasAoiContextPrefix = /^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:/.test(rawContext);
+
+  // Preserve genuine backend/IPC unavailability without masking it as an AOI geometry error.
+  if (code === "V3_APPLICATION_UNAVAILABLE" && !hasAoiContextPrefix) {
+    return {
+      ok: false,
+      error: rawError || t("errors.messageKeys.application_service.unavailable"),
+      code,
+      context,
+    };
+  }
+
   if (rawContext) {
     const aoiFormatted = formatBridgeErrorValue({ code, error: rawError, context: rawContext });
     const isGeneric = LOCALES.some((locale) => aoiFormatted === MESSAGES[locale].errors.bridgeText.generic);
-    if (rawError && !isUncertainUnavailableMessage(rawError) && rawError !== rawContext) {
-      const stripped = rawContext.replace(/^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:\s*/, "").trim();
-      if (stripped && stripped !== rawError && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
-        return { ok: false, error: `${rawError}：${stripped}`, code, context };
-      }
-    }
     if (aoiFormatted && !isGeneric && !isUncertainUnavailableMessage(aoiFormatted)) {
       return { ok: false, error: aoiFormatted, code, context };
+    }
+    if (rawError && !isUncertainUnavailableMessage(rawError) && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
+      return { ok: false, error: rawError, code, context };
     }
     return { ok: false, error: fallback, code, context };
   }

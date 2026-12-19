@@ -571,3 +571,167 @@ test("AdminRegionSearch error banner is dismissible and clears on history, bookm
 
   clearAoiSearchHistory();
 });
+
+test("AdminRegionSearch apply releases applyingKey and surfaces real onReplaceAoi failure, and survives external reset", async () => {
+  let pendingReject: ((err: Error) => void) | null = null;
+  const view = render(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={0}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={() => new Promise<void>((_, reject) => { pendingReject = reject; })}
+      services={{
+        search: async () => ok([{ ...candidate, geometry: newGeometry }]),
+        resolve: async (value) => ({ ...value, geometry: newGeometry }),
+      }}
+    />,
+  );
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "朝阳区" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const option = await view.findByRole("option");
+  fireEvent.click(option);
+  await waitFor(() => assert.equal((view.getByRole("option") as HTMLButtonElement).disabled, true));
+  await act(async () => {
+    pendingReject?.(new Error("保存行政区边界失败"));
+  });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  assert.match(view.getByTestId("aoi-admin-error-banner").textContent || "", /保存行政区边界失败/);
+  assert.equal((view.getByRole("option") as HTMLButtonElement).disabled, false);
+
+  // External errorResetRevision bump while apply is in flight suppresses stale error AND releases applyingKey!
+  fireEvent.click(view.getByRole("option"));
+  await waitFor(() => assert.equal((view.getByRole("option") as HTMLButtonElement).disabled, true));
+  view.rerender(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={1}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={() => new Promise<void>((_, reject) => { pendingReject = reject; })}
+      services={{
+        search: async () => ok([{ ...candidate, geometry: newGeometry }]),
+        resolve: async (value) => ({ ...value, geometry: newGeometry }),
+      }}
+    />,
+  );
+  await act(async () => {
+    pendingReject?.(new Error("过期错误不应重新出现"));
+  });
+  await waitFor(() => assert.equal((view.getByRole("option") as HTMLButtonElement).disabled, false));
+  assert.ok(view.queryByTestId("aoi-admin-error-banner") === null);
+});
+
+test("AdminRegionSearch late search, preview, and basket errors after dismiss or reset do not reappear", async () => {
+  const lateSearch = deferred<AdminBoundaryResult>();
+  const lateResolve = deferred<AdminBoundary>();
+  const candidateNoGeom: AdminBoundary = {
+    label: "无边界区",
+    display_name: "无边界区, 测试省",
+    admin_level: "区县",
+    provider: "nominatim",
+    provider_object_id: "relation:no-geom",
+    bbox: { west: 116, south: 39, east: 117, north: 40, crs: "EPSG:4326" },
+  };
+  let searchCount = 0;
+  const view = render(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={0}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: () => {
+          searchCount += 1;
+          return searchCount === 1
+            ? Promise.resolve(ok([candidateNoGeom]))
+            : lateSearch.promise;
+        },
+        resolve: () => lateResolve.promise,
+      }}
+    />,
+  );
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "无边界" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  const option = await view.findByRole("option");
+
+  // Start preview + basket resolve, then bump errorResetRevision before they fail.
+  fireEvent.mouseEnter(option);
+  fireEvent.click(view.getByRole("button", { name: /加入合并/ }));
+  view.rerender(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={1}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: () => lateSearch.promise,
+        resolve: () => lateResolve.promise,
+      }}
+    />,
+  );
+  await act(async () => {
+    lateResolve.resolve({ ...candidateNoGeom, geometry: undefined });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.ok(view.queryByTestId("aoi-admin-error-banner") === null);
+
+  // Start a failing search, bump errorResetRevision while in flight, then resolve late search error.
+  fireEvent.change(input, { target: { value: "慢查询" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  view.rerender(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={2}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: () => lateSearch.promise,
+        resolve: () => lateResolve.promise,
+      }}
+    />,
+  );
+  await act(async () => {
+    lateSearch.resolve({ ok: false, error: "迟到的检索错误", code: "ADMIN_BOUNDARY_SEARCH_FAILED" });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.ok(view.queryByTestId("aoi-admin-error-banner") === null);
+
+  // Show a real error banner, manually dismiss it, and confirm no stale error remains.
+  view.rerender(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={2}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: () => Promise.resolve({ ok: false, error: "先触发的错误", code: "ADMIN_BOUNDARY_SEARCH_FAILED" }),
+        resolve: () => lateResolve.promise,
+      }}
+    />,
+  );
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  fireEvent.click(view.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") === null));
+});

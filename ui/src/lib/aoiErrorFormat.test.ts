@@ -8,6 +8,8 @@ afterEach(() => {
   setCurrentLocale("zh-CN");
 });
 
+const UNCERTAIN_ZH = MESSAGES["zh-CN"].errors.messageKeys.application_service.unavailable;
+
 test("formatBridgeErrorValue surfaces readable AOI validation errors in zh-CN, en, and ja", () => {
   setCurrentLocale("zh-CN");
   assert.equal(
@@ -41,7 +43,7 @@ test("formatBridgeErrorValue surfaces readable AOI validation errors in zh-CN, e
     MESSAGES["zh-CN"].errors.bridgeText.aoiNormalizeFailedFallback,
   );
 
-  setCurrentLocale("en");
+  setLocaleForAssertion("en");
   const enMsg = formatBridgeErrorValue({
     code: "V3_APPLICATION_INVALID_REQUEST",
     context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
@@ -49,13 +51,17 @@ test("formatBridgeErrorValue surfaces readable AOI validation errors in zh-CN, e
   assert.equal(enMsg, MESSAGES.en.errors.bridgeText.aoiGeometryInvalid);
   assert.doesNotMatch(enMsg, /valid response from the background/i);
 
-  setCurrentLocale("ja");
+  setLocaleForAssertion("ja");
   const jaMsg = formatBridgeErrorValue({
     code: "AOI_FORMAT_UNSUPPORTED",
     context: "AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ",
   });
   assert.equal(jaMsg, MESSAGES.ja.errors.bridgeText.aoiFormatUnsupported);
 });
+
+function setLocaleForAssertion(locale: "zh-CN" | "en" | "ja") {
+  setCurrentLocale(locale);
+}
 
 test("formatBridgeErrorValue preserves safe parenthetical Chinese AOI details and hides unsafe ones", () => {
   setCurrentLocale("zh-CN");
@@ -73,4 +79,22 @@ test("formatBridgeErrorValue preserves safe parenthetical Chinese AOI details an
     }),
     MESSAGES["zh-CN"].errors.bridgeText.aoiGeometryInvalid,
   );
+});
+
+test("formatBridgeErrorValue preserves genuine V3_APPLICATION_UNAVAILABLE and never duplicates AOI context", () => {
+  setCurrentLocale("zh-CN");
+  assert.equal(
+    formatBridgeErrorValue({
+      code: "V3_APPLICATION_UNAVAILABLE",
+      error: UNCERTAIN_ZH,
+    }),
+    UNCERTAIN_ZH,
+  );
+  const singleFormatted = formatBridgeErrorValue({
+    code: "V3_APPLICATION_INVALID_REQUEST",
+    error: "矢量文件预览失败",
+    context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
+  });
+  assert.equal(singleFormatted, "KML Polygon ring 点数不足");
+  assert.equal(singleFormatted.split("KML Polygon ring 点数不足").length - 1, 1);
 });

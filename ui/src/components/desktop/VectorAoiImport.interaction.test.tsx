@@ -349,18 +349,32 @@ test("clearing AOI and out-of-order stale failed vector import do not resurrect 
   assert.ok(view.queryByTestId("aoi-vector-error-banner") === null);
 });
 
-test("bridge AOI preview, normalize, and vectorImportErrorMessage never leak generic unavailable wording", async () => {
+test("bridge AOI preview, normalize, and vectorImportErrorMessage preserve genuine unavailable and avoid duplicating AOI context", async () => {
   const uncertainZh = MESSAGES["zh-CN"].errors.messageKeys.application_service.unavailable;
+  // Genuine standalone unavailable string and V3_APPLICATION_UNAVAILABLE stay intact.
   assert.equal(
     vectorImportErrorMessage(uncertainZh, MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback),
-    MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback,
+    uncertainZh,
   );
   assert.equal(
     vectorImportErrorMessage(
-      { ok: false, code: "V3_APPLICATION_INVALID_REQUEST", error: uncertainZh, context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足" },
-      "fallback",
+      { ok: false, code: "V3_APPLICATION_UNAVAILABLE", error: uncertainZh },
+      MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback,
     ),
-    "KML Polygon ring 点数不足",
+    uncertainZh,
+  );
+  // Structured AOI validation error emits one clean message without duplicating raw context.
+  const single = vectorImportErrorMessage(
+    { ok: false, code: "V3_APPLICATION_INVALID_REQUEST", error: uncertainZh, context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足" },
+    "fallback",
+  );
+  assert.equal(single, "KML Polygon ring 点数不足");
+  assert.equal(
+    vectorImportErrorMessage(
+      { ok: false, error: "矢量文件预览失败", context: "token=secret-value" },
+      MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback,
+    ),
+    MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback,
   );
 
   (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke: async () => null };
@@ -373,14 +387,13 @@ test("bridge AOI preview, normalize, and vectorImportErrorMessage never leak gen
         aoiImport: async () => ({
           ok: false,
           code: "V3_APPLICATION_INVALID_REQUEST",
-          error: uncertainZh,
+          error: "矢量文件预览失败",
           context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
         }),
         aoiNormalize: async () => ({
           ok: false,
-          code: "V3_APPLICATION_INVALID_REQUEST",
+          code: "V3_APPLICATION_UNAVAILABLE",
           error: uncertainZh,
-          context: "AOI 几何拓扑无效，无法完成布尔合并",
         }),
       },
     });
@@ -388,13 +401,14 @@ test("bridge AOI preview, normalize, and vectorImportErrorMessage never leak gen
     assert.equal(previewRes.ok, false);
     if (!previewRes.ok) {
       assert.equal(previewRes.error, "KML Polygon ring 点数不足");
+      assert.equal(previewRes.error.split("KML Polygon ring 点数不足").length - 1, 1);
       assert.doesNotMatch(previewRes.error, /未能取得有效的后台响应|ApplicationService/);
     }
-    const normRes = await setWorkingAoiGeojsonFeatures({ type: "FeatureCollection", features: [] }, []);
-    assert.equal(normRes.ok, false);
-    if (!normRes.ok) {
-      assert.match(normRes.error, /AOI 几何拓扑无效，无法完成布尔合并/);
-      assert.doesNotMatch(normRes.error, /未能取得有效的后台响应|ApplicationService/);
+    const unavailableRes = await setWorkingAoiGeojsonFeatures({ type: "FeatureCollection", features: [] }, []);
+    assert.equal(unavailableRes.ok, false);
+    if (!unavailableRes.ok) {
+      assert.equal(unavailableRes.code, "V3_APPLICATION_UNAVAILABLE");
+      assert.equal(unavailableRes.error, uncertainZh);
     }
   } finally {
     Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__TAURI_INTERNALS__");

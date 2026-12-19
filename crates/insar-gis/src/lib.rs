@@ -2071,6 +2071,79 @@ mod tests {
     }
 
     #[test]
+    fn kml_and_geojson_reject_malformed_extra_ordinates_and_empty_kml_boundaries() {
+        let bad_kml_ordinates = [
+            ("alpha_z", "100,30,abc 101,30,0 101,31,0 100,30,0"),
+            ("nan_z", "100,30,NaN 101,30,0 101,31,0 100,30,0"),
+            ("inf_z", "100,30,inf 101,30,0 101,31,0 100,30,0"),
+            ("trailing_comma", "100,30, 101,30,0 101,31,0 100,30,0"),
+        ];
+        for (label, coords) in bad_kml_ordinates {
+            let kml = format!(
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#
+            );
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must reject invalid extra ordinate"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let empty_boundary_kmls = [
+            (
+                "self_closing_outer_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates/></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates/></LinearRing></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "empty_inner_ring",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing/></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_outer_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+        ];
+        for (label, kml) in empty_boundary_kmls {
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must fail closed on empty boundary"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let bad_geojson_ordinates = [
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,"bad"],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,null],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,true],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+        ];
+        for (idx, gj) in bad_geojson_ordinates.iter().enumerate() {
+            let err = import_vector(
+                &format!("bad_z_{idx}.geojson"),
+                gj.to_string().as_bytes(),
+                &[],
+            )
+            .expect_err("GeoJSON with malformed extra ordinate must fail closed");
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let valid_3d_gj = json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0, -0.0], [101.0, 30.0, 12.5], [101.0, 31.0, 12.5], [100.0, 30.0, 0.0]]]
+        });
+        let preview = import_vector("valid_3d.geojson", valid_3d_gj.to_string().as_bytes(), &[])
+            .expect("valid finite 3D GeoJSON ordinates must pass");
+        let z0 = preview["geojson"]["features"][0]["geometry"]["coordinates"][0][0][2]
+            .as_f64()
+            .expect("z ordinate preserved");
+        assert_eq!(z0, 0.0);
+        assert!(!z0.is_sign_negative());
+    }
+
+    #[test]
     #[ignore = "requires optional native GIS runtime and INSAR_NATIVE_GIS_* fixture inputs"]
     fn configured_product_runtime_inspects_a_bounded_dem_without_system_search() {
         let root = std::env::var("INSAR_NATIVE_GIS_RUNTIME_ROOT")
