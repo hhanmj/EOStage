@@ -279,18 +279,22 @@ pub(crate) fn v2_admit_planned_output_with_staging_and_query(
     if let Some(staging_dir) = staging_root {
         v2_check_disk_space_with_query(output_root, output, &query_free_bytes)?;
         let staging_query_dir = existing_ancestor_for_disk_query(staging_dir);
-        if let Err(V2OutputAdmissionRefusal::DiskSpace {
-            required,
-            available,
-        }) = v2_check_disk_space_with_query(
-            staging_query_dir,
-            pending_transfer_bytes,
-            &query_free_bytes,
-        ) {
-            return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
-                required,
-                available,
-            });
+        let staging_required = pending_transfer_bytes.saturating_add(V2_DISK_HEADROOM_BYTES);
+        match query_free_bytes(staging_query_dir) {
+            Some(available) if available >= staging_required => {}
+            Some(available) => {
+                return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
+                    required: staging_required,
+                    available,
+                });
+            }
+            // Fail closed when free space on the off-volume sparse cache cannot be queried.
+            None => {
+                return Err(V2OutputAdmissionRefusal::StagingDiskSpace {
+                    required: staging_required,
+                    available: 0,
+                });
+            }
         }
     } else {
         v2_check_disk_space_with_query(

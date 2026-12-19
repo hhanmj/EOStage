@@ -1719,6 +1719,27 @@ impl NisarSubsetScienceAccountingV2 {
     }
 }
 
+/// Verified completed science range bytes recorded in `science-checkpoint-v2.json`
+/// for the matching physical plan, or `0` when absent or unreadable. Never
+/// consults sparse `ranges.part` logical file length (`metadata().len()`).
+pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
+    workspace: &Hdf5RangeWorkspaceV1,
+    physical_plan: &NisarSubsetPhysicalExecutionPlanV2,
+) -> u64 {
+    let Ok(Some(raw)) = workspace.load_science_checkpoint_v2() else {
+        return 0;
+    };
+    let Ok(checkpoint) = serde_json::from_str::<NisarSubsetScienceCheckpointV2>(&raw) else {
+        return 0;
+    };
+    if checkpoint.physical_plan_sha256 != physical_plan.physical_plan_sha256() {
+        return 0;
+    }
+    checkpoint.completed_ranges.iter().fold(0_u64, |acc, r| {
+        acc.saturating_add(r.end_exclusive.saturating_sub(r.start))
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NisarSubsetScienceTransferResultV2 {
     complete: bool,

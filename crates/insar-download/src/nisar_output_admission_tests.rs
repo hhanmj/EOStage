@@ -458,4 +458,28 @@ fn off_volume_staging_admission_checks_both_output_and_staging_free_space() {
     )
     .unwrap();
     assert_eq!(admitted, output_bytes);
+
+    // Unknown staging volume free space (None) -> fail closed.
+    let unknown_refused =
+        crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging_and_query(
+            plan,
+            &output_root,
+            Some(&staging_dir),
+            pending_bytes,
+            |path| {
+                if path == staging_dir {
+                    None
+                } else {
+                    Some(output_bytes + headroom)
+                }
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        unknown_refused,
+        crate::nisar_subset_stream_v2::V2OutputAdmissionRefusal::StagingDiskSpace {
+            required: pending_bytes + headroom,
+            available: 0,
+        }
+    );
 }
