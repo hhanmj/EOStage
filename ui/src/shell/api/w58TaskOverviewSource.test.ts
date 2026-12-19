@@ -394,4 +394,122 @@ test("W5-8 R1 - TaskOverviewSource 单一任务总览订阅源测试套件", asy
       );
     }
   );
+
+  await suite.test(
+    "8. refreshFresh() 绕过缓存并在失败时抛错，且乱序旧轮询不得覆盖较新的新鲜快照",
+    async () => {
+      const { timers } = createFakeTimers();
+      let resolveStalePoll!: (tasks: ApplicationTask[]) => void;
+      let resolveFreshRead!: (tasks: ApplicationTask[]) => void;
+      let rejectNextFresh!: (err: Error) => void;
+      let callNum = 0;
+
+      const staleTask = makeSampleTask({ revision: 1, status: "queued" });
+      const freshTask = makeSampleTask({ revision: 2, status: "cancelled" });
+
+      const source = createTaskOverviewSource({
+        fetchTasks: () => {
+          callNum += 1;
+          if (callNum === 1) return Promise.resolve([staleTask]);
+          if (callNum === 2) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveStalePoll = resolve;
+            });
+          }
+          if (callNum === 3) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveFreshRead = resolve;
+            });
+          }
+          return new Promise<ApplicationTask[]>((_resolve, reject) => {
+            rejectNextFresh = reject;
+          });
+        },
+        timers,
+      });
+
+      await source.refreshNow();
+      assert.strictEqual(source.getLatest()?.[0]?.status, "queued");
+
+      const slowPoll = source.refreshNow();
+      const freshPromise = source.refreshFresh();
+      resolveFreshRead([freshTask]);
+      const freshResult = await freshPromise;
+      assert.strictEqual(freshResult[0]?.status, "cancelled");
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+      assert.strictEqual(source.getLastError(), null);
+
+      // Late completion of older in-flight poll must not overwrite newer fresh snapshot.
+      resolveStalePoll([staleTask]);
+      await slowPoll;
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+
+      // Failed refreshFresh must reject instead of returning cached rows.
+      const failingFresh = source.refreshFresh();
+      rejectNextFresh(new Error("overview offline"));
+      await assert.rejects(failingFresh, /overview offline/);
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+      assert.ok(source.getLastError() instanceof Error);
+    }
+  );
+
+  await suite.test(
+    "9. 较早发起的 refreshFresh() 在较新轮询提交 cancelled 或失败后返回时，绝不得返回被取代的旧 queued 快照",
+    async () => {
+      const { timers } = createFakeTimers();
+      let resolveOlderFresh!: (tasks: ApplicationTask[]) => void;
+      let resolveNewerPoll!: (tasks: ApplicationTask[]) => void;
+      let resolveOlderFresh2!: (tasks: ApplicationTask[]) => void;
+      let rejectNewerPoll!: (err: Error) => void;
+      let callNum = 0;
+
+      const queuedTask = makeSampleTask({ revision: 1, status: "queued" });
+      const cancelledTask = makeSampleTask({ revision: 2, status: "cancelled" });
+
+      const source = createTaskOverviewSource({
+        fetchTasks: () => {
+          callNum += 1;
+          if (callNum === 1) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveOlderFresh = resolve;
+            });
+          }
+          if (callNum === 2) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveNewerPoll = resolve;
+            });
+          }
+          if (callNum === 3) {
+            return new Promise<ApplicationTask[]>((resolve) => {
+              resolveOlderFresh2 = resolve;
+            });
+          }
+          return new Promise<ApplicationTask[]>((_resolve, reject) => {
+            rejectNewerPoll = reject;
+          });
+        },
+        timers,
+      });
+
+      // Older refreshFresh starts first, newer poll commits cancelled before older resolves.
+      const olderFresh = source.refreshFresh();
+      const newerPoll = source.refreshNow();
+      resolveNewerPoll([cancelledTask]);
+      await newerPoll;
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+
+      resolveOlderFresh([queuedTask]);
+      const resultAfterNewerCommit = await olderFresh;
+      assert.strictEqual(resultAfterNewerCommit[0]?.status, "cancelled");
+      assert.strictEqual(source.getLatest()?.[0]?.status, "cancelled");
+
+      // Older refreshFresh resolves after a newer poll failed: must reject, never return superseded queued row.
+      const olderFresh2 = source.refreshFresh();
+      const newerFailingPoll = source.refreshNow();
+      rejectNewerPoll(new Error("newer poll failed"));
+      await newerFailingPoll;
+      resolveOlderFresh2([queuedTask]);
+      await assert.rejects(olderFresh2, /newer poll failed/);
+    }
+  );
 });

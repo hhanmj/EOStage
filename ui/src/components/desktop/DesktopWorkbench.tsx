@@ -568,6 +568,13 @@ import {
 } from "@/lib/nisarSubsetWorkspace";
 import { canonicalAdministrativeAoiGeometry } from "@/lib/administrativeAoiGeometry";
 import { nisarSubsetSceneSourceFromScene } from "@/lib/nisarSubsetScenes";
+import {
+  abandonUnstartedNisarSubmission,
+  reconcileConfirmedNisarSubmissionBeforeStart,
+  verifyNisarSubsetTaskEnteredQueue,
+  type NisarSubsetSubmissionOutcome,
+  type UnstartedNisarSubmission,
+} from "@/lib/nisarSubsetSubmission";
 import type {
   DesktopEffectiveCapabilityStatus,
   DesktopJsonObject,
@@ -2459,6 +2466,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     rslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
     commonRslcSelections?: Array<{ frequency: "A" | "B"; polarizations: string[] }>;
   } | null>(null);
+  const nisarMultiLevelSubmittedTaskRef = useRef<UnstartedNisarSubmission | null>(null);
 
   useEffect(() => {
     if (!isTauriDesktopHost()) return;
@@ -8519,6 +8527,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
         nonTemporaryOutputDir(storageRootPath) ||
         "";
+      nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: activeNisarLevel,
         band: isNisarSBandResourceId(resId) ? "S" : "L",
@@ -8584,6 +8593,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         nonTemporaryOutputDir(sarDownloadPolicy?.default_output_root) ||
         nonTemporaryOutputDir(storageRootPath) ||
         "";
+      nisarMultiLevelSubmittedTaskRef.current = null;
       setNisarMultiLevelModalSession({
         productLevel: "RSLC",
         band: isNisarSBandResourceId(resId) ? "S" : "L",
@@ -8744,28 +8754,73 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     }
   }, [nisarSubsetWorkspaceSession, nisarSubsetPrepareBusy, sarDownloadPolicy, storageRootPath]);
 
-  const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
-    const confirmed = await confirmNisarSubsetBatchTaskV2(request);
-    if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
-    const started = await startNewlyConfirmedTask(request.task_id);
-    if (!started.ok) throw new Error(formatBridgeError(started));
-    const projected = projectApplicationCoreSnapshot(started);
-    const readyTask = projected.ok
-      ? projected.core.tasks.find((task) => task.task_id === request.task_id)
-      : null;
-    if (
-      !readyTask
-      || readyTask.output_root !== request.output_root
-      || readyTask.selected_count !== request.items.length
-      || (readyTask.status !== "queued" && readyTask.status !== "running")
-    ) {
-      throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+  const abandonPendingNisarMultiLevelSubmission = useCallback(
+    async (pending: UnstartedNisarSubmission | null) =>
+      abandonUnstartedNisarSubmission({
+        submission: pending,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+        cancelTask: (taskId, revision) => taskAction(taskId, revision, "cancel"),
+        refreshOverview: () => taskOverviewSource.refreshNow(),
+        onError: formatBridgeError,
+      }),
+    [taskOverviewSource],
+  );
+
+  const handleCloseNisarMultiLevelModal = useCallback(() => {
+    const pending = nisarMultiLevelSubmittedTaskRef.current;
+    nisarMultiLevelSubmittedTaskRef.current = null;
+    setNisarMultiLevelModalSession(null);
+    if (pending?.confirmedRequest || pending?.mayHavePersistedTask) {
+      void abandonPendingNisarMultiLevelSubmission(pending).then((result) => {
+        if (result.outcome === "cancelled" || result.outcome === "already_active") {
+          setTaskOutcomeNotice({ tone: "neutral", text: result.noticeText });
+        } else if (result.outcome === "cancel_failed") {
+          setTaskOutcomeNotice({ tone: "danger", text: result.errorText });
+        }
+      });
     }
+  }, [abandonPendingNisarMultiLevelSubmission]);
+
+  const handleConfirmNisarSubsetBatch = useCallback(async (request: DesktopNisarConfirmSubsetBatchTaskV2Request) => {
+    const alreadyConfirmed =
+      nisarMultiLevelSubmittedTaskRef.current?.confirmedRequest?.task_id === request.task_id;
+    let outcome: NisarSubsetSubmissionOutcome | null = null;
+    if (!alreadyConfirmed) {
+      const confirmed = await confirmNisarSubsetBatchTaskV2(request);
+      if (!confirmed.ok) throw new Error(formatBridgeError(confirmed));
+      if (nisarMultiLevelSubmittedTaskRef.current?.taskId === request.task_id) {
+        nisarMultiLevelSubmittedTaskRef.current.confirmedRequest = request;
+      }
+    } else {
+      outcome = await reconcileConfirmedNisarSubmissionBeforeStart({
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
+    }
+    if (!outcome?.ready) {
+      const started = await startNewlyConfirmedTask(request.task_id);
+      if (!started.ok) throw new Error(formatBridgeError(started));
+      outcome = await verifyNisarSubsetTaskEnteredQueue({
+        snapshot: started,
+        taskId: request.task_id,
+        expectedOutputRoot: request.output_root,
+        minSelectedCount: request.items.length,
+        maxSelectedCount: request.items.length,
+        readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+      });
+      if (!outcome.ready) {
+        throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
+      }
+    }
+    nisarMultiLevelSubmittedTaskRef.current = null;
     setNisarSubsetConfirmation(null);
     setNisarSubsetWorkspaceSession(null);
     setNisarSubsetPrepareError(null);
     setDownloadDrawerOpen(true);
-    setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
+    setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
     await taskOverviewSource.refreshNow();
   }, [taskOverviewSource]);
 
@@ -14961,7 +15016,41 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             const confirmSearchToken = searchRunTokenRef.current;
             const confirmSourceGen = sourceSwitchGenerationRef.current;
             const confirmModeGen = modeSwitchGenerationRef.current;
-            const taskId = `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+            const submitKey = JSON.stringify({
+              batchId: session.batchId ?? null,
+              batchRevision: session.batchRevision ?? null,
+              targetSceneIds,
+              frequencies: subFreqs ?? ["A"],
+              polarizations: [...subPols],
+              outputRoot: cleanOut,
+              aoiGeometry,
+            });
+            let submission = nisarMultiLevelSubmittedTaskRef.current;
+            if (!submission || submission.sessionKey !== submitKey) {
+              if (submission?.confirmedRequest || submission?.mayHavePersistedTask) {
+                const abandoned = await abandonPendingNisarMultiLevelSubmission(submission);
+                if (abandoned.outcome === "cancel_failed") {
+                  setTaskOutcomeNotice({ tone: "danger", text: abandoned.errorText });
+                  throw new Error(abandoned.errorText);
+                }
+                if (abandoned.outcome === "already_active") {
+                  nisarMultiLevelSubmittedTaskRef.current = null;
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                  throw new Error(abandoned.noticeText);
+                }
+                if (abandoned.outcome === "cancelled") {
+                  setTaskOutcomeNotice({ tone: "neutral", text: abandoned.noticeText });
+                }
+              }
+              submission = {
+                sessionKey: submitKey,
+                taskId: `nisar-subset-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+                createdAt: new Date().toISOString(),
+                confirmedRequest: null,
+              };
+              nisarMultiLevelSubmittedTaskRef.current = submission;
+            }
+            const { taskId, createdAt } = submission;
             if (typeof estimatedSubsetBytes === "number" && estimatedSubsetBytes > 0) {
               recordSubsetSizeEstimate({
                 taskId,
@@ -14969,29 +15058,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
             }
             if (session.batchId && typeof session.batchRevision === "number") {
-              const preparedResult = await prepareNisarSubsetBatchV2({
-                source_batch_id: session.batchId,
-                source_item_ids: targetSceneIds,
-                expected_workbench_revision: session.batchRevision,
-                subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
-                selected_frequency: subFreqs?.[0] ?? "A",
-                selected_frequencies: subFreqs ?? ["A"],
-                selected_polarizations: [...subPols],
-              });
-              if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
-              await handleConfirmNisarSubsetBatch({
-                source_batch_id: preparedResult.prepared.source_batch_id,
-                expected_workbench_revision: preparedResult.prepared.workbench_revision,
-                items: preparedResult.prepared.intents.map((item) => ({
-                  source_item_id: item.source_item_id,
-                  prepared_intent: structuredClone(item.intent),
-                })),
-                task_id: taskId,
-                output_root: cleanOut,
-                layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
-                concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                created_at: new Date().toISOString(),
-              });
+              if (submission.confirmedRequest) {
+                await handleConfirmNisarSubsetBatch(submission.confirmedRequest);
+              } else {
+                const preparedResult = await prepareNisarSubsetBatchV2({
+                  source_batch_id: session.batchId,
+                  source_item_ids: targetSceneIds,
+                  expected_workbench_revision: session.batchRevision,
+                  subset_draft_geometry: structuredClone(aoiGeometry) as DesktopJsonObject,
+                  selected_frequency: subFreqs?.[0] ?? "A",
+                  selected_frequencies: subFreqs ?? ["A"],
+                  selected_polarizations: [...subPols],
+                });
+                if (!preparedResult.ok) throw new Error(formatBridgeError(preparedResult));
+                await handleConfirmNisarSubsetBatch({
+                  source_batch_id: preparedResult.prepared.source_batch_id,
+                  expected_workbench_revision: preparedResult.prepared.workbench_revision,
+                  items: preparedResult.prepared.intents.map((item) => ({
+                    source_item_id: item.source_item_id,
+                    prepared_intent: structuredClone(item.intent),
+                  })),
+                  task_id: taskId,
+                  output_root: cleanOut,
+                  layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
+                  concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
+                  created_at: createdAt,
+                });
+              }
             } else {
               const items = session.scenes
                 .map(nisarSubsetSceneSourceFromScene)
@@ -14999,6 +15092,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               if (items.length !== targetSceneIds.length) {
                 throw new Error(translate("mapWorkbench.desktop.selectionMetadataUnavailable"));
               }
+              submission.mayHavePersistedTask = true;
               const snapshot = await createNisarSubsetTaskFromScenesV2({
                 task_id: taskId,
                 resource_id: session.resourceId ?? activeResourceIdRef.current,
@@ -15007,7 +15101,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 output_root: cleanOut,
                 layout: sarDownloadPolicy?.organize_by_product ? "sar_dataset_processing" : "direct",
                 concurrency: sarDownloadPolicy?.max_concurrent_items || getTransferEnginePrefs().max_concurrent_tasks,
-                created_at: new Date().toISOString(),
+                created_at: createdAt,
                 subset_draft_geometry: aoiGeometry as Record<string, unknown>,
                 selected_frequency: subFreqs?.[0] ?? "A",
                 selected_frequencies: subFreqs ?? ["A"],
@@ -15015,20 +15109,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 items,
               });
               if (!snapshot.ok) throw new Error(formatBridgeError(snapshot));
-              const projected = projectApplicationCoreSnapshot(snapshot);
-              const readyTask = projected.ok
-                ? projected.core.tasks.find((task) => task.task_id === taskId)
-                : null;
-              if (
-                !readyTask
-                || readyTask.output_root !== cleanOut
-                || readyTask.selected_count < 1
-                || readyTask.selected_count > targetSceneIds.length
-                || !["queued", "running", "completed"].includes(readyTask.status)
-              ) {
+              const outcome = await verifyNisarSubsetTaskEnteredQueue({
+                snapshot,
+                taskId,
+                expectedOutputRoot: cleanOut,
+                minSelectedCount: 1,
+                maxSelectedCount: targetSceneIds.length,
+                readFreshOverviewTasks: () => taskOverviewSource.refreshFresh(),
+              });
+              if (!outcome.ready) {
                 throw new Error("NISAR 裁剪任务尚未进入可调度状态，请刷新后重试。");
               }
-              setTaskOutcomeNotice({ tone: "neutral", text: "NISAR AOI 裁剪任务已创建并进入下载队列。" });
+              nisarMultiLevelSubmittedTaskRef.current = null;
+              setTaskOutcomeNotice({ tone: outcome.noticeTone, text: outcome.noticeText });
               await taskOverviewSource.refreshNow();
             }
             if (
@@ -15063,7 +15156,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             return { ok: true, queued: true };
           }}
-          onClose={() => setNisarMultiLevelModalSession(null)}
+          onClose={handleCloseNisarMultiLevelModal}
           onSubmitted={async () => {
             setDownloadDrawerOpen(true);
             await taskOverviewSource.refreshNow();
