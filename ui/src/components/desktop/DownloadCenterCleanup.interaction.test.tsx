@@ -3401,3 +3401,163 @@ test("Sentinel-1 Burst DownloadTaskRow displays clean Sentinel-1 title, SLC-BURS
     clearTestDesktopShellBridge();
   }
 });
+
+test("Sentinel-1 Burst grouped row Retry targets ONLY failed companion member, and TaskDetailView shows canonical ID while copying full disk path", async () => {
+  const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_MIXED-BURST";
+  const tiffPath = `/downloads/${canonicalId}/3.tiff`;
+  const xmlPath = `/downloads/${canonicalId}/3.xml`;
+  const invokedActions: Array<{ itemId: string; action: string }> = [];
+  const clipboardWrites: string[] = [];
+  const originalClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        clipboardWrites.push(text);
+      },
+    },
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision: number }) => ({
+        ok: true,
+        page: {
+          task_id: "s1-burst-mixed-1",
+          revision: req.expected_revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: 121_300_000,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 121_300_000,
+              total_bytes: 121_300_000,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: tiffPath,
+              failure: null,
+              finished_at: "2026-12-18T10:00:00Z",
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-mixed-tiff",
+                provider_id: "asf.catalog",
+                display_name: "3.tiff",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                // Deliberately empty metadata to simulate legacy persisted Store row
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+            {
+              ordinal: 1,
+              checked: true,
+              status: "failed" as const,
+              bytes_completed: 0,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: xmlPath,
+              failure: {
+                code: "DL_TIMEOUT",
+                reason_zh: "连接超时",
+                retryable: true,
+              },
+              finished_at: null,
+              retryable: true,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-mixed-xml",
+                provider_id: "asf.catalog",
+                display_name: "3.xml",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {},
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  try {
+    const burstTask = makeParentSarTask({
+      task_id: "s1-burst-mixed-1",
+      name: "Sentinel-1 (2个产品)",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SLC-BURST",
+      status: "failed",
+      items_count: 2,
+      completed_items_count: 1,
+      failed_items_count: 1,
+      done_bytes: 121_300_000,
+      total_bytes: 121_300_000,
+    });
+
+    const rowView = render(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={burstTask}
+          onItemAction={async (_task, item, action) => {
+            if (item.item_id) invokedActions.push({ itemId: item.item_id, action });
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(rowView.getByRole("button", { name: /展开分景|展开/ }));
+    await waitFor(() => {
+      assert.ok(rowView.getByTestId("burst-pair-badge") !== null);
+    });
+    fireEvent.click(rowView.getByRole("button", { name: `重试 ${canonicalId}` }));
+    await waitFor(() => {
+      assert.equal(invokedActions.length, 1);
+    });
+    assert.deepEqual(invokedActions, [{ itemId: "burst-mixed-xml", action: "retry" }]);
+    rowView.unmount();
+
+    const detailView = render(
+      <I18nProvider>
+        <TaskDetailView task={burstTask} onBack={() => {}} onOpenFolder={() => {}} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(detailView.getByTestId("burst-detail-basename-burst-mixed-tiff") !== null);
+    });
+    assert.equal(detailView.getAllByText(canonicalId).length, 2);
+    assert.equal(detailView.getByTestId("burst-detail-basename-burst-mixed-tiff").textContent, "3.tiff");
+    assert.equal(detailView.getByTestId("burst-detail-basename-burst-mixed-xml").textContent, "3.xml");
+
+    fireEvent.click(detailView.getByTestId("imagery-copy-path-btn-burst-mixed-tiff"));
+    await waitFor(() => {
+      assert.deepEqual(clipboardWrites, [tiffPath]);
+    });
+  } finally {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: originalClipboard,
+    });
+    clearTestDesktopShellBridge();
+  }
+});

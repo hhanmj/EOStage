@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { setCurrentLocale } from "../../i18n/index.ts";
 import {
   burstExtensionSummary,
+  computeBurstDisplayCounts,
+  eligibleMemberIdsForAction,
   groupBurstCompanionItems,
   isInternalDatasetId,
   isNisarRadarTask,
@@ -1254,4 +1256,68 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
   assert.equal(grouped[0]!.total_bytes, 121_342_000);
   assert.deepEqual(grouped[0]!.member_item_ids, ["burst-item-tiff", "burst-item-xml"]);
   assert.equal(burstExtensionSummary(grouped[0]!.asset_basenames), ".tiff + .xml");
+
+  // Mixed-state member eligibility: never send retry to completed .tiff when only .xml failed.
+  const mixedGrouped = groupBurstCompanionItems([
+    {
+      ...mapped[0]!,
+      status: "completed",
+    },
+    {
+      ...mapped[1]!,
+      status: "failed",
+    },
+  ]);
+  assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "retry"), ["burst-item-xml"]);
+  assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "pause"), []);
+  assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "resume"), []);
+  assert.deepEqual(eligibleMemberIdsForAction(mixedGrouped[0]!, "cancel"), []);
+
+  // Multi-page Burst task (132 raw items = 66 logical Bursts) never truncates to page 0 (100 items = 50 pairs).
+  const page0Raw = Array.from({ length: 100 }, (_, idx) => {
+    const burstIndex = Math.floor(idx / 2);
+    const isXml = idx % 2 === 1;
+    const gid = `S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B${String(burstIndex).padStart(3, "0")}-BURST`;
+    return {
+      item_id: `b-${burstIndex}-${isXml ? "xml" : "tiff"}`,
+      scene_id: gid,
+      burst_group_key: gid,
+      is_burst_asset: true,
+      asset_basenames: [isXml ? "3.xml" : "3.tiff"],
+      status: "queued" as const,
+      done_bytes: 0,
+      total_bytes: isXml ? null : 100_000_000,
+    };
+  });
+  const page0Grouped = groupBurstCompanionItems(page0Raw);
+  assert.equal(page0Grouped.length, 50);
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 132,
+      completedItemsCount: 0,
+      taskStatus: "running",
+      itemsUnit: null,
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: page0Raw,
+      groupedSceneItems: page0Grouped,
+      hiddenCount: 32,
+    }),
+    { done: 0, total: 66, unit: "scenes" },
+  );
+  // Non-uniform member count safely falls back to full file count instead of a wrong division.
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 131,
+      completedItemsCount: 2,
+      taskStatus: "running",
+      itemsUnit: null,
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: page0Raw,
+      groupedSceneItems: page0Grouped,
+      hiddenCount: 31,
+    }),
+    { done: 2, total: 131, unit: "files" },
+  );
 });

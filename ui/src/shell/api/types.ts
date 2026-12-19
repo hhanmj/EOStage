@@ -386,6 +386,8 @@ export interface TaskSceneItem {
   burst_group_key?: string;
   /** All Store item_ids represented by this row when companion files are grouped. */
   member_item_ids?: string[];
+  /** Per-member lifecycle statuses keyed by Store item_id for action eligibility filtering. */
+  member_statuses?: Record<string, TaskLifecycleStatus>;
   /** Count of underlying Store asset rows merged into this logical row. */
   burst_member_count?: number;
 }

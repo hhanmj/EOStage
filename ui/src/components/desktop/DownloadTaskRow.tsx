@@ -80,6 +80,8 @@ import {
 } from "./DesktopDownloadDrawer.tsx";
 import {
   burstExtensionSummary,
+  computeBurstDisplayCounts,
+  eligibleMemberIdsForAction,
   groupBurstCompanionItems,
   isNisarRadarTask,
   isSentinel1BurstTask,
@@ -390,6 +392,10 @@ export function DownloadTaskRow({
     (task.status as string) === "planning";
   const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}`;
   const liveRefreshInFlightRef = useRef(false);
+  const livePendingFollowupRef = useRef(false);
+  const liveTrailingTimerRef = useRef<number | null>(null);
+  const liveSessionActiveRef = useRef(false);
+  const liveRefreshFnRef = useRef<(() => Promise<void>) | null>(null);
   const lastLiveRefreshAtRef = useRef(0);
   const liveRefreshGenRef = useRef(0);
   const prevLiveProgressKeyRef = useRef(liveProgressKey);
@@ -499,8 +505,8 @@ export function DownloadTaskRow({
 
   // Live child-row progress refresh: byte/planning telemetry advances
   // download_engine_state.revision without bumping task_runtime.revision.
-  // Refresh the expanded page smoothly (~800ms throttle on telemetry change +
-  // 1s heartbeat) with strict in-flight, generation, and unmount guards.
+  // Keep session lifecycle decoupled from `liveProgressKey` so rapid telemetry
+  // ticks NEVER cancel an in-flight `loadApplicationTaskPage` read.
   useEffect(() => {
     if (
       !expanded ||
@@ -508,19 +514,45 @@ export function DownloadTaskRow({
       !hasCachedSingleScene ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
-      prevLiveProgressKeyRef.current = liveProgressKey;
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
       return;
     }
-    let cancelled = false;
-    let trailingTimer: number | null = null;
+    let sessionCancelled = false;
+    liveSessionActiveRef.current = true;
     const taskId = task.task_id;
     const revision = task.revision;
     const taskStatus = task.status;
 
+    const clearTrailingTimer = () => {
+      if (liveTrailingTimerRef.current !== null) {
+        window.clearTimeout(liveTrailingTimerRef.current);
+        liveTrailingTimerRef.current = null;
+      }
+    };
+
+    const scheduleFollowup = () => {
+      if (sessionCancelled || !liveSessionActiveRef.current || liveTrailingTimerRef.current !== null) {
+        return;
+      }
+      const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+      const delay = Math.max(50, 800 - elapsed);
+      liveTrailingTimerRef.current = window.setTimeout(() => {
+        liveTrailingTimerRef.current = null;
+        void refreshExpandedScenePage();
+      }, delay);
+    };
+
     const refreshExpandedScenePage = async () => {
-      if (cancelled || liveRefreshInFlightRef.current) return;
+      if (sessionCancelled || !liveSessionActiveRef.current) return;
+      if (liveRefreshInFlightRef.current) {
+        livePendingFollowupRef.current = true;
+        return;
+      }
       const gen = ++liveRefreshGenRef.current;
       liveRefreshInFlightRef.current = true;
+      livePendingFollowupRef.current = false;
       lastLiveRefreshAtRef.current = Date.now();
       try {
         const result = await loadApplicationTaskPage({
@@ -531,7 +563,8 @@ export function DownloadTaskRow({
         });
         const current = latestTaskRef.current;
         if (
-          cancelled ||
+          sessionCancelled ||
+          !liveSessionActiveRef.current ||
           liveRefreshGenRef.current !== gen ||
           current.task_id !== taskId ||
           current.revision !== revision
@@ -580,47 +613,67 @@ export function DownloadTaskRow({
       } finally {
         if (liveRefreshGenRef.current === gen) {
           liveRefreshInFlightRef.current = false;
+          if (!sessionCancelled && liveSessionActiveRef.current && livePendingFollowupRef.current) {
+            livePendingFollowupRef.current = false;
+            scheduleFollowup();
+          }
         }
       }
     };
 
-    const telemetryChanged = prevLiveProgressKeyRef.current !== liveProgressKey;
-    prevLiveProgressKeyRef.current = liveProgressKey;
-    if (telemetryChanged) {
-      const elapsed = Date.now() - lastLiveRefreshAtRef.current;
-      if (elapsed >= 800) {
-        void refreshExpandedScenePage();
-      } else {
-        trailingTimer = window.setTimeout(() => {
-          trailingTimer = null;
-          void refreshExpandedScenePage();
-        }, Math.max(50, 800 - elapsed));
-      }
-    }
-
+    liveRefreshFnRef.current = refreshExpandedScenePage;
     const intervalId = window.setInterval(() => {
       void refreshExpandedScenePage();
     }, 1000);
 
     return () => {
-      cancelled = true;
+      sessionCancelled = true;
+      liveSessionActiveRef.current = false;
+      livePendingFollowupRef.current = false;
+      liveRefreshFnRef.current = null;
       liveRefreshGenRef.current += 1;
       liveRefreshInFlightRef.current = false;
-      if (trailingTimer !== null) {
-        window.clearTimeout(trailingTimer);
-      }
+      clearTrailingTimer();
       window.clearInterval(intervalId);
     };
   }, [
     expanded,
     isActiveTaskForLiveRefresh,
     hasCachedSingleScene,
-    liveProgressKey,
     task.task_id,
     task.revision,
     task.status,
     task.category,
   ]);
+
+  // Telemetry nudge effect: NEVER cancels in-flight reads; marks pendingFollowup
+  // when a read is already running or schedules a trailing refresh after ~800ms.
+  useEffect(() => {
+    const telemetryChanged = prevLiveProgressKeyRef.current !== liveProgressKey;
+    prevLiveProgressKeyRef.current = liveProgressKey;
+    if (
+      !telemetryChanged ||
+      !expanded ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      !liveSessionActiveRef.current
+    ) {
+      return;
+    }
+    if (liveRefreshInFlightRef.current) {
+      livePendingFollowupRef.current = true;
+      return;
+    }
+    const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+    if (elapsed >= 800) {
+      void liveRefreshFnRef.current?.();
+    } else if (liveTrailingTimerRef.current === null) {
+      liveTrailingTimerRef.current = window.setTimeout(() => {
+        liveTrailingTimerRef.current = null;
+        void liveRefreshFnRef.current?.();
+      }, Math.max(50, 800 - elapsed));
+    }
+  }, [liveProgressKey, expanded, isActiveTaskForLiveRefresh, hasCachedSingleScene]);
 
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
@@ -735,12 +788,7 @@ export function DownloadTaskRow({
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
   ) => {
-    const memberIds =
-      item.member_item_ids && item.member_item_ids.length > 0
-        ? item.member_item_ids
-        : item.item_id
-          ? [item.item_id]
-          : [];
+    const memberIds = eligibleMemberIdsForAction(item, action);
     if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
     const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
@@ -749,7 +797,13 @@ export function DownloadTaskRow({
       for (const memberId of memberIds) {
         await onItemAction(
           task,
-          memberId === item.item_id ? item : { ...item, item_id: memberId },
+          memberId === item.item_id
+            ? item
+            : {
+                ...item,
+                item_id: memberId,
+                status: item.member_statuses?.[memberId] ?? item.status,
+              },
           action,
         );
       }
@@ -1003,22 +1057,22 @@ export function DownloadTaskRow({
     }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
-      const hasGroupedBurstPairs =
-        isBurstTask &&
-        Boolean(rawSceneItems && sceneItems && rawSceneItems.length > 0 && sceneItems.length < rawSceneItems.length);
-      const displayTotal = hasGroupedBurstPairs ? sceneItems!.length : task.items_count;
-      const displayDone = hasGroupedBurstPairs
-        ? sceneItems!.filter((item) => item.status === "completed").length
-        : typeof task.completed_items_count === "number"
-          ? task.completed_items_count
-          : task.status === "completed"
-            ? task.items_count
-            : 0;
+      const counts = computeBurstDisplayCounts({
+        itemsCount: task.items_count,
+        completedItemsCount: task.completed_items_count,
+        taskStatus: task.status,
+        itemsUnit: task.items_unit,
+        isOrbitTask,
+        isBurstTask,
+        rawSceneItems,
+        groupedSceneItems: sceneItems,
+        hiddenCount: currentScenePage?.hiddenCount ?? 0,
+      });
       line2Parts.push({
         text:
-          !hasGroupedBurstPairs && (task.items_unit === "files" || isOrbitTask)
-            ? t("downloads.row.fileCount", { done: displayDone, total: displayTotal })
-            : t("downloads.row.sceneCount", { done: displayDone, total: displayTotal }),
+          counts.unit === "files"
+            ? t("downloads.row.fileCount", { done: counts.done, total: counts.total })
+            : t("downloads.row.sceneCount", { done: counts.done, total: counts.total }),
       });
     }
     const hasNetworkBytes =

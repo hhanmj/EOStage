@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -310,6 +310,65 @@ export function extractNisarSubsetDownloadUrl(scene: SceneRow): string {
     }
   }
   return "";
+}
+
+function MultiframeInfoTooltip({
+  ariaLabel,
+  content,
+  testId,
+}: {
+  ariaLabel: string;
+  content: string;
+  testId: string;
+}) {
+  const tooltipId = useId();
+  const [open, setOpen] = useState(false);
+
+  return (
+    <span
+      className="relative inline-flex shrink-0 items-center"
+      onMouseEnter={() => setOpen(true)}
+      onMouseLeave={() => setOpen(false)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setOpen(false);
+        }
+      }}
+    >
+      <button
+        type="button"
+        aria-label={ariaLabel}
+        aria-describedby={open ? tooltipId : undefined}
+        aria-expanded={open}
+        data-testid={testId}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+        onFocus={() => setOpen(true)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && open) {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen(false);
+          }
+        }}
+        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
+      >
+        <Info className="h-3.5 w-3.5" />
+      </button>
+      {open && (
+        <span
+          id={tooltipId}
+          role="tooltip"
+          className="pointer-events-none absolute left-1/2 bottom-full z-50 mb-1.5 w-64 -translate-x-1/2 rounded-lg border border-sp-line bg-sp-card px-2.5 py-2 text-[11px] font-normal leading-relaxed text-sp-text-secondary shadow-overlay"
+        >
+          {content}
+        </span>
+      )}
+    </span>
+  );
 }
 
 export function NisarMultiLevelSubsetModal({
@@ -1192,17 +1251,11 @@ export function NisarMultiLevelSubsetModal({
                       <span className="font-semibold text-sp-text truncate">
                         {t("panels.nisarMultiframe.l2Title")}
                       </span>
-                      <span
-                        role="img"
-                        tabIndex={0}
-                        aria-label={t("panels.nisarMultiframe.infoAria")}
-                        data-testid="nisar-multiframe-l2-tooltip"
-                        title={t("panels.nisarMultiframe.l2Tooltip")}
-                        onClick={(e) => e.preventDefault()}
-                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
-                      >
-                        <Info className="h-3.5 w-3.5" />
-                      </span>
+                      <MultiframeInfoTooltip
+                        ariaLabel={t("panels.nisarMultiframe.infoAria")}
+                        content={t("panels.nisarMultiframe.l2Tooltip")}
+                        testId="nisar-multiframe-l2-tooltip"
+                      />
                     </span>
                     <span
                       className="text-sp-text-muted truncate"
@@ -1252,17 +1305,11 @@ export function NisarMultiLevelSubsetModal({
                       <span className="font-semibold text-sp-text truncate">
                         {t("panels.nisarMultiframe.rslcTitle")}
                       </span>
-                      <span
-                        role="img"
-                        tabIndex={0}
-                        aria-label={t("panels.nisarMultiframe.infoAria")}
-                        data-testid="nisar-multiframe-rslc-tooltip"
-                        title={t("panels.nisarMultiframe.rslcTooltip")}
-                        onClick={(e) => e.preventDefault()}
-                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
-                      >
-                        <Info className="h-3.5 w-3.5" />
-                      </span>
+                      <MultiframeInfoTooltip
+                        ariaLabel={t("panels.nisarMultiframe.infoAria")}
+                        content={t("panels.nisarMultiframe.rslcTooltip")}
+                        testId="nisar-multiframe-rslc-tooltip"
+                      />
                     </span>
                     <span
                       className="text-sp-text-muted truncate"

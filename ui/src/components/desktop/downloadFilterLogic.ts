@@ -960,6 +960,14 @@ export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskS
           .filter(Boolean),
       ),
     );
+    const memberStatuses: Record<string, TaskLifecycleStatus> = {};
+    for (const member of members) {
+      if (member.member_statuses) {
+        Object.assign(memberStatuses, member.member_statuses);
+      } else if (member.item_id) {
+        memberStatuses[member.item_id] = member.status;
+      }
+    }
     const basenames = sortAssetBasenames(
       members.flatMap((m) => {
         if (m.asset_basenames && m.asset_basenames.length > 0) return m.asset_basenames;
@@ -978,12 +986,127 @@ export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskS
       is_burst_asset: true,
       burst_group_key: key,
       ...(memberIds.length > 0 ? { item_id: primary.item_id ?? memberIds[0], member_item_ids: memberIds } : {}),
+      ...(Object.keys(memberStatuses).length > 0 ? { member_statuses: memberStatuses } : {}),
       ...(basenames.length > 0 ? { asset_basenames: basenames } : {}),
       burst_member_count: members.length,
     };
   }
 
   return output;
+}
+
+export type ItemActionEligibilityKind = "pause" | "resume" | "retry" | "cancel";
+
+/**
+ * Filter a (possibly grouped Burst) row's member item_ids to only those eligible
+ * for the requested action, preventing e.g. `retry` from hitting an already
+ * completed `.tiff` sibling when only `.xml` failed.
+ */
+export function eligibleMemberIdsForAction(
+  item: Pick<TaskSceneItem, "item_id" | "status" | "member_item_ids" | "member_statuses">,
+  action: ItemActionEligibilityKind,
+): string[] {
+  const memberIds =
+    item.member_item_ids && item.member_item_ids.length > 0
+      ? item.member_item_ids
+      : item.item_id
+        ? [item.item_id]
+        : [];
+  if (memberIds.length === 0) return [];
+  const isEligible = (status: TaskLifecycleStatus): boolean => {
+    switch (action) {
+      case "pause":
+        return status === "queued" || status === "running";
+      case "resume":
+        return status === "paused";
+      case "retry":
+        return status === "failed" || status === "cancelled" || status === "interrupted";
+      case "cancel":
+        return status === "queued" || status === "running" || status === "paused";
+    }
+  };
+  return memberIds.filter((id) => {
+    const memberStatus = item.member_statuses?.[id] ?? item.status;
+    return isEligible(memberStatus);
+  });
+}
+
+/**
+ * Compute task-wide logical Burst display counts without truncating multi-page
+ * tasks to page 0 (`MAX_UI_TASK_PAGE_SIZE = 100`).
+ */
+export function computeBurstDisplayCounts(input: {
+  itemsCount: number;
+  completedItemsCount: number | null | undefined;
+  taskStatus: string;
+  itemsUnit?: string | null;
+  isOrbitTask: boolean;
+  isBurstTask: boolean;
+  rawSceneItems: readonly TaskSceneItem[] | null | undefined;
+  groupedSceneItems: readonly TaskSceneItem[] | null | undefined;
+  hiddenCount: number;
+}): { done: number; total: number; unit: "scenes" | "files" } {
+  const {
+    itemsCount,
+    completedItemsCount,
+    taskStatus,
+    itemsUnit,
+    isOrbitTask,
+    isBurstTask,
+    rawSceneItems,
+    groupedSceneItems,
+    hiddenCount,
+  } = input;
+  const fallbackDone =
+    typeof completedItemsCount === "number"
+      ? completedItemsCount
+      : taskStatus === "completed"
+        ? itemsCount
+        : 0;
+  const hasGroupedPairs =
+    isBurstTask &&
+    Boolean(
+      rawSceneItems &&
+        groupedSceneItems &&
+        rawSceneItems.length > 0 &&
+        groupedSceneItems.length < rawSceneItems.length,
+    );
+  if (!hasGroupedPairs) {
+    return {
+      done: fallbackDone,
+      total: itemsCount,
+      unit: itemsUnit === "files" || isOrbitTask ? "files" : "scenes",
+    };
+  }
+  const pageCoversFullTask =
+    rawSceneItems!.length >= itemsCount && hiddenCount <= 0;
+  if (pageCoversFullTask) {
+    return {
+      done: groupedSceneItems!.filter((item) => item.status === "completed").length,
+      total: groupedSceneItems!.length,
+      unit: "scenes",
+    };
+  }
+  // Multi-page task: never clamp total to page-0 length!
+  const groupedBurstItems = groupedSceneItems!.filter((item) => item.is_burst_asset);
+  const allObservedArePairs =
+    groupedBurstItems.length > 0 &&
+    groupedBurstItems.every((item) => item.burst_member_count === 2);
+  if (allObservedArePairs && itemsCount % 2 === 0) {
+    return {
+      done:
+        taskStatus === "completed"
+          ? itemsCount / 2
+          : Math.floor(fallbackDone / 2),
+      total: itemsCount / 2,
+      unit: "scenes",
+    };
+  }
+  return {
+    done: fallbackDone,
+    total: itemsCount,
+    unit: "files",
+  };
 }
 
 export function taskProductBadgeMeta(

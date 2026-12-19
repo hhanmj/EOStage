@@ -485,3 +485,124 @@ test("expanded active DownloadTaskRow refreshes child-row MB live when download 
   }, { timeout: 2500 });
   assert.ok(calls >= 2, `expected live refresh call, got ${calls}`);
 });
+
+test("expanded active DownloadTaskRow does not starve slow 300ms taskPage reads under 100ms telemetry ticks", async () => {
+  let latestBytes = 10 * 1024 * 1024;
+  let startedCalls = 0;
+  let completedCalls = 0;
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision: number }) => {
+        startedCalls += 1;
+        const snapshotBytes = latestBytes;
+        const isFirstCall = startedCalls === 1;
+        if (!isFirstCall) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        }
+        completedCalls += 1;
+        return {
+          ok: true,
+          page: {
+            task_id: "nisar-starvation-guard-1",
+            revision: req.expected_revision,
+            page_index: 0,
+            page_size: 100,
+            total_count: 1,
+            source_total_bytes: 37_961_198_973,
+            network_bytes_received: snapshotBytes,
+            items: [
+              {
+                ordinal: 0,
+                checked: true,
+                status: "active" as const,
+                bytes_completed: snapshotBytes,
+                total_bytes: null,
+                source_total_bytes: 37_961_198_973,
+                bytes_per_second: 2_621_440,
+                attempt: 1,
+                destination: null,
+                failure: null,
+                finished_at: null,
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+                item: {
+                  item_id: "nisar-item-starve-1",
+                  provider_id: "isro.bhoonidhi",
+                  display_name: "NISAR_S1_PR_RSLC_038_038_A_016_2005_DHDH_A_20261213T211139_20261213T211213_P05036_N_F_J_001.h5",
+                  acquisition_datetime: null,
+                  footprint_geojson: null,
+                  metadata: {
+                    delivery_kind: "remote_derived_subset_v2",
+                    dataset: "NISAR_HDF5_SUBSET",
+                  },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+              },
+            ],
+          },
+        };
+      },
+    } as never,
+  });
+
+  const baseTask: ApplicationTask = {
+    task_id: "nisar-starvation-guard-1",
+    revision: 1,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "NISAR",
+    provider: "ISRO Bhoonidhi",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "running",
+    done_bytes: latestBytes,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    network_bytes_received: latestBytes,
+    bytes_per_second: 2_621_440,
+    speed_formatted: "2.5 MB/s",
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+  await waitFor(() => {
+    assert.ok(view.getByText(/规划元数据 10\.0 MB/) !== null);
+  });
+
+  // Fire rapid telemetry ticks every 100ms while the live refresh takes 300ms.
+  for (let tick = 1; tick <= 6; tick += 1) {
+    latestBytes = (10 + tick * 2) * 1024 * 1024;
+    view.rerender(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={{
+            ...baseTask,
+            done_bytes: latestBytes,
+            network_bytes_received: latestBytes,
+          }}
+        />
+      </I18nProvider>,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+
+  await waitFor(() => {
+    assert.ok(completedCalls >= 2, `expected non-starved completion, got completed=${completedCalls}`);
+    assert.ok(view.getByText(/规划元数据 22\.0 MB/) !== null);
+  }, { timeout: 2500 });
+});

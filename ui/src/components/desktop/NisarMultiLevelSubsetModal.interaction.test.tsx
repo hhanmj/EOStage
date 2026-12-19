@@ -1012,13 +1012,24 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
 
   assert.ok(view.getByTestId("nisar-multiframe-l2-card") !== null);
   assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
-  const l2Tooltip = view.getByTestId("nisar-multiframe-l2-tooltip");
-  assert.match(l2Tooltip.getAttribute("title") ?? "", /_MOSAIC_SUBSET\.h5/);
-  assert.match(l2Tooltip.getAttribute("title") ?? "", /multiframe_manifest\.json/);
-  const l2Summary = view.getByText(/F073\+F074/);
-  assert.ok(l2Summary.className.includes("truncate"));
+  const l2TooltipBtn = view.getByTestId("nisar-multiframe-l2-tooltip");
   const toggle = view.getByTestId("nisar-multiframe-mosaic-toggle") as HTMLInputElement;
   assert.equal(toggle.checked, true);
+  // Keyboard focus opens accessible role="tooltip" linked via aria-describedby; Escape closes it.
+  fireEvent.focus(l2TooltipBtn);
+  const l2Tooltip = view.getByRole("tooltip");
+  assert.equal(l2TooltipBtn.getAttribute("aria-describedby"), l2Tooltip.getAttribute("id"));
+  assert.match(l2Tooltip.textContent ?? "", /_MOSAIC_SUBSET\.h5/);
+  assert.match(l2Tooltip.textContent ?? "", /multiframe_manifest\.json/);
+  fireEvent.keyDown(l2TooltipBtn, { key: "Escape" });
+  assert.equal(view.queryByRole("tooltip") === null, true);
+  // Clicking the info icon opens the tooltip without toggling the checkbox.
+  fireEvent.click(l2TooltipBtn);
+  assert.ok(view.getByRole("tooltip") !== null);
+  assert.equal(toggle.checked, true);
+  fireEvent.click(l2TooltipBtn);
+  const l2Summary = view.getByText(/F073\+F074/);
+  assert.ok(l2Summary.className.includes("truncate"));
 
   fireEvent.click(toggle);
   assert.equal(toggle.checked, false);
@@ -1058,12 +1069,19 @@ test("Item 102: L1 RSLC adjacent same-pass frames show along-track concat toggle
   assert.ok(view.getByTestId("nisar-multiframe-rslc-card") !== null);
   assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
   assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
-  const rslcTooltip = view.getByTestId("nisar-multiframe-rslc-tooltip");
-  assert.match(rslcTooltip.getAttribute("title") ?? "", /_CONCAT_SUBSET\.h5/);
-  const rslcSummary = view.getByText(/F016\+F017/);
-  assert.ok(rslcSummary.className.includes("truncate"));
+  const rslcTooltipBtn = view.getByTestId("nisar-multiframe-rslc-tooltip");
   const toggle = view.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
   assert.equal(toggle.checked, true);
+  fireEvent.focus(rslcTooltipBtn);
+  const rslcTooltip = view.getByRole("tooltip");
+  assert.equal(rslcTooltipBtn.getAttribute("aria-describedby"), rslcTooltip.getAttribute("id"));
+  assert.match(rslcTooltip.textContent ?? "", /_CONCAT_SUBSET\.h5/);
+  fireEvent.keyDown(rslcTooltipBtn, { key: "Escape" });
+  assert.equal(view.queryByRole("tooltip") === null, true);
+  fireEvent.click(rslcTooltipBtn);
+  assert.equal(toggle.checked, true);
+  const rslcSummary = view.getByText(/F016\+F017/);
+  assert.ok(rslcSummary.className.includes("truncate"));
 
   fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
   await waitFor(() => {

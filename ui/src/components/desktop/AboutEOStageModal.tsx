@@ -311,18 +311,18 @@ export function AboutEOStageModal({
               {/* Fixed-height update status slot prevents vertical CLS when check resolves */}
               <div
                 data-testid="about-update-status-slot"
-                className="h-10 min-h-[40px] flex items-center"
+                className="h-10 min-h-[40px] min-w-0 flex items-center"
               >
                 {updateState.status !== "idle" && updateState.message ? (
                   <div
                     role="status"
                     data-testid="about-update-status"
-                    className="flex h-full w-full items-center justify-between gap-2 overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs text-sp-text-secondary transition-colors duration-fast ease-sp"
+                    className="flex h-full w-full min-w-0 items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs text-sp-text-secondary transition-colors duration-fast ease-sp"
                   >
                     <span className="min-w-0 flex-1 truncate" title={updateState.message}>
                       {updateState.message}
                     </span>
-                    <div className="flex shrink-0 items-center gap-2">
+                    <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                       {updateState.status === "update_available" && updateState.updateResult && (onStartUpdate || updateState.releaseUrl) && (
                         <button
                           type="button"
@@ -337,7 +337,7 @@ export function AboutEOStageModal({
                               void openExternalUrl(updateState.releaseUrl);
                             }
                           }}
-                          className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
                         >
                           {t("shell.appUpdate.downloadUpdateBtn")}
                         </button>
@@ -349,10 +349,10 @@ export function AboutEOStageModal({
                           <button
                             type="button"
                             onClick={() => void openExternalUrl(updateState.releaseUrl!)}
-                            className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-sp-text hover:underline cursor-pointer"
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-sp-text hover:underline cursor-pointer"
                           >
                             <span>{t("shell.about.openReleasePage")}</span>
-                            <ExternalLink className="h-3 w-3" />
+                            <ExternalLink className="h-3 w-3 shrink-0" />
                           </button>
                         )}
                     </div>

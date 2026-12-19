@@ -415,12 +415,18 @@ test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS 
   assert.ok(slot.className.includes("h-10"));
   assert.equal(slot.nextElementSibling === actionGrid, true);
 
-  // update_available state
+  // update_available state with long message keeps action button unclipped
   fireEvent.click(view.getByTestId("about-check-update-btn"));
-  await waitFor(() => assert.ok(view.getByTestId("about-download-update-btn") !== null));
+  const dlBtn = await view.findByTestId("about-download-update-btn");
   assert.ok(view.getByTestId("about-update-status-slot") === slot);
   assert.ok(slot.className.includes("h-10"));
+  assert.ok(slot.className.includes("min-w-0"));
   assert.equal(slot.nextElementSibling === actionGrid, true);
+  const statusBar = view.getByTestId("about-update-status");
+  assert.ok(statusBar.className.includes("min-w-0"));
+  assert.equal(statusBar.className.includes("overflow-hidden"), false);
+  assert.ok(dlBtn.className.includes("shrink-0"));
+  assert.ok(dlBtn.className.includes("whitespace-nowrap"));
 
   // error state
   fireEvent.click(view.getByTestId("about-check-update-btn"));
