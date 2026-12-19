@@ -499,6 +499,7 @@ export function createBrowserFixtureDesktopShellBridge(
       cancelAppUpdateDownload: async () => ({
         cancelled: false,
         version: null,
+        attempt_id: null,
       }),
     },
     compatibility: {

@@ -141,6 +141,7 @@ export const downloads: Messages["downloads"] = {
     stitchL2MosaicMode: "L2 cross-frame seamless mosaic",
     stitchRslcConcatMode: "L1 RSLC along-track seamless concatenation",
     stitchFrameCount: "{count} frames",
+    stitchSceneCount: "{count} scenes",
     failureReason: "Failure reason",
     productList: "Products ({amount})",
     created: "Created: {value}",

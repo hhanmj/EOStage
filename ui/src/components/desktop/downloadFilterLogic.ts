@@ -2294,14 +2294,16 @@ export interface TaskStitchMeta {
   constituentFrames: string[];
   frameSpan: string | null;
   frameCount: number | null;
+  sceneCount: number | null;
 }
 
-const STITCH_CONCAT_NAME_RE =
-  /_CONCAT(?:_SUBSET(?:-[0-9a-f]{8})?)?(?:\.(?:h5|hdf5|tif|tiff))?$|_CONCAT_/i;
-const STITCH_MOSAIC_NAME_RE =
-  /_MOSAIC(?:_SUBSET(?:-[0-9a-f]{8})?)?(?:\.(?:h5|hdf5|tif|tiff))?$|_MOSAIC_/i;
-const STITCH_DATASET_EXCLUDE_RE = /ALOS[_-]PALSAR[_-]MOSAIC/i;
-const STITCH_FRAME_SPAN_RE = /(?:^|[_-])F(\d{3}-\d{3})(?:[_-]|$)/i;
+const CANONICAL_NISAR_CONCAT_FILE_RE =
+  /^NISAR_.*_CONCAT(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
+const CANONICAL_NISAR_MOSAIC_FILE_RE =
+  /^NISAR_.*_MOSAIC(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
+const STITCH_FRAME_SPAN_RE = /(?:^|[_-])F(\d{3})-(\d{3})(?:[_-]|$)/i;
+const CANONICAL_NISAR_FRAME_RE =
+  /^NISAR_[LS]\d_[A-Z]{2}_[A-Z0-9]{4}_\d{3}_\d{3}_[AD]_(\d{3})(?:_|$)/i;
 
 function readBoolFlag(record: unknown, key: string): boolean {
   if (!record || typeof record !== "object") return false;
@@ -2340,10 +2342,10 @@ function collectFrameTokensFromValue(val: unknown, out: string[]): void {
 
 /**
  * Detects cross-frame stitched/mosaicked tasks (`l2_mosaic` or `rslc_concat`)
- * from explicit task/item metadata flags (`mosaic_adjacent_frames`,
- * `concat_adjacent_rslc_frames`) or canonical output filename tokens
- * (`*_MOSAIC*` / `*_CONCAT*`, excluding dataset names like `ALOS_PALSAR_MOSAIC`).
- * Works identically for both cropped (`*_SUBSET.h5`) and uncropped stitched tasks.
+ * ONLY from explicit backend stitching flags (`mosaic_adjacent_frames`,
+ * `concat_adjacent_rslc_frames`) or canonical NISAR stitched HDF5 outputs
+ * (`^NISAR_.*_(MOSAIC|CONCAT)(_SUBSET)?(-[0-9a-f]{8})?\.h5$`).
+ * Never infers stitching from arbitrary non-NISAR filenames or free-form task titles.
  */
 export function taskStitchMeta(
   task: NisarTaskClassificationInput | null | undefined,
@@ -2370,13 +2372,14 @@ export function taskStitchMeta(
   }
 
   const candidateTexts: string[] = [];
-  if (typeof task.name === "string" && task.name.trim()) candidateTexts.push(task.name.trim());
   for (const sceneId of task.scene_ids ?? []) {
     if (typeof sceneId === "string" && sceneId.trim()) candidateTexts.push(sceneId.trim());
   }
 
   const explicitFrames: string[] = [];
+  const parsedGranuleFrames: string[] = [];
   let explicitFrameSpan: string | null = null;
+  let spanFrameCount: number | null = null;
 
   for (const item of allItems) {
     const meta = item.metadata && typeof item.metadata === "object"
@@ -2432,26 +2435,39 @@ export function taskStitchMeta(
   }
 
   for (const raw of candidateTexts) {
-    if (STITCH_DATASET_EXCLUDE_RE.test(raw)) continue;
     const base = raw.split(/[\\/]/).pop() ?? raw;
     if (!mode) {
-      if (STITCH_CONCAT_NAME_RE.test(base)) {
+      if (CANONICAL_NISAR_CONCAT_FILE_RE.test(base)) {
         mode = "rslc_concat";
-      } else if (STITCH_MOSAIC_NAME_RE.test(base)) {
+      } else if (CANONICAL_NISAR_MOSAIC_FILE_RE.test(base)) {
         mode = "l2_mosaic";
       }
     }
-    if (!explicitFrameSpan) {
+    if (/^NISAR_/i.test(base)) {
       const spanMatch = STITCH_FRAME_SPAN_RE.exec(base);
       if (spanMatch) {
-        explicitFrameSpan = `F${spanMatch[1]}`;
+        if (!explicitFrameSpan) {
+          explicitFrameSpan = `F${spanMatch[1]}-${spanMatch[2]}`;
+        }
+        const startNum = Number.parseInt(spanMatch[1], 10);
+        const endNum = Number.parseInt(spanMatch[2], 10);
+        if (Number.isFinite(startNum) && Number.isFinite(endNum) && endNum >= startNum) {
+          spanFrameCount = spanFrameCount ?? endNum - startNum + 1;
+        }
+      } else {
+        const frameMatch = CANONICAL_NISAR_FRAME_RE.exec(base);
+        if (frameMatch) {
+          parsedGranuleFrames.push(frameMatch[1]);
+        }
       }
     }
   }
 
   if (!mode) return null;
 
-  const uniqueFrames = [...new Set(explicitFrames)];
+  const uniqueFrames = [
+    ...new Set(explicitFrames.length > 0 ? explicitFrames : parsedGranuleFrames),
+  ];
   const distinctSceneIds = [
     ...new Set(
       (task.scene_ids ?? [])
@@ -2460,16 +2476,14 @@ export function taskStitchMeta(
     ),
   ];
   const frameCount =
-    uniqueFrames.length > 0
-      ? uniqueFrames.length
-      : distinctSceneIds.length > 1
-        ? distinctSceneIds.length
-        : null;
+    uniqueFrames.length > 0 ? uniqueFrames.length : spanFrameCount;
+  const sceneCount = distinctSceneIds.length > 1 ? distinctSceneIds.length : null;
 
   return {
     mode,
     constituentFrames: uniqueFrames,
     frameSpan: explicitFrameSpan,
     frameCount,
+    sceneCount,
   };
 }

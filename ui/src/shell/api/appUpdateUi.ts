@@ -35,6 +35,7 @@ export function isCoordinatedUpdateOutcome(
 
 export interface AppUpdateInstallRequest {
   version: string;
+  attempt_id?: string;
   asset_name?: string;
   expected_sha256?: string;
   launch_after_download?: boolean;
@@ -54,6 +55,7 @@ export type AppUpdateDownloadPhase = "connecting" | "downloading" | "verifying" 
 
 export interface AppUpdateDownloadProgress {
   version: string;
+  attempt_id?: string | null;
   phase: AppUpdateDownloadPhase;
   downloaded_bytes: number;
   total_bytes?: number | null;
@@ -63,6 +65,14 @@ export interface AppUpdateDownloadProgress {
 export interface AppUpdateCancelResult {
   cancelled: boolean;
   version: string | null;
+  attempt_id?: string | null;
+}
+
+let updateAttemptCounter = 0;
+
+export function createUpdateAttemptId(): string {
+  updateAttemptCounter += 1;
+  return `upd-${Date.now().toString(36)}-${updateAttemptCounter}`;
 }
 
 export function formatUpdateBytes(bytes: number): string {

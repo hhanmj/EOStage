@@ -1875,6 +1875,7 @@ export type DesktopApplicationBridge = {
   }>;
   downloadAndApplyAppUpdate?(request: {
     version: string;
+    attempt_id?: string;
     asset_name?: string;
     expected_sha256?: string;
     launch_after_download?: boolean;
@@ -1889,9 +1890,11 @@ export type DesktopApplicationBridge = {
   }>;
   cancelAppUpdateDownload?(request?: {
     version?: string;
+    attempt_id?: string;
   }): Promise<{
     cancelled: boolean;
     version: string | null;
+    attempt_id?: string | null;
   }>;
   getReadiness(): Promise<DesktopApplicationReadiness>;
   coreRestore(includeTerminal?: boolean): Promise<DesktopCoreRestoreSnapshot>;

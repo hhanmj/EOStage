@@ -266,6 +266,7 @@ import {
   UPDATE_CHECK_STARTUP_DELAY_MS,
   canInstallInApp,
   computeNextUpdateCheckDelayMs,
+  createUpdateAttemptId,
   isUpdateCancelledError,
   isUpdateStalledError,
   isVersionSkipped,
@@ -1116,6 +1117,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const consecutiveUpdateFailuresRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
   const updateInstallBusyVersionRef = useRef<string | null>(null);
+  const updateInstallAttemptIdRef = useRef<string | null>(null);
   const updateDownloadGenRef = useRef(0);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1132,8 +1134,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       (payload) => {
         if (!updateSectionMountedRef.current || !payload) return;
         const activeVer = updateInstallBusyVersionRef.current;
+        const activeAttempt = updateInstallAttemptIdRef.current;
         if (!activeVer) return;
         if (payload.version && normalizeVersionTag(payload.version) !== activeVer) return;
+        // Drop stale progress events emitted by cancelled/superseded attempts.
+        if (activeAttempt && payload.attempt_id !== activeAttempt) return;
         setUpdateDownloadProgress(payload);
       }
     );
@@ -1166,10 +1171,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const cancelAppUpdateInstall = useCallback(
     async (version: string, options?: { silent?: boolean }) => {
       const targetVersion = normalizeVersionTag(version);
+      const activeAttemptId = updateInstallAttemptIdRef.current;
       updateDownloadGenRef.current += 1;
       autoTriggeredInFlightVersionRef.current = null;
       updateInstallInFlightRef.current = false;
       updateInstallBusyVersionRef.current = null;
+      updateInstallAttemptIdRef.current = null;
       if (updateSectionMountedRef.current) {
         setUpdateInstallBusyVersion(null);
         setUpdateDownloadProgress(null);
@@ -1192,7 +1199,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
       }
       try {
-        await cancelAppUpdateDownload({ version });
+        await cancelAppUpdateDownload({
+          version,
+          attempt_id: activeAttemptId ?? undefined,
+        });
       } catch {
         // Non-fatal: generation invalidation already released UI state.
       }
@@ -1227,11 +1237,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         return;
       }
       const myGen = ++updateDownloadGenRef.current;
+      const attemptId = createUpdateAttemptId();
       updateInstallInFlightRef.current = true;
       updateInstallBusyVersionRef.current = targetVersion || null;
+      updateInstallAttemptIdRef.current = attemptId;
       setUpdateInstallBusyVersion(targetVersion || null);
       setUpdateDownloadProgress({
         version: targetVersion,
+        attempt_id: attemptId,
         phase: "connecting",
         downloaded_bytes: 0,
         total_bytes: snapshot.installer_size_bytes ?? null,
@@ -1247,6 +1260,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       try {
         const res = await downloadAndApplyAppUpdate({
           version: snapshot.latest_version!,
+          attempt_id: attemptId,
           asset_name: snapshot.installer_asset_name ?? undefined,
           expected_sha256: snapshot.installer_sha256 ?? undefined,
           launch_after_download: true,
@@ -1333,6 +1347,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             updateInstallInFlightRef.current = false;
           }
           updateInstallBusyVersionRef.current = null;
+          updateInstallAttemptIdRef.current = null;
           if (updateSectionMountedRef.current) {
             setUpdateInstallBusyVersion(null);
             setUpdateDownloadProgress(null);

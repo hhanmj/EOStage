@@ -4407,6 +4407,7 @@ export function createTauriDesktopShellBridge(
         })) as {
           cancelled: boolean;
           version: string | null;
+          attempt_id?: string | null;
         };
       },
     getReadiness: async (): Promise<DesktopApplicationReadiness> => {

@@ -2296,15 +2296,27 @@ export function TaskDetailView({
       : t("downloads.detail.stitchL2MosaicMode")
     : null;
   const detailStitchFrameSummary = detailStitchMeta
-    ? detailStitchMeta.frameSpan
-      ? detailStitchMeta.constituentFrames.length > 0
-        ? `${detailStitchMeta.frameSpan} (${detailStitchMeta.constituentFrames.join(", ")})`
-        : detailStitchMeta.frameSpan
-      : detailStitchMeta.constituentFrames.length > 0
-        ? detailStitchMeta.constituentFrames.join(", ")
-        : detailStitchMeta.frameCount !== null
-          ? t("downloads.detail.stitchFrameCount", { count: detailStitchMeta.frameCount })
-          : null
+    ? (() => {
+        const parts: string[] = [];
+        if (detailStitchMeta.frameSpan) {
+          parts.push(
+            detailStitchMeta.constituentFrames.length > 0
+              ? `${detailStitchMeta.frameSpan} (${detailStitchMeta.constituentFrames.join(", ")})`
+              : detailStitchMeta.frameSpan,
+          );
+        } else if (detailStitchMeta.constituentFrames.length > 0) {
+          parts.push(detailStitchMeta.constituentFrames.join(", "));
+        } else if (detailStitchMeta.frameCount !== null) {
+          parts.push(t("downloads.detail.stitchFrameCount", { count: detailStitchMeta.frameCount }));
+        }
+        if (
+          detailStitchMeta.sceneCount !== null &&
+          detailStitchMeta.sceneCount !== detailStitchMeta.frameCount
+        ) {
+          parts.push(t("downloads.detail.stitchSceneCount", { count: detailStitchMeta.sceneCount }));
+        }
+        return parts.length > 0 ? parts.join(" · ") : null;
+      })()
     : null;
   const firstPageMetadata = pageItems[0]?.item.metadata ?? null;
   const detailSubsetPlanSummary = taskScienceParamSummary(task, {

@@ -142,6 +142,7 @@ export const downloads = {
     stitchL2MosaicMode: "L2 跨帧无缝镶嵌",
     stitchRslcConcatMode: "L1 RSLC 沿轨无缝拼接",
     stitchFrameCount: "{count} 帧",
+    stitchSceneCount: "{count} 景",
     networkBytes: "网络实收",
     aoiBbox: "空间范围 (AOI/BBOX)",
     itemCounts: "条目统计",

@@ -5494,10 +5494,14 @@ pub async fn shell_cancel_app_update_download(
     request: Option<crate::app_update::AppUpdateCancelRequest>,
 ) -> Result<crate::app_update::AppUpdateCancelResult, ShellError> {
     validate_application_window(&window)?;
-    let version = request.and_then(|r| r.version);
+    let (version, attempt_id) = match request {
+        Some(r) => (r.version, r.attempt_id),
+        None => (None, None),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         Ok(crate::app_update::cancel_app_update_download(
             version.as_deref(),
+            attempt_id.as_deref(),
         ))
     })
     .await

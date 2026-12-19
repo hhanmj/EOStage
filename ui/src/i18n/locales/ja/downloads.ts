@@ -144,6 +144,7 @@ export const downloads: Messages["downloads"] = {
     stitchL2MosaicMode: "L2 フレーム間シームレスモザイク",
     stitchRslcConcatMode: "L1 RSLC 同一軌道シームレス結合",
     stitchFrameCount: "{count} フレーム",
+    stitchSceneCount: "{count} シーン",
     networkBytes: "ネットワーク受信",
     aoiBbox: "空間範囲 (AOI/BBOX)",
     itemCounts: "項目集計",

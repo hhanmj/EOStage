@@ -13,6 +13,7 @@ import {
   type AppUpdateDownloadProgress,
   canInstallInApp,
   computeUpdateDownloadPercent,
+  createUpdateAttemptId,
   formatReleaseDate,
   formatUpdateProgressReadout,
   formatVersionDisplay,
@@ -51,6 +52,7 @@ export interface AppUpdateDialogProps {
 
 // Fallback version-scoped single-flight state when AppUpdateDialog is rendered standalone without controlled props.
 let standaloneDownloadingVersion: string | null = null;
+let standaloneDownloadingAttemptId: string | null = null;
 let standaloneDownloadProgress: AppUpdateDownloadProgress | null = null;
 let standaloneDownloadGen = 0;
 let standaloneExitingForUpdate = false;
@@ -211,6 +213,13 @@ export function AppUpdateDialog({
       (payload) => {
         if (!payload || !standaloneDownloadingVersion) return;
         if (normalizeVersionTag(payload.version) !== standaloneDownloadingVersion) return;
+        if (
+          standaloneDownloadingAttemptId &&
+          payload.attempt_id &&
+          payload.attempt_id !== standaloneDownloadingAttemptId
+        ) {
+          return;
+        }
         standaloneDownloadProgress = payload;
         notifyStandaloneStateListeners();
       }
@@ -279,9 +288,11 @@ export function AppUpdateDialog({
       return;
     }
     const targetVersionKey = normalizeVersionTag(targetVersion) || "__unknown__";
+    const activeAttemptId = standaloneDownloadingAttemptId;
     standaloneDownloadGen += 1;
     if (standaloneDownloadingVersion === targetVersionKey) {
       standaloneDownloadingVersion = null;
+      standaloneDownloadingAttemptId = null;
       standaloneDownloadProgress = null;
     }
     if (recordCancelledNotice) {
@@ -294,7 +305,10 @@ export function AppUpdateDialog({
       delete standaloneStatusByVersion[targetVersionKey];
     }
     notifyStandaloneStateListeners();
-    void cancelAppUpdateDownload({ version: targetVersion });
+    void cancelAppUpdateDownload({
+      version: targetVersion,
+      attempt_id: activeAttemptId ?? undefined,
+    });
   };
 
   const handleSkip = () => {
@@ -339,9 +353,12 @@ export function AppUpdateDialog({
       const msgFailed = t("shell.appUpdate.downloadFailed");
       const msgStalled = t("shell.appUpdate.downloadStalled");
       const myGen = ++standaloneDownloadGen;
+      const attemptId = createUpdateAttemptId();
       standaloneDownloadingVersion = targetVersionKey;
+      standaloneDownloadingAttemptId = attemptId;
       standaloneDownloadProgress = {
         version: targetVersionKey,
+        attempt_id: attemptId,
         phase: "connecting",
         downloaded_bytes: 0,
         total_bytes: activeSnapshot.installer_size_bytes ?? null,
@@ -352,6 +369,7 @@ export function AppUpdateDialog({
       try {
         const res = await downloadAndApplyAppUpdate({
           version: activeSnapshot.latest_version!,
+          attempt_id: attemptId,
           asset_name: activeSnapshot.installer_asset_name ?? undefined,
           expected_sha256: activeSnapshot.installer_sha256 ?? undefined,
           launch_after_download: true,
@@ -395,6 +413,7 @@ export function AppUpdateDialog({
       } finally {
         if (myGen === standaloneDownloadGen) {
           standaloneDownloadingVersion = null;
+          standaloneDownloadingAttemptId = null;
           standaloneDownloadProgress = null;
           notifyStandaloneStateListeners();
         }

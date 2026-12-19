@@ -132,7 +132,11 @@ test("Titlebar Update pill displays hover changelog, opens Update dialog, persis
     fireEvent.click(view.getByTestId("update-dialog-download-btn"));
   });
   await waitFor(() => assert.equal(downloadedRequests.length, 1));
-  assert.deepEqual(downloadedRequests[0], {
+  const req = downloadedRequests[0] as Record<string, unknown>;
+  assert.equal(typeof req.attempt_id, "string");
+  assert.ok((req.attempt_id as string).length > 0);
+  const { attempt_id: _ignoredAttemptId, ...restReq } = req;
+  assert.deepEqual(restReq, {
     version: "v0.2.0",
     asset_name: "EOStage_0.2.0_aarch64.dmg",
     expected_sha256: "a".repeat(64),
