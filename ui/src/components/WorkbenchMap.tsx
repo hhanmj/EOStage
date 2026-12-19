@@ -1626,19 +1626,51 @@ function FitToData({
   useEffect(() => {
     if (!focusBoundsRequest || focusBoundsRequest === lastFocusRequestRef.current) return;
     lastFocusRequestRef.current = focusBoundsRequest;
-    map.fitBounds(boundsFromBbox(focusBoundsRequest.bbox), {
-      padding: [36, 36],
-      maxZoom: 13,
-    });
-    if (typeof (map as { fire?: unknown }).fire === "function") {
-      map.fire("moveend");
+    const targetBbox = focusBoundsRequest.bbox;
+    const applyFocusFit = () => {
+      try {
+        if (typeof map.invalidateSize === "function") {
+          map.invalidateSize({ animate: false });
+        }
+        const size = typeof map.getSize === "function" ? map.getSize() : null;
+        if (size && (size.x <= 0 || size.y <= 0)) {
+          return false;
+        }
+        map.fitBounds(boundsFromBbox(targetBbox), {
+          padding: [36, 36],
+          maxZoom: 13,
+          animate: false,
+        });
+        if (typeof (map as { fire?: unknown }).fire === "function") {
+          map.fire("moveend");
+        }
+        const center = map.getCenter();
+        defaultMapFitReporter.reportFit({
+          center: { lat: center.lat, lng: center.lng },
+          zoom: map.getZoom(),
+          bbox: targetBbox,
+        });
+        return true;
+      } catch {
+        return true;
+      }
+    };
+    const fittedNow = applyFocusFit();
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
     }
-    const center = map.getCenter();
-    defaultMapFitReporter.reportFit({
-      center: { lat: center.lat, lng: center.lng },
-      zoom: map.getZoom(),
-      bbox: focusBoundsRequest.bbox,
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (!applyFocusFit() || !fittedNow) {
+        raf2 = window.requestAnimationFrame(() => {
+          applyFocusFit();
+        });
+      }
     });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [focusBoundsRequest, map]);
 
   return null;

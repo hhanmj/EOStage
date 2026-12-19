@@ -91,6 +91,20 @@ const COMPOSER_MENTION_DATASETS = [
   { id: "GEBCO-2026", descKey: "agent.composer.mentionDescGebco" },
 ] as const;
 
+function formatGisAttachmentDisplayName(name: string, maxLen = 30): string {
+  const trimmed = name.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const dot = trimmed.lastIndexOf(".");
+  if (dot > 0 && dot < trimmed.length - 1 && trimmed.length - dot <= 10) {
+    const ext = trimmed.slice(dot);
+    const keepStart = Math.max(6, maxLen - ext.length - 1);
+    return `${trimmed.slice(0, keepStart)}…${ext}`;
+  }
+  const keepStart = Math.max(6, Math.floor((maxLen - 1) / 2));
+  const keepEnd = Math.max(4, maxLen - keepStart - 1);
+  return `${trimmed.slice(0, keepStart)}…${trimmed.slice(trimmed.length - keepEnd)}`;
+}
+
 export interface AgentComposerProps {
   compact?: boolean;
   eyebrow?: React.ReactNode;
@@ -927,14 +941,16 @@ export function AgentComposer({
                     data-attachment-kind="gis-ref"
                     data-gis-kind={att.gisKind}
                     title={att.localPath}
-                    className="inline-flex max-w-[360px] items-center gap-1.5 rounded-[8px] border border-sp-line bg-sp-surface-muted px-2.5 py-1.5 text-xs text-sp-text"
+                    className="inline-flex max-w-[min(100%,520px)] items-center gap-1.5 rounded-[8px] border border-sp-line bg-sp-surface-muted px-2.5 py-1.5 text-xs text-sp-text"
                   >
                     <span className="shrink-0 rounded bg-sp-accent/12 px-1.5 py-0.5 text-xs font-semibold text-sp-accent">
                       {att.gisKind === "raster"
                         ? t("agent.composer.gisRefRasterBadge")
                         : t("agent.composer.gisRefVectorBadge")}
                     </span>
-                    <span className="min-w-0 truncate font-medium">{att.name}</span>
+                    <span className="shrink-0 max-w-[260px] truncate font-medium" title={att.name}>
+                      {formatGisAttachmentDisplayName(att.name)}
+                    </span>
                     {att.sizeBytes > 0 && (
                       <span className="shrink-0 text-xs text-sp-text-muted tabular-nums">
                         {formatAttachmentSize(att.sizeBytes)}
@@ -942,7 +958,7 @@ export function AgentComposer({
                     )}
                     {att.gisSummary && (
                       <span
-                        className="hidden sm:inline shrink-0 max-w-[140px] truncate text-xs text-sp-text-secondary"
+                        className="hidden sm:inline min-w-0 max-w-[160px] truncate text-xs text-sp-text-secondary"
                         title={att.gisSummary}
                       >
                         {att.gisSummary}

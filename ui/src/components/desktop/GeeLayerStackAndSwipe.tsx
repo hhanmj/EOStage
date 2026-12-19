@@ -132,25 +132,53 @@ export function GeeMapViewportAndSwipeSync({
     lastNonceRef.current = zoomTarget.nonce;
     const [west, south, east, north] = zoomTarget.bbox;
     if (
-      Number.isFinite(west) &&
-      Number.isFinite(south) &&
-      Number.isFinite(east) &&
-      Number.isFinite(north) &&
-      east > west &&
-      north > south
+      !Number.isFinite(west) ||
+      !Number.isFinite(south) ||
+      !Number.isFinite(east) ||
+      !Number.isFinite(north) ||
+      east <= west ||
+      north <= south
     ) {
+      return;
+    }
+    const fitOnce = () => {
       try {
+        if (typeof map.invalidateSize === "function") {
+          map.invalidateSize({ animate: false });
+        }
+        const size = typeof map.getSize === "function" ? map.getSize() : null;
+        if (size && (size.x <= 0 || size.y <= 0)) {
+          return false;
+        }
         map.fitBounds(
           [
             [south, west],
             [north, east],
           ],
-          { padding: [28, 28], maxZoom: 14 }
+          { padding: [28, 28], maxZoom: 14, animate: false }
         );
+        return true;
       } catch {
         // Ignore fitBounds errors in synthetic headless test mocks
+        return true;
       }
+    };
+    const fittedNow = fitOnce();
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
     }
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (!fitOnce() || !fittedNow) {
+        raf2 = window.requestAnimationFrame(() => {
+          fitOnce();
+        });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [map, zoomTarget]);
 
   const applySwipeClip = useCallback(() => {
