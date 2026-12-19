@@ -2394,6 +2394,8 @@ struct ConcatOutputExpectations {
     expected_attitude_epochs: Option<usize>,
     require_geolocation: bool,
     expected_geo_shape: Option<[usize; 3]>,
+    require_processing_information: bool,
+    require_calibration_information: bool,
     expected_payload_sha256: Option<String>,
 }
 
@@ -2428,6 +2430,82 @@ fn hash_dataset_if_present(
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(&bytes);
     Ok(())
+}
+
+fn collect_group_dataset_paths(
+    group: &H5Group,
+    prefix: &str,
+    out: &mut Vec<String>,
+) -> Result<(), NisarRslcConcatError> {
+    let mut names = group.member_names().map_err(|e| {
+        NisarRslcConcatError::VerificationFailed(format!("list members of {prefix}: {e}"))
+    })?;
+    names.sort();
+    for name in names {
+        let full = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if let Ok(sub) = group.group(&name) {
+            collect_group_dataset_paths(&sub, &full, out)?;
+        } else if group.dataset(&name).is_ok() {
+            out.push(full);
+        }
+    }
+    Ok(())
+}
+
+fn hash_metadata_dataset(
+    file: &H5File,
+    path: &str,
+    hasher: &mut Sha256,
+) -> Result<(), NisarRslcConcatError> {
+    let ds = file.dataset(path).map_err(|e| {
+        NisarRslcConcatError::VerificationFailed(format!("open metadata dataset {path}: {e}"))
+    })?;
+    hasher.update(b"meta:");
+    hasher.update(path.as_bytes());
+    hasher.update(b"\0");
+    if let Some(_kind) = classify_dataset_scalar_kind(&ds) {
+        let (sh, bytes, kind) = read_dataset_raw_bytes(&ds).map_err(|e| {
+            NisarRslcConcatError::VerificationFailed(format!("hash read {path} failed: {e}"))
+        })?;
+        hasher.update(b"num:");
+        hasher.update([kind as u8]);
+        hasher.update((sh.len() as u64).to_le_bytes());
+        for d in sh {
+            hasher.update((d as u64).to_le_bytes());
+        }
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    } else if let Ok(items) = read_string_list(&ds) {
+        hasher.update(b"strlist:");
+        hasher.update((items.len() as u64).to_le_bytes());
+        for it in items {
+            hasher.update((it.len() as u64).to_le_bytes());
+            hasher.update(it.as_bytes());
+        }
+    } else if let Ok(s) = read_scalar_string(&ds) {
+        hasher.update(b"str:");
+        hasher.update((s.len() as u64).to_le_bytes());
+        hasher.update(s.as_bytes());
+    } else {
+        let sh = ds.shape();
+        hasher.update(b"other:");
+        hasher.update((sh.len() as u64).to_le_bytes());
+        for d in sh {
+            hasher.update((d as u64).to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn group_has_content(file: &H5File, path: &str) -> bool {
+    let Ok(grp) = file.group(path) else {
+        return false;
+    };
+    grp.member_names().is_ok_and(|names| !names.is_empty())
 }
 
 fn compute_concat_payload_sha256_on_file(
@@ -2504,18 +2582,21 @@ fn compute_concat_payload_sha256_on_file(
     } else {
         hasher.update(b"lof:absent\0");
     }
-    for rel in [
-        format!("/science/{band}/RSLC/metadata/orbit/time"),
-        format!("/science/{band}/RSLC/metadata/orbit/position"),
-        format!("/science/{band}/RSLC/metadata/orbit/velocity"),
-        format!("/science/{band}/RSLC/metadata/attitude/time"),
-        format!("/science/{band}/RSLC/metadata/attitude/quaternions"),
-        format!("/science/{band}/RSLC/metadata/geolocationGrid/zeroDopplerTime"),
-        format!("/science/{band}/RSLC/metadata/geolocationGrid/slantRange"),
-        format!("/science/{band}/RSLC/metadata/geolocationGrid/coordinateX"),
-        format!("/science/{band}/RSLC/metadata/geolocationGrid/coordinateY"),
-    ] {
-        hash_dataset_if_present(file, &rel, &mut hasher)?;
+    // Deterministically traverse and hash EVERY dataset under /science/{band}/RSLC/metadata
+    // in sorted path order (covering orbit, attitude, geolocationGrid, processingInformation,
+    // calibrationInformation, dopplerCentroid, fmRate, crosstalk, nes0, timing, etc.).
+    let meta_root = format!("/science/{band}/RSLC/metadata");
+    if let Ok(meta_grp) = file.group(&meta_root) {
+        let mut meta_paths = Vec::new();
+        collect_group_dataset_paths(&meta_grp, &meta_root, &mut meta_paths)?;
+        meta_paths.sort();
+        hasher.update(b"meta_count:");
+        hasher.update((meta_paths.len() as u64).to_le_bytes());
+        for path in meta_paths {
+            hash_metadata_dataset(file, &path, &mut hasher)?;
+        }
+    } else {
+        hasher.update(b"meta:absent\0");
     }
 
     Ok(format!("{:x}", hasher.finalize()))
@@ -3591,6 +3672,18 @@ pub fn execute_nisar_rslc_concat(
         ))
         .is_ok()
     });
+    let require_processing_information = ordered_files.iter().any(|f| {
+        group_has_content(
+            f,
+            &format!("/science/{primary_band}/RSLC/metadata/processingInformation"),
+        )
+    });
+    let require_calibration_information = ordered_files.iter().any(|f| {
+        group_has_content(
+            f,
+            &format!("/science/{primary_band}/RSLC/metadata/calibrationInformation"),
+        )
+    });
     let reuse_expectations = ConcatOutputExpectations {
         band: primary_band.clone(),
         expected_az: total_az,
@@ -3601,6 +3694,8 @@ pub fn execute_nisar_rslc_concat(
         expected_attitude_epochs: None,
         require_geolocation,
         expected_geo_shape: None,
+        require_processing_information,
+        require_calibration_information,
         expected_payload_sha256: None,
     };
     // If any candidate already holds the exact same eostage_concat_identity AND passes
@@ -4477,6 +4572,8 @@ pub fn execute_nisar_rslc_concat(
         expected_attitude_epochs: (attitude_epochs > 0).then_some(attitude_epochs),
         require_geolocation: require_geolocation || geo_shape.is_some(),
         expected_geo_shape: geo_shape,
+        require_processing_information,
+        require_calibration_information,
         expected_payload_sha256: Some(staged_payload_sha256),
     };
     let _staged_summary = verify_concat_output(&tmp_path, &freq_plans, &exact_expectations)?;
@@ -4792,6 +4889,28 @@ fn verify_concat_output(
         }
     }
 
+    // Required processingInformation & calibrationInformation metadata LUT groups
+    if exp.require_processing_information
+        && !group_has_content(
+            &f,
+            &format!("/science/{band}/RSLC/metadata/processingInformation"),
+        )
+    {
+        return Err(NisarRslcConcatError::VerificationFailed(
+            "missing or empty metadata/processingInformation".to_owned(),
+        ));
+    }
+    if exp.require_calibration_information
+        && !group_has_content(
+            &f,
+            &format!("/science/{band}/RSLC/metadata/calibrationInformation"),
+        )
+    {
+        return Err(NisarRslcConcatError::VerificationFailed(
+            "missing or empty metadata/calibrationInformation".to_owned(),
+        ));
+    }
+
     // Payload SHA-256 integrity check (catches single-byte corruption in same-shape/same-dtype files!)
     let ident_grp = f
         .group(&format!("/science/{band}/identification"))
@@ -4825,65 +4944,46 @@ fn verify_concat_output(
     })
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
+mod synth_fixture {
     use super::*;
     use hdf5_sys::h5t::{
         H5T_class_t, H5Tcreate, H5Tinsert, H5Tset_ebias, H5Tset_fields, H5Tset_precision,
         H5Tset_size, H5T_IEEE_F32LE, H5T_NATIVE_FLOAT,
     };
-    use std::fs;
 
-    fn test_temp_dir(label: &str) -> PathBuf {
-        let seq = CONCAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = unique_nonce_hex(label, seq);
-        let dir = std::env::temp_dir().join(format!(
-            "eostage_nisar_rslc_concat_{label}_{}_{seq}_{nonce}",
-            std::process::id(),
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+    pub(super) struct SynthFrameSpec<'a> {
+        pub(super) path: PathBuf,
+        pub(super) band: &'a str,
+        pub(super) granule_id: &'a str,
+        pub(super) frame_number: u32,
+        pub(super) track: u32,
+        pub(super) pass_dir: &'a str,
+        pub(super) epoch_units: &'a str,
+        pub(super) az_start_s: f64,
+        pub(super) az_len: usize,
+        pub(super) dt: f64,
+        pub(super) sr_start_m: f64,
+        pub(super) sr_len: usize,
+        pub(super) dr: f64,
+        pub(super) freqs: &'a [&'a str],
+        pub(super) pols: &'a [&'a str],
+        pub(super) use_complex32: bool,
+        pub(super) phase_shift_rad: f64,
+        pub(super) noise_amp: f64,
+        pub(super) flip_quats: bool,
+        pub(super) orbit_pos_offset_m: f64,
+        pub(super) geo_sr_jitter_m: f64,
+        pub(super) geo_bbox: [f64; 4],
+        pub(super) center_freq_hz: f64,
+        pub(super) range_bw_hz: f64,
+        pub(super) valid_sample_range: [u32; 2],
+        pub(super) has_exc_flag: u8,
+        pub(super) ident_start_utc: &'a str,
+        pub(super) ident_end_utc: &'a str,
     }
 
-    fn lock_hdf5_test() -> crate::Hdf5TestLockGuard {
-        crate::HDF5_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    struct SynthFrameSpec<'a> {
-        path: PathBuf,
-        band: &'a str,
-        granule_id: &'a str,
-        frame_number: u32,
-        track: u32,
-        pass_dir: &'a str,
-        epoch_units: &'a str,
-        az_start_s: f64,
-        az_len: usize,
-        dt: f64,
-        sr_start_m: f64,
-        sr_len: usize,
-        dr: f64,
-        freqs: &'a [&'a str],
-        pols: &'a [&'a str],
-        use_complex32: bool,
-        phase_shift_rad: f64,
-        noise_amp: f64,
-        flip_quats: bool,
-        orbit_pos_offset_m: f64,
-        geo_sr_jitter_m: f64,
-        geo_bbox: [f64; 4],
-        center_freq_hz: f64,
-        range_bw_hz: f64,
-        valid_sample_range: [u32; 2],
-        has_exc_flag: u8,
-        ident_start_utc: &'a str,
-        ident_end_utc: &'a str,
-    }
-
-    fn write_complex_2d_raw(
+    pub(super) fn write_complex_2d_raw(
         group: &H5Group,
         name: &str,
         rows: usize,
@@ -4945,7 +5045,7 @@ mod tests {
         }
     }
 
-    fn write_synth_rslc(spec: &SynthFrameSpec<'_>) {
+    pub(super) fn write_synth_rslc(spec: &SynthFrameSpec<'_>) {
         let f = H5File::create(&spec.path).unwrap();
         let root = f.group(".").unwrap();
 
@@ -5366,6 +5466,108 @@ mod tests {
             .unwrap();
 
         f.flush().unwrap();
+    }
+}
+
+/// Dev/test-only helper creating a valid pair of overlapping same-pass synthetic
+/// NISAR L1 RSLC HDF5 subset frames for cross-crate integration tests.
+#[cfg(any(test, feature = "offline-nisar-subset-test-support"))]
+pub fn write_synthetic_rslc_pair_for_test(
+    out_dir: &Path,
+    gid1: &str,
+    frame1: u32,
+    gid2: &str,
+    frame2: u32,
+    track: u32,
+) -> (PathBuf, PathBuf) {
+    let f1 = out_dir.join(format!("{gid1}_SUBSET.h5"));
+    let f2 = out_dir.join(format!("{gid2}_SUBSET.h5"));
+    let epoch = "seconds since 2026-12-13T00:00:00";
+    synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+        path: f1.clone(),
+        band: "LSAR",
+        granule_id: gid1,
+        frame_number: frame1,
+        track,
+        pass_dir: "Ascending",
+        epoch_units: epoch,
+        az_start_s: 100.0,
+        az_len: 20,
+        dt: 0.05,
+        sr_start_m: 880_000.0,
+        sr_len: 16,
+        dr: 6.25,
+        freqs: &["frequencyA"],
+        pols: &["HH"],
+        use_complex32: false,
+        phase_shift_rad: 0.0,
+        noise_amp: 0.0,
+        flip_quats: false,
+        orbit_pos_offset_m: 0.0,
+        geo_sr_jitter_m: 0.0,
+        geo_bbox: [94.0, 29.0, 95.0, 29.5],
+        center_freq_hz: 1.257e9,
+        range_bw_hz: 20e6,
+        valid_sample_range: [0, 16],
+        has_exc_flag: 0,
+        ident_start_utc: "2026-12-13T00:01:40.000000000",
+        ident_end_utc: "2026-12-13T00:01:40.950000000",
+    });
+    synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+        path: f2.clone(),
+        band: "LSAR",
+        granule_id: gid2,
+        frame_number: frame2,
+        track,
+        pass_dir: "Ascending",
+        epoch_units: epoch,
+        az_start_s: 100.5,
+        az_len: 20,
+        dt: 0.05,
+        sr_start_m: 880_000.0,
+        sr_len: 16,
+        dr: 6.25,
+        freqs: &["frequencyA"],
+        pols: &["HH"],
+        use_complex32: false,
+        phase_shift_rad: 0.0,
+        noise_amp: 0.0,
+        flip_quats: false,
+        orbit_pos_offset_m: 0.0,
+        geo_sr_jitter_m: 0.0,
+        geo_bbox: [94.0, 29.5, 95.0, 30.0],
+        center_freq_hz: 1.257e9,
+        range_bw_hz: 20e6,
+        valid_sample_range: [0, 16],
+        has_exc_flag: 0,
+        ident_start_utc: "2026-12-13T00:01:40.500000000",
+        ident_end_utc: "2026-12-13T00:01:41.450000000",
+    });
+    (f1, f2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::synth_fixture::{write_complex_2d_raw, write_synth_rslc, SynthFrameSpec};
+    use super::*;
+    use std::fs;
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let seq = CONCAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = unique_nonce_hex(label, seq);
+        let dir = std::env::temp_dir().join(format!(
+            "eostage_nisar_rslc_concat_{label}_{}_{seq}_{nonce}",
+            std::process::id(),
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn lock_hdf5_test() -> crate::Hdf5TestLockGuard {
+        crate::HDF5_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn gid_73() -> &'static str {
@@ -7123,6 +7325,131 @@ mod tests {
         assert!(second_b.collision_renamed);
         assert_ne!(second_b.output_path, first_b.output_path);
         assert_eq!(fs::read(&first_b.output_path).unwrap(), corrupt_b_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reuse_rejects_missing_lut_groups_and_perturbed_doppler() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("reuse_lut_coverage");
+        let (f73, f74) = write_synthetic_rslc_pair_for_test(&dir, gid_73(), 73, gid_74(), 74, 163);
+        let aoi = Some([94.0, 29.1, 94.9, 29.9]);
+
+        // Case 1: Delete processingInformation -> reuse rejected, suffixed no-clobber created
+        let out_proc = dir.join("out_no_proc");
+        let first_p = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_proc.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat should succeed");
+        {
+            let h5 = H5File::open_rw(&first_p.output_path).unwrap();
+            h5.group("/science/LSAR/RSLC/metadata")
+                .unwrap()
+                .unlink("processingInformation")
+                .unwrap();
+            h5.flush().unwrap();
+        }
+        let corrupt_p = fs::read(&first_p.output_path).unwrap();
+        let second_p = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_proc,
+            output_filename: None,
+        })
+        .expect("deleted processingInformation must reject reuse");
+        assert!(second_p.collision_renamed);
+        assert_ne!(second_p.output_path, first_p.output_path);
+        assert_eq!(fs::read(&first_p.output_path).unwrap(), corrupt_p);
+
+        // Case 2: Delete calibrationInformation -> reuse rejected, suffixed no-clobber created
+        let out_cal = dir.join("out_no_cal");
+        let first_c = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_cal.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat should succeed");
+        {
+            let h5 = H5File::open_rw(&first_c.output_path).unwrap();
+            h5.group("/science/LSAR/RSLC/metadata")
+                .unwrap()
+                .unlink("calibrationInformation")
+                .unwrap();
+            h5.flush().unwrap();
+        }
+        let corrupt_c = fs::read(&first_c.output_path).unwrap();
+        let second_c = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_cal,
+            output_filename: None,
+        })
+        .expect("deleted calibrationInformation must reject reuse");
+        assert!(second_c.collision_renamed);
+        assert_ne!(second_c.output_path, first_c.output_path);
+        assert_eq!(fs::read(&first_c.output_path).unwrap(), corrupt_c);
+
+        // Case 3: Perturb a single value inside dopplerCentroid -> SHA-256 mismatch rejects reuse
+        let out_dop = dir.join("out_bad_doppler");
+        let first_d = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73.clone(), f74.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dop.clone(),
+            output_filename: None,
+        })
+        .expect("initial concat should succeed");
+        {
+            let h5 = H5File::open_rw(&first_d.output_path).unwrap();
+            let ds = h5
+                .dataset(
+                    "/science/LSAR/RSLC/metadata/processingInformation/parameters/frequencyA/dopplerCentroid",
+                )
+                .unwrap();
+            let mut vals: Vec<f64> = ds.read_raw().unwrap();
+            vals[0] += 0.125;
+            ds.write_raw(&vals).unwrap();
+            h5.flush().unwrap();
+        }
+        let corrupt_d = fs::read(&first_d.output_path).unwrap();
+        let second_d = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f73, f74],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: aoi,
+            output_dir: out_dop,
+            output_filename: None,
+        })
+        .expect("perturbed dopplerCentroid must reject reuse via SHA-256 check");
+        assert!(second_d.collision_renamed);
+        assert_ne!(second_d.output_path, first_d.output_path);
+        assert_eq!(fs::read(&first_d.output_path).unwrap(), corrupt_d);
 
         let _ = fs::remove_dir_all(&dir);
     }
