@@ -5632,6 +5632,25 @@ fn verify_non_symlink_dir_metadata(path: &std::path::Path) -> bool {
 }
 
 #[cfg(not(unix))]
+fn is_regular_non_symlink_file(path: &std::path::Path) -> bool {
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.file_type().is_symlink() || !md.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
 fn verify_staging_workspace_chain(
     staging_base: &std::path::Path,
     workspace_root: &std::path::Path,
@@ -6117,7 +6136,18 @@ fn cleanup_off_volume_sparse_staging_if_unlocked(
         if !canon_ws.starts_with(&canon_base) {
             return Ok(false);
         }
-        let removed = Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root)?;
+        // Match the Unix contract: require an existing regular, non-symlink
+        // lock file before attempting cleanup (never let `cleanup_if_unlocked`
+        // create one via `create(true)`), and skip safely when locked/busy.
+        let lock_path = workspace_root.join("range-workspace-v1.lock");
+        if !is_regular_non_symlink_file(&lock_path) {
+            return Ok(false);
+        }
+        let removed = match Hdf5RangeWorkspaceV1::cleanup_if_unlocked(workspace_root) {
+            Ok(removed) => removed,
+            Err(Hdf5RangeTransferError::WorkspaceBusy) => return Ok(false),
+            Err(err) => return Err(err),
+        };
         if removed {
             if let Some(output_key_dir) = workspace_root.parent().and_then(|p| p.parent()) {
                 if verify_non_symlink_dir_metadata(output_key_dir)
@@ -10575,6 +10605,7 @@ mod tests {
         )
         .unwrap());
         assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
         // Create the workspace lock file (as production transfer does) and hold it: must skip.
         let lock_a = ws_a.acquire_lock().unwrap();
         assert!(!super::cleanup_off_volume_sparse_staging_if_unlocked(
@@ -10584,6 +10615,7 @@ mod tests {
         )
         .unwrap());
         assert!(staged_a.exists());
+        assert!(ws_a.part_path().exists());
         drop(lock_a);
         drop(ws_a);
         let ws_legacy = crate::Hdf5RangeWorkspaceV1::new(legacy_a.clone()).unwrap();
