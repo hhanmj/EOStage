@@ -384,6 +384,105 @@ fn canonical_route_for_resource(resource_id: &str) -> Option<CanonicalRouteKeys>
         })
 }
 
+fn is_sensitive_url_query_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "auth_token"
+            | "security_token"
+            | "session_token"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "authorization"
+            | "auth"
+            | "cookie"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "access_key_id"
+            | "private_key"
+            | "bearer"
+            | "credential"
+            | "credentials"
+            | "signature"
+            | "sig"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "jwt"
+            | "key"
+            | "session"
+            | "sessionid"
+            | "session_id"
+            | "sas"
+    ) || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("signature")
+        || lower.contains("credential")
+        || lower.contains("authorization")
+        || lower.contains("cookie")
+        || lower.contains("api_key")
+        || lower.contains("access_key")
+        || lower.contains("private_key")
+}
+
+fn sanitize_persisted_url_value(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let lower_key = key.to_ascii_lowercase();
+    if !lower_key.ends_with("url") {
+        return sanitize_persisted_json_value(value);
+    }
+    let Some(raw) = value.as_str() else {
+        return sanitize_persisted_json_value(value);
+    };
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return value.clone();
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return value.clone();
+    }
+    let mut modified = false;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        modified = true;
+    }
+    if parsed.query().is_some() {
+        let kept: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_sensitive_url_query_key(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let orig_count = parsed.query_pairs().count();
+        if kept.len() != orig_count {
+            if kept.is_empty() {
+                parsed.set_query(None);
+            } else {
+                let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in kept {
+                    serializer.append_pair(&k, &v);
+                }
+                parsed.set_query(Some(&serializer.finish()));
+            }
+            modified = true;
+        }
+    }
+    if modified {
+        serde_json::Value::String(parsed.to_string())
+    } else {
+        serde_json::Value::String(trimmed.to_owned())
+    }
+}
+
 fn sanitize_persisted_json_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Object(obj) => {
@@ -416,7 +515,7 @@ fn sanitize_persisted_json_map(
         {
             continue;
         }
-        out.insert(key.clone(), sanitize_persisted_json_value(value));
+        out.insert(key.clone(), sanitize_persisted_url_value(key, value));
     }
     out
 }

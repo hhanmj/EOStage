@@ -2770,6 +2770,10 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
     let mut meta = serde_json::Map::new();
     meta.insert("release_tier".to_owned(), json!("validated"));
     meta.insert("access_token".to_owned(), json!("must-be-stripped"));
+    meta.insert(
+        "download_url".to_owned(),
+        json!("https://user:pass@datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/scene.h5?version=1&access_token=secret&X-Amz-Signature=sig"),
+    );
 
     // 1. Search NISAR L-Band -> persist into source_views.
     let nisar_saved = service
@@ -2869,6 +2873,13 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
         "NISAR_L1_PR_RSLC_037_155_A_013_20261209"
     );
     assert!(!page.items[0].metadata.contains_key("access_token"));
+    assert_eq!(
+        page.items[0]
+            .metadata
+            .get("download_url")
+            .and_then(|v| v.as_str()),
+        Some("https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/scene.h5?version=1")
+    );
     assert_eq!(
         page.items[0]
             .metadata

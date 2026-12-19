@@ -1825,3 +1825,69 @@ test("Round-1 Finding 3: resolveSceneFocusBbox normalizes antimeridian/dateline 
   assert.equal(antimeridianOnly.south, 10.0);
   assert.equal(antimeridianOnly.north, 15.0);
 });
+
+test("PR #106 P1: NISAR L-Band download_url survives source_views round-trip while stripping credential query params", async () => {
+  const {
+    sceneRowToSnapshotItem,
+    projectSnapshotItemToSceneRow,
+    sanitizeDownloadUrlForPersistence,
+  } = await import("./rowProjection.ts");
+  const { asfFullSceneTaskItemFromScene } = await import("../../lib/asfFullSceneTask.ts");
+
+  const cleanUrl =
+    "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5";
+  const scene = {
+    scene_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    product_key: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    product_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    provider: "asf.nasa.earthdata",
+    file_name: "NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5",
+    acquisition_datetime: "2026-12-09T22:31:04Z",
+    platform: "NISAR",
+    product_type: "NISAR_RSLC",
+    beam_mode: "",
+    polarization: "HH+HV",
+    orbit_direction: "Ascending",
+    relative_orbit: 37,
+    path: 37,
+    frame: 13,
+    file_size_remote: 1_234_567_890,
+    download_url: cleanUrl,
+    has_url: true,
+    native_metadata: {
+      release_tier: "validated",
+      product_level: "RSLC",
+      short_name: "NISAR_L1_RSLC_BETA_V1",
+      collection_concept_id: "C2853145197-ASF",
+    },
+  };
+
+  // Serialize -> restore -> full-scene task confirmation must succeed cleanly.
+  const snapshot = sceneRowToSnapshotItem(scene as any, "asf.nasa.earthdata");
+  assert.equal((snapshot.metadata as Record<string, unknown>).download_url, cleanUrl);
+
+  const restored = projectSnapshotItemToSceneRow(snapshot);
+  assert.equal(restored.download_url, cleanUrl);
+  assert.equal(restored.has_url, true);
+
+  const taskItem = asfFullSceneTaskItemFromScene(restored as any);
+  assert.ok(taskItem !== null, "restored NISAR L-Band row must pass asfFullSceneTaskItemFromScene");
+  assert.equal(taskItem.download_url, cleanUrl);
+  assert.equal(taskItem.file_size_bytes, 1_234_567_890);
+
+  // Credential/token/signature query params and userinfo MUST be stripped while keeping clean path.
+  const dirtyUrl =
+    "https://user:pass@datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1&access_token=secret123&X-Amz-Signature=deadbeef&sig=xyz";
+  const sanitized = sanitizeDownloadUrlForPersistence(dirtyUrl);
+  assert.equal(sanitized, "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1");
+  assert.equal(sanitizeDownloadUrlForPersistence("javascript:alert(1)"), null);
+
+  const dirtySnapshot = sceneRowToSnapshotItem(
+    { ...scene, download_url: dirtyUrl, native_metadata: { ...scene.native_metadata, download_url: dirtyUrl } } as any,
+    "asf.nasa.earthdata",
+  );
+  assert.equal(
+    (dirtySnapshot.metadata as Record<string, unknown>).download_url,
+    "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1",
+  );
+});

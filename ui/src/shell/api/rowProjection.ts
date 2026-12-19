@@ -109,6 +109,97 @@ function derivePlatformFromHint(hint: string): string | null {
   return null;
 }
 
+const SENSITIVE_URL_QUERY_KEYS = new Set([
+  "token",
+  "access_token",
+  "id_token",
+  "refresh_token",
+  "auth_token",
+  "security_token",
+  "session_token",
+  "secret",
+  "client_secret",
+  "password",
+  "passwd",
+  "authorization",
+  "auth",
+  "cookie",
+  "api_key",
+  "apikey",
+  "access_key",
+  "access_key_id",
+  "private_key",
+  "bearer",
+  "credential",
+  "credentials",
+  "signature",
+  "sig",
+  "x-amz-signature",
+  "x-amz-credential",
+  "x-amz-security-token",
+  "x-goog-signature",
+  "x-goog-credential",
+  "jwt",
+  "key",
+  "session",
+  "sessionid",
+  "session_id",
+  "sas",
+]);
+
+function isSensitiveUrlQueryKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  if (SENSITIVE_URL_QUERY_KEYS.has(lower)) return true;
+  return (
+    lower.includes("token") ||
+    lower.includes("secret") ||
+    lower.includes("password") ||
+    lower.includes("signature") ||
+    lower.includes("credential") ||
+    lower.includes("authorization") ||
+    lower.includes("cookie") ||
+    lower.includes("api_key") ||
+    lower.includes("access_key") ||
+    lower.includes("private_key")
+  );
+}
+
+/**
+ * Strips URL userinfo and credential/signature query parameters while keeping
+ * authoritative http(s) download URLs intact for persisted source_views rows.
+ */
+export function sanitizeDownloadUrlForPersistence(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  let modified = false;
+  if (parsed.username || parsed.password) {
+    parsed.username = "";
+    parsed.password = "";
+    modified = true;
+  }
+  const keysToDelete: string[] = [];
+  for (const key of parsed.searchParams.keys()) {
+    if (isSensitiveUrlQueryKey(key)) {
+      keysToDelete.push(key);
+    }
+  }
+  if (keysToDelete.length > 0) {
+    for (const key of new Set(keysToDelete)) {
+      parsed.searchParams.delete(key);
+    }
+    modified = true;
+  }
+  return modified ? parsed.toString() : trimmed;
+}
+
 export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
   const meta = (item.metadata || {}) as Record<string, unknown>;
   const payload = (item.payload || {}) as Record<string, unknown>;
@@ -318,6 +409,15 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
         }
       : undefined;
 
+  const downloadUrl =
+    sanitizeDownloadUrlForPersistence(meta.download_url) ??
+    sanitizeDownloadUrlForPersistence(meta.downloadUrl) ??
+    sanitizeDownloadUrlForPersistence(payload.download_url) ??
+    sanitizeDownloadUrlForPersistence(payload.downloadUrl) ??
+    sanitizeDownloadUrlForPersistence(props.download_url) ??
+    sanitizeDownloadUrlForPersistence(props.downloadUrl) ??
+    null;
+
   return {
     scene_id: item.item_id,
     product_key: item.item_id,
@@ -340,7 +440,8 @@ export function projectSnapshotItemToSceneRow(item: SnapshotItem): SceneRow {
     absolute_orbit: absoluteOrbit,
     path,
     file_size_remote: remoteSize ?? snapshotSize(item, rawAssets),
-    has_url: false,
+    ...(downloadUrl ? { download_url: downloadUrl } : {}),
+    has_url: Boolean(downloadUrl),
     assets: rawAssets as any,
     native_metadata: nativeMetadata as any,
   };
@@ -379,6 +480,25 @@ export function sceneRowToSnapshotItem(
   assignIfMissing("full_burst_id", scene.full_burst_id);
   assignIfMissing("path", scene.path);
   assignIfMissing("file_size_remote", scene.file_size_remote);
+  const sanitizedSceneUrl = sanitizeDownloadUrlForPersistence(scene.download_url);
+  if (sanitizedSceneUrl) {
+    metadata.download_url = sanitizedSceneUrl;
+  } else if (metadata.download_url !== undefined) {
+    const sanitizedMetaUrl = sanitizeDownloadUrlForPersistence(metadata.download_url);
+    if (sanitizedMetaUrl) {
+      metadata.download_url = sanitizedMetaUrl;
+    } else {
+      delete metadata.download_url;
+    }
+  }
+  if (metadata.downloadUrl !== undefined) {
+    const sanitizedMetaCamelUrl = sanitizeDownloadUrlForPersistence(metadata.downloadUrl);
+    if (sanitizedMetaCamelUrl) {
+      metadata.downloadUrl = sanitizedMetaCamelUrl;
+    } else {
+      delete metadata.downloadUrl;
+    }
+  }
   if (scene.footprint_bbox) {
     assignIfMissing("footprint_bbox", scene.footprint_bbox);
   }
