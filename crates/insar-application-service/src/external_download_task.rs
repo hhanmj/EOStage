@@ -1024,6 +1024,35 @@ impl ApplicationService {
         })
     }
 
+    /// Persist a strictly sanitized multiframe synthesis outcome event (`fallback_separate`
+    /// or completed) so Download Center Task Detail reflects the exact synthesis result
+    /// both live and after application restart.
+    pub fn record_multiframe_synthesis_event(
+        &self,
+        task_id: &str,
+        mode: &str,
+        status: &str,
+        static_code: Option<&str>,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.startup()?;
+        self.with_business_runtime(|runtime| {
+            let mut store = runtime
+                .store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let now_sec = Utc::now()
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+                .replace("+00:00", "Z");
+            Ok(store.record_multiframe_synthesis_event(
+                task_id,
+                mode,
+                status,
+                static_code,
+                &now_sec,
+            )?)
+        })
+    }
+
     /// Startup recovery: mark orphaned Queued/Running background NISAR subset
     /// rows (left by a crashed/restarted job) Failed so Download Center never
     /// shows a permanently stuck pending row.

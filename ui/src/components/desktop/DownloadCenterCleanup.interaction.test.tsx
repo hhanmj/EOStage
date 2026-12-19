@@ -12,6 +12,7 @@ import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
 import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork";
+import { emitLocalDesktopHostEvent } from "../../lib/desktopHostEvents";
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBridgeFixture";
 import {
@@ -3810,7 +3811,7 @@ test("Sentinel-1 Burst pair with completed .tiff and cancelled .xml never report
   }
 });
 
-test("Item 108: Task Detail surfaces fallback_separate honestly with sanitized diagnostic and hides stitch icon on card & detail", async () => {
+test("Item 108: Task Detail surfaces fallback_separate honestly with static localized reason, hides stitch icon on card & detail, and reacts live to nisar:subset-mosaic-done", async () => {
   const f13 =
     "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001_SUBSET.h5";
   const f14 =
@@ -3830,7 +3831,7 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with sanitized d
       concat_adjacent_rslc_frames: true,
       multiframe_status: "fallback_separate",
       multiframe_diagnostic:
-        "NISAR_RSLC_CONCAT_IO: H5Dread failed on /Users/example/data/out.h5?token=secret123",
+        "NISAR_RSLC_CONCAT_IO: H5Dread failed on /data/my user/data/out.h5 Bearer eyJsecret",
     },
   });
 
@@ -3845,7 +3846,7 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with sanitized d
   assert.equal((rowView.container.textContent ?? "").includes("已自动回退为分景输出"), false);
   rowView.unmount();
 
-  // 2. Task Detail (i): shows restrained fallback status note with sanitized reason, NO stitch badge.
+  // 2. Task Detail (i): shows restrained fallback status note with localized static reason, NO raw text leaked.
   const detailView = render(
     <I18nProvider>
       <TaskDetailView task={fallbackTask} onBack={() => {}} />
@@ -3854,9 +3855,57 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with sanitized d
   const note = detailView.getByTestId("detail-stitch-fallback-note");
   assert.ok(note !== null);
   assert.match(note.textContent ?? "", /已自动回退为分景输出/);
-  assert.match(note.textContent ?? "", /NISAR_RSLC_CONCAT_IO/);
-  assert.equal((note.textContent ?? "").includes("/Users/example"), false);
-  assert.equal((note.textContent ?? "").includes("secret123"), false);
+  assert.match(note.textContent ?? "", /HDF5|读写/);
+  assert.equal((note.textContent ?? "").includes("my user"), false);
+  assert.equal((note.textContent ?? "").includes("eyJsecret"), false);
   assert.ok(detailView.queryByTestId("detail-stitch-badge") === null);
   assert.ok(detailView.queryByTestId("detail-stitch-mode-field") === null);
+  detailView.unmount();
+
+  // 3. Live nisar:subset-mosaic-done event updates both DownloadTaskRow & TaskDetailView immediately.
+  const liveTask = makeParentSarTask({
+    task_id: "nisar-rslc-live-fallback-2",
+    name: "NISAR L-Band RSLC 子集",
+    provider: "ASF",
+    source_provider_id: "nisar_hdf5_subset",
+    dataset: "NISAR_L1_RSLC",
+    task_type: "nisar_subset",
+    status: "completed",
+    items_count: 2,
+    completed_items_count: 2,
+    scene_ids: [f13, f14],
+    frozen_search_params: {
+      concat_adjacent_rslc_frames: true,
+    },
+  });
+  const liveRow = render(
+    <I18nProvider>
+      <DownloadTaskRow task={liveTask} />
+    </I18nProvider>,
+  );
+  const liveDetail = render(
+    <I18nProvider>
+      <TaskDetailView task={liveTask} onBack={() => {}} />
+    </I18nProvider>,
+  );
+  assert.ok(liveRow.getByTestId("stitch-badge") !== null);
+  assert.ok(liveDetail.queryByTestId("detail-stitch-fallback-note") === null);
+
+  emitLocalDesktopHostEvent("nisar:subset-mosaic-done", {
+    ok: false,
+    mode: "rslc_along_track_concat",
+    fallback_separate: true,
+    code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+    task_id: "nisar-rslc-live-fallback-2",
+    error: "Bearer leaked-token /data/private user/file.h5",
+  });
+
+  await waitFor(() => {
+    assert.ok(liveRow.queryByTestId("stitch-badge") === null);
+    assert.ok(liveDetail.queryByTestId("detail-stitch-fallback-note") !== null);
+  });
+  const liveNote = liveDetail.getByTestId("detail-stitch-fallback-note");
+  assert.match(liveNote.textContent ?? "", /相干性/);
+  assert.equal((liveNote.textContent ?? "").includes("leaked-token"), false);
+  assert.equal((liveNote.textContent ?? "").includes("private user"), false);
 });

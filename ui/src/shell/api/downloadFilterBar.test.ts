@@ -1280,57 +1280,121 @@ test("taskStitchMeta detects L2 mosaic & RSLC concat for canonical NISAR outputs
   );
 });
 
-test("Item 108: taskMultiframeFallbackMeta detects fallback_separate, sanitizes paths/tokens, and suppresses taskStitchMeta", () => {
-  const taskWithMeta = {
-    dataset: "NISAR_L1_RSLC",
-    task_type: "nisar_subset",
-    items: [
-      {
-        destination: "/data/F013_SUBSET.h5",
-        metadata: {
-          nisar_subset_prepared_intent_v2_envelope: {
-            intent: { concat_adjacent_rslc_frames: true },
-          },
+test("Item 108: taskMultiframeFallbackMeta uses strict static-code allowlist, suppresses arbitrary secrets/paths with spaces, and hides taskStitchMeta", () => {
+  // 1. Known static codes map cleanly across zh-CN, en, and ja.
+  for (const [locale, expectedIo, expectedGrid, expectedPhase] of [
+    ["zh-CN", /读写|HDF5/, /网格/, /相位/],
+    ["en", /I\/O|HDF5/, /grid/i, /phase/i],
+    ["ja", /入出力|HDF5/, /グリッド/, /位相/],
+  ] as const) {
+    setCurrentLocale(locale);
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
           multiframe_status: "fallback_separate",
-          multiframe_diagnostic:
-            "NISAR_RSLC_CONCAT_IO: failed at /Users/alice/Downloads/f14.h5 https://host.example/file?token=abc123",
+          code: "NISAR_RSLC_CONCAT_IO",
         },
-      },
-    ],
-  };
-  assert.deepEqual(taskMultiframeFallbackMeta(taskWithMeta), {
-    mode: "rslc_concat",
-    reason: "NISAR_RSLC_CONCAT_IO: failed at [path] [url]",
-    frameSpan: null,
-    constituentFrames: [],
-  });
-  assert.equal(taskStitchMeta(taskWithMeta), null);
+      })?.reason ?? "",
+      expectedIo,
+    );
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
+          multiframe_status: "fallback_separate",
+          code: "NISAR_RSLC_CONCAT_GRID_MISMATCH",
+        },
+      })?.reason ?? "",
+      expectedGrid,
+    );
+    assert.match(
+      taskMultiframeFallbackMeta({
+        dataset: "NISAR_L1_RSLC",
+        task_type: "nisar_subset",
+        frozen_search_params: {
+          concat_adjacent_rslc_frames: true,
+          multiframe_status: "fallback_separate",
+          code: "NISAR_RSLC_CONCAT_PHASE_MISMATCH",
+        },
+      })?.reason ?? "",
+      expectedPhase,
+    );
+  }
+  setCurrentLocale("zh-CN");
 
+  // 2. Arbitrary strings containing bearer tokens, paths with spaces, or URLs MUST be 100% suppressed.
+  const hostileStrings = [
+    "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret",
+    "Failed opening /data/my user/My Downloads/f14.h5",
+    "Failed writing C:\\My Docs\\secret folder\\f14.h5",
+    "GET https://earthdata.example/granule.h5?token=supersecret",
+  ];
+  for (const hostile of hostileStrings) {
+    const meta = taskMultiframeFallbackMeta({
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      items: [
+        {
+          destination: "/data/F013_SUBSET.h5",
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+            multiframe_status: "fallback_separate",
+            multiframe_diagnostic: hostile,
+          },
+        },
+      ],
+    });
+    assert.ok(meta !== null);
+    assert.equal(meta.code, null);
+    assert.equal(meta.reason, "跨帧一致性校验未通过或合并过程未完成");
+    assert.equal(meta.reason.includes("Bearer"), false);
+    assert.equal(meta.reason.includes("eyJ"), false);
+    assert.equal(meta.reason.includes("my user"), false);
+    assert.equal(meta.reason.includes("My Docs"), false);
+    assert.equal(meta.reason.includes("supersecret"), false);
+    assert.equal(taskStitchMeta({
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      items: [
+        {
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+            multiframe_status: "fallback_separate",
+          },
+        },
+      ],
+    }), null);
+  }
+
+  // 3. Static code inside persisted task event or live event payload maps cleanly & hides stitch badge.
   const taskWithManifestAndEvent = {
     dataset: "NISAR_L2_GSLC",
     task_type: "nisar_subset",
     frozen_search_params: { mosaic_adjacent_frames: true },
   };
-  assert.deepEqual(
-    taskMultiframeFallbackMeta(taskWithManifestAndEvent, null, [
-      {
-        event_type: "multiframe_fallback",
-        payload: {
-          fallback_separate: true,
-          mode: "l2_mosaic",
-          frame_span_token: "F073-074",
-          frames: [73, 74],
-          error: "UTM zone mismatch across C:\\Users\\alice\\out\\f73.h5",
-        },
-      },
-    ]),
+  const evMeta = taskMultiframeFallbackMeta(taskWithManifestAndEvent, null, [
     {
-      mode: "l2_mosaic",
-      reason: "UTM zone mismatch across [path]",
-      frameSpan: "F073-074",
-      constituentFrames: ["73", "74"],
+      event_kind: "updated",
+      code: "NISAR_L2_MOSAIC_GRID_MISMATCH",
+      message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
     },
-  );
+  ]);
+  assert.deepEqual(evMeta, {
+    mode: "l2_mosaic",
+    code: "NISAR_L2_MOSAIC_GRID_MISMATCH",
+    reason: "相邻帧斜距或像元网格不一致",
+    frameSpan: null,
+    constituentFrames: [],
+  });
   assert.equal(
     taskStitchMeta(taskWithManifestAndEvent, null, [
       { payload: { fallback_separate: true } },

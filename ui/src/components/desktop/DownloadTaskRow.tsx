@@ -65,9 +65,11 @@ import {
 } from "./taskDetailLogic.ts";
 import {
   isTauriDesktopHost,
+  loadApplicationTaskEventPage,
   loadApplicationTaskPage,
   revealLocalFile,
 } from "../../lib/bridge.ts";
+import { subscribeDesktopHostEvent } from "../../lib/desktopHostEvents.ts";
 import {
   detectMissingComponentsFromError,
   type RequiredRuntimeComponentId,
@@ -91,10 +93,12 @@ import {
   normalizeTaskProviderLabel,
   shouldHideRedundantDatasetToken,
   taskDataChannelLabel,
+  taskMultiframeFallbackMeta,
   taskProductBadgeMeta,
   taskScienceParamSummary,
   taskStitchMeta,
   type NisarHierarchyItemInput,
+  type TaskEventLike,
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
@@ -871,8 +875,107 @@ export function DownloadTaskRow({
     loadedCount: currentNisarItems.length,
     totalCount: currentNisarTotalCount,
   });
+  const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
+  const [persistedSynthesisEvents, setPersistedSynthesisEvents] = useState<{
+    taskId: string;
+    revision: number;
+    events: TaskEventLike[];
+  } | null>(null);
   const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
-  const stitchMeta = taskStitchMeta(task, currentNisarItems);
+  const rowEventLikes: readonly TaskEventLike[] = useMemo(() => {
+    const persisted =
+      persistedSynthesisEvents?.taskId === task.task_id &&
+      persistedSynthesisEvents.revision === task.revision
+        ? persistedSynthesisEvents.events
+        : [];
+    return [...liveSynthesisEvents, ...persisted];
+  }, [liveSynthesisEvents, persistedSynthesisEvents, task.task_id, task.revision]);
+  const hasRowMultiframeFallback = useMemo(
+    () => taskMultiframeFallbackMeta(task, currentNisarItems, rowEventLikes) !== null,
+    [task, currentNisarItems, rowEventLikes],
+  );
+  const stitchMeta = hasRowMultiframeFallback
+    ? null
+    : taskStitchMeta(task, currentNisarItems, rowEventLikes);
+
+  const hasCanonicalStitchedOutput = useMemo(
+    () =>
+      currentNisarItems.some((item) => {
+        const base = (item.destination ?? item.display_name ?? item.scene_id ?? "")
+          .split(/[\\/]/)
+          .pop() ?? "";
+        return /^NISAR_.*_(?:CONCAT|MOSAIC)(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i.test(base);
+      }),
+    [currentNisarItems],
+  );
+
+  useEffect(() => {
+    setLiveSynthesisEvents([]);
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "nisar:subset-mosaic-done",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.task_id !== task.task_id) return;
+        const rawMode = typeof payload.mode === "string" ? payload.mode : null;
+        const rawCode = typeof payload.code === "string" ? payload.code : null;
+        const rawError = typeof payload.error === "string" ? payload.error : null;
+        const isFallback = payload.fallback_separate === true;
+        setLiveSynthesisEvents((prev) => [
+          ...prev,
+          {
+            event_kind: "updated",
+            code: rawCode,
+            payload: {
+              mode: rawMode,
+              fallback_separate: isFallback,
+              code: rawCode ?? rawError,
+            },
+          },
+        ]);
+      },
+    );
+  }, [task.task_id]);
+
+  // After restart, verify persisted task_events once for completed stitch-flagged tasks
+  // whose delivered outputs are separate _SUBSET.h5 files so fallback tasks never show
+  // a misleading Combine icon on the card row.
+  const shouldCheckPersistedFallback =
+    task.status === "completed" &&
+    stitchMeta !== null &&
+    !hasCanonicalStitchedOutput &&
+    (persistedSynthesisEvents?.taskId !== task.task_id ||
+      persistedSynthesisEvents.revision !== task.revision);
+  useEffect(() => {
+    if (!shouldCheckPersistedFallback) return;
+    let cancelled = false;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    void loadApplicationTaskEventPage({
+      task_id: taskId,
+      expected_revision: revision,
+      before_sequence: null,
+      page_size: 20,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const mapped: TaskEventLike[] = res.ok
+          ? res.items.map((ev) => ({
+              event_kind: ev.event_kind,
+              code: ev.code,
+              message_zh: ev.message_zh,
+            }))
+          : [];
+        setPersistedSynthesisEvents({ taskId, revision, events: mapped });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPersistedSynthesisEvents({ taskId, revision, events: [] });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldCheckPersistedFallback, task.task_id, task.revision]);
   const stitchTooltip = stitchMeta
     ? stitchMeta.mode === "rslc_concat"
       ? t("downloads.row.stitchRslcConcatTooltip")

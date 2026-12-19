@@ -29731,7 +29731,7 @@ pub fn submit_nisar_subset_download_batch_background(
         }
         let cancelled_before_finalize =
             service.pending_external_download_task_cancelled(&task_id_for_job);
-        let (mosaic_dest_by_granule, pending_cleanup, mosaic_events, manifest_written) =
+        let (mosaic_dest_by_granule, pending_cleanup, mut mosaic_events, manifest_written) =
             if !cancelled_before_finalize {
                 prepare_nisar_batch_multiframe(
                     &task_id_for_job,
@@ -29789,6 +29789,7 @@ pub fn submit_nisar_subset_download_batch_background(
                         }
                     }
                 }
+                persist_multiframe_synthesis_events(&service, &task_id_for_job, &mut mosaic_events);
                 for event in mosaic_events {
                     let _ = app.emit("nisar:subset-mosaic-done", event);
                 }
@@ -30494,6 +30495,15 @@ pub fn finalize_nisar_rslc_concat_for_v2_task(
         }
 
         if !all_completed {
+            events.push(serde_json::json!({
+                "ok": false,
+                "mode": "rslc_along_track_concat",
+                "fallback_separate": true,
+                "code": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+                "task_id": task_id,
+                "group_id": group.group_id,
+                "error": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+            }));
             manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                 group_id: group.group_id.clone(),
                 cycle: group.cycle,
@@ -30806,6 +30816,91 @@ pub fn watch_v2_rslc_concat_until_terminal<F>(
     );
 }
 
+/// Extracts ONLY a strict static diagnostic code (`NISAR_RSLC_CONCAT_*` or
+/// `NISAR_L2_MOSAIC_*`), never forwarding arbitrary text, file paths, or tokens.
+fn extract_static_multiframe_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("STORE_DESTINATION_UPDATE_FAILED") {
+        return Some("NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED".to_owned());
+    }
+    if trimmed == "incomplete_group_frames" {
+        return Some("NISAR_RSLC_CONCAT_INCOMPLETE_GROUP".to_owned());
+    }
+    let candidate = trimmed
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .find(|tok| {
+            let rest = tok
+                .strip_prefix("NISAR_RSLC_CONCAT_")
+                .or_else(|| tok.strip_prefix("NISAR_L2_MOSAIC_"));
+            matches!(rest, Some(suffix) if (1..=48).contains(&suffix.len()))
+        })?;
+    Some(candidate.to_owned())
+}
+
+/// Persists strictly sanitized multiframe synthesis outcome events (`fallback_separate` or
+/// completed) to the Store's `task_events` table and attaches the static `code` field onto
+/// live events before emitting to the frontend.
+fn persist_multiframe_synthesis_events(
+    service: &insar_application_service::ApplicationService,
+    task_id: &str,
+    events: &mut [serde_json::Value],
+) {
+    for ev in events.iter_mut() {
+        let Some(obj) = ev.as_object_mut() else {
+            continue;
+        };
+        let is_fallback = obj
+            .get("fallback_separate")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        let is_ok = obj.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
+        let is_manifest_warn = obj.get("warning_kind").and_then(serde_json::Value::as_str)
+            == Some("manifest_write_failed");
+        if is_manifest_warn {
+            continue;
+        }
+        let raw_mode = obj
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("l2_mosaic");
+        let mode = if raw_mode.contains("rslc") || raw_mode.contains("concat") {
+            "rslc_along_track_concat"
+        } else {
+            "l2_mosaic"
+        };
+        if is_fallback {
+            let static_code = obj
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .and_then(extract_static_multiframe_code)
+                .or_else(|| {
+                    obj.get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(extract_static_multiframe_code)
+                });
+            if let Some(ref code) = static_code {
+                obj.insert("code".to_owned(), serde_json::Value::String(code.clone()));
+            }
+            let _ = service.record_multiframe_synthesis_event(
+                task_id,
+                mode,
+                "fallback_separate",
+                static_code.as_deref(),
+            );
+        } else if is_ok {
+            let status = if mode == "rslc_along_track_concat" {
+                "rslc_concat_completed"
+            } else {
+                "l2_mosaic_completed"
+            };
+            let _ = service.record_multiframe_synthesis_event(task_id, mode, status, None);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn watch_v2_rslc_concat_loop<F>(
     service: &insar_application_service::ApplicationService,
@@ -30830,7 +30925,8 @@ fn watch_v2_rslc_concat_loop<F>(
                     aoi_bbox_wgs84,
                     band_hint,
                 ) {
-                    Ok((events, manifest_outcome)) => {
+                    Ok((mut events, manifest_outcome)) => {
+                        persist_multiframe_synthesis_events(service, task_id, &mut events);
                         let already_reported = events.iter().any(|ev| {
                             ev.get("warning_kind").and_then(serde_json::Value::as_str)
                                 == Some("manifest_write_failed")
@@ -30853,13 +30949,18 @@ fn watch_v2_rslc_concat_loop<F>(
                         }
                     }
                     Err(err) => {
-                        emit_event(serde_json::json!({
+                        let mut fallback_events = vec![serde_json::json!({
                             "ok": false,
                             "mode": "rslc_along_track_concat",
                             "fallback_separate": true,
+                            "code": "NISAR_RSLC_CONCAT_FINALIZE_FAILED",
                             "task_id": task_id,
                             "error": format!("NISAR_RSLC_CONCAT_FINALIZE_FAILED: {err}"),
-                        }));
+                        })];
+                        persist_multiframe_synthesis_events(service, task_id, &mut fallback_events);
+                        for ev in fallback_events {
+                            emit_event(ev);
+                        }
                     }
                 }
                 if watcher_guard
@@ -50059,6 +50160,114 @@ mod raster_probe_source_tests {
         for dest in completed_from_store.values() {
             assert_eq!(dest, &concat_path);
         }
+
+        let _ = service.shutdown();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiframe_synthesis_event_persists_static_code_only_and_rejects_raw_diagnostics() {
+        assert_eq!(
+            extract_static_multiframe_code(
+                "NISAR_RSLC_CONCAT_IO: H5Dread failed on /data/my user/f.h5"
+            ),
+            Some("NISAR_RSLC_CONCAT_IO".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code("STORE_DESTINATION_UPDATE_FAILED: sqlite busy"),
+            Some("NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code("incomplete_group_frames"),
+            Some("NISAR_RSLC_CONCAT_INCOMPLETE_GROUP".to_owned())
+        );
+        assert_eq!(
+            extract_static_multiframe_code(
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_static_multiframe_code("C:\\My Docs\\secret folder\\f14.h5"),
+            None
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "eostage-multiframe-event-persist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let service = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("state").join("tasks.sqlite3"),
+            ),
+        );
+        service.startup().unwrap();
+        let batch_reqs = ["f13", "f14"]
+            .into_iter()
+            .map(
+                |gid| insar_application_service::PendingExternalDownloadTaskRequest {
+                    dataset: "nisar_hdf5_subset".to_owned(),
+                    provider_label: "NISAR_SUBSET".to_owned(),
+                    item_id: gid.to_owned(),
+                    display_name: gid.to_owned(),
+                    acquisition_datetime: None,
+                    bbox: Some([102.0, 23.0, 102.3, 23.4]),
+                    output_root: out_dir.clone(),
+                    estimated_bytes: 1_000_000,
+                    frequencies: vec!["A".to_owned()],
+                    datasets: vec!["HH".to_owned()],
+                    band: Some("L".to_owned()),
+                    product_level: Some("RSLC".to_owned()),
+                    cache_key: None,
+                    mosaic_adjacent_frames: true,
+                },
+            )
+            .collect::<Vec<_>>();
+        let task_id = service
+            .record_pending_external_download_batch(&batch_reqs)
+            .unwrap()
+            .task_id;
+
+        let mut events = vec![serde_json::json!({
+            "ok": false,
+            "mode": "rslc_along_track_concat",
+            "fallback_separate": true,
+            "task_id": task_id,
+            "error": "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: Bearer leaked-secret /data/private user/out.h5",
+        })];
+        persist_multiframe_synthesis_events(&service, &task_id, &mut events);
+        assert_eq!(events[0]["code"], "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE");
+
+        let (_, rev) = service
+            .task_lifecycle_status_and_revision(&task_id)
+            .unwrap()
+            .unwrap();
+        let page = service
+            .task_event_page(&insar_application_service::StoreTaskEventPageRequest {
+                task_id: task_id.clone(),
+                expected_revision: rev,
+                before_sequence: None,
+                page_size: 20,
+            })
+            .unwrap();
+        let fallback_item = page
+            .items
+            .iter()
+            .find(|item| item.message_zh.contains("fallback_separate"))
+            .expect("persisted nisar_multiframe_fallback event must appear in task_event_page");
+        assert_eq!(fallback_item.level, "warning");
+        assert_eq!(fallback_item.event_kind, "updated");
+        assert_eq!(
+            fallback_item.code.as_deref(),
+            Some("NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE")
+        );
+        assert!(!fallback_item.message_zh.contains("leaked-secret"));
+        assert!(!fallback_item.message_zh.contains("private user"));
 
         let _ = service.shutdown();
         let _ = fs::remove_dir_all(root);

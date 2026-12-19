@@ -2347,6 +2347,13 @@ fn merge_geolocation_grid(
     let (merged_sr, exact_sr) = build_coarse_slant_range_axis(&sr_axes, anchor_local);
     let nx = merged_sr.len();
 
+    // Identify contained (non-active) geolocation frames that may contribute wider slant-range
+    // wings inside the active frames' azimuth span.
+    let active_local_set: HashSet<usize> = merged_idx.iter().map(|&(lp, _, _)| lp).collect();
+    let contained_local_indices: Vec<usize> = (0..present.len())
+        .filter(|i| !active_local_set.contains(i))
+        .collect();
+
     let dst_root = dst_file
         .group(".")
         .map_err(|e| format!("root group: {e}"))?;
@@ -2465,6 +2472,119 @@ fn merge_geolocation_grid(
                             kind,
                             GEO_SR_RESAMPLE_JITTER_M,
                         );
+                    }
+                    // Fill any non-finite uncovered slant-range wings from contained frames whose
+                    // zeroDopplerTime span covers this active row's timestamp.
+                    if !contained_local_indices.is_empty() {
+                        let row_t = merged_time[dst_r];
+                        for &cont_pos in &contained_local_indices {
+                            let c_src = &time_sources[cont_pos];
+                            if row_t + 1e-6 < c_src.start_t || row_t - 1e-6 > c_src.end_t {
+                                continue;
+                            }
+                            let c_times = &c_src.time;
+                            let (tr0, tr1, tfrac) =
+                                match c_times.binary_search_by(|v| v.total_cmp(&row_t)) {
+                                    Ok(i) => (i, i, 0.0),
+                                    Err(0) => (0, 0, 0.0),
+                                    Err(hi) if hi >= c_times.len() => {
+                                        let last = c_times.len() - 1;
+                                        (last, last, 0.0)
+                                    }
+                                    Err(hi) => {
+                                        let lo = hi - 1;
+                                        let dt = c_times[hi] - c_times[lo];
+                                        let frac = if dt > 0.0 {
+                                            ((row_t - c_times[lo]) / dt).clamp(0.0, 1.0)
+                                        } else {
+                                            0.0
+                                        };
+                                        (lo, hi, frac)
+                                    }
+                                };
+                            let (ref cshape, ref cbuf, _) = frame_bufs[cont_pos];
+                            let c_ny = cshape[1];
+                            let c_nx = cshape[2];
+                            let c_sr = &sr_axes[cont_pos];
+                            if c_sr.is_empty() || c_nx != c_sr.len() {
+                                continue;
+                            }
+                            let c_base0 = (h * c_ny + tr0) * c_nx;
+                            let c_base1 = (h * c_ny + tr1) * c_nx;
+                            match kind {
+                                ScalarKind::F64 => {
+                                    let mut y0 = Vec::with_capacity(c_nx);
+                                    let mut y1 = Vec::with_capacity(c_nx);
+                                    for cc in 0..c_nx {
+                                        y0.push(read_f64_elem(cbuf, c_base0 + cc));
+                                        y1.push(read_f64_elem(cbuf, c_base1 + cc));
+                                    }
+                                    for (c, &x) in merged_sr.iter().enumerate() {
+                                        if read_f64_elem(&out_buf, dst_base + c).is_finite() {
+                                            continue;
+                                        }
+                                        let v0 = interp_1d_linear_f64(
+                                            c_sr,
+                                            &y0,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let v1 = interp_1d_linear_f64(
+                                            c_sr,
+                                            &y1,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let val = if v0.is_finite() && v1.is_finite() {
+                                            v0 + tfrac * (v1 - v0)
+                                        } else if v0.is_finite() {
+                                            v0
+                                        } else {
+                                            v1
+                                        };
+                                        if val.is_finite() {
+                                            write_f64_elem(&mut out_buf, dst_base + c, val);
+                                        }
+                                    }
+                                }
+                                ScalarKind::F32 => {
+                                    let mut y0 = Vec::with_capacity(c_nx);
+                                    let mut y1 = Vec::with_capacity(c_nx);
+                                    for cc in 0..c_nx {
+                                        y0.push(read_f32_elem(cbuf, c_base0 + cc) as f64);
+                                        y1.push(read_f32_elem(cbuf, c_base1 + cc) as f64);
+                                    }
+                                    for (c, &x) in merged_sr.iter().enumerate() {
+                                        if read_f32_elem(&out_buf, dst_base + c).is_finite() {
+                                            continue;
+                                        }
+                                        let v0 = interp_1d_linear_f64(
+                                            c_sr,
+                                            &y0,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let v1 = interp_1d_linear_f64(
+                                            c_sr,
+                                            &y1,
+                                            x,
+                                            GEO_SR_RESAMPLE_JITTER_M,
+                                        );
+                                        let val = if v0.is_finite() && v1.is_finite() {
+                                            v0 + tfrac * (v1 - v0)
+                                        } else if v0.is_finite() {
+                                            v0
+                                        } else {
+                                            v1
+                                        };
+                                        if val.is_finite() {
+                                            write_f32_elem(&mut out_buf, dst_base + c, val as f32);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
@@ -4080,6 +4200,35 @@ pub fn execute_nisar_rslc_concat(
         seam_cuts.push(cut.min(total_az));
     }
 
+    let mut row_owner: Vec<usize> = vec![envelope[0]; total_az];
+    for (r, slot) in row_owner.iter_mut().enumerate() {
+        let mut chosen = envelope[0];
+        for (pos, &cut) in seam_cuts.iter().enumerate() {
+            if r >= cut {
+                chosen = envelope[pos + 1];
+            }
+        }
+        *slot = chosen;
+    }
+
+    // Build contiguous row-ownership ranges per envelope frame so every contained (dominated)
+    // frame is verified against EVERY envelope frame that actually owns rows overlapping it.
+    let mut env_owned_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(envelope.len());
+    {
+        let mut r = 0usize;
+        while r < total_az {
+            let ow = row_owner[r];
+            let mut end = r + 1;
+            while end < total_az && row_owner[end] == ow {
+                end += 1;
+            }
+            env_owned_ranges.push((ow, r, end));
+            r = end;
+        }
+    }
+
+    let dominated_indices: Vec<usize> = dominated.iter().map(|&(d, _)| d).collect();
+
     let mut seam_stats: Vec<NisarRslcSeamStats> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     // Per-(freq, pol, frame_pos) constant phase rotation to apply (0.0 for anchor & real NISAR).
@@ -4179,53 +4328,83 @@ pub fn execute_nisar_rslc_concat(
                 rots[envelope[i]] = rots[envelope[i - 1]] + env_pair_dphi[i - 1];
             }
 
-            // Check overlap coherence and align phase for every contained (dominated) frame against
-            // its covering envelope frame (guaranteed: cover.start <= dom.start && dom.end <= cover.end).
-            for &(dom_idx, cover_idx) in &dominated {
-                let cov_start = frames[cover_idx].az_row_start;
-                let cov_end = cov_start.saturating_add(frames[cover_idx].zt_aligned.len());
+            // Verify overlap consistency for every contained (dominated) frame against EVERY
+            // envelope frame that owns rows overlapping it. Fail closed if a contained frame
+            // has zero verified shared finite/non-zero overlap samples!
+            for &(dom_idx, fallback_cover_idx) in &dominated {
                 let dom_start = frames[dom_idx].az_row_start;
                 let dom_end = dom_start.saturating_add(frames[dom_idx].zt_aligned.len());
-                let ov_start = cov_start.max(dom_start);
-                let ov_end = cov_end.min(dom_end);
-                if ov_end <= ov_start {
-                    continue;
-                }
-                let ov_lines = ov_end - ov_start;
-                let cov_col_start = fp.frame_col_starts[cover_idx];
-                let cov_col_end = cov_col_start.saturating_add(fp.frame_col_lens[cover_idx]);
                 let dom_col_start = fp.frame_col_starts[dom_idx];
                 let dom_col_end = dom_col_start.saturating_add(fp.frame_col_lens[dom_idx]);
-                let ov_col_start = cov_col_start.max(dom_col_start);
-                let ov_col_end = cov_col_end.min(dom_col_end);
-                if ov_col_end <= ov_col_start {
-                    continue;
-                }
-                let cov_ds = ordered_files[cover_idx]
-                    .dataset(&ds_path)
-                    .map_err(|e| NisarRslcConcatError::Io(format!("{ds_path}: {e}")))?;
                 let dom_ds = ordered_files[dom_idx]
                     .dataset(&ds_path)
                     .map_err(|e| NisarRslcConcatError::Io(format!("{ds_path}: {e}")))?;
-                let (sampled, coh, phase_diff, amp_ratio) = compute_overlap_coherence(
-                    &cov_ds,
-                    &dom_ds,
-                    kind,
-                    ov_start - cov_start,
-                    ov_start - dom_start,
-                    ov_lines,
-                    ov_col_start - cov_col_start,
-                    ov_col_start - dom_col_start,
-                    ov_col_end - ov_col_start,
-                )
-                .map_err(NisarRslcConcatError::Io)?;
 
-                let mut warn_msg = None;
-                let mut applied_corr = 0.0;
-                if sampled > 0 {
+                let mut total_dom_sampled = 0usize;
+                let mut best_align: Option<(usize, f64)> = None;
+                let mut checked_any_owner = false;
+
+                for &(ow_idx, ow_r0, ow_r1) in &env_owned_ranges {
+                    let ov_start = ow_r0.max(dom_start);
+                    let ov_end = ow_r1.min(dom_end);
+                    if ov_end <= ov_start {
+                        continue;
+                    }
+                    checked_any_owner = true;
+                    let ov_lines = ov_end - ov_start;
+                    let ow_start = frames[ow_idx].az_row_start;
+                    let ow_col_start = fp.frame_col_starts[ow_idx];
+                    let ow_col_end = ow_col_start.saturating_add(fp.frame_col_lens[ow_idx]);
+                    let ov_col_start = ow_col_start.max(dom_col_start);
+                    let ov_col_end = ow_col_end.min(dom_col_end);
+                    let contributes_wing = dom_col_start < ow_col_start || dom_col_end > ow_col_end;
+                    if ov_col_end <= ov_col_start {
+                        if contributes_wing {
+                            return Err(NisarRslcConcatError::IncompatibleSchema {
+                                reason: format!(
+                                    "contained frame F{} has zero shared slant-range overlap with owning frame F{} for {}/{pol}",
+                                    frames[dom_idx].frame_number,
+                                    frames[ow_idx].frame_number,
+                                    fp.name
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    let ow_ds = ordered_files[ow_idx]
+                        .dataset(&ds_path)
+                        .map_err(|e| NisarRslcConcatError::Io(format!("{ds_path}: {e}")))?;
+                    let (sampled, coh, phase_diff, amp_ratio) = compute_overlap_coherence(
+                        &ow_ds,
+                        &dom_ds,
+                        kind,
+                        ov_start - ow_start,
+                        ov_start - dom_start,
+                        ov_lines,
+                        ov_col_start - ow_col_start,
+                        ov_col_start - dom_col_start,
+                        ov_col_end - ov_col_start,
+                    )
+                    .map_err(NisarRslcConcatError::Io)?;
+
+                    if sampled == 0 {
+                        if contributes_wing {
+                            return Err(NisarRslcConcatError::IncompatibleSchema {
+                                reason: format!(
+                                    "contained frame F{} has zero verified shared overlap samples with owning frame F{} for {}/{pol}",
+                                    frames[dom_idx].frame_number,
+                                    frames[ow_idx].frame_number,
+                                    fp.name
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                    total_dom_sampled = total_dom_sampled.saturating_add(sampled);
+
                     if coh < OVERLAP_MIN_COHERENCE {
                         return Err(NisarRslcConcatError::LowOverlapCoherence {
-                            left_frame: frames[cover_idx].frame_number,
+                            left_frame: frames[ow_idx].frame_number,
                             right_frame: frames[dom_idx].frame_number,
                             frequency: fp.name.clone(),
                             polarization: pol.clone(),
@@ -4233,41 +4412,58 @@ pub fn execute_nisar_rslc_concat(
                             min_coherence: OVERLAP_MIN_COHERENCE,
                         });
                     }
+                    let mut warn_msg = None;
+                    let mut applied_corr = 0.0;
                     if phase_diff.abs() > OVERLAP_PHASE_WARN_RAD {
                         let msg = format!(
                             "seam F{}-F{} {}/{pol}: contained overlap ({ov_lines} lines) |phase_diff|={:.4e} rad > {OVERLAP_PHASE_WARN_RAD} (coh={coh:.5}); applying constant phase offset",
-                            frames[cover_idx].frame_number, frames[dom_idx].frame_number, fp.name, phase_diff
+                            frames[ow_idx].frame_number, frames[dom_idx].frame_number, fp.name, phase_diff
                         );
                         warnings.push(msg.clone());
                         warn_msg = Some(msg);
                         applied_corr = phase_diff;
-                        rots[dom_idx] = rots[cover_idx] + phase_diff;
-                    } else {
-                        rots[dom_idx] = rots[cover_idx];
                     }
-                } else {
-                    rots[dom_idx] = rots[cover_idx];
+                    if best_align.is_none_or(|(best_s, _)| sampled > best_s) {
+                        let target_rot = if phase_diff.abs() > OVERLAP_PHASE_WARN_RAD {
+                            rots[ow_idx] + phase_diff
+                        } else {
+                            rots[ow_idx]
+                        };
+                        best_align = Some((sampled, target_rot));
+                    }
+                    let cut_row_global = if dom_start > ow_start {
+                        ov_end
+                    } else {
+                        ov_start
+                    }
+                    .min(total_az);
+                    seam_stats.push(NisarRslcSeamStats {
+                        left_frame: frames[ow_idx].frame_number,
+                        right_frame: frames[dom_idx].frame_number,
+                        frequency: fp.name.clone(),
+                        polarization: pol.clone(),
+                        overlap_lines: ov_lines,
+                        sampled_pixels: sampled,
+                        complex_coherence: coh,
+                        phase_diff_rad: phase_diff,
+                        amp_ratio_right_over_left: amp_ratio,
+                        cut_row_global,
+                        phase_correction_applied_rad: applied_corr,
+                        warning: warn_msg,
+                    });
                 }
-                let cut_row_global = if dom_start > cov_start {
-                    ov_end
-                } else {
-                    ov_start
+
+                if total_dom_sampled == 0 {
+                    return Err(NisarRslcConcatError::IncompatibleSchema {
+                        reason: format!(
+                            "contained frame F{} has zero verified shared overlap samples with covering frame(s) (checked={checked_any_owner}) for {}/{pol}",
+                            frames[dom_idx].frame_number, fp.name
+                        ),
+                    });
                 }
-                .min(total_az);
-                seam_stats.push(NisarRslcSeamStats {
-                    left_frame: frames[cover_idx].frame_number,
-                    right_frame: frames[dom_idx].frame_number,
-                    frequency: fp.name.clone(),
-                    polarization: pol.clone(),
-                    overlap_lines: ov_lines,
-                    sampled_pixels: sampled,
-                    complex_coherence: coh,
-                    phase_diff_rad: phase_diff,
-                    amp_ratio_right_over_left: amp_ratio,
-                    cut_row_global,
-                    phase_correction_applied_rad: applied_corr,
-                    warning: warn_msg,
-                });
+                rots[dom_idx] = best_align
+                    .map(|(_, rot)| rot)
+                    .unwrap_or(rots[fallback_cover_idx]);
             }
 
             // Re-anchor strictly at `anchor_pos` so the primary anchor is always bit-exact (0.0 rad).
@@ -4279,32 +4475,6 @@ pub fn execute_nisar_rslc_concat(
             }
             frame_phase_rot.insert((fp.name.clone(), pol.clone()), rots);
         }
-    }
-
-    // Map each covering envelope frame to the contained (dominated) frames it covers.
-    // Normal envelope seam overlaps keep each row purely owned by one envelope frame
-    // (preserving the existing fill-value padding contract on non-overlapping columns).
-    // Contained (dominated) frames own zero primary rows, so if they extend wider in
-    // slant-range over their azimuth rows, they fill those uncovered slant-range wings.
-    let mut dominated_by_owner: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &(dom_idx, cover_idx) in &dominated {
-        dominated_by_owner
-            .entry(cover_idx)
-            .or_default()
-            .push(dom_idx);
-    }
-
-    // Build global row ownership map strictly from the covering envelope:
-    // invariant: for every r in 0..total_az, frames[row_owner[r]].az_row_start <= r < frames[row_owner[r]].az_row_end.
-    let mut row_owner: Vec<usize> = vec![envelope[0]; total_az];
-    for (r, slot) in row_owner.iter_mut().enumerate() {
-        let mut chosen = envelope[0];
-        for (pos, &cut) in seam_cuts.iter().enumerate() {
-            if r >= cut {
-                chosen = envelope[pos + 1];
-            }
-        }
-        *slot = chosen;
     }
 
     // Check canonical naming & complete artifact identity BEFORE staging.
@@ -4599,92 +4769,88 @@ pub fn execute_nisar_rslc_concat(
                             }
                         }
 
-                        // Fill any uncovered slant-range columns on rows covered by contained
-                        // (dominated) frames owned by `owner` (e.g., contained frame extending
-                        // wider in slant range).
-                        if has_uncovered_cols {
-                            if let Some(dom_list) = dominated_by_owner.get(&owner) {
-                                let strip_end = cur + n_rows;
-                                let mut cuts: Vec<usize> = vec![cur, strip_end];
-                                for &other_idx in dom_list {
+                        // Fill any uncovered slant-range columns on rows covered by ANY contained
+                        // (dominated) frame whose azimuth span intersects this strip — even when
+                        // another envelope frame took ownership of those rows across a seam!
+                        if has_uncovered_cols && !dominated_indices.is_empty() {
+                            let strip_end = cur + n_rows;
+                            let mut cuts: Vec<usize> = vec![cur, strip_end];
+                            for &other_idx in &dominated_indices {
+                                let of = &frames[other_idx];
+                                let o_start = of.az_row_start;
+                                let o_end = o_start.saturating_add(of.zt_aligned.len());
+                                let r0 = o_start.max(cur);
+                                let r1 = o_end.min(strip_end);
+                                if r0 < r1 {
+                                    cuts.push(r0);
+                                    cuts.push(r1);
+                                }
+                            }
+                            cuts.sort_unstable();
+                            cuts.dedup();
+                            let owner_span = (col_start, col_start + col_len);
+                            for rw in cuts.windows(2) {
+                                let sub_r0 = rw[0];
+                                let sub_r1 = rw[1];
+                                if sub_r0 >= sub_r1 {
+                                    continue;
+                                }
+                                let sub_n = sub_r1 - sub_r0;
+                                let mut covered = vec![owner_span];
+                                for &other_idx in &dominated_indices {
                                     let of = &frames[other_idx];
                                     let o_start = of.az_row_start;
                                     let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                    let r0 = o_start.max(cur);
-                                    let r1 = o_end.min(strip_end);
-                                    if r0 < r1 {
-                                        cuts.push(r0);
-                                        cuts.push(r1);
-                                    }
-                                }
-                                cuts.sort_unstable();
-                                cuts.dedup();
-                                let owner_span = (col_start, col_start + col_len);
-                                for rw in cuts.windows(2) {
-                                    let sub_r0 = rw[0];
-                                    let sub_r1 = rw[1];
-                                    if sub_r0 >= sub_r1 {
+                                    if sub_r0 < o_start || sub_r1 > o_end {
                                         continue;
                                     }
-                                    let sub_n = sub_r1 - sub_r0;
-                                    let mut covered = vec![owner_span];
-                                    for &other_idx in dom_list {
-                                        let of = &frames[other_idx];
-                                        let o_start = of.az_row_start;
-                                        let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                        if sub_r0 < o_start || sub_r1 > o_end {
-                                            continue;
-                                        }
-                                        let oc_start = fp.frame_col_starts[other_idx];
-                                        let oc_end =
-                                            oc_start.saturating_add(fp.frame_col_lens[other_idx]);
-                                        let spans = uncovered_col_spans(oc_start, oc_end, &covered);
-                                        if spans.is_empty() {
-                                            continue;
-                                        }
-                                        let other_ds = ordered_files[other_idx]
-                                            .dataset(&format!("/{freq_rel}/{pol}"))
-                                            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
-                                        let o_dphi = rots[other_idx];
-                                        let o_rot = o_dphi.abs() > 1e-12;
-                                        let (o_cos, o_sin) = (o_dphi.cos(), o_dphi.sin());
-                                        let o_local_r = sub_r0 - o_start;
-                                        for (fc0, fc1) in spans {
-                                            let fc_len = fc1 - fc0;
-                                            let fill_src = read_2d_rows_raw(
-                                                &other_ds,
-                                                o_local_r,
-                                                sub_n,
-                                                fc0 - oc_start,
-                                                fc_len,
-                                                elem_size,
-                                            )
-                                            .map_err(NisarRslcConcatError::Io)?;
-                                            for sr in 0..sub_n {
-                                                let dst_rr = (sub_r0 - cur) + sr;
-                                                let s_off = sr * fc_len * elem_size;
-                                                let d_off = (dst_rr * out_cols + fc0) * elem_size;
-                                                buf[d_off..d_off + fc_len * elem_size]
-                                                    .copy_from_slice(
-                                                        &fill_src
-                                                            [s_off..s_off + fc_len * elem_size],
-                                                    );
-                                                if o_rot {
-                                                    for c in 0..fc_len {
-                                                        let idx = dst_rr * out_cols + fc0 + c;
-                                                        if let Some((re, im)) =
-                                                            read_complex_elem(&buf, idx, kind)
-                                                        {
-                                                            write_complex_elem_rotated(
-                                                                &mut buf, idx, kind, re, im, o_cos,
-                                                                o_sin,
-                                                            );
-                                                        }
+                                    let oc_start = fp.frame_col_starts[other_idx];
+                                    let oc_end =
+                                        oc_start.saturating_add(fp.frame_col_lens[other_idx]);
+                                    let spans = uncovered_col_spans(oc_start, oc_end, &covered);
+                                    if spans.is_empty() {
+                                        continue;
+                                    }
+                                    let other_ds = ordered_files[other_idx]
+                                        .dataset(&format!("/{freq_rel}/{pol}"))
+                                        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+                                    let o_dphi = rots[other_idx];
+                                    let o_rot = o_dphi.abs() > 1e-12;
+                                    let (o_cos, o_sin) = (o_dphi.cos(), o_dphi.sin());
+                                    let o_local_r = sub_r0 - o_start;
+                                    for (fc0, fc1) in spans {
+                                        let fc_len = fc1 - fc0;
+                                        let fill_src = read_2d_rows_raw(
+                                            &other_ds,
+                                            o_local_r,
+                                            sub_n,
+                                            fc0 - oc_start,
+                                            fc_len,
+                                            elem_size,
+                                        )
+                                        .map_err(NisarRslcConcatError::Io)?;
+                                        for sr in 0..sub_n {
+                                            let dst_rr = (sub_r0 - cur) + sr;
+                                            let s_off = sr * fc_len * elem_size;
+                                            let d_off = (dst_rr * out_cols + fc0) * elem_size;
+                                            buf[d_off..d_off + fc_len * elem_size].copy_from_slice(
+                                                &fill_src[s_off..s_off + fc_len * elem_size],
+                                            );
+                                            if o_rot {
+                                                for c in 0..fc_len {
+                                                    let idx = dst_rr * out_cols + fc0 + c;
+                                                    if let Some((re, im)) =
+                                                        read_complex_elem(&buf, idx, kind)
+                                                    {
+                                                        write_complex_elem_rotated(
+                                                            &mut buf, idx, kind, re, im, o_cos,
+                                                            o_sin,
+                                                        );
                                                     }
                                                 }
                                             }
-                                            covered.push((fc0, fc1));
                                         }
+                                        covered.push((fc0, fc1));
                                     }
                                 }
                             }
@@ -4863,79 +5029,76 @@ pub fn execute_nisar_rslc_concat(
                             buf[d_off..d_off + row_copy_bytes]
                                 .copy_from_slice(&strip_src[s_off..s_off + row_copy_bytes]);
                         }
-                        if has_uncovered_cols {
-                            if let Some(dom_list) = dominated_by_owner.get(&owner) {
-                                let strip_end = cur + n_rows;
-                                let mut cuts: Vec<usize> = vec![cur, strip_end];
-                                for &other_idx in dom_list {
+                        if has_uncovered_cols && !dominated_indices.is_empty() {
+                            let strip_end = cur + n_rows;
+                            let mut cuts: Vec<usize> = vec![cur, strip_end];
+                            for &other_idx in &dominated_indices {
+                                let of = &frames[other_idx];
+                                let o_start = of.az_row_start;
+                                let o_end = o_start.saturating_add(of.zt_aligned.len());
+                                let r0 = o_start.max(cur);
+                                let r1 = o_end.min(strip_end);
+                                if r0 < r1 {
+                                    cuts.push(r0);
+                                    cuts.push(r1);
+                                }
+                            }
+                            cuts.sort_unstable();
+                            cuts.dedup();
+                            let owner_span = (col_start, col_start + col_len);
+                            for rw in cuts.windows(2) {
+                                let sub_r0 = rw[0];
+                                let sub_r1 = rw[1];
+                                if sub_r0 >= sub_r1 {
+                                    continue;
+                                }
+                                let sub_n = sub_r1 - sub_r0;
+                                let mut covered = vec![owner_span];
+                                for &other_idx in &dominated_indices {
                                     let of = &frames[other_idx];
                                     let o_start = of.az_row_start;
                                     let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                    let r0 = o_start.max(cur);
-                                    let r1 = o_end.min(strip_end);
-                                    if r0 < r1 {
-                                        cuts.push(r0);
-                                        cuts.push(r1);
-                                    }
-                                }
-                                cuts.sort_unstable();
-                                cuts.dedup();
-                                let owner_span = (col_start, col_start + col_len);
-                                for rw in cuts.windows(2) {
-                                    let sub_r0 = rw[0];
-                                    let sub_r1 = rw[1];
-                                    if sub_r0 >= sub_r1 {
+                                    if sub_r0 < o_start || sub_r1 > o_end {
                                         continue;
                                     }
-                                    let sub_n = sub_r1 - sub_r0;
-                                    let mut covered = vec![owner_span];
-                                    for &other_idx in dom_list {
-                                        let of = &frames[other_idx];
-                                        let o_start = of.az_row_start;
-                                        let o_end = o_start.saturating_add(of.zt_aligned.len());
-                                        if sub_r0 < o_start || sub_r1 > o_end {
-                                            continue;
+                                    let oc_start = fp.frame_col_starts[other_idx];
+                                    let oc_end =
+                                        oc_start.saturating_add(fp.frame_col_lens[other_idx]);
+                                    let spans = uncovered_col_spans(oc_start, oc_end, &covered);
+                                    if spans.is_empty() {
+                                        continue;
+                                    }
+                                    let other_m = ordered_files[other_idx]
+                                        .dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
+                                        .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
+                                    let o_local_r = sub_r0 - o_start;
+                                    for (fc0, fc1) in spans {
+                                        let fc_len = fc1 - fc0;
+                                        let fill_bytes = fc_len
+                                            .checked_mul(mask_elem_size)
+                                            .ok_or_else(|| {
+                                                NisarRslcConcatError::Io(
+                                                    "mask fill byte size overflow".to_owned(),
+                                                )
+                                            })?;
+                                        let fill_src = read_2d_rows_raw(
+                                            &other_m,
+                                            o_local_r,
+                                            sub_n,
+                                            fc0 - oc_start,
+                                            fc_len,
+                                            mask_elem_size,
+                                        )
+                                        .map_err(NisarRslcConcatError::Io)?;
+                                        for sr in 0..sub_n {
+                                            let dst_rr = (sub_r0 - cur) + sr;
+                                            let s_off = sr * fill_bytes;
+                                            let d_off = (dst_rr * out_cols + fc0) * mask_elem_size;
+                                            buf[d_off..d_off + fill_bytes].copy_from_slice(
+                                                &fill_src[s_off..s_off + fill_bytes],
+                                            );
                                         }
-                                        let oc_start = fp.frame_col_starts[other_idx];
-                                        let oc_end =
-                                            oc_start.saturating_add(fp.frame_col_lens[other_idx]);
-                                        let spans = uncovered_col_spans(oc_start, oc_end, &covered);
-                                        if spans.is_empty() {
-                                            continue;
-                                        }
-                                        let other_m = ordered_files[other_idx]
-                                            .dataset(&format!("/{freq_rel}/inputDataExceptionMask"))
-                                            .map_err(|e| NisarRslcConcatError::Io(e.to_string()))?;
-                                        let o_local_r = sub_r0 - o_start;
-                                        for (fc0, fc1) in spans {
-                                            let fc_len = fc1 - fc0;
-                                            let fill_bytes = fc_len
-                                                .checked_mul(mask_elem_size)
-                                                .ok_or_else(|| {
-                                                    NisarRslcConcatError::Io(
-                                                        "mask fill byte size overflow".to_owned(),
-                                                    )
-                                                })?;
-                                            let fill_src = read_2d_rows_raw(
-                                                &other_m,
-                                                o_local_r,
-                                                sub_n,
-                                                fc0 - oc_start,
-                                                fc_len,
-                                                mask_elem_size,
-                                            )
-                                            .map_err(NisarRslcConcatError::Io)?;
-                                            for sr in 0..sub_n {
-                                                let dst_rr = (sub_r0 - cur) + sr;
-                                                let s_off = sr * fill_bytes;
-                                                let d_off =
-                                                    (dst_rr * out_cols + fc0) * mask_elem_size;
-                                                buf[d_off..d_off + fill_bytes].copy_from_slice(
-                                                    &fill_src[s_off..s_off + fill_bytes],
-                                                );
-                                            }
-                                            covered.push((fc0, fc1));
-                                        }
+                                        covered.push((fc0, fc1));
                                     }
                                 }
                             }
@@ -5071,10 +5234,14 @@ pub fn execute_nisar_rslc_concat(
                                 }
                             })?;
                         }
-                        // Union valid slant-range interval when a contained (dominated) frame
-                        // extends slant-range coverage on this same azimuth row.
-                        if let Some(dom_list) = dominated_by_owner.get(&owner) {
-                            for &other_idx in dom_list {
+                        // Expand valid slant-range interval ONLY when a contained (dominated) frame
+                        // contributes contiguous wing samples with NO uncopied interior gap.
+                        if !dominated_indices.is_empty() {
+                            let ow_cs = i64::try_from(fp.frame_col_starts[owner]).unwrap_or(0);
+                            let ow_ce = ow_cs.saturating_add(
+                                i64::try_from(fp.frame_col_lens[owner]).unwrap_or(0),
+                            );
+                            for &other_idx in &dominated_indices {
                                 let other_entry = &per_frame[other_idx];
                                 let o_start = frames[other_idx].az_row_start;
                                 let o_end =
@@ -5144,12 +5311,42 @@ pub fn execute_nisar_rslc_concat(
                                             ),
                                         }
                                     })?;
+                                    // Never bridge across an uncopied fill interior gap!
                                     if v0 >= 0 && v1 > v0 {
-                                        v0 = v0.min(ov0);
-                                        v1 = v1.max(ov1);
+                                        if ov0 < v0 && ov1 >= v0 {
+                                            // Contiguous left extension (clipped to copied wing if owner starts right).
+                                            let ext_start = ov0.max(
+                                                i64::try_from(fp.frame_col_starts[other_idx])
+                                                    .unwrap_or(ov0),
+                                            );
+                                            if ext_start < ow_cs && v0 <= ow_cs {
+                                                v0 = v0.min(ext_start);
+                                            }
+                                        }
+                                        if ov1 > v1 && ov0 <= v1 {
+                                            let oc_end = fp.frame_col_starts[other_idx]
+                                                .saturating_add(fp.frame_col_lens[other_idx]);
+                                            let ext_end =
+                                                ov1.min(i64::try_from(oc_end).unwrap_or(ov1));
+                                            if ext_end > ow_ce && v1 >= ow_ce {
+                                                v1 = v1.max(ext_end);
+                                            }
+                                        }
                                     } else {
-                                        v0 = ov0;
-                                        v1 = ov1;
+                                        // Owner had no valid samples on this row: only adopt wing
+                                        // intervals strictly outside owner's column span.
+                                        let oc_end_i = i64::try_from(
+                                            fp.frame_col_starts[other_idx]
+                                                .saturating_add(fp.frame_col_lens[other_idx]),
+                                        )
+                                        .unwrap_or(ov1);
+                                        if ov0 < ow_cs && ov1 <= ow_cs {
+                                            v0 = ov0;
+                                            v1 = ov1;
+                                        } else if ov0 >= ow_ce && ov1 > ow_ce {
+                                            v0 = ov0;
+                                            v1 = ov1.min(oc_end_i);
+                                        }
                                     }
                                 }
                             }
@@ -5432,9 +5629,34 @@ pub fn execute_nisar_rslc_concat(
             None
         }
     };
-    let bounding_polygon_wkt = geo_poly_wkt
-        .or_else(|| union_bbox.map(build_wkt_from_union_bbox))
-        .unwrap_or_else(|| "POLYGON ((0 0 0,1 0 0,1 1 0,0 1 0,0 0 0))".to_owned());
+    // Ensure boundingPolygon encloses ALL contributing frames (including wider interior
+    // contained-frame wings that may not lie on the outer perimeter corners of geolocationGrid).
+    let bounding_polygon_wkt = match (geo_poly_wkt, union_bbox) {
+        (Some(wkt), Some(ub)) => {
+            if let Some(gb) = parse_wkt_bbox(&wkt) {
+                const EPS: f64 = 1e-9;
+                if gb[0] <= ub[0] + EPS
+                    && gb[1] <= ub[1] + EPS
+                    && gb[2] >= ub[2] - EPS
+                    && gb[3] >= ub[3] - EPS
+                {
+                    wkt
+                } else {
+                    build_wkt_from_union_bbox([
+                        gb[0].min(ub[0]),
+                        gb[1].min(ub[1]),
+                        gb[2].max(ub[2]),
+                        gb[3].max(ub[3]),
+                    ])
+                }
+            } else {
+                wkt
+            }
+        }
+        (Some(wkt), None) => wkt,
+        (None, Some(ub)) => build_wkt_from_union_bbox(ub),
+        (None, None) => "POLYGON ((0 0 0,1 0 0,1 1 0,0 1 0,0 0 0))".to_owned(),
+    };
 
     let min_start_utc = frames
         .iter()
@@ -9695,6 +9917,526 @@ mod tests {
         assert_eq!(res.seam_stats[0].overlap_lines, 100);
         assert!(res.seam_stats[0].phase_correction_applied_rad.abs() > 0.3);
         assert!(!res.warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_preserves_contained_wings_across_envelope_seam_change() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("concat-wings-across-seam");
+        let f12 = dir.join("NISAR_L1_PR_RSLC_037_155_A_012_2005_DHDH_A_20261209T223030_20261209T223105_P05036_N_F_J_001_SUBSET.h5");
+        let f13 = dir.join("NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001_SUBSET.h5");
+        let f14 = dir.join("NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001_SUBSET.h5");
+        let out_dir = dir.join("out");
+        let dt = 0.001_f64;
+        let dr = 6.25_f64;
+        let sr_min = 1_025_000.0_f64;
+        // F12: [0, 100), cols [10, 42) (len 32)
+        // F13 (wide contained): [60, 100), cols [0, 52) (left wing [0..10), right wing [42..52))
+        // F14: [80, 150), cols [10, 42) (len 32) -> seam cut between F12 & F14 is row 90!
+        // Rows [90, 100) are owned by F14, NOT F12 — F13's wings MUST survive on rows [90, 100) too!
+        for (path, fnum, gid, az_s, az_n, sr_s, sr_n, bbox, s_utc, e_utc) in [
+            (
+                &f12,
+                12u32,
+                "NISAR_L1_PR_RSLC_037_155_A_012_2005_DHDH_A_20261209T223030_20261209T223105_P05036_N_F_J_001",
+                100.0,
+                100usize,
+                sr_min + 10.0 * dr,
+                32usize,
+                [102.05, 23.0, 102.25, 23.2],
+                "2026-12-09T00:01:40.000000",
+                "2026-12-09T00:01:40.100000",
+            ),
+            (
+                &f13,
+                13u32,
+                "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+                100.0 + 60.0 * dt,
+                40usize,
+                sr_min,
+                52usize,
+                [101.95, 23.1, 102.35, 23.2],
+                "2026-12-09T00:01:40.060000",
+                "2026-12-09T00:01:40.100000",
+            ),
+            (
+                &f14,
+                14u32,
+                "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+                100.0 + 80.0 * dt,
+                70usize,
+                sr_min + 10.0 * dr,
+                32usize,
+                [102.05, 23.15, 102.25, 23.35],
+                "2026-12-09T00:01:40.080000",
+                "2026-12-09T00:01:40.150000",
+            ),
+        ] {
+            synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+                path: path.clone(),
+                band: "LSAR",
+                granule_id: gid,
+                frame_number: fnum,
+                track: 155,
+                pass_dir: "Ascending",
+                epoch_units: "seconds since 2026-12-09T00:00:00",
+                az_start_s: az_s,
+                az_len: az_n,
+                dt,
+                sr_start_m: sr_s,
+                sr_len: sr_n,
+                dr,
+                freqs: &["frequencyA"],
+                pols: &["HH"],
+                use_complex32: false,
+                phase_shift_rad: 0.0,
+                noise_amp: 0.0,
+                flip_quats: false,
+                orbit_pos_offset_m: 0.0,
+                geo_sr_jitter_m: 0.0,
+                geo_bbox: bbox,
+                center_freq_hz: 1.257_5e9,
+                range_bw_hz: 20e6,
+                valid_sample_range: [0, sr_n as u32],
+                has_exc_flag: 0,
+                ident_start_utc: s_utc,
+                ident_end_utc: e_utc,
+            });
+        }
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f12, f13.clone(), f14],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.0, 102.3, 23.35]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("3-frame wide contained wings across seam cut must succeed");
+        assert_eq!(res.total_azimuth_lines, 150);
+        assert_eq!(res.frequency_shapes["frequencyA"], [150, 52]);
+        // Must verify F13 against BOTH F12 (rows 60..90) AND F14 (rows 90..100).
+        assert!(
+            res.seam_stats
+                .iter()
+                .any(|s| s.left_frame == 12 && s.right_frame == 13 && s.overlap_lines == 30),
+            "missing F12-F13 overlap check: {:?}",
+            res.seam_stats
+        );
+        assert!(
+            res.seam_stats
+                .iter()
+                .any(|s| s.left_frame == 14 && s.right_frame == 13 && s.overlap_lines == 10),
+            "missing F14-F13 overlap check: {:?}",
+            res.seam_stats
+        );
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let src13 = H5File::open(&f13).unwrap();
+        let out_ds = out_h5
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+            .unwrap();
+        let src13_ds = src13
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+            .unwrap();
+
+        // Rows [60..100) including rows [90..100) owned by F14 MUST retain F13's left & right wings.
+        let out_left = read_2d_rows_raw(&out_ds, 60, 40, 0, 10, 8).unwrap();
+        let src_left = read_2d_rows_raw(&src13_ds, 0, 40, 0, 10, 8).unwrap();
+        assert_eq!(out_left, src_left, "left wing lost across seam cut 90");
+        let out_right = read_2d_rows_raw(&out_ds, 60, 40, 42, 10, 8).unwrap();
+        let src_right = read_2d_rows_raw(&src13_ds, 0, 40, 42, 10, 8).unwrap();
+        assert_eq!(out_right, src_right, "right wing lost across seam cut 90");
+
+        // boundingPolygon MUST cover F13's wider longitude bounds [101.95, 102.35].
+        let out_bbox = parse_wkt_bbox(&res.bounding_polygon_wkt).expect("valid WKT bbox");
+        assert!(
+            out_bbox[0] <= 101.95 + 1e-6,
+            "west bbox understated: {out_bbox:?}"
+        );
+        assert!(
+            out_bbox[2] >= 102.35 - 1e-6,
+            "east bbox understated: {out_bbox:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_keeps_uncopied_interior_mask_zero_and_never_bridges_valid_samples() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("concat-no-bridge-interior");
+        let f13 = dir.join("NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001_SUBSET.h5");
+        let f14 = dir.join("NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001_SUBSET.h5");
+        let out_dir = dir.join("out");
+        let dt = 0.001_f64;
+        let dr = 6.25_f64;
+        let sr0 = 1_025_000.0_f64;
+        // F13: cols [0, 20), validSamplesSubSwath1 = [0, 15) (cols 15..20 are INVALID inside owner!).
+        // F14 (contained): cols [0, 40), validSamplesSubSwath1 = [0, 40).
+        // Must NOT bridge validSamplesSubSwath1 across the invalid interior [15, 20)!
+        // Mask in F13 is 0 everywhere (valid), mask in F14 wing [20, 40) is 2u16.
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 100,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 20,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.1, 102.15, 23.3],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 15],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 30.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 40,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.15, 102.3, 23.25],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 40],
+            has_exc_flag: 1,
+            ident_start_utc: "2026-12-09T00:01:40.030000",
+            ident_end_utc: "2026-12-09T00:01:40.070000",
+        });
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.1, 102.3, 23.3]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("concat must succeed while preserving uncopied interior validity");
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let (_, vs_bytes, _) = read_dataset_raw_bytes(
+            &out_h5
+                .dataset("/science/LSAR/RSLC/swaths/frequencyA/validSamplesSubSwath1")
+                .unwrap(),
+        )
+        .unwrap();
+        // On row 40 (inside F14), v1 MUST remain 15 — never bridged across [15, 20) to 40!
+        let r40_s = u32::from_le_bytes(vs_bytes[40 * 8..40 * 8 + 4].try_into().unwrap());
+        let r40_e = u32::from_le_bytes(vs_bytes[40 * 8 + 4..40 * 8 + 8].try_into().unwrap());
+        assert_eq!((r40_s, r40_e), (0, 15));
+
+        // On rows outside F14 (e.g., row 10), uncopied right wing mask [20..40) MUST be 0,
+        // while copied wing on row 40 preserves exact F14 mask value (2u16).
+        let mask_ds = out_h5
+            .dataset("/science/LSAR/RSLC/swaths/frequencyA/inputDataExceptionMask")
+            .unwrap();
+        let uncopied_mask = read_2d_rows_raw(&mask_ds, 10, 1, 20, 20, 2).unwrap();
+        assert!(uncopied_mask.iter().all(|&b| b == 0));
+        let copied_wing_mask = read_2d_rows_raw(&mask_ds, 40, 1, 20, 20, 2).unwrap();
+        assert!(copied_wing_mask
+            .chunks_exact(2)
+            .all(|c| u16::from_le_bytes([c[0], c[1]]) == 2));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_fails_closed_when_contained_frame_has_zero_shared_overlap_samples() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("concat-zero-overlap-contained");
+        let f13 = dir.join("NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001_SUBSET.h5");
+        let f14 = dir.join("NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001_SUBSET.h5");
+        let out_dir = dir.join("out");
+        let dt = 0.001_f64;
+        let dr = 6.25_f64;
+        let sr0 = 1_025_000.0_f64;
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 100,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.1, 102.2, 23.3],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 20.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 40,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.15, 102.3, 23.25],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 40],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.020000",
+            ident_end_utc: "2026-12-09T00:01:40.060000",
+        });
+
+        // Zero out all overlapping columns [0, 24) in F14 so shared overlap samples == 0
+        // while the unverified wing [24, 40) remains non-zero!
+        {
+            let h14 = H5File::open_rw(&f14).unwrap();
+            let ds = h14
+                .dataset("/science/LSAR/RSLC/swaths/frequencyA/HH")
+                .unwrap();
+            let mut raw = read_2d_rows_raw(&ds, 0, 40, 0, 40, 8).unwrap();
+            for r in 0..40 {
+                for c in 0..24 {
+                    let off = (r * 40 + c) * 8;
+                    raw[off..off + 8].fill(0);
+                }
+            }
+            let _guard = hdf5_sys::LOCK.lock();
+            unsafe {
+                let tid = H5Dget_type(ds.id());
+                assert!(
+                    H5Dwrite(
+                        ds.id(),
+                        tid,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5s::H5S_ALL,
+                        hdf5_sys::h5p::H5P_DEFAULT,
+                        raw.as_ptr().cast(),
+                    ) >= 0
+                );
+                H5Tclose(tid);
+            }
+            h14.flush().unwrap();
+        }
+
+        let err = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.1, 102.3, 23.3]),
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect_err("zero shared overlap samples on contained frame must fail closed");
+        assert!(
+            matches!(err, NisarRslcConcatError::IncompatibleSchema { .. }),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "failed validation must leave zero staging output directory"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rslc_concat_geolocation_and_bounding_polygon_cover_wider_contained_wing() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("concat-geo-contained-wing");
+        let f13 = dir.join("NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001_SUBSET.h5");
+        let f14 = dir.join("NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001_SUBSET.h5");
+        let out_dir = dir.join("out");
+        let dt = 0.001_f64;
+        let dr = 6.25_f64;
+        let sr0 = 1_025_000.0_f64;
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f13.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001",
+            frame_number: 13,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0,
+            az_len: 100,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 24,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.1, 102.2, 23.3],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 24],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.000000",
+            ident_end_utc: "2026-12-09T00:01:40.100000",
+        });
+        synth_fixture::write_synth_rslc(&synth_fixture::SynthFrameSpec {
+            path: f14.clone(),
+            band: "LSAR",
+            granule_id: "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001",
+            frame_number: 14,
+            track: 155,
+            pass_dir: "Ascending",
+            epoch_units: "seconds since 2026-12-09T00:00:00",
+            az_start_s: 100.0 + 20.0 * dt,
+            az_len: 40,
+            dt,
+            sr_start_m: sr0,
+            sr_len: 40,
+            dr,
+            freqs: &["frequencyA"],
+            pols: &["HH"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [102.0, 23.15, 102.45, 23.25],
+            center_freq_hz: 1.257_5e9,
+            range_bw_hz: 20e6,
+            valid_sample_range: [0, 40],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-12-09T00:01:40.020000",
+            ident_end_utc: "2026-12-09T00:01:40.060000",
+        });
+
+        // Give F14 a strictly wider geolocationGrid slantRange axis while keeping its time inside F13.
+        {
+            let h14 = H5File::open_rw(&f14).unwrap();
+            let g14 = h14
+                .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+                .unwrap();
+            let wider_sr: Vec<f64> = (0..5).map(|c| sr0 + (c as f64) * 1000.0).collect();
+            g14.dataset("slantRange")
+                .unwrap()
+                .write_raw(&wider_sr)
+                .unwrap();
+            let inner_t: Vec<f64> = (0..5).map(|r| 100.2 + (r as f64) * 0.2).collect();
+            g14.dataset("zeroDopplerTime")
+                .unwrap()
+                .write_raw(&inner_t)
+                .unwrap();
+            h14.flush().unwrap();
+        }
+
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![f13, f14],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![],
+            source_granule_ids: vec![],
+            aoi_bbox_wgs84: Some([102.0, 23.1, 102.45, 23.3]),
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("concat must fill wider contained geolocation wing");
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        let geo = out_h5
+            .group("/science/LSAR/RSLC/metadata/geolocationGrid")
+            .unwrap();
+        let out_sr = read_f64_1d(&geo, "slantRange").unwrap();
+        assert!(
+            *out_sr.last().unwrap() >= sr0 + 4000.0 - 1.0,
+            "geolocation slantRange axis must cover wider contained wing: {out_sr:?}"
+        );
+        let (_, cx_bytes, _) =
+            read_dataset_raw_bytes(&geo.dataset("coordinateX").unwrap()).unwrap();
+        let ny = read_f64_1d(&geo, "zeroDopplerTime").unwrap().len();
+        let nx = out_sr.len();
+        let mut wing_has_finite = false;
+        for r in 0..ny {
+            let val = read_f64_elem(&cx_bytes, r * nx + (nx - 1));
+            if val.is_finite() {
+                wing_has_finite = true;
+                assert!(val >= 102.4, "unexpected wing lon {val}");
+            }
+        }
+        assert!(
+            wing_has_finite,
+            "expected finite coordinateX values in wider contained wing column"
+        );
+        let out_bbox = parse_wkt_bbox(&res.bounding_polygon_wkt).expect("valid WKT bbox");
+        assert!(
+            out_bbox[2] >= 102.45 - 1e-6,
+            "boundingPolygon must enclose wider contained wing east bound: {out_bbox:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

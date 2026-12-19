@@ -61,6 +61,7 @@ import {
   updateApplicationDownloadTask,
   type TaskEventProjection,
 } from "@/lib/bridge";
+import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { MAX_UI_TASK_PAGE_SIZE } from "@/lib/coreRestoreProjection";
 import { isReviewedPublicPreviewUrl } from "@/lib/catalogPreview";
 import { hasPendingNisarRecovery } from "@/lib/sourceOperationCoordination";
@@ -2049,6 +2050,7 @@ export function TaskDetailView({
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
+  const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [gacosStatus, setGacosStatus] = useState<Extract<DesktopGacosSubmissionResult, { ok: true }> | null>(null);
   const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
   const [itemQuery, setItemQuery] = useState("");
@@ -2190,6 +2192,33 @@ export function TaskDetailView({
     };
   }, [task.task_id, task.revision, detailKind]);
 
+  useEffect(() => {
+    setLiveSynthesisEvents([]);
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "nisar:subset-mosaic-done",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (payload.task_id !== task.task_id) return;
+        const rawMode = typeof payload.mode === "string" ? payload.mode : null;
+        const rawCode = typeof payload.code === "string" ? payload.code : null;
+        const rawError = typeof payload.error === "string" ? payload.error : null;
+        const isFallback = payload.fallback_separate === true;
+        setLiveSynthesisEvents((prev) => [
+          ...prev,
+          {
+            event_kind: "updated",
+            code: rawCode,
+            payload: {
+              mode: rawMode,
+              fallback_separate: isFallback,
+              code: rawCode ?? rawError,
+            },
+          },
+        ]);
+      },
+    );
+  }, [task.task_id]);
+
   const handleResumeClick = async () => {
     if (!onResume) return;
     setActionError(null);
@@ -2293,13 +2322,15 @@ export function TaskDetailView({
     totalCount: taskPage?.total_count ?? task.items_count ?? null,
   });
   const detailEventLikes: readonly TaskEventLike[] = useMemo(
-    () =>
-      events.map((ev) => ({
+    () => [
+      ...liveSynthesisEvents,
+      ...events.map((ev) => ({
         event_kind: ev.event_kind,
         code: ev.code,
         message_zh: ev.message_zh,
       })),
-    [events],
+    ],
+    [events, liveSynthesisEvents],
   );
   const detailFallbackMeta = useMemo(
     () => taskMultiframeFallbackMeta(task, allPageHierarchyItems, detailEventLikes),

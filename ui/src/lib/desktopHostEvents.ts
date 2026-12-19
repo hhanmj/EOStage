@@ -14,7 +14,8 @@ export type DesktopHostEventName =
   | "workbench:aoi-changed"
   | "workbench:search-updated"
   | "workbench:file-drop"
-  | "app-update:download-progress";
+  | "app-update:download-progress"
+  | "nisar:subset-mosaic-done";
 
 export type WorkbenchFileDropEvent = {
   kind: "hover" | "over" | "drop" | "cancel";

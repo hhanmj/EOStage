@@ -2625,7 +2625,8 @@ export interface TaskStitchMeta {
 
 export interface TaskMultiframeFallbackMeta {
   mode: TaskStitchMode;
-  reason: string | null;
+  code: string | null;
+  reason: string;
   frameSpan: string | null;
   constituentFrames: string[];
 }
@@ -2672,29 +2673,76 @@ function isFallbackStatusValue(val: unknown): boolean {
   return typeof val === "string" && val.trim().toLowerCase() === "fallback_separate";
 }
 
-function sanitizeMultiframeDiagnostic(raw: unknown): string | null {
+const STATIC_MULTIFRAME_CODE_RE =
+  /^NISAR_(?:RSLC_CONCAT|L2_MOSAIC)_[A-Z0-9_]{1,48}$/;
+
+function extractAllowlistedMultiframeCode(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  let cleaned = raw.trim();
-  if (!cleaned) return null;
-  // Strip local filesystem absolute paths (POSIX & Windows) and signed URL query strings.
-  cleaned = cleaned
-    .replace(/https?:\/\/\S+\?\S+/gi, "[url]")
-    .replace(/[A-Za-z]:\\(?:[^\s"'`,;)]+\\)*[^\s"'`,;)]+/g, "[path]")
-    .replace(/(?:^|(?<=[\s("'`,:=]))\/(?:Users|Volumes|home|tmp|var|private|opt|root|mnt|data)\/[^\s"'`,;)]+/gi, "[path]")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return null;
-  if (cleaned.length > 180) {
-    cleaned = `${cleaned.slice(0, 177).trimEnd()}…`;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (STATIC_MULTIFRAME_CODE_RE.test(trimmed)) {
+    return trimmed;
   }
-  return cleaned;
+  const tokens = trimmed.split(/[^A-Z0-9_]+/);
+  for (const tok of tokens) {
+    if (STATIC_MULTIFRAME_CODE_RE.test(tok)) {
+      return tok;
+    }
+  }
+  return null;
+}
+
+/**
+ * Maps an allowlisted static multiframe diagnostic code to a localized user-facing reason.
+ * Never echoes arbitrary raw text, paths, URLs, or bearer tokens.
+ */
+export function resolveMultiframeFallbackReason(code: string | null): string {
+  if (!code || !STATIC_MULTIFRAME_CODE_RE.test(code)) {
+    return t("downloads.detail.stitchFallbackReasonGeneric");
+  }
+  switch (code) {
+    case "NISAR_RSLC_CONCAT_GRID_MISMATCH":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_RANGE_GRID":
+    case "NISAR_L2_MOSAIC_GRID_MISMATCH":
+    case "NISAR_L2_MOSAIC_CROSS_UTM":
+    case "NISAR_L2_MOSAIC_INCOMPATIBLE_GRID":
+      return t("downloads.detail.stitchFallbackCodeGridMismatch");
+    case "NISAR_RSLC_CONCAT_PHASE_MISMATCH":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_PHASE":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_AZIMUTH_SPACING":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_EPOCH":
+    case "NISAR_RSLC_CONCAT_AZIMUTH_GAP":
+      return t("downloads.detail.stitchFallbackCodePhaseMismatch");
+    case "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE":
+    case "NISAR_L2_MOSAIC_LOW_OVERLAP_COHERENCE":
+      return t("downloads.detail.stitchFallbackCodeLowCoherence");
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_ORBIT":
+    case "NISAR_RSLC_CONCAT_INCOMPATIBLE_SCHEMA":
+    case "NISAR_RSLC_CONCAT_PASS_MISMATCH":
+    case "NISAR_RSLC_CONCAT_NON_CONTIGUOUS_FRAMES":
+    case "NISAR_L2_MOSAIC_INCOMPATIBLE_SCHEMA":
+      return t("downloads.detail.stitchFallbackCodeOrbitMismatch");
+    case "NISAR_RSLC_CONCAT_IO":
+    case "NISAR_RSLC_CONCAT_VERIFY_FAILED":
+    case "NISAR_L2_MOSAIC_IO":
+    case "NISAR_L2_MOSAIC_VERIFY_FAILED":
+      return t("downloads.detail.stitchFallbackCodeIo");
+    case "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP":
+    case "NISAR_L2_MOSAIC_INCOMPLETE_GROUP":
+      return t("downloads.detail.stitchFallbackCodeIncompleteGroup");
+    case "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED":
+    case "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED":
+      return t("downloads.detail.stitchFallbackCodeStoreUpdate");
+    default:
+      return t("downloads.detail.stitchFallbackReasonGeneric");
+  }
 }
 
 function inspectMultiframeFallbackRecord(
   record: Record<string, unknown> | null | undefined,
-): { found: boolean; mode: TaskStitchMode | null; reason: string | null; frameSpan: string | null; frames: string[] } {
+): { found: boolean; mode: TaskStitchMode | null; code: string | null; frameSpan: string | null; frames: string[] } {
   if (!record || typeof record !== "object") {
-    return { found: false, mode: null, reason: null, frameSpan: null, frames: [] };
+    return { found: false, mode: null, code: null, frameSpan: null, frames: [] };
   }
   let found =
     record.fallback_separate === true ||
@@ -2717,13 +2765,15 @@ function inspectMultiframeFallbackRecord(
     if (readBoolFlag(record, "concat_adjacent_rslc_frames")) mode = "rslc_concat";
     else if (readBoolFlag(record, "mosaic_adjacent_frames")) mode = "l2_mosaic";
   }
-  let reason =
-    sanitizeMultiframeDiagnostic(record.multiframe_fallback_reason) ??
-    sanitizeMultiframeDiagnostic(record.fallback_reason) ??
-    sanitizeMultiframeDiagnostic(record.multiframe_diagnostic) ??
+  let code =
+    extractAllowlistedMultiframeCode(record.code) ??
+    extractAllowlistedMultiframeCode(record.multiframe_fallback_code) ??
+    extractAllowlistedMultiframeCode(record.multiframe_fallback_reason) ??
+    extractAllowlistedMultiframeCode(record.fallback_reason) ??
+    extractAllowlistedMultiframeCode(record.multiframe_diagnostic) ??
     (found
-      ? sanitizeMultiframeDiagnostic(record.diagnostic) ??
-        sanitizeMultiframeDiagnostic(record.error)
+      ? extractAllowlistedMultiframeCode(record.diagnostic) ??
+        extractAllowlistedMultiframeCode(record.error)
       : null);
   let frameSpan: string | null =
     typeof record.frame_span_token === "string" && record.frame_span_token.trim()
@@ -2747,7 +2797,7 @@ function inspectMultiframeFallbackRecord(
           const level = typeof mRec.product_level === "string" ? mRec.product_level.trim().toUpperCase() : "";
           mode = level === "RSLC" ? "rslc_concat" : "l2_mosaic";
         }
-        reason = reason ?? sanitizeMultiframeDiagnostic(gRec.diagnostic);
+        code = code ?? extractAllowlistedMultiframeCode(gRec.diagnostic);
         if (!frameSpan && typeof gRec.frame_span_token === "string" && gRec.frame_span_token.trim()) {
           frameSpan = gRec.frame_span_token.trim();
         }
@@ -2755,13 +2805,13 @@ function inspectMultiframeFallbackRecord(
       }
     }
   }
-  return { found, mode, reason, frameSpan, frames };
+  return { found, mode, code, frameSpan, frames };
 }
 
 /**
  * Detects when a task requested cross-frame concatenation/mosaic (`l2_mosaic` or `rslc_concat`)
  * and recorded `fallback_separate` in task metadata, item metadata, manifest snapshot, or events.
- * Always returns sanitized diagnostic text (never leaking local absolute paths or tokens).
+ * Uses a strict static-code allowlist — NEVER echoes raw diagnostic text, paths, URLs, or tokens.
  */
 export function taskMultiframeFallbackMeta(
   task: NisarTaskClassificationInput | null | undefined,
@@ -2782,7 +2832,7 @@ export function taskMultiframeFallbackMeta(
 
   let found = false;
   let mode: TaskStitchMode | null = null;
-  let reason: string | null = null;
+  let code: string | null = null;
   let frameSpan: string | null = null;
   const frames: string[] = [];
 
@@ -2790,7 +2840,7 @@ export function taskMultiframeFallbackMeta(
     const info = inspectMultiframeFallbackRecord(rec);
     if (info.found) found = true;
     mode = mode ?? info.mode;
-    reason = reason ?? info.reason;
+    code = code ?? info.code;
     frameSpan = frameSpan ?? info.frameSpan;
     if (info.frames.length > 0) frames.push(...info.frames);
   };
@@ -2828,14 +2878,15 @@ export function taskMultiframeFallbackMeta(
         if (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)) mode = "l2_mosaic";
         else mode = "rslc_concat";
       }
-      reason = reason ?? sanitizeMultiframeDiagnostic(msgText || codeText);
+      code = code ?? extractAllowlistedMultiframeCode(codeText) ?? extractAllowlistedMultiframeCode(msgText);
     }
   }
 
   if (!found) return null;
   return {
     mode: mode ?? "rslc_concat",
-    reason,
+    code,
+    reason: resolveMultiframeFallbackReason(code),
     frameSpan,
     constituentFrames: [...new Set(frames)],
   };
