@@ -1263,13 +1263,13 @@ fn derive_subset_collision_digest(req: &NisarMultilevelSubsetRequest) -> String 
     format!("{:x}", hasher.finalize())
 }
 
-enum NoClobberPromoteOutcome {
+pub(crate) enum NoClobberPromoteOutcome {
     Promoted,
     TargetExists,
 }
 
 #[cfg(windows)]
-fn try_promote_no_clobber_once(
+pub(crate) fn try_promote_no_clobber_once(
     part_path: &Path,
     target_path: &Path,
 ) -> Result<NoClobberPromoteOutcome, String> {
@@ -1386,7 +1386,7 @@ fn try_promote_no_clobber_exclusive_create_fallback(
 }
 
 #[cfg(unix)]
-fn try_promote_no_clobber_once(
+pub(crate) fn try_promote_no_clobber_once(
     part_path: &Path,
     target_path: &Path,
 ) -> Result<NoClobberPromoteOutcome, String> {

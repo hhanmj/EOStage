@@ -6113,6 +6113,10 @@ pub struct NisarWriteMultiframeManifestRequest {
     pub band: String,
     pub bbox_wgs84: [f64; 4],
     pub granule_ids: Vec<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub completed_outputs: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
 }
 
 #[tauri::command]
@@ -6121,13 +6125,37 @@ pub async fn application_nisar_write_multiframe_manifest(
     request: NisarWriteMultiframeManifestRequest,
 ) -> Result<serde_json::Value, ShellError> {
     validate_application_window(&window)?;
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
     tauri::async_runtime::spawn_blocking(move || {
+        let completed_from_store = match (&request.completed_outputs, request.task_id.as_deref()) {
+            (Some(_), _) => None,
+            (None, Some(task_id)) => Some(
+                service
+                    .completed_download_destinations_for_task(task_id)
+                    .map_err(|err| {
+                        ShellError::application_service_with_context(
+                            "V3_NISAR_MULTIFRAME_MANIFEST_FAILED",
+                            err.to_string(),
+                        )
+                    })?,
+            ),
+            (None, None) => None,
+        };
+        let completed_ref = request
+            .completed_outputs
+            .as_ref()
+            .or(completed_from_store.as_ref());
         crate::geodata_tools::write_nisar_multiframe_manifest_for_granules(
             &request.output_dir,
             &request.product_level,
             &request.band,
             request.bbox_wgs84,
             &request.granule_ids,
+            completed_ref,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_NISAR_MULTIFRAME_MANIFEST_FAILED", err)

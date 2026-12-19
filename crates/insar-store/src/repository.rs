@@ -4137,11 +4137,17 @@ fn external_subset_request_identity(
         .unwrap_or_default();
     datasets.sort();
     datasets.dedup();
+    let mosaic_adjacent_frames = item
+        .metadata
+        .get("mosaic_adjacent_frames")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let identity = serde_json::json!({
         "bbox": [min_lon, min_lat, max_lon, max_lat],
         "frequencies": frequencies,
         "datasets": datasets,
         "output_root": normalize_external_dedup_path(output_root).to_string_lossy(),
+        "mosaic_adjacent_frames": mosaic_adjacent_frames,
     });
     Some(format!(
         "{:x}",
