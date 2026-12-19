@@ -218,6 +218,7 @@ export interface ManualWorkbenchProps {
   aoiLabel: string;
   onReplaceAoi: (geometry: Record<string, unknown> | null, label: string, bbox: [number, number, number, number] | null) => Promise<void>;
   onImportVectorSuccess: (geometry: Record<string, unknown>, bbox: Bbox, aoiLabel: string) => void;
+  aoiErrorResetRevision?: number;
   startDate: string | null;
   endDate: string | null;
   onStartDateChange: (startDate: string) => void;
@@ -401,6 +402,7 @@ export function ManualWorkbench({
   aoiLabel,
   onReplaceAoi,
   onImportVectorSuccess,
+  aoiErrorResetRevision,
   startDate,
   endDate,
   onStartDateChange,
@@ -1589,6 +1591,7 @@ export function ManualWorkbench({
         onReplaceAoi={onReplaceAoi}
         onPreviewAdminGeometry={setAdminPreviewGeometry}
         onImportVectorSuccess={onImportVectorSuccess}
+        aoiErrorResetRevision={aoiErrorResetRevision}
         startDate={startDate}
         endDate={endDate}
         onStartDateChange={onStartDateChange}

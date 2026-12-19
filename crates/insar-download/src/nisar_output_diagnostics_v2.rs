@@ -92,6 +92,21 @@ pub(crate) fn nisar_v2_output_refusal(
             Some((required, available)),
             true,
         ),
+        V2OutputAdmissionRefusal::StagingDiskSpace {
+            required,
+            available,
+        } => failure(
+            stage,
+            "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT",
+            format!(
+                "本机稀疏缓存所在磁盘剩余空间不足：需要约 {} MiB，可用 {} MiB，未生成文件。{network}{KEPT}。\
+                 请释放本机缓存盘空间后重试，已下载的分段不会重新下载。",
+                mib(required),
+                mib(available)
+            ),
+            Some((required, available)),
+            true,
+        ),
     }
 }
 
@@ -154,14 +169,24 @@ pub(crate) fn nisar_v2_writer_failure_zh(
             Some((required, available)),
             true,
         ),
-        NisarSubsetWriteError::Persistence => (
-            format!(
-                "写入或复核读取裁剪文件时本地磁盘读写失败（磁盘可能已满、文件被其他程序占用或暂时无法读取），\
-                 文件未发布。{KEPT}；检查磁盘后{REGENERATES}。"
-            ),
-            None,
-            true,
-        ),
+        NisarSubsetWriteError::Persistence => {
+            #[cfg(feature = "nisar-subset-production")]
+            let subreason =
+                crate::nisar_subset_writer::take_last_nisar_v2_writer_validation_subreason();
+            #[cfg(not(feature = "nisar-subset-production"))]
+            let subreason: Option<String> = None;
+            let detail = match subreason {
+                Some(reason) => format!(
+                    "写入或复核读取裁剪文件时本地磁盘读写失败（{reason}；磁盘可能已满、文件被其他程序占用或暂时无法读取），\
+                     文件未发布。{KEPT}；检查磁盘后{REGENERATES}。"
+                ),
+                None => format!(
+                    "写入或复核读取裁剪文件时本地磁盘读写失败（磁盘可能已满、文件被其他程序占用或暂时无法读取），\
+                     文件未发布。{KEPT}；检查磁盘后{REGENERATES}。"
+                ),
+            };
+            (detail, None, true)
+        }
         NisarSubsetWriteError::AtomicPromotion => (
             format!(
                 "裁剪文件已生成并通过复核，但发布到输出目录失败（目标可能被其他程序占用）。{KEPT}；\
@@ -182,26 +207,45 @@ pub(crate) fn nisar_v2_writer_failure_zh(
             None,
             false,
         ),
-        NisarSubsetWriteError::PostWriteScienceValidation => (
-            format!(
-                "生成的裁剪文件与已下载的源数据逐位复核不一致，文件未发布。{KEPT}；{NO_REPAIR}。"
-            ),
-            None,
-            false,
-        ),
+        NisarSubsetWriteError::PostWriteScienceValidation => {
+            #[cfg(feature = "nisar-subset-production")]
+            let subreason =
+                crate::nisar_subset_writer::take_last_nisar_v2_writer_validation_subreason();
+            #[cfg(not(feature = "nisar-subset-production"))]
+            let subreason: Option<String> = None;
+            let detail = match subreason {
+                Some(reason) => format!(
+                    "生成的裁剪文件与已下载的源数据逐位复核不一致，文件未发布（{reason}）。{KEPT}；{NO_REPAIR}。"
+                ),
+                None => format!(
+                    "生成的裁剪文件与已下载的源数据逐位复核不一致，文件未发布。{KEPT}；{NO_REPAIR}。"
+                ),
+            };
+            (detail, None, false)
+        }
         NisarSubsetWriteError::ManifestInvalid => (
             format!("裁剪结果清单（sidecar）与复核结果不一致。{KEPT}；{NO_REPAIR}。"),
             None,
             false,
         ),
-        NisarSubsetWriteError::RecoveryInvalid => (
-            format!(
-                "输出目录中上次写出遗留的文件或恢复记录与本任务不一致，未覆盖已有文件。{KEPT}；\
-                 {NO_REPAIR}，不要手动删除恢复记录。"
-            ),
-            None,
-            false,
-        ),
+        NisarSubsetWriteError::RecoveryInvalid => {
+            #[cfg(feature = "nisar-subset-production")]
+            let subreason =
+                crate::nisar_subset_writer::take_last_nisar_v2_writer_validation_subreason();
+            #[cfg(not(feature = "nisar-subset-production"))]
+            let subreason: Option<String> = None;
+            let detail = match subreason {
+                Some(reason) => format!(
+                    "输出目录中上次写出遗留的文件或恢复记录与本任务不一致，未覆盖已有文件（{reason}）。{KEPT}；\
+                     {NO_REPAIR}，不要手动删除恢复记录。"
+                ),
+                None => format!(
+                    "输出目录中上次写出遗留的文件或恢复记录与本任务不一致，未覆盖已有文件。{KEPT}；\
+                     {NO_REPAIR}，不要手动删除恢复记录。"
+                ),
+            };
+            (detail, None, false)
+        }
         NisarSubsetWriteError::IncompleteScienceAuthority => (
             format!(
                 "写出前复核已下载的分段未通过（断点或分段材料与记录不一致），未生成文件。{KEPT}；{NO_REPAIR}。"

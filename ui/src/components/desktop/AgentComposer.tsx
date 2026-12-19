@@ -929,7 +929,7 @@ export function AgentComposer({
                     title={att.localPath}
                     className="inline-flex max-w-[360px] items-center gap-1.5 rounded-[8px] border border-sp-line bg-sp-surface-muted px-2.5 py-1.5 text-xs text-sp-text"
                   >
-                    <span className="shrink-0 rounded bg-sp-accent/12 px-1.5 py-0.5 text-[11px] font-semibold text-sp-accent">
+                    <span className="shrink-0 rounded bg-sp-accent/12 px-1.5 py-0.5 text-xs font-semibold text-sp-accent">
                       {att.gisKind === "raster"
                         ? t("agent.composer.gisRefRasterBadge")
                         : t("agent.composer.gisRefVectorBadge")}
@@ -942,7 +942,7 @@ export function AgentComposer({
                     )}
                     {att.gisSummary && (
                       <span
-                        className="hidden sm:inline shrink-0 max-w-[140px] truncate text-[11px] text-sp-text-secondary"
+                        className="hidden sm:inline shrink-0 max-w-[140px] truncate text-xs text-sp-text-secondary"
                         title={att.gisSummary}
                       >
                         {att.gisSummary}
@@ -961,7 +961,7 @@ export function AgentComposer({
                             setLoadingGisAttachmentId((prev) => (prev === att.id ? null : prev));
                           });
                         }}
-                        className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-[11px] font-medium text-sp-text-secondary hover:border-sp-accent hover:text-sp-accent disabled:opacity-50 cursor-pointer"
+                        className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary hover:border-sp-accent hover:text-sp-accent disabled:opacity-50 cursor-pointer"
                       >
                         <MapPin className="h-3 w-3 shrink-0" />
                         <span>{t("agent.composer.gisRefLoadToMap")}</span>
@@ -1013,7 +1013,7 @@ export function AgentComposer({
               className="mb-1.5 flex items-center gap-1.5 px-1 text-xs text-sp-text-secondary"
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
-              <span className="min-w-0 truncate">{effectiveAttachmentError}</span>
+              <span className="min-w-0 truncate" title={effectiveAttachmentError}>{effectiveAttachmentError}</span>
             </div>
           )}
           {(selectedSkills.length > 0 || inlineEntityTokens.length > 0) && (

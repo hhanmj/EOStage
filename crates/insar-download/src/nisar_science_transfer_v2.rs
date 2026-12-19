@@ -1719,6 +1719,130 @@ impl NisarSubsetScienceAccountingV2 {
     }
 }
 
+/// Verified completed science range bytes recorded in `science-checkpoint-v2.json`
+/// for the matching task, item, physical plan, live workspace/part/source
+/// execution bindings, canonical digest, range invariants, and actual SHA-256
+/// bytes read back from `ranges.part`. Returns `0` on any missing file,
+/// tampering, binding mismatch, or byte corruption (fail closed).
+pub(crate) fn verified_completed_science_bytes_from_checkpoint_v2(
+    workspace: &Hdf5RangeWorkspaceV1,
+    work: &DownloadWork,
+    physical_plan: &NisarSubsetPhysicalExecutionPlanV2,
+    remote_source: &NisarSubsetScienceRemoteSourceV2,
+) -> u64 {
+    let Ok(Some(raw)) = workspace.load_science_checkpoint_v2() else {
+        return 0;
+    };
+    let Ok(checkpoint) = parse_checkpoint_canonical_json(&raw) else {
+        return 0;
+    };
+    let Ok((workspace_canonical_path, workspace_identity)) =
+        workspace.bound_workspace_identity_v2()
+    else {
+        return 0;
+    };
+    let Ok((mut part, part_identity_sha256, _mutation_marker)) =
+        workspace.reopen_science_part_for_writer_v2(physical_plan.source_size())
+    else {
+        return 0;
+    };
+    let Ok(lineage_key_sha256) = lineage_key_sha256(work, physical_plan) else {
+        return 0;
+    };
+    let Ok(execution_binding_sha256) = execution_binding_sha256(
+        &lineage_key_sha256,
+        physical_plan,
+        remote_source,
+        &workspace_canonical_path,
+        &workspace_identity,
+    ) else {
+        return 0;
+    };
+    let Ok(planned_ranges) = physical_plan.execution_transfer_ranges() else {
+        return 0;
+    };
+    let Ok(recomputed_sha256) = checkpoint.recompute_sha256() else {
+        return 0;
+    };
+    let budget = physical_plan.budget_projection();
+    if checkpoint.checkpoint_contract != SCIENCE_CHECKPOINT_CONTRACT_V2
+        || checkpoint.schema_version != SCIENCE_CHECKPOINT_SCHEMA_VERSION_V2
+        || checkpoint.workspace_canonical_path != workspace_canonical_path
+        || checkpoint.workspace_identity != workspace_identity
+        || checkpoint.lineage_key_sha256 != lineage_key_sha256
+        || checkpoint.execution_binding_sha256 != execution_binding_sha256
+        || checkpoint.part_identity_sha256 != part_identity_sha256
+        || checkpoint.task_id != work.task.task_id
+        || checkpoint.item_id != work.item.item_id
+        || checkpoint.prepared_intent_sha256 != physical_plan.prepared_intent_sha256()
+        || checkpoint.final_plan_sha256 != physical_plan.final_plan_sha256()
+        || checkpoint.physical_plan_sha256 != physical_plan.physical_plan_sha256()
+        || checkpoint.inventory_sha256 != physical_plan.inventory_sha256()
+        || checkpoint.inventory_evidence_sha256 != physical_plan.inventory_evidence_sha256()
+        || checkpoint.source_graph_sha256 != physical_plan.source_graph_sha256()
+        || checkpoint.source_product_identity != *physical_plan.source_product_identity()
+        || checkpoint.source_asset_identity != *physical_plan.source_asset_identity()
+        || checkpoint.source_validator != *physical_plan.source_validator()
+        || checkpoint.source_validator_sha256 != physical_plan.source_validator_sha256()
+        || checkpoint.source_size != physical_plan.source_size()
+        || checkpoint.planned_ranges != planned_ranges
+        || checkpoint.committed_planning_request_count != budget.committed_planning_request_count()
+        || checkpoint.committed_planning_response_body_bytes
+            != budget.committed_planning_response_body_bytes()
+        || !valid_sha256(&checkpoint.lineage_key_sha256)
+        || !valid_sha256(&checkpoint.execution_binding_sha256)
+        || !valid_sha256(&checkpoint.part_identity_sha256)
+        || !valid_sha256(&checkpoint.checkpoint_sha256)
+        || recomputed_sha256 != checkpoint.checkpoint_sha256
+        || checkpoint.completed_ranges.len() > checkpoint.planned_ranges.len()
+    {
+        return 0;
+    }
+    let mut completed_bytes = 0_u64;
+    let mut previous_index = None;
+    let mut seen_leader_indices = std::collections::BTreeSet::new();
+    for completed in &checkpoint.completed_ranges {
+        let index = usize::from(completed.index);
+        let Some(planned) = checkpoint.planned_ranges.get(index) else {
+            return 0;
+        };
+        let request_count_valid = match completed.coalesced_with_range_index {
+            Some(leader_idx) => {
+                completed.request_count == 0
+                    && leader_idx < completed.index
+                    && seen_leader_indices.contains(&leader_idx)
+            }
+            None => {
+                seen_leader_indices.insert(completed.index);
+                completed.request_count > 0
+            }
+        };
+        if previous_index.is_some_and(|previous| previous >= completed.index)
+            || completed.start != planned.start()
+            || completed.end_exclusive != planned.end_exclusive()
+            || !request_count_valid
+            || !valid_sha256(&completed.response_sha256)
+            || !completed
+                .allocated_range_evidence
+                .covers_exactly(completed.start, completed.end_exclusive)
+        {
+            return 0;
+        }
+        previous_index = Some(completed.index);
+        let Ok(len) = planned.len() else {
+            return 0;
+        };
+        let Some(next_total) = completed_bytes.checked_add(len) else {
+            return 0;
+        };
+        completed_bytes = next_total;
+    }
+    if verify_completed_material_with_observer(&mut part, &checkpoint, |_| {}, &|| None).is_err() {
+        return 0;
+    }
+    completed_bytes
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NisarSubsetScienceTransferResultV2 {
     complete: bool,
@@ -2281,6 +2405,7 @@ pub(crate) struct NisarSubsetScienceRangeExecutorV2 {
     http: std::sync::Arc<HttpTransfer>,
     asset: std::sync::Arc<ResolvedAsset>,
     body_activity: Option<crate::transfer_activity::TaskBodyActivity>,
+    bearer_auth_hook: Option<std::sync::Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>>,
     #[cfg(test)]
     after_commit_hook: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
@@ -2322,6 +2447,7 @@ impl NisarSubsetScienceRangeExecutorV2 {
             http,
             asset,
             body_activity: None,
+            bearer_auth_hook: None,
             #[cfg(test)]
             after_commit_hook: None,
             #[cfg(test)]
@@ -2438,6 +2564,14 @@ impl NisarSubsetScienceRangeExecutorV2 {
         activity: crate::transfer_activity::TaskBodyActivity,
     ) -> Self {
         self.body_activity = Some(activity);
+        self
+    }
+
+    pub(crate) fn with_bearer_auth_hook(
+        mut self,
+        hook: std::sync::Arc<dyn crate::nisar_planning_v2::NisarBearerAuthHookV2>,
+    ) -> Self {
+        self.bearer_auth_hook = Some(hook);
         self
     }
 
@@ -3522,14 +3656,39 @@ impl NisarSubsetScienceRangeExecutorV2 {
             request_slots.set(remaining);
             true
         };
-        let outcome = self.http.send_resolved_exact_range_once_with_request_gate(
-            initial_asset.as_ref(),
-            start,
-            end_exclusive,
-            strong_etag,
-            &stopped,
-            &reserve_request,
-        );
+        let proactive_bearer = if let Some(hook) = &self.bearer_auth_hook {
+            match hook.current_bearer(control) {
+                Ok(bearer) => bearer,
+                Err(auth_err) => {
+                    return failure_with(
+                        if control.is_cancelled() || control.is_paused() {
+                            stop_error(control)
+                        } else if auth_err.is_transient() {
+                            NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
+                        } else {
+                            NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
+                        },
+                        0,
+                        0,
+                        None,
+                        Some(auth_err.diagnostic()),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = self
+            .http
+            .send_resolved_exact_range_once_with_request_gate_and_bearer(
+                initial_asset.as_ref(),
+                start,
+                end_exclusive,
+                strong_etag,
+                proactive_bearer.as_ref().map(|(token, _)| token),
+                &stopped,
+                &reserve_request,
+            );
         let (mut response, mut request_count) = match outcome {
             ExactRangeSendOutcome::Response {
                 response,
@@ -3567,10 +3726,110 @@ impl NisarSubsetScienceRangeExecutorV2 {
                 );
             }
         };
-        if matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
+        let mut bearer_refresh_attempted = false;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let (Some(hook), Some((_, failed_generation))) =
+                (&self.bearer_auth_hook, proactive_bearer.as_ref())
+            {
+                bearer_refresh_attempted = true;
+                if request_slots.get() == 0 {
+                    return failure(
+                        NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                        request_count,
+                        0,
+                    );
+                }
+                let (refreshed_token, _) =
+                    match hook.refresh_after_rejection(*failed_generation, control) {
+                        Ok(refreshed) => refreshed,
+                        Err(auth_err) => {
+                            return failure_with(
+                                if control.is_cancelled() || control.is_paused() {
+                                    stop_error(control)
+                                } else if auth_err.is_transient() {
+                                    NisarSubsetScienceTransferErrorV2::AuthRefreshTransient
+                                } else {
+                                    NisarSubsetScienceTransferErrorV2::AuthRefreshFailed
+                                },
+                                request_count,
+                                0,
+                                Some(StatusCode::UNAUTHORIZED.as_u16()),
+                                Some(auth_err.diagnostic()),
+                            );
+                        }
+                    };
+                drop(response);
+                let retry = self
+                    .http
+                    .send_resolved_exact_range_once_with_request_gate_and_bearer(
+                        initial_asset.as_ref(),
+                        start,
+                        end_exclusive,
+                        strong_etag,
+                        Some(&refreshed_token),
+                        &stopped,
+                        &reserve_request,
+                    );
+                let (retry_response, retry_count) = match retry {
+                    ExactRangeSendOutcome::Response {
+                        response,
+                        request_count,
+                    } => (response, request_count),
+                    ExactRangeSendOutcome::Cancelled {
+                        request_count: retry_count,
+                    } => {
+                        return failure(
+                            stop_error(control),
+                            request_count.saturating_add(retry_count),
+                            0,
+                        );
+                    }
+                    ExactRangeSendOutcome::RetryableExhausted {
+                        request_count: retry_count,
+                        diagnostic,
+                    } => {
+                        return failure_with(
+                            NisarSubsetScienceTransferErrorV2::Transport,
+                            request_count.saturating_add(retry_count),
+                            0,
+                            diagnostic.http_status,
+                            Some(diagnostic.cause.as_str()),
+                        );
+                    }
+                    ExactRangeSendOutcome::ProtocolRejected {
+                        request_count: retry_count,
+                    }
+                    | ExactRangeSendOutcome::TrustedRedirectRejected {
+                        request_count: retry_count,
+                        ..
+                    } => {
+                        return failure(
+                            NisarSubsetScienceTransferErrorV2::ResponseInvalid,
+                            request_count.saturating_add(retry_count),
+                            0,
+                        );
+                    }
+                    #[cfg(feature = "nisar-subset-production")]
+                    ExactRangeSendOutcome::BudgetExceeded {
+                        request_count: retry_count,
+                    } => {
+                        return failure(
+                            NisarSubsetScienceTransferErrorV2::CombinedBudgetExceeded,
+                            request_count.saturating_add(retry_count),
+                            0,
+                        );
+                    }
+                };
+                request_count = request_count.saturating_add(retry_count);
+                response = retry_response;
+            }
+        }
+        if !bearer_refresh_attempted
+            && matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
             let Some((current_asset, auth_refresh)) = auth_refresh else {
                 return failure_with(
                     NisarSubsetScienceTransferErrorV2::ResponseInvalid,

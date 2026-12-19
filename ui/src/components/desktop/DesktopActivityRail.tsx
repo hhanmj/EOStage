@@ -38,7 +38,10 @@ import { IntentionalMenuSurface } from "./IntentionalMenuSurface";
 import { hasUnreadReleaseNotice, subscribeReleaseChangelog } from "@/shell/api/releaseChangelog";
 import { NotificationPopover } from "./NotificationPopover";
 import { AboutEOStageModal } from "./AboutEOStageModal";
-import type { AppUpdateCheckResultView } from "@/shell/api/appUpdateUi";
+import type {
+  AppUpdateCheckResultView,
+  AppUpdateDownloadProgress,
+} from "@/shell/api/appUpdateUi";
 import {
   SPRING_PRESETS,
   canAnimateSpringInBrowser,
@@ -104,6 +107,8 @@ export interface DesktopActivityRailProps {
   onStartAppUpdate?: (result: AppUpdateCheckResultView) => void;
   availableUpdate?: AppUpdateCheckResultView | null;
   updateNotificationUnread?: boolean;
+  updateInstallBusy?: boolean;
+  updateDownloadProgress?: AppUpdateDownloadProgress | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   accountStatus?: EOStageAccountStatus | null;
   onOpenLogin?: () => void;
@@ -241,6 +246,8 @@ export function DesktopActivityRail({
   onStartAppUpdate,
   availableUpdate = null,
   updateNotificationUnread,
+  updateInstallBusy = false,
+  updateDownloadProgress = null,
   onOpenUpdateDialog,
   accountStatus,
   onOpenLogin,
@@ -1986,6 +1993,8 @@ export function DesktopActivityRail({
         onClearRead={onClearRead}
         availableUpdate={availableUpdate}
         updateNotificationUnread={updateNotificationUnread}
+        updateInstallBusy={updateInstallBusy}
+        updateDownloadProgress={updateDownloadProgress}
         onOpenUpdateDialog={onOpenUpdateDialog}
       />
     </nav>

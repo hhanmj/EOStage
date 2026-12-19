@@ -3487,6 +3487,40 @@ impl Hdf5RangeWorkspaceV1 {
         )
     }
 
+    /// Durable non-authoritative record of the last planning discovery failure
+    /// observed before `planning-workspace-v2.json` existed (no tokens/URLs).
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn persist_planning_discovery_failure_v2(
+        &self,
+        canonical: &str,
+    ) -> Result<(), Hdf5RangeTransferError> {
+        let lock = self.acquire_lock()?;
+        self.verify_held_lock(&lock)?;
+        if canonical.is_empty() || canonical.len() > 64 * 1024 {
+            return Err(Hdf5RangeTransferError::Persistence);
+        }
+        persist_atomic_text(
+            self,
+            &self.fixed_child("planning-discovery-failure-v2.json.next"),
+            &self.fixed_child("planning-discovery-failure-v2.json"),
+            canonical,
+        )
+    }
+
+    #[cfg(feature = "nisar-subset-production")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn load_planning_discovery_failure_v2(
+        &self,
+    ) -> Result<Option<String>, Hdf5RangeTransferError> {
+        self.root
+            .verify()
+            .map_err(|_| Hdf5RangeTransferError::WorkspaceInvalid)?;
+        read_guarded_checkpoint(
+            &self.fixed_child("planning-discovery-failure-v2.json"),
+            64 * 1024,
+        )
+    }
+
     pub(crate) fn load_archived_import_marker_v2(
         &self,
     ) -> Result<Option<String>, Hdf5RangeTransferError> {

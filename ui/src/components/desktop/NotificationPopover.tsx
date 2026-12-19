@@ -11,7 +11,10 @@ import {
 } from "@/shell/api/notificationBell";
 import {
   type AppUpdateCheckResultView,
+  type AppUpdateDownloadProgress,
+  computeUpdateDownloadPercent,
   formatReleaseDate,
+  formatUpdateProgressReadout,
   formatVersionDisplay,
   normalizeVersionTag,
 } from "@/shell/api/appUpdateUi";
@@ -48,6 +51,8 @@ export interface NotificationPopoverProps {
   initialTab?: NotificationFilterTab;
   availableUpdate?: AppUpdateCheckResultView | null;
   updateNotificationUnread?: boolean;
+  updateInstallBusy?: boolean;
+  updateDownloadProgress?: AppUpdateDownloadProgress | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
 }
 
@@ -69,6 +74,8 @@ export function NotificationPopover({
   initialTab,
   availableUpdate = null,
   updateNotificationUnread,
+  updateInstallBusy = false,
+  updateDownloadProgress = null,
   onOpenUpdateDialog,
 }: NotificationPopoverProps) {
   const { t, locale } = useI18n();
@@ -542,8 +549,41 @@ export function NotificationPopover({
                     {t("shell.appUpdate.notificationTitle", { version: updateDisplayVersion })}
                   </div>
                   <div className="mt-0.5 text-xs leading-snug text-sp-text-muted break-words">
-                    {t("shell.appUpdate.notificationDetail")}
+                    {updateInstallBusy
+                      ? formatUpdateProgressReadout(
+                          updateDownloadProgress &&
+                            (!updateDownloadProgress.version ||
+                              normalizeVersionTag(updateDownloadProgress.version) === updateVersionNorm)
+                            ? updateDownloadProgress
+                            : null,
+                          t
+                        )
+                      : t("shell.appUpdate.notificationDetail")}
                   </div>
+                  {updateInstallBusy && (() => {
+                    const matched =
+                      updateDownloadProgress &&
+                      (!updateDownloadProgress.version ||
+                        normalizeVersionTag(updateDownloadProgress.version) === updateVersionNorm)
+                        ? updateDownloadProgress
+                        : null;
+                    const pct = computeUpdateDownloadPercent(matched);
+                    return (
+                      <div
+                        data-testid="notification-update-progress"
+                        className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-sp-line"
+                      >
+                        {pct !== null ? (
+                          <div
+                            className="h-full rounded-full bg-sp-accent transition-[width] duration-200"
+                            style={{ width: `${pct}%` }}
+                          />
+                        ) : (
+                          <div className="h-full w-2/5 animate-pulse rounded-full bg-sp-accent" />
+                        )}
+                      </div>
+                    );
+                  })()}
                   {updateDateText && (
                     <div className="mt-0.5 font-mono text-xs tabular-nums text-sp-text-muted">
                       {updateDateText}

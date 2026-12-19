@@ -57,6 +57,138 @@ fn valid_wgs84_bbox(arr: [f64; 4]) -> bool {
         && arr[1] < arr[3]
 }
 
+fn is_wgs84_crs_label(crs: &str) -> bool {
+    let lc = crs.to_ascii_lowercase();
+    lc.contains("4326") || lc.contains("crs84") || lc.contains("wgs 84") || lc.contains("wgs_1984")
+}
+
+fn declared_vector_crs(geojson: &Value) -> Option<String> {
+    geojson
+        .get("crs")
+        .and_then(Value::as_object)
+        .and_then(|crs| crs.get("properties"))
+        .and_then(Value::as_object)
+        .and_then(|props| props.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn extend_bbox_from_coords(value: &Value, bounds: &mut [f64; 4], found: &mut bool) {
+    let Some(arr) = value.as_array() else {
+        return;
+    };
+    if arr.len() >= 2 && arr[0].is_number() && arr[1].is_number() {
+        if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+            if x.is_finite() && y.is_finite() {
+                bounds[0] = bounds[0].min(x);
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x);
+                bounds[3] = bounds[3].max(y);
+                *found = true;
+            }
+        }
+        return;
+    }
+    for item in arr {
+        extend_bbox_from_coords(item, bounds, found);
+    }
+}
+
+fn union_geojson_bbox(geojson: &Value) -> Option<[f64; 4]> {
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut found = false;
+    match geojson.get("type").and_then(Value::as_str) {
+        Some("FeatureCollection") => {
+            if let Some(features) = geojson.get("features").and_then(Value::as_array) {
+                for feature in features {
+                    if let Some(geom) = feature.get("geometry") {
+                        if let Some(coords) = geom.get("coordinates") {
+                            extend_bbox_from_coords(coords, &mut bounds, &mut found);
+                        }
+                    }
+                }
+            }
+        }
+        Some("Feature") => {
+            if let Some(coords) = geojson.get("geometry").and_then(|g| g.get("coordinates")) {
+                extend_bbox_from_coords(coords, &mut bounds, &mut found);
+            }
+        }
+        _ => {
+            if let Some(coords) = geojson.get("coordinates") {
+                extend_bbox_from_coords(coords, &mut bounds, &mut found);
+            }
+        }
+    }
+    if found && valid_wgs84_bbox(bounds) {
+        Some(bounds)
+    } else {
+        None
+    }
+}
+
+fn resolve_vector_bbox_and_crs(
+    preview: &Value,
+    geojson: &Value,
+) -> (Option<[f64; 4]>, Option<String>, bool) {
+    let declared_crs = declared_vector_crs(geojson);
+    let explicit_non_wgs84 = declared_crs
+        .as_deref()
+        .is_some_and(|c| !is_wgs84_crs_label(c));
+    if explicit_non_wgs84 {
+        return (None, declared_crs, false);
+    }
+
+    let features_truncated = preview
+        .get("features_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let total_features = preview.get("total_features").and_then(Value::as_u64);
+    let preview_features = preview.get("features").and_then(Value::as_array);
+    let full_geojson_count = geojson
+        .get("features")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    let preview_count = preview_features.map(Vec::len);
+    let has_full_geojson = match (full_geojson_count, total_features, preview_count) {
+        (Some(full), Some(total), _) => full > 0 && (full as u64) >= total,
+        (Some(full), None, Some(prev)) => full > prev,
+        (Some(full), None, None) => full > 0,
+        _ => false,
+    };
+
+    let (wgs84_bbox, bbox_truncated) = if features_truncated && has_full_geojson {
+        (union_geojson_bbox(geojson), false)
+    } else if features_truncated {
+        // Avoid silently presenting a partial preview bbox as the full vector extent.
+        (
+            preview_features.and_then(|features| union_preview_bbox(features)),
+            true,
+        )
+    } else {
+        (
+            preview_features
+                .and_then(|features| union_preview_bbox(features))
+                .or_else(|| union_geojson_bbox(geojson)),
+            false,
+        )
+    };
+
+    let resolved_crs = if wgs84_bbox.is_some() {
+        declared_crs.or_else(|| Some("EPSG:4326".to_owned()))
+    } else {
+        declared_crs
+    };
+    (wgs84_bbox, resolved_crs, bbox_truncated)
+}
+
 fn union_preview_bbox(features: &[Value]) -> Option<[f64; 4]> {
     let mut west = f64::INFINITY;
     let mut south = f64::INFINITY;
@@ -257,16 +389,8 @@ fn inspect_raster_file(
                             && parsed[1] < parsed[3]
                         {
                             has_bounds = true;
-                            let looks_wgs84 = crs
-                                .as_deref()
-                                .map(|c| {
-                                    let lc = c.to_ascii_lowercase();
-                                    lc.contains("4326")
-                                        || lc.contains("crs84")
-                                        || lc.contains("wgs 84")
-                                        || lc.contains("wgs_1984")
-                                })
-                                .unwrap_or(false);
+                            let looks_wgs84 =
+                                crs.as_deref().map(is_wgs84_crs_label).unwrap_or(false);
                             if looks_wgs84 && valid_wgs84_bbox(parsed) {
                                 wgs84_bbox = Some(parsed);
                             }
@@ -285,12 +409,9 @@ fn inspect_raster_file(
     let mut preview_data_url: Option<String> = None;
 
     if request.render_preview {
-        if size_bytes > MAX_RASTER_PREVIEW_BYTES {
+        if size_bytes > MAX_RASTER_PREVIEW_BYTES || !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
             map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
-        } else if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
-            map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
-        } else if inspect_err.is_some() && ext != "jp2" {
-            let err = inspect_err.as_deref().unwrap_or_default();
+        } else if let Some(err) = &inspect_err {
             map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
         } else if inspect_err.is_none() && (crs.is_none() || !has_bounds) {
             map_preview_reason = Some(
@@ -325,9 +446,7 @@ fn inspect_raster_file(
                 }
             }
         }
-    } else if size_bytes > MAX_RASTER_PREVIEW_BYTES {
-        map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
-    } else if !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
+    } else if size_bytes > MAX_RASTER_PREVIEW_BYTES || !RASTER_PREVIEW_EXTENSIONS.contains(&ext) {
         map_preview_reason = Some(friendly_raster_preview_reason("", size_bytes, ext));
     } else if let Some(err) = &inspect_err {
         map_preview_reason = Some(friendly_raster_preview_reason(err, size_bytes, ext));
@@ -418,13 +537,11 @@ fn inspect_vector_file(
                 .filter(Value::is_array)
                 .unwrap_or_else(|| json!([]));
             let display_field = preview.get("display_field").cloned().unwrap_or(Value::Null);
-            let wgs84_bbox = preview
-                .get("features")
-                .and_then(Value::as_array)
-                .and_then(|features| union_preview_bbox(features));
             let geojson = preview.get("geojson").cloned().unwrap_or(Value::Null);
+            let (wgs84_bbox, resolved_crs, bbox_truncated) =
+                resolve_vector_bbox_and_crs(&preview, &geojson);
             let mut aoi_geometry = Value::Null;
-            if render_preview && geojson.is_object() {
+            if render_preview && geojson.is_object() && wgs84_bbox.is_some() {
                 if let Ok(norm) = service.aoi_normalize(&ApplicationAoiNormalizeRequest {
                     geojson: geojson.clone(),
                     feature_ids: Vec::new(),
@@ -454,7 +571,7 @@ fn inspect_vector_file(
                 "size_bytes": size_bytes,
                 "can_map_preview": can_map_preview,
                 "map_preview_reason": map_preview_reason,
-                "crs": "EPSG:4326",
+                "crs": resolved_crs,
                 "wgs84_bbox": wgs84_bbox,
                 "preview_data_url": Value::Null,
                 "vector_geojson": if render_preview { geojson } else { Value::Null },
@@ -468,6 +585,7 @@ fn inspect_vector_file(
                     "feature_count": feature_count,
                     "fields": fields,
                     "display_field": display_field,
+                    "bbox_truncated": bbox_truncated,
                 }
             })
         }
@@ -768,5 +886,154 @@ mod tests {
         let over_limit =
             friendly_raster_preview_reason("too big", MAX_RASTER_PREVIEW_BYTES + 1, "tif");
         assert!(over_limit.contains("256 MB"));
+    }
+
+    #[test]
+    fn vector_crs_and_bbox_do_not_fabricate_epsg4326_or_hide_truncation() {
+        // Non-WGS84 projected coordinates without CRS header -> crs must be null, bbox must be null.
+        let unlabelled_utm = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[500000.0, 3500000.0], [501000.0, 3500000.0], [501000.0, 3501000.0], [500000.0, 3501000.0], [500000.0, 3500000.0]]]
+                }
+            }]
+        });
+        let preview_utm = json!({
+            "features": [{ "bbox": { "west": 500000.0, "south": 3500000.0, "east": 501000.0, "north": 3501000.0 } }],
+            "features_truncated": false,
+            "total_features": 1
+        });
+        let (bbox, crs, truncated) = resolve_vector_bbox_and_crs(&preview_utm, &unlabelled_utm);
+        assert_eq!(bbox, None);
+        assert_eq!(crs, None);
+        assert!(!truncated);
+
+        // Explicit non-WGS84 CRS header even with small coordinates -> must report actual CRS and reject WGS84 bbox.
+        let declared_non_wgs84 = json!({
+            "type": "FeatureCollection",
+            "crs": { "type": "name", "properties": { "name": "EPSG:32650" } },
+            "features": [{
+                "type": "Feature",
+                "properties": {},
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[10.0, 10.0], [11.0, 10.0], [11.0, 11.0], [10.0, 11.0], [10.0, 10.0]]]
+                }
+            }]
+        });
+        let (bbox, crs, truncated) = resolve_vector_bbox_and_crs(&preview_utm, &declared_non_wgs84);
+        assert_eq!(bbox, None);
+        assert_eq!(crs.as_deref(), Some("EPSG:32650"));
+        assert!(!truncated);
+
+        // Truncated preview features WITH full geojson -> computes full union bbox, bbox_truncated = false.
+        let full_fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": {}, "geometry": { "type": "Polygon", "coordinates": [[[100.0, 20.0], [101.0, 20.0], [101.0, 21.0], [100.0, 21.0], [100.0, 20.0]]] } },
+                { "type": "Feature", "properties": {}, "geometry": { "type": "Polygon", "coordinates": [[[105.0, 25.0], [106.0, 25.0], [106.0, 26.0], [105.0, 26.0], [105.0, 25.0]]] } }
+            ]
+        });
+        let trunc_preview = json!({
+            "features": [{ "bbox": { "west": 100.0, "south": 20.0, "east": 101.0, "north": 21.0 } }],
+            "features_truncated": true,
+            "total_features": 2
+        });
+        let (bbox, crs, truncated) = resolve_vector_bbox_and_crs(&trunc_preview, &full_fc);
+        assert_eq!(bbox, Some([100.0, 20.0, 106.0, 26.0]));
+        assert_eq!(crs.as_deref(), Some("EPSG:4326"));
+        assert!(!truncated);
+
+        // Truncated preview features WITHOUT full geojson -> marks bbox_truncated = true honestly.
+        let partial_fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "properties": {}, "geometry": { "type": "Polygon", "coordinates": [[[100.0, 20.0], [101.0, 20.0], [101.0, 21.0], [100.0, 21.0], [100.0, 20.0]]] } }
+            ]
+        });
+        let (bbox, crs, truncated) = resolve_vector_bbox_and_crs(&trunc_preview, &partial_fc);
+        assert_eq!(bbox, Some([100.0, 20.0, 101.0, 21.0]));
+        assert_eq!(crs.as_deref(), Some("EPSG:4326"));
+        assert!(truncated);
+    }
+
+    #[test]
+    fn inspects_kml_with_consecutive_duplicate_vertices_for_map_and_aoi() {
+        let dir = temp_dir("kml-dedup");
+        let kml_path = dir.join("dup_ring.kml");
+        let kml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <name>Hefei Dup</name>
+      <Polygon>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              117.1,31.7,0 117.1,31.7,0 117.4,31.7,0 117.4,32.0,0 117.4,32.0,0 117.1,32.0,0
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </Placemark>
+  </Document>
+</kml>"#;
+        fs::write(&kml_path, kml.as_bytes()).unwrap();
+
+        let service = liveness_service();
+        let engine = LazyNativeGisEngine::unavailable();
+
+        // Map-layer drop path (local_gis_drop)
+        let inspected = inspect_local_gis_file(
+            &service,
+            Some(&engine),
+            &InspectLocalGisFileRequest {
+                path: kml_path.to_string_lossy().into_owned(),
+                render_preview: true,
+                max_preview_dim: None,
+            },
+        );
+        assert_eq!(inspected["ok"], true);
+        assert_eq!(inspected["kind"], "vector");
+        assert_eq!(inspected["can_map_preview"], true);
+        assert_eq!(inspected["crs"], "EPSG:4326");
+        assert_eq!(inspected["wgs84_bbox"], json!([117.1, 31.7, 117.4, 32.0]));
+        assert!(inspected["vector_geojson"].is_object());
+        assert!(inspected["aoi_geometry"].is_object());
+        let ring = inspected["aoi_geometry"]["coordinates"][0]
+            .as_array()
+            .expect("normalized ring");
+        assert_eq!(
+            ring.len(),
+            5,
+            "consecutive duplicates must collapse and auto-close"
+        );
+
+        // AOI-panel drop path (aoi_import -> aoi_normalize)
+        let aoi_preview = service
+            .aoi_import(&ApplicationAoiImportRequest {
+                source: "path".to_owned(),
+                path: Some(kml_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .expect("aoi_import should accept KML with consecutive duplicate vertices");
+        let aoi_norm = service
+            .aoi_normalize(&ApplicationAoiNormalizeRequest {
+                geojson: aoi_preview["geojson"].clone(),
+                feature_ids: Vec::new(),
+                name_field: aoi_preview["display_field"].as_str().map(ToOwned::to_owned),
+                download_mode: Some("merge".to_owned()),
+            })
+            .expect("aoi_normalize should succeed for deduplicated KML ring");
+        assert_eq!(aoi_norm["bbox"]["west"], 117.1);
+        assert_eq!(aoi_norm["bbox"]["south"], 31.7);
+        assert_eq!(aoi_norm["bbox"]["east"], 117.4);
+        assert_eq!(aoi_norm["bbox"]["north"], 32.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

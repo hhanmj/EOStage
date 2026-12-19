@@ -467,3 +467,96 @@ test("drop routing falls back cleanly without position and ignores drops outside
   await waitFor(() => assert.equal(hits.length, 2));
   assert.deepEqual(hits, ["fallback:D:/data/outside.geojson", "map:D:/data/nopos.geojson"]);
 });
+
+test("mixed pmtiles + raster/vector drop routes both pmtiles and local GIS files without early return", async () => {
+  const { partitionDroppedMapPaths } = await import("../../lib/localGisDrop");
+  const dropped = ["D:/tiles/region.pmtiles", "D:/data/dem_hefei.tif", "D:/data/study.kml"];
+  const partitioned = partitionDroppedMapPaths(dropped);
+  assert.equal(partitioned.pmtilesPath, "D:/tiles/region.pmtiles");
+  assert.deepEqual(partitioned.remainingPaths, ["D:/data/dem_hefei.tif", "D:/data/study.kml"]);
+  assert.deepEqual(partitioned.gisPaths, ["D:/data/dem_hefei.tif", "D:/data/study.kml"]);
+});
+
+test("KML with consecutive duplicate vertices succeeds through both map-layer drop and AOI-panel drop", async () => {
+  const { importVectorPreview } = await import("../../lib/vectorDropImport");
+  const kmlDedupGeoJson = {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: { name: "Hefei Dup" },
+        geometry: {
+          type: "Polygon",
+          coordinates: [[[117.1, 31.7], [117.4, 31.7], [117.4, 32.0], [117.1, 32.0], [117.1, 31.7]]],
+        },
+      },
+    ],
+  };
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      aoiNormalize: async () => ({
+        ok: true,
+        geometry: kmlDedupGeoJson.features[0].geometry,
+        bbox: { west: 117.1, south: 31.7, east: 117.4, north: 32.0, crs: "EPSG:4326" },
+      }),
+      inspectLocalGisFile: async (req) => ({
+        ok: true,
+        kind: "vector",
+        path: req.path,
+        file_name: "dup_ring.kml",
+        extension: ".kml",
+        size_bytes: 512,
+        can_map_preview: true,
+        map_preview_reason: null,
+        crs: "EPSG:4326",
+        wgs84_bbox: [117.1, 31.7, 117.4, 32.0],
+        preview_data_url: null,
+        vector_geojson: req.render_preview ? kmlDedupGeoJson : null,
+        aoi_geometry: req.render_preview ? kmlDedupGeoJson.features[0].geometry : null,
+        metadata: { driver: "KML", feature_count: 1, fields: ["name"], display_field: "name" },
+      }),
+    },
+  });
+
+  // 1) Map-layer drop path
+  const inspected = await inspectLocalGisFile("D:/data/dup_ring.kml", { renderPreview: true });
+  const pushed = pushLocalGisResultToMapLayer(inspected);
+  assert.equal(pushed.ok, true);
+  assert.equal(getGeeLayerStoreSnapshot().layers.length, 1);
+  assert.equal(getGeeLayerStoreSnapshot().layers[0].sourceKind, "local_vector");
+  assert.deepEqual(getGeeLayerStoreSnapshot().layers[0].bbox, [117.1, 31.7, 117.4, 32.0]);
+
+  // 2) AOI-panel drop path
+  const aoiImported = await importVectorPreview(
+    {
+      ok: true,
+      file_name: "dup_ring.kml",
+      geojson: kmlDedupGeoJson,
+      display_field: "name",
+      features: [
+        {
+          id: "0",
+          index: 1,
+          name: "Hefei Dup",
+          bbox: { west: 117.1, south: 31.7, east: 117.4, north: 32.0, crs: "EPSG:4326" },
+          properties: { name: "Hefei Dup" },
+        },
+      ],
+    },
+    "dup_ring.kml",
+    { persistWorkingAoi: false },
+  );
+  assert.equal(aoiImported.ok, true);
+  if (aoiImported.ok) {
+    assert.deepEqual(aoiImported.bbox, {
+      west: 117.1,
+      south: 31.7,
+      east: 117.4,
+      north: 32.0,
+      crs: "EPSG:4326",
+    });
+  }
+});

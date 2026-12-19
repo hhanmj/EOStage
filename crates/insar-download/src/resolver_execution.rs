@@ -1128,6 +1128,11 @@ impl ResolverExecutionRuntime {
         Ok(asset)
     }
 
+    #[cfg(feature = "nisar-subset-production")]
+    pub(crate) fn bhoonidhi_session(&self) -> Option<Arc<BhoonidhiSession>> {
+        self.bhoonidhi_session.clone()
+    }
+
     /// Refresh one rejected Bhoonidhi bearer used by a NISAR exact-Range
     /// request, then re-resolve the same frozen source authority. Callers must
     /// revalidate URL, strong validator, size, checksum, and product identity

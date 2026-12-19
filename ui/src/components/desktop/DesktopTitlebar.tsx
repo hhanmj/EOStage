@@ -51,7 +51,10 @@ import { normalizeTaskDisplayName } from "./downloadFilterLogic";
 import { historyNavShortcut, isMacPlatform, modShortcut } from "@/lib/platformShortcuts";
 import {
   type AppUpdateCheckResultView,
+  type AppUpdateDownloadProgress,
   formatReleaseDate,
+  formatUpdatePillLabel,
+  formatUpdateProgressReadout,
   formatVersionDisplay,
   normalizeVersionTag,
   parseReleaseChangelogSections,
@@ -102,7 +105,8 @@ export interface DesktopTitlebarProps {
   availableUpdate?: AppUpdateCheckResultView | null;
   updateNotificationUnread?: boolean;
   updateInstallBusy?: boolean;
-  updateInstallStatus?: { kind: "success" | "error"; text: string; version?: string } | null;
+  updateDownloadProgress?: AppUpdateDownloadProgress | null;
+  updateInstallStatus?: { kind: "success" | "error" | "info"; text: string; version?: string } | null;
   onOpenUpdateDialog?: (update: AppUpdateCheckResultView) => void;
   // Backward-compatible optional fields
   onOpenNotifications?: () => void;
@@ -215,6 +219,7 @@ export function DesktopTitlebar({
   availableUpdate = null,
   updateNotificationUnread,
   updateInstallBusy = false,
+  updateDownloadProgress = null,
   updateInstallStatus = null,
   onOpenUpdateDialog,
   onOpenNotifications,
@@ -594,6 +599,21 @@ export function DesktopTitlebar({
                 normalizeVersionTag(availableUpdate.latest_version))
               ? updateInstallStatus
               : null;
+          const matchingProgress =
+            updateInstallBusy &&
+            updateDownloadProgress &&
+            (!updateDownloadProgress.version ||
+              !availableUpdate.latest_version ||
+              normalizeVersionTag(updateDownloadProgress.version) ===
+                normalizeVersionTag(availableUpdate.latest_version))
+              ? updateDownloadProgress
+              : null;
+          const pillText = formatUpdatePillLabel(updateInstallBusy, matchingProgress, t);
+          const pillTooltip = updateInstallBusy
+            ? formatUpdateProgressReadout(matchingProgress, t)
+            : matchingInstallStatus?.kind === "error"
+              ? matchingInstallStatus.text
+              : undefined;
           return (
           <div
             data-no-drag
@@ -607,13 +627,7 @@ export function DesktopTitlebar({
               data-testid="titlebar-update-pill"
               aria-busy={updateInstallBusy}
               aria-label={t("shell.appUpdate.pillAria", { version: updateDisplayVersion })}
-              title={
-                updateInstallBusy
-                  ? t("shell.appUpdate.downloadingBtn")
-                  : matchingInstallStatus?.kind === "error"
-                    ? matchingInstallStatus.text
-                    : undefined
-              }
+              title={pillTooltip}
               onClick={() => {
                 setUpdateHoverOpen(false);
                 onOpenUpdateDialog?.(availableUpdate);
@@ -626,7 +640,7 @@ export function DesktopTitlebar({
                 }
               }}
               className={cn(
-                "inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-medium text-white shadow-xs transition-colors cursor-pointer whitespace-nowrap",
+                "inline-flex h-[22px] items-center gap-1 rounded-full px-2.5 text-xs font-medium text-white shadow-xs transition-colors cursor-pointer whitespace-nowrap tabular-nums",
                 matchingInstallStatus?.kind === "error" && !updateInstallBusy
                   ? "bg-[#dc2626] hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-[#18181b] dark:hover:bg-[#f87171]"
                   : "bg-[#16a34a] hover:bg-[#15803d] dark:bg-[#22c55e] dark:text-[#052e16] dark:hover:bg-[#4ade80]"
@@ -637,7 +651,7 @@ export function DesktopTitlebar({
               ) : matchingInstallStatus?.kind === "error" ? (
                 <AlertCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
               ) : null}
-              <span>{t("shell.appUpdate.pillLabel")}</span>
+              <span>{pillText}</span>
             </button>
 
             {updateHoverOpen && (
@@ -1250,6 +1264,8 @@ export function DesktopTitlebar({
               onMarkAllRead={onMarkAllRead}
               availableUpdate={availableUpdate}
               updateNotificationUnread={updateNotificationUnread}
+              updateInstallBusy={updateInstallBusy}
+              updateDownloadProgress={updateDownloadProgress}
               onOpenUpdateDialog={onOpenUpdateDialog}
             />
           </div>

@@ -13,7 +13,8 @@ export type DesktopHostEventName =
   | "agent:channels-updated"
   | "workbench:aoi-changed"
   | "workbench:search-updated"
-  | "workbench:file-drop";
+  | "workbench:file-drop"
+  | "app-update:download-progress";
 
 export type WorkbenchFileDropEvent = {
   kind: "hover" | "over" | "drop" | "cancel";

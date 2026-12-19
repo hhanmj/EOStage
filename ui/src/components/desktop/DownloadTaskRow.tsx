@@ -10,6 +10,7 @@ import {
   Info,
   FolderOpen,
   Scissors,
+  Combine,
   ArrowUpToLine,
   Trash2,
 } from "lucide-react";
@@ -92,6 +93,7 @@ import {
   taskDataChannelLabel,
   taskProductBadgeMeta,
   taskScienceParamSummary,
+  taskStitchMeta,
   type NisarHierarchyItemInput,
 } from "./downloadFilterLogic.ts";
 import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
@@ -870,6 +872,12 @@ export function DownloadTaskRow({
     totalCount: currentNisarTotalCount,
   });
   const badgeMeta = taskProductBadgeMeta(task, currentNisarItems);
+  const stitchMeta = taskStitchMeta(task, currentNisarItems);
+  const stitchTooltip = stitchMeta
+    ? stitchMeta.mode === "rslc_concat"
+      ? t("downloads.row.stitchRslcConcatTooltip")
+      : t("downloads.row.stitchL2MosaicTooltip")
+    : "";
   const subsetPlanSummary = taskScienceParamSummary(task, {
     items: currentNisarItems,
     envelope: currentNisarState?.envelope ?? inlineSubsetEnvelope ?? null,
@@ -1226,6 +1234,18 @@ export function DownloadTaskRow({
                   )}
                 </span>
               ) : null}
+              {stitchMeta && (
+                <span
+                  data-testid="stitch-badge"
+                  data-stitch-mode={stitchMeta.mode}
+                  role="img"
+                  aria-label={stitchTooltip}
+                  title={stitchTooltip}
+                  className="inline-flex items-center justify-center shrink-0 border-0 bg-transparent p-0 text-sp-text-secondary"
+                >
+                  <Combine aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+                </span>
+              )}
               {showDataChannel && (
                 <span
                   data-testid="task-data-channel-badge"

@@ -3475,6 +3475,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
+        return ShellError::new(code, "application_service.invalid_request");
     }
     if let insar_application_service::ApplicationServiceError::Provider(source) = &error {
         // The provider owns this numeric status. Never forward its raw response,
@@ -3656,30 +3657,157 @@ fn sanitize_diagnostic_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn contains_unix_absolute_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b'/' {
+            continue;
+        }
+        let at_token_start = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'(' | b'[' | b'{' | b':' | b',' | b';' | b'"' | b'\'' | b'='
+            )
+            || text[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| matches!(prev, '，' | '：' | '（' | '【' | '；'));
+        if at_token_start
+            && text[idx + 1..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_host_port(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for (idx, &ch) in bytes.iter().enumerate() {
+        if ch != b':' {
+            continue;
+        }
+        let digit_len = bytes[idx + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digit_len == 0 {
+            continue;
+        }
+        if idx > 0 && bytes[idx - 1] == b']' {
+            return true;
+        }
+        let id_len = bytes[..idx]
+            .iter()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(**b, b'.' | b'-' | b'_'))
+            .count();
+        if id_len == 0 {
+            continue;
+        }
+        let ident_lower = text[idx - id_len..idx].to_ascii_lowercase();
+        if matches!(ident_lower.as_str(), "epsg" | "crs" | "ogc" | "urn") {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
     let trimmed = reason.trim();
-    let bounded = trimmed.chars().count() <= 240;
+    let bounded = !trimmed.is_empty() && trimmed.chars().count() <= 240;
     let safe = trimmed.chars().all(|character| {
-        character.is_alphanumeric()
-            || character.is_whitespace()
-            || matches!(
-                character,
-                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
-            )
+        !character.is_control()
+            && (character.is_alphanumeric()
+                || character == ' '
+                || matches!(
+                    character,
+                    '.' | ','
+                        | ':'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '-'
+                        | '_'
+                        | '+'
+                        | '/'
+                        | '%'
+                        | '~'
+                        | '，'
+                        | '。'
+                        | '：'
+                        | '；'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '、'
+                        | '·'
+                        | '！'
+                        | '？'
+                ))
     });
-    let lower = trimmed.to_ascii_lowercase();
-    let secret_free = ![
-        "password",
-        "token",
-        "secret",
-        "authorization",
-        "bearer",
-        "http://",
-        "https://",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle));
-    if bounded && safe && secret_free {
+    let lower = trimmed
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let blocked_pattern = contains_unix_absolute_path(trimmed)
+        || contains_host_port(trimmed)
+        || [
+            "password",
+            "token",
+            "secret",
+            "authorization",
+            "bearer",
+            "://",
+            ":\\",
+            "\\\\",
+            "/users/",
+            "/volumes/",
+            "/home/",
+            "/var/",
+            "/tmp/",
+            "/opt/",
+            "/etc/",
+            "/private/",
+            "/library/",
+            "select ",
+            "insert ",
+            "insert into",
+            "update ",
+            "delete ",
+            "delete from",
+            "drop ",
+            "union ",
+            "alter table",
+            "create table",
+            "create index",
+            "drop index",
+            "create view",
+            "drop view",
+            "create trigger",
+            "drop trigger",
+            "pragma ",
+            "attach ",
+            "truncate ",
+            "exec ",
+            "execute ",
+            "into outfile",
+            "sqlite",
+            "stack backtrace",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if bounded && safe && !blocked_pattern {
         trimmed.to_owned()
     } else {
         "invalid request reason redacted".to_owned()
@@ -3824,10 +3952,107 @@ mod tests {
             error.context.as_deref(),
             Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
         );
+        assert_eq!(error.message_key, "application_service.invalid_request");
+
+        let topology = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 几何拓扑无效，无法完成布尔合并".to_owned(),
+        });
+        assert_eq!(
+            topology.context.as_deref(),
+            Some("AOI 几何拓扑无效，无法完成布尔合并")
+        );
+        assert_eq!(topology.message_key, "application_service.invalid_request");
+
+        let unsupported = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ".to_owned(),
+        });
+        assert_eq!(
+            unsupported.context.as_deref(),
+            Some(
+                "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ"
+            )
+        );
+        assert_eq!(
+            unsupported.message_key,
+            "application_service.invalid_request"
+        );
+
         let redacted = application_error(ApplicationServiceError::InvalidRequest {
             reason: "AOI token=secret-value".to_owned(),
         });
         assert_eq!(redacted.context, None);
+        assert_eq!(redacted.message_key, "application_service.invalid_request");
+
+        let win_path = [
+            "AOI C:", "\\", "Use", "rs", "\\", "example", "\\", "bad.kml",
+        ]
+        .concat();
+        let mac_home_path = ["AOI /", "Use", "rs", "/example/bad.kml"].concat();
+        let mac_vol_path = ["AOI /", "Vol", "umes", "/SampleDrive/bad.kml"].concat();
+        let valid_formats = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)".to_owned(),
+        });
+        assert_eq!(
+            valid_formats.context.as_deref(),
+            Some("AOI 格式不支持，请使用 KML/KMZ 或 GeoJSON/Shapefile (EPSG:4326)")
+        );
+        assert_eq!(
+            valid_formats.message_key,
+            "application_service.invalid_request"
+        );
+
+        let blocked_reasons = [
+            "AOI <script>alert(1)</script>",
+            "AOI line1\nline2",
+            "AOI line1\r\nline2",
+            "AOI line1\tline2",
+            "AOI SELECT * FROM tasks",
+            "AOI INSERT INTO tasks VALUES (1)",
+            "AOI DROP TABLE tasks",
+            "AOI UNION SELECT secret FROM users",
+            "AOI ALTER TABLE tasks",
+            "AOI ALTER  TABLE tasks",
+            "AOI CREATE TABLE x (id INT)",
+            "AOI CREATE INDEX idx ON tasks(id)",
+            "AOI DROP INDEX idx",
+            "AOI CREATE VIEW v AS SELECT 1",
+            "AOI DROP VIEW v",
+            "AOI CREATE TRIGGER t",
+            "AOI DROP TRIGGER t",
+            "AOI INSERT  INTO tasks",
+            "AOI DELETE  FROM tasks",
+            "AOI PRAGMA table_info(tasks)",
+            "AOI ATTACH foo AS bar",
+            "AOI TRUNCATE tasks",
+            "AOI EXEC sp_help",
+            "AOI EXECUTE sp_help",
+            "AOI INTO OUTFILE x",
+            "AOI sqlite error: locked",
+            "AOI https://example.com/bad.kml",
+            "AOI ftp://host.internal/aoi.kml",
+            "AOI /srv/data/a.kml",
+            "AOI /数据/a.kml",
+            "AOI db.internal:5432",
+            "AOI [::1]:5432",
+            "AOI localhost:8080",
+            "AOI 127.0.0.1:5432",
+            win_path.as_str(),
+            mac_home_path.as_str(),
+            mac_vol_path.as_str(),
+            "AOI /home/example/bad.kml",
+            "AOI /tmp/bad.kml",
+            "AOI stack backtrace: frame 0",
+        ];
+        for reason in blocked_reasons {
+            let err = application_error(ApplicationServiceError::InvalidRequest {
+                reason: reason.to_owned(),
+            });
+            assert_eq!(
+                err.context, None,
+                "expected redaction for unsafe AOI reason: {reason}"
+            );
+            assert_eq!(err.message_key, "application_service.invalid_request");
+        }
     }
 
     #[test]
@@ -5505,23 +5730,50 @@ pub async fn shell_check_app_update(
 }
 
 #[tauri::command]
+pub async fn shell_cancel_app_update_download(
+    window: tauri::WebviewWindow,
+    request: Option<crate::app_update::AppUpdateCancelRequest>,
+) -> Result<crate::app_update::AppUpdateCancelResult, ShellError> {
+    validate_application_window(&window)?;
+    let (version, attempt_id) = match request {
+        Some(r) => (r.version, r.attempt_id),
+        None => (None, None),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(crate::app_update::cancel_app_update_download(
+            version.as_deref(),
+            attempt_id.as_deref(),
+        ))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_download_and_apply_app_update(
     window: tauri::WebviewWindow,
     request: crate::app_update::AppUpdateInstallRequest,
 ) -> Result<crate::app_update::AppUpdateInstallResult, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
+    let emit_app = app.clone();
     let exit_app = app.clone();
     let current_version = app.package_info().version.to_string();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<ApplicationServiceState>();
         let app_data = crate::application::resolve_app_data_dir(&state);
         let application = app.state::<AgentHostState>().application().clone();
-        crate::app_update::download_and_apply_app_update(
+        let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
+            move |progress: crate::app_update::AppUpdateDownloadProgress| {
+                let _ = emit_app.emit("app-update:download-progress", &progress);
+            },
+        );
+        crate::app_update::download_and_apply_app_update_with_progress(
             &application,
             &app_data,
             &current_version,
             &request,
+            Some(on_progress),
         )
         .map_err(|msg| {
             ShellError::application_service_with_context("APP_UPDATE_INSTALL_FAILED", msg)
@@ -10905,6 +11157,25 @@ pub fn dispatch_macos_cdp_command(
         }
         "shell_check_app_update" => {
             match tauri::async_runtime::block_on(shell_check_app_update(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "shell_cancel_app_update_download" => {
+            let parsed_req: Option<crate::app_update::AppUpdateCancelRequest> = args
+                .get("request")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| serde_json::json!({"code": "BAD_ARGS", "message": e.to_string()}))?;
+            match tauri::async_runtime::block_on(shell_cancel_app_update_download(
+                window.clone(),
+                parsed_req,
+            )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
                 ),

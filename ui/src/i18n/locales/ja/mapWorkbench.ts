@@ -76,6 +76,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     chooseLocalDem: "変換するローカル DEM を選択",
     demConversionDescription: "ローカル GeoTIFF または正標高 DEM を解析し、WGS84 楕円体高へ自動補正",
     dismissNotice: "通知を閉じる",
+    dismissAoiError: "空間範囲エラーを閉じる",
     processing: "処理中…",
     changed: "条件が変更されました",
     planDem: "DEM を計画",

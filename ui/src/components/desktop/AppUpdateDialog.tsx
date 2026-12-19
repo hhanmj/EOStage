@@ -1,13 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Calendar, CheckCircle2, Loader2, X } from "lucide-react";
+import { Calendar, Check, CheckCircle2, ExternalLink, Loader2, X } from "lucide-react";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
-import { downloadAndApplyAppUpdate, openExternalUrl } from "@/lib/bridge";
+import {
+  cancelAppUpdateDownload,
+  downloadAndApplyAppUpdate,
+  openExternalUrl,
+} from "@/lib/bridge";
+import { subscribeDesktopHostEvent } from "@/lib/desktopHostEvents";
 import { useI18n } from "@/i18n";
 import {
   type AppUpdateCheckResultView,
+  type AppUpdateDownloadProgress,
   canInstallInApp,
+  computeUpdateDownloadPercent,
+  createUpdateAttemptId,
   formatReleaseDate,
+  formatUpdateProgressReadout,
   formatVersionDisplay,
+  isUpdateCancelledError,
+  isUpdateStalledError,
   normalizeVersionTag,
   readAutoUpdateEnabled,
   resolveInstallSuccessMessage,
@@ -16,7 +27,7 @@ import {
 } from "@/shell/api/appUpdateUi";
 
 export interface AppUpdateDialogStatusMessage {
-  kind: "success" | "error";
+  kind: "success" | "error" | "info";
   text: string;
   version?: string;
 }
@@ -26,16 +37,24 @@ export interface AppUpdateDialogProps {
   update: AppUpdateCheckResultView | null;
   downloading?: boolean;
   downloadingVersion?: string | null;
+  downloadProgress?: AppUpdateDownloadProgress | null;
   exiting?: boolean;
   statusMessage?: AppUpdateDialogStatusMessage | null;
   statusByVersion?: Record<string, AppUpdateDialogStatusMessage>;
   onStartDownload?: (snapshot: AppUpdateCheckResultView) => Promise<void> | void;
+  onCancelDownload?: (
+    version: string,
+    options?: { silent?: boolean }
+  ) => Promise<void> | void;
   onClose: () => void;
   onSkipVersion: (version: string) => void;
 }
 
 // Fallback version-scoped single-flight state when AppUpdateDialog is rendered standalone without controlled props.
 let standaloneDownloadingVersion: string | null = null;
+let standaloneDownloadingAttemptId: string | null = null;
+let standaloneDownloadProgress: AppUpdateDownloadProgress | null = null;
+let standaloneDownloadGen = 0;
 let standaloneExitingForUpdate = false;
 const standaloneStatusByVersion: Record<string, AppUpdateDialogStatusMessage> = {};
 const standaloneStateListeners = new Set<() => void>();
@@ -83,10 +102,12 @@ export function AppUpdateDialog({
   update,
   downloading: controlledDownloading,
   downloadingVersion: controlledDownloadingVersion,
+  downloadProgress: controlledDownloadProgress,
   exiting: controlledExiting,
   statusMessage: controlledStatusMessage,
   statusByVersion: controlledStatusByVersion,
   onStartDownload,
+  onCancelDownload,
   onClose,
   onSkipVersion,
 }: AppUpdateDialogProps) {
@@ -98,6 +119,8 @@ export function AppUpdateDialog({
   const [localDownloadingVer, setLocalDownloadingVer] = useState<string | null>(
     () => standaloneDownloadingVersion,
   );
+  const [localDownloadProgress, setLocalDownloadProgress] =
+    useState<AppUpdateDownloadProgress | null>(() => standaloneDownloadProgress);
   const [localExiting, setLocalExiting] = useState<boolean>(() => standaloneExitingForUpdate);
   const [localStatusByVersion, setLocalStatusByVersion] = useState<
     Record<string, AppUpdateDialogStatusMessage>
@@ -121,6 +144,17 @@ export function AppUpdateDialog({
   const anyControlledDownloadInFlight = isControlledDownload
     ? Boolean(controlledDownloading || controlledDownloadingVersion || controlledExiting)
     : Boolean(activeStandaloneDownloadingVer || localExiting);
+
+  const rawProgress = isControlledDownload ? controlledDownloadProgress : localDownloadProgress;
+  const effectiveProgress =
+    effectiveDownloading &&
+    rawProgress &&
+    (!activeVersionKey ||
+      !rawProgress.version ||
+      normalizeVersionTag(rawProgress.version) === activeVersionKey)
+      ? rawProgress
+      : null;
+
   const scopedVersionStatus =
     controlledStatusByVersion && activeVersionKey
       ? controlledStatusByVersion[activeVersionKey] ?? null
@@ -161,6 +195,7 @@ export function AppUpdateDialog({
     if (isControlledDownload) return;
     const syncStandaloneState = () => {
       setLocalDownloadingVer(standaloneDownloadingVersion);
+      setLocalDownloadProgress(standaloneDownloadProgress);
       setLocalExiting(standaloneExitingForUpdate);
       setLocalStatusByVersion({ ...standaloneStatusByVersion });
     };
@@ -169,6 +204,26 @@ export function AppUpdateDialog({
     return () => {
       standaloneStateListeners.delete(syncStandaloneState);
     };
+  }, [isControlledDownload]);
+
+  useEffect(() => {
+    if (isControlledDownload) return;
+    return subscribeDesktopHostEvent<AppUpdateDownloadProgress>(
+      "app-update:download-progress",
+      (payload) => {
+        if (!payload || !standaloneDownloadingVersion) return;
+        if (normalizeVersionTag(payload.version) !== standaloneDownloadingVersion) return;
+        if (
+          standaloneDownloadingAttemptId &&
+          payload.attempt_id &&
+          payload.attempt_id !== standaloneDownloadingAttemptId
+        ) {
+          return;
+        }
+        standaloneDownloadProgress = payload;
+        notifyStandaloneStateListeners();
+      }
+    );
   }, [isControlledDownload]);
 
   useEffect(() => {
@@ -183,12 +238,14 @@ export function AppUpdateDialog({
       setAutoInstall(readAutoUpdateEnabled());
       if (!isControlledDownload) {
         setLocalDownloadingVer(standaloneDownloadingVersion);
+        setLocalDownloadProgress(standaloneDownloadProgress);
         setLocalStatusByVersion({ ...standaloneStatusByVersion });
       }
     } else {
       setFrozenUpdate(null);
       if (!isControlledDownload) {
         setLocalDownloadingVer(standaloneDownloadingVersion);
+        setLocalDownloadProgress(standaloneDownloadProgress);
         setLocalStatusByVersion({ ...standaloneStatusByVersion });
       }
     }
@@ -210,25 +267,70 @@ export function AppUpdateDialog({
 
   const displayVersion = formatVersionDisplay(activeSnapshot.latest_version);
   const releaseDateText = formatReleaseDate(activeSnapshot.published_at, locale);
+  const progressPercent = computeUpdateDownloadPercent(effectiveProgress);
+  const progressReadout = formatUpdateProgressReadout(effectiveProgress, t);
+  const canStartInApp = canInstallInApp(activeSnapshot);
+  const canDownloadInBackgroundOnClick =
+    !effectiveDownloading && !anyControlledDownloadInFlight && canStartInApp;
 
   const handleToggleAutoInstall = (checked: boolean) => {
     setAutoInstall(checked);
     writeAutoUpdateEnabled(checked);
   };
 
+  const cancelActiveDownload = (targetVersion: string, recordCancelledNotice: boolean) => {
+    if (isControlledDownload) {
+      if (onCancelDownload) {
+        void onCancelDownload(targetVersion, { silent: !recordCancelledNotice });
+      } else {
+        void cancelAppUpdateDownload({ version: targetVersion });
+      }
+      return;
+    }
+    const targetVersionKey = normalizeVersionTag(targetVersion) || "__unknown__";
+    const activeAttemptId = standaloneDownloadingAttemptId;
+    standaloneDownloadGen += 1;
+    if (standaloneDownloadingVersion === targetVersionKey) {
+      standaloneDownloadingVersion = null;
+      standaloneDownloadingAttemptId = null;
+      standaloneDownloadProgress = null;
+    }
+    if (recordCancelledNotice) {
+      standaloneStatusByVersion[targetVersionKey] = {
+        kind: "info",
+        version: targetVersionKey,
+        text: t("shell.appUpdate.downloadCancelled"),
+      };
+    } else {
+      delete standaloneStatusByVersion[targetVersionKey];
+    }
+    notifyStandaloneStateListeners();
+    void cancelAppUpdateDownload({
+      version: targetVersion,
+      attempt_id: activeAttemptId ?? undefined,
+    });
+  };
+
   const handleSkip = () => {
-    if (effectiveDownloading || effectiveExiting) return;
+    if (effectiveDownloading && activeSnapshot.latest_version) {
+      cancelActiveDownload(activeSnapshot.latest_version, false);
+    }
     if (activeSnapshot.latest_version) {
       onSkipVersion(activeSnapshot.latest_version);
     }
     onClose();
   };
 
+  const handleCancelDownload = () => {
+    if (!effectiveDownloading || !activeSnapshot.latest_version) return;
+    cancelActiveDownload(activeSnapshot.latest_version, true);
+  };
+
   const handleCloseSafe = () => {
     onClose();
   };
 
-  const handleDownload = async () => {
+  const startDownloadFlow = async () => {
     if (anyControlledDownloadInFlight) return;
     if (isControlledDownload && onStartDownload) {
       await onStartDownload(activeSnapshot);
@@ -249,16 +351,30 @@ export function AppUpdateDialog({
         return;
       }
       const msgFailed = t("shell.appUpdate.downloadFailed");
+      const msgStalled = t("shell.appUpdate.downloadStalled");
+      const myGen = ++standaloneDownloadGen;
+      const attemptId = createUpdateAttemptId();
       standaloneDownloadingVersion = targetVersionKey;
+      standaloneDownloadingAttemptId = attemptId;
+      standaloneDownloadProgress = {
+        version: targetVersionKey,
+        attempt_id: attemptId,
+        phase: "connecting",
+        downloaded_bytes: 0,
+        total_bytes: activeSnapshot.installer_size_bytes ?? null,
+        bytes_per_second: null,
+      };
       delete standaloneStatusByVersion[targetVersionKey];
       notifyStandaloneStateListeners();
       try {
         const res = await downloadAndApplyAppUpdate({
           version: activeSnapshot.latest_version!,
+          attempt_id: attemptId,
           asset_name: activeSnapshot.installer_asset_name ?? undefined,
           expected_sha256: activeSnapshot.installer_sha256 ?? undefined,
           launch_after_download: true,
         });
+        if (myGen !== standaloneDownloadGen) return;
         if (!res) {
           standaloneStatusByVersion[targetVersionKey] = {
             kind: "error",
@@ -279,15 +395,28 @@ export function AppUpdateDialog({
           version: targetVersionKey,
           text: resolveInstallSuccessMessage(res, t),
         };
-      } catch {
-        standaloneStatusByVersion[targetVersionKey] = {
-          kind: "error",
-          version: targetVersionKey,
-          text: msgFailed,
-        };
+      } catch (err) {
+        if (myGen !== standaloneDownloadGen) return;
+        if (isUpdateCancelledError(err)) {
+          standaloneStatusByVersion[targetVersionKey] = {
+            kind: "info",
+            version: targetVersionKey,
+            text: t("shell.appUpdate.downloadCancelled"),
+          };
+        } else {
+          standaloneStatusByVersion[targetVersionKey] = {
+            kind: "error",
+            version: targetVersionKey,
+            text: isUpdateStalledError(err) ? msgStalled : msgFailed,
+          };
+        }
       } finally {
-        standaloneDownloadingVersion = null;
-        notifyStandaloneStateListeners();
+        if (myGen === standaloneDownloadGen) {
+          standaloneDownloadingVersion = null;
+          standaloneDownloadingAttemptId = null;
+          standaloneDownloadProgress = null;
+          notifyStandaloneStateListeners();
+        }
       }
       return;
     }
@@ -297,6 +426,21 @@ export function AppUpdateDialog({
     }
     onClose();
   };
+
+  const handleBackgroundAction = () => {
+    if (effectiveDownloading) {
+      onClose();
+      return;
+    }
+    if (canDownloadInBackgroundOnClick) {
+      void startDownloadFlow();
+      onClose();
+      return;
+    }
+    onClose();
+  };
+
+  const showBackgroundLabel = effectiveDownloading || canDownloadInBackgroundOnClick;
 
   return (
     <ModalOverlay
@@ -310,7 +454,7 @@ export function AppUpdateDialog({
     >
       <div
         data-testid="app-update-dialog"
-        className="relative flex w-full max-w-[440px] flex-col rounded-card border border-sp-line bg-sp-card p-5 text-sp-text shadow-modal"
+        className="relative flex w-full max-w-[460px] flex-col rounded-card border border-sp-line bg-sp-card p-5 text-sp-text shadow-modal"
         onClick={(e) => e.stopPropagation()}
       >
         <button
@@ -347,17 +491,65 @@ export function AppUpdateDialog({
           </div>
         </div>
 
-        {/* Auto-update Opt-In Checkbox */}
-        <label className="mt-5 flex items-center gap-2.5 text-[13px] text-sp-text select-none cursor-pointer">
-          <input
-            type="checkbox"
-            data-testid="update-dialog-auto-checkbox"
-            checked={autoInstall}
-            onChange={(e) => handleToggleAutoInstall(e.target.checked)}
-            className="h-4 w-4 rounded border-sp-line accent-sp-accent cursor-pointer"
-          />
+        {/* Auto-update Opt-In Checkbox (design-system dark/light styling) */}
+        <label className="mt-5 inline-flex w-fit items-center gap-2.5 text-[13px] text-sp-text select-none cursor-pointer">
+          <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+            <input
+              type="checkbox"
+              data-testid="update-dialog-auto-checkbox"
+              checked={autoInstall}
+              onChange={(e) => handleToggleAutoInstall(e.target.checked)}
+              className="peer h-4 w-4 appearance-none rounded-[4px] border border-sp-line bg-sp-surface transition-colors checked:border-sp-text checked:bg-sp-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sp-accent cursor-pointer"
+            />
+            <Check
+              aria-hidden="true"
+              strokeWidth={3}
+              className="pointer-events-none absolute h-3 w-3 text-sp-card opacity-0 transition-opacity peer-checked:opacity-100"
+            />
+          </span>
           <span>{t("shell.appUpdate.autoInstallLabel")}</span>
         </label>
+
+        {/* Live Download & Verification Progress */}
+        {effectiveDownloading && (
+          <div
+            data-testid="update-dialog-progress"
+            className="mt-4 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span
+                data-testid="update-dialog-progress-text"
+                className="min-w-0 truncate text-sp-text tabular-nums"
+              >
+                {progressReadout}
+              </span>
+              <button
+                type="button"
+                data-testid="update-dialog-cancel-btn"
+                onClick={handleCancelDownload}
+                className="shrink-0 text-xs font-medium text-sp-text-muted hover:text-sp-text underline-offset-2 hover:underline cursor-pointer"
+              >
+                {t("shell.appUpdate.cancelDownloadBtn")}
+              </button>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-sp-line">
+              {progressPercent !== null ? (
+                <div
+                  data-testid="update-dialog-progress-bar"
+                  data-progress-mode="determinate"
+                  className="h-full rounded-full bg-sp-accent transition-[width] duration-200"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              ) : (
+                <div
+                  data-testid="update-dialog-progress-bar"
+                  data-progress-mode="indeterminate"
+                  className="h-full w-2/5 animate-pulse rounded-full bg-sp-accent"
+                />
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Download / Error Feedback */}
         {effectiveStatusMessage && (
@@ -367,13 +559,32 @@ export function AppUpdateDialog({
             className={
               effectiveStatusMessage.kind === "success"
                 ? "mt-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-success-bg px-3 py-2 text-xs text-sp-success-text"
-                : "mt-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+                : effectiveStatusMessage.kind === "info"
+                  ? "mt-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2 text-xs text-sp-text-secondary"
+                  : "mt-3 flex flex-col gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
             }
           >
-            {effectiveStatusMessage.kind === "success" && (
-              <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+            <div className="flex items-start gap-2">
+              {effectiveStatusMessage.kind === "success" && (
+                <CheckCircle2 className="h-3.5 w-3.5 mt-0.5 shrink-0" strokeWidth={1.75} />
+              )}
+              <span className="leading-relaxed">{effectiveStatusMessage.text}</span>
+            </div>
+            {effectiveStatusMessage.kind === "error" && activeSnapshot.release_url && (
+              <button
+                type="button"
+                data-testid="update-dialog-manual-download-btn"
+                onClick={() => {
+                  if (activeSnapshot.release_url) {
+                    void openExternalUrl(activeSnapshot.release_url);
+                  }
+                }}
+                className="inline-flex w-fit items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+              >
+                <ExternalLink className="h-3 w-3 shrink-0" />
+                <span>{t("shell.appUpdate.manualDownloadBtn")}</span>
+              </button>
             )}
-            <span className="leading-relaxed">{effectiveStatusMessage.text}</span>
           </div>
         )}
 
@@ -383,8 +594,7 @@ export function AppUpdateDialog({
             type="button"
             data-testid="update-dialog-skip-btn"
             onClick={handleSkip}
-            disabled={effectiveDownloading || effectiveExiting}
-            className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap disabled:opacity-50"
+            className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap"
           >
             {t("shell.appUpdate.skipVersionBtn")}
           </button>
@@ -393,23 +603,27 @@ export function AppUpdateDialog({
             <button
               type="button"
               data-testid="update-dialog-later-btn"
-              onClick={handleCloseSafe}
+              onClick={handleBackgroundAction}
               className="eo-settings-btn-secondary h-8 px-3 text-xs whitespace-nowrap"
             >
-              {effectiveDownloading ? t("shell.appUpdate.backgroundBtn") : t("shell.appUpdate.laterBtn")}
+              {showBackgroundLabel ? t("shell.appUpdate.backgroundBtn") : t("shell.appUpdate.laterBtn")}
             </button>
             <button
               type="button"
               data-testid="update-dialog-download-btn"
               disabled={anyControlledDownloadInFlight}
-              onClick={() => void handleDownload()}
+              onClick={() => void startDownloadFlow()}
               className="inline-flex h-8 items-center gap-1.5 rounded-sp-sm bg-[#18181b] px-3.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer disabled:opacity-60 whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
             >
               {effectiveDownloading && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
               <span>
                 {effectiveDownloading
-                  ? t("shell.appUpdate.downloadingBtn")
-                  : t("shell.appUpdate.downloadUpdateBtn")}
+                  ? progressPercent !== null
+                    ? t("shell.appUpdate.pillDownloadingPct", { percent: progressPercent })
+                    : t("shell.appUpdate.downloadingBtn")
+                  : effectiveStatusMessage?.kind === "error"
+                    ? t("shell.appUpdate.retryBtn")
+                    : t("shell.appUpdate.downloadUpdateBtn")}
               </span>
             </button>
           </div>

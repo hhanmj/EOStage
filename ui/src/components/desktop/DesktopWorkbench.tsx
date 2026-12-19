@@ -253,13 +253,22 @@ import {
 import { EOStageLoginModal } from "./EOStageLoginModal";
 import { EOStageBillingModal, type BillingModalTab } from "./EOStageBillingModal";
 import { AppUpdateDialog, type AppUpdateDialogStatusMessage } from "./AppUpdateDialog";
-import { checkAppUpdate, downloadAndApplyAppUpdate, openExternalUrl } from "@/lib/bridge";
+import {
+  cancelAppUpdateDownload,
+  checkAppUpdate,
+  downloadAndApplyAppUpdate,
+  openExternalUrl,
+} from "@/lib/bridge";
 import {
   type AppUpdateCheckResultView,
+  type AppUpdateDownloadProgress,
   type CoordinatedUpdateCheckOutcome,
   UPDATE_CHECK_STARTUP_DELAY_MS,
   canInstallInApp,
   computeNextUpdateCheckDelayMs,
+  createUpdateAttemptId,
+  isUpdateCancelledError,
+  isUpdateStalledError,
   isVersionSkipped,
   normalizeVersionTag,
   readAutoCheckEnabled,
@@ -410,6 +419,9 @@ import {
   confirmNisarSubsetBatchTaskV2,
   startNewlyConfirmedTask,
   projectApplicationCoreSnapshot,
+  advanceWorkingAoiMutationEpoch,
+  captureWorkingAoiMutationEpoch,
+  isCancelledWorkingAoiResult,
   searchAdminBoundaries,
   resolveAdminBoundary,
   pickOpenFile,
@@ -1023,6 +1035,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // 2. 空间范围 (AOI) 核心状态
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [aoiErrorResetRevision, setAoiErrorResetRevision] = useState(0);
+  const aoiSelectionVersionRef = useRef(0);
   const [runtimeComponentPrompt, setRuntimeComponentPrompt] = useState<{
     open: boolean;
     missingComponents: RequiredRuntimeComponentId[];
@@ -1097,6 +1111,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   );
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateInstallBusyVersion, setUpdateInstallBusyVersion] = useState<string | null>(null);
+  const [updateDownloadProgress, setUpdateDownloadProgress] =
+    useState<AppUpdateDownloadProgress | null>(null);
   const [updateExitingForInstall, setUpdateExitingForInstall] = useState(false);
   const [updateInstallStatuses, setUpdateInstallStatuses] = useState<
     Record<string, AppUpdateDialogStatusMessage>
@@ -1105,10 +1121,33 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     useRef<Promise<CoordinatedUpdateCheckOutcome> | null>(null);
   const consecutiveUpdateFailuresRef = useRef(0);
   const updateInstallInFlightRef = useRef(false);
+  const updateInstallBusyVersionRef = useRef<string | null>(null);
+  const updateInstallAttemptIdRef = useRef<string | null>(null);
+  const updateDownloadGenRef = useRef(0);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
   const updateSectionMountedRef = useRef(true);
   const latestUpdateVersionRef = useRef<string>("");
+
+  useEffect(() => {
+    updateInstallBusyVersionRef.current = updateInstallBusyVersion;
+  }, [updateInstallBusyVersion]);
+
+  useEffect(() => {
+    return subscribeDesktopHostEvent<AppUpdateDownloadProgress>(
+      "app-update:download-progress",
+      (payload) => {
+        if (!updateSectionMountedRef.current || !payload) return;
+        const activeVer = updateInstallBusyVersionRef.current;
+        const activeAttempt = updateInstallAttemptIdRef.current;
+        if (!activeVer) return;
+        if (payload.version && normalizeVersionTag(payload.version) !== activeVer) return;
+        // Drop stale progress events emitted by cancelled/superseded attempts.
+        if (activeAttempt && payload.attempt_id !== activeAttempt) return;
+        setUpdateDownloadProgress(payload);
+      }
+    );
+  }, []);
 
   useEffect(() => {
     latestUpdateVersionRef.current = normalizeVersionTag(
@@ -1133,6 +1172,48 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAutoCheckEnabled(readAutoCheckEnabled());
     });
   }, []);
+
+  const cancelAppUpdateInstall = useCallback(
+    async (version: string, options?: { silent?: boolean }) => {
+      const targetVersion = normalizeVersionTag(version);
+      const activeAttemptId = updateInstallAttemptIdRef.current;
+      updateDownloadGenRef.current += 1;
+      autoTriggeredInFlightVersionRef.current = null;
+      updateInstallInFlightRef.current = false;
+      updateInstallBusyVersionRef.current = null;
+      updateInstallAttemptIdRef.current = null;
+      if (updateSectionMountedRef.current) {
+        setUpdateInstallBusyVersion(null);
+        setUpdateDownloadProgress(null);
+        if (!options?.silent && targetVersion) {
+          setUpdateInstallStatuses((prev) => ({
+            ...prev,
+            [targetVersion]: {
+              version: targetVersion,
+              kind: "info",
+              text: translate("shell.appUpdate.downloadCancelled"),
+            },
+          }));
+        } else if (options?.silent && targetVersion) {
+          setUpdateInstallStatuses((prev) => {
+            if (!(targetVersion in prev)) return prev;
+            const next = { ...prev };
+            delete next[targetVersion];
+            return next;
+          });
+        }
+      }
+      try {
+        await cancelAppUpdateDownload({
+          version,
+          attempt_id: activeAttemptId ?? undefined,
+        });
+      } catch {
+        // Non-fatal: generation invalidation already released UI state.
+      }
+    },
+    []
+  );
 
   const startAppUpdateInstall = useCallback(
     async (snapshot: AppUpdateCheckResultView, options?: { isAuto?: boolean }) => {
@@ -1160,8 +1241,20 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         return;
       }
+      const myGen = ++updateDownloadGenRef.current;
+      const attemptId = createUpdateAttemptId();
       updateInstallInFlightRef.current = true;
+      updateInstallBusyVersionRef.current = targetVersion || null;
+      updateInstallAttemptIdRef.current = attemptId;
       setUpdateInstallBusyVersion(targetVersion || null);
+      setUpdateDownloadProgress({
+        version: targetVersion,
+        attempt_id: attemptId,
+        phase: "connecting",
+        downloaded_bytes: 0,
+        total_bytes: snapshot.installer_size_bytes ?? null,
+        bytes_per_second: null,
+      });
       setUpdateInstallStatuses((prev) => {
         if (!targetVersion || !(targetVersion in prev)) return prev;
         const next = { ...prev };
@@ -1172,11 +1265,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       try {
         const res = await downloadAndApplyAppUpdate({
           version: snapshot.latest_version!,
+          attempt_id: attemptId,
           asset_name: snapshot.installer_asset_name ?? undefined,
           expected_sha256: snapshot.installer_sha256 ?? undefined,
           launch_after_download: true,
         });
-        if (!updateSectionMountedRef.current) return;
+        if (!updateSectionMountedRef.current || myGen !== updateDownloadGenRef.current) return;
         const displayedVer = latestUpdateVersionRef.current;
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
         if (!res) {
@@ -1218,11 +1312,26 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (!updateDialogOpenRef.current && statusMatchesDisplayed) {
           emitTopToast({ tone: "success", text: okMsg });
         }
-      } catch {
-        if (!updateSectionMountedRef.current) return;
+      } catch (err) {
+        if (!updateSectionMountedRef.current || myGen !== updateDownloadGenRef.current) return;
         const displayedVer = latestUpdateVersionRef.current;
         const statusMatchesDisplayed = !displayedVer || displayedVer === targetVersion;
-        const failMsg = translate("shell.appUpdate.downloadFailed");
+        if (isUpdateCancelledError(err)) {
+          if (targetVersion) {
+            setUpdateInstallStatuses((prev) => ({
+              ...prev,
+              [targetVersion]: {
+                version: targetVersion,
+                kind: "info",
+                text: translate("shell.appUpdate.downloadCancelled"),
+              },
+            }));
+          }
+          return;
+        }
+        const failMsg = isUpdateStalledError(err)
+          ? translate("shell.appUpdate.downloadStalled")
+          : translate("shell.appUpdate.downloadFailed");
         if (targetVersion) {
           setUpdateInstallStatuses((prev) => ({
             ...prev,
@@ -1237,12 +1346,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           emitTopToast({ tone: "danger", text: failMsg });
         }
       } finally {
-        autoTriggeredInFlightVersionRef.current = null;
-        if (!keepLockedForExit) {
-          updateInstallInFlightRef.current = false;
-        }
-        if (updateSectionMountedRef.current) {
-          setUpdateInstallBusyVersion(null);
+        if (myGen === updateDownloadGenRef.current) {
+          autoTriggeredInFlightVersionRef.current = null;
+          if (!keepLockedForExit) {
+            updateInstallInFlightRef.current = false;
+          }
+          updateInstallBusyVersionRef.current = null;
+          updateInstallAttemptIdRef.current = null;
+          if (updateSectionMountedRef.current) {
+            setUpdateInstallBusyVersion(null);
+            setUpdateDownloadProgress(null);
+          }
         }
       }
     },
@@ -10800,6 +10914,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setInlineToolResult(null);
     setSearchError(null);
     setFailoverBanner(null);
+    setAoiErrorResetRevision((revision) => revision + 1);
     const optSchema = SEARCH_FILTER_SCHEMA_CATALOG.schemas.find(
       (s) => s.resource_id === activeResourceId
     );
@@ -10838,8 +10953,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }
 
   const handleClearAoi = useCallback(async () => {
+    const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
+    setAoiErrorResetRevision((revision) => revision + 1);
     try {
-      const res = await clearWorkingAoi();
+      const res = await clearWorkingAoi({ shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (res && res.ok) {
         setWorkingAoiState(null);
         setWorkingGeometry(null);
@@ -10850,10 +10972,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
+        setAoiErrorResetRevision((revision) => revision + 1);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
       }
     } catch (err: any) {
+      if (!isCurrent()) return;
       alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.clearAoiFailed")));
     }
   }, [clearManualAoiSearchState, downloadConfirmationDraft]);
@@ -10861,6 +10985,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAoiChange = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
     if (bbox) {
+      const selectionVersion = ++aoiSelectionVersionRef.current;
+      const mutationEpoch = advanceWorkingAoiMutationEpoch();
+      const isCurrent = () =>
+        selectionVersion === aoiSelectionVersionRef.current &&
+        mutationEpoch === captureWorkingAoiMutationEpoch();
+      setAoiErrorResetRevision((revision) => revision + 1);
       const label = translate("mapWorkbench.desktop.drawnRectangle");
       const polygonGeojson: Json = {
         type: "Polygon",
@@ -10873,15 +11003,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         ]],
       };
       try {
-        const res = await setWorkingAoi(polygonGeojson, label, "manual_bbox");
+        const res = await setWorkingAoi(polygonGeojson, label, "manual_bbox", { shouldCommit: isCurrent });
+        if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
         if (res && res.ok) {
           setWorkingAoiState(bbox);
           setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
           setAoiLabel(label);
+          setAoiErrorResetRevision((revision) => revision + 1);
         } else {
           alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAoiBackendFailed")));
         }
       } catch (err: any) {
+        if (!isCurrent()) return;
         alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.saveDrawnAoiFailed")));
       }
     } else {
@@ -10892,6 +11025,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handlePolygonDraw = useCallback(async (ring: [number, number][]) => {
     setDrawActive(false);
     if (!ring || ring.length < 3) return;
+    const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
+    setAoiErrorResetRevision((revision) => revision + 1);
     const first = ring[0];
     const last = ring[ring.length - 1];
     const closedRing: [number, number][] =
@@ -10912,15 +11051,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     };
 
     try {
-      const res = await setWorkingAoi(polygonGeojson, label, "manual_polygon");
+      const res = await setWorkingAoi(polygonGeojson, label, "manual_polygon", { shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (res && res.ok) {
         setWorkingAoiState(bbox);
         setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
         setAoiLabel(label);
+        setAoiErrorResetRevision((revision) => revision + 1);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.savePolygonFailed")));
       }
     } catch (err: any) {
+      if (!isCurrent()) return;
       alert(formatAoiSaveError(err, translate("mapWorkbench.desktop.savePolygonFailed")));
     }
   }, []);
@@ -10928,11 +11070,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleSelectAdminBoundary = useCallback(async (
     boundaryGeojson: Record<string, unknown> | null,
     displayName: string,
-    bboxTuple: [number, number, number, number] | null
+    bboxTuple: [number, number, number, number] | null,
+    options?: { fromInline?: boolean },
   ) => {
     const caller = adminModalCallerRef.current;
     adminModalCallerRef.current = "workbench";
     const activeSid = caller === "agent" ? activeAgentSessionIdRef.current : null;
+    const resetInlineErrors = options?.fromInline !== true;
 
     if (!boundaryGeojson || !bboxTuple) {
       if (caller === "agent") {
@@ -10950,13 +11094,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         return;
       }
-      const res = await clearWorkingAoi();
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
+      const selectionVersion = ++aoiSelectionVersionRef.current;
+      const mutationEpoch = advanceWorkingAoiMutationEpoch();
+      const isCurrent = () =>
+        selectionVersion === aoiSelectionVersionRef.current &&
+        mutationEpoch === captureWorkingAoiMutationEpoch();
+      const res = await clearWorkingAoi({ shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.restoreEmptyFailed")));
       setWorkingAoiState(null);
       setWorkingGeometry(null);
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
       return;
     }
     if (caller === "agent") {
@@ -10989,8 +11141,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return;
     }
+    if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
+    const selectionVersion = ++aoiSelectionVersionRef.current;
+    const mutationEpoch = advanceWorkingAoiMutationEpoch();
+    const isCurrent = () =>
+      selectionVersion === aoiSelectionVersionRef.current &&
+      mutationEpoch === captureWorkingAoiMutationEpoch();
     try {
-      const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary");
+      const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary", { shouldCommit: isCurrent });
+      if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAdminFailed")));
       const authBbox =
         Array.isArray((res as any).bbox) && (res as any).bbox.length === 4
@@ -11008,6 +11167,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
+      if (resetInlineErrors) setAoiErrorResetRevision((revision) => revision + 1);
       saveAoiSearchHistory({
         label: displayName,
         bbox,
@@ -11015,6 +11175,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         authoritySource: "administrative_boundary",
       });
     } catch (err) {
+      if (!isCurrent()) return;
       emitTopToast({
         text: formatAoiSaveError(err, translate("mapWorkbench.desktop.saveAdminException")),
         tone: "danger",
@@ -13201,6 +13362,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             availableTitlebarUpdate?.latest_version &&
             normalizeVersionTag(availableTitlebarUpdate.latest_version) === updateInstallBusyVersion
         )}
+        updateDownloadProgress={updateDownloadProgress}
         updateInstallStatus={
           availableTitlebarUpdate?.latest_version
             ? (updateInstallStatuses[normalizeVersionTag(availableTitlebarUpdate.latest_version)] ??
@@ -13271,6 +13433,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           onInboxOpenChange={setInboxDrawerOpen}
           availableUpdate={availableTitlebarUpdate}
           updateNotificationUnread={hasUnreadUpdateNotice}
+          updateInstallBusy={Boolean(
+            updateInstallBusyVersion &&
+              availableTitlebarUpdate?.latest_version &&
+              normalizeVersionTag(availableTitlebarUpdate.latest_version) === updateInstallBusyVersion
+          )}
+          updateDownloadProgress={updateDownloadProgress}
           onOpenUpdateDialog={(upd) => {
             markUpdateNotificationRead(upd.latest_version);
             setUpdateDialogOpen(true);
@@ -13623,13 +13791,16 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               aoiLabel={aoiLabel}
               onReplaceAoi={(geojson, displayName, bboxTuple) => {
                 adminModalCallerRef.current = "workbench";
-                return handleSelectAdminBoundary(geojson, displayName, bboxTuple);
+                return handleSelectAdminBoundary(geojson, displayName, bboxTuple, { fromInline: true });
               }}
               onImportVectorSuccess={(geometry, bbox, label) => {
+                aoiSelectionVersionRef.current += 1;
                 setWorkingGeometry(geometry);
                 setWorkingAoiState(bbox);
                 setAoiLabel(label);
+                setAoiErrorResetRevision((revision) => revision + 1);
               }}
+              aoiErrorResetRevision={aoiErrorResetRevision}
               startDate={startDate}
               endDate={endDate}
               onStartDateChange={setStartDate}
@@ -13979,11 +14150,19 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             update={availableTitlebarUpdate}
             downloading={Boolean(updateInstallBusyVersion)}
             downloadingVersion={updateInstallBusyVersion}
+            downloadProgress={updateDownloadProgress}
             exiting={updateExitingForInstall}
             statusByVersion={updateInstallStatuses}
             onStartDownload={startAppUpdateInstall}
+            onCancelDownload={(ver, opts) => cancelAppUpdateInstall(ver, opts)}
             onClose={() => setUpdateDialogOpen(false)}
             onSkipVersion={(ver) => {
+              if (
+                updateInstallBusyVersionRef.current &&
+                normalizeVersionTag(ver) === updateInstallBusyVersionRef.current
+              ) {
+                void cancelAppUpdateInstall(ver, { silent: true });
+              }
               writeSkippedUpdateVersion(ver);
               setSkippedUpdateVersion(ver);
             }}

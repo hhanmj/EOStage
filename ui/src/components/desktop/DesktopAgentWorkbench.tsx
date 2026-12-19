@@ -1232,6 +1232,7 @@ export function DesktopAgentWorkbench({
           setDockMode("split");
         }
       }
+      setDragPanelCollapsed(false);
       setPanelIntent("map-view");
       setPanelRequested(true);
       onPanelOpenChange?.(true);
@@ -2768,13 +2769,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
     async (att: ComposerAttachment) => {
       if (!att.localPath) return;
       setAttachmentError(null);
-      const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
-      const pushed = pushLocalGisResultToMapLayer(inspected);
-      if (!pushed.ok) {
-        setAttachmentError(pushed.error);
+      try {
+        const inspected = await inspectLocalGisFile(att.localPath, { renderPreview: true });
+        const pushed = pushLocalGisResultToMapLayer(inspected);
+        if (!pushed.ok) {
+          setAttachmentError(pushed.error);
+          return;
+        }
+        openSplitPanel("map");
+        const [west, south, east, north] = pushed.layer.bbox;
+        triggerFocusBounds({ west, south, east, north, crs: "EPSG:4326" });
+      } catch (err) {
+        setAttachmentError(
+          vectorImportErrorMessage(err, t("errors.bridgeText.localGisReadFailed"))
+        );
       }
     },
-    []
+    [openSplitPanel, triggerFocusBounds, t]
   );
 
   const handleAgentNativeDroppedPaths = useCallback(

@@ -76,6 +76,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     chooseLocalDem: "Select a local DEM to convert",
     demConversionDescription: "Convert local GeoTIFF or orthometric DEM data to WGS84 ellipsoidal height",
     dismissNotice: "Dismiss notice",
+    dismissAoiError: "Dismiss spatial extent error",
     processing: "Processing…",
     changed: "Conditions changed",
     planDem: "Plan DEM",

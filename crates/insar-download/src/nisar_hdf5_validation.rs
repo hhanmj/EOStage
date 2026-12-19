@@ -48,6 +48,11 @@ const MAX_VALUE_ELEMENTS: usize = 16;
 const MAX_METADATA_STRING_BYTES: usize = 64 * 1024;
 const MAX_METADATA_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(2);
+/// Derived V2 candidates can be multi-gigabyte HDF5 files with hundreds of
+/// objects stored on slow/external volumes (for example USB ExFAT). Use a
+/// realistic I/O budget for the security scan rather than the small-file 2 s
+/// default.
+const DERIVED_V2_SECURITY_DEADLINE: Duration = Duration::from_secs(60);
 
 const IDENTIFICATION_PATH: &str = "/science/LSAR/identification";
 const SWATHS_PATH: &str = "/science/LSAR/RSLC/swaths";
@@ -124,12 +129,24 @@ pub(crate) fn validate_v2_derived_hdf5_security(
     candidate_path: &Path,
     allowed_soft_links: &[(&str, &str)],
 ) -> Result<(), ArtifactValidationError> {
+    validate_v2_derived_hdf5_security_with_deadline(
+        candidate_path,
+        allowed_soft_links,
+        DERIVED_V2_SECURITY_DEADLINE,
+    )
+}
+
+pub(crate) fn validate_v2_derived_hdf5_security_with_deadline(
+    candidate_path: &Path,
+    allowed_soft_links: &[(&str, &str)],
+    deadline_duration: Duration,
+) -> Result<(), ArtifactValidationError> {
     if !crate::hdf5_plugin_loading_disabled() {
         return Err(ArtifactValidationError::unavailable(
             ArtifactValidationIssue::PluginIsolationUnavailable,
         ));
     }
-    let deadline = Deadline::new(DEFAULT_DEADLINE)?;
+    let deadline = Deadline::new(deadline_duration)?;
     check_signature(candidate_path)?;
     deadline.check()?;
     let file = crate::hdf5_file::open(candidate_path).map_err(|error| hdf5_open_error(&error))?;

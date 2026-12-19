@@ -1,4 +1,5 @@
 import type { ComposerAttachment } from "@/components/desktop/agent/composerAttachments";
+import { t } from "@/i18n";
 import {
   getDesktopShellBridge,
   type DesktopLocalGisInspectResult,
@@ -86,19 +87,35 @@ export function normalizeDroppedGisPaths(paths: readonly string[]): string[] {
   return out;
 }
 
+export function partitionDroppedMapPaths(paths: readonly string[]): {
+  pmtilesPath: string | null;
+  remainingPaths: string[];
+  gisPaths: string[];
+} {
+  const pmtilesPath = paths.find((p) => isLocalPmTilesPath(p)) ?? null;
+  const remainingPaths = pmtilesPath
+    ? paths.filter((p) => !isLocalPmTilesPath(p))
+    : Array.from(paths);
+  return {
+    pmtilesPath,
+    remainingPaths,
+    gisPaths: normalizeDroppedGisPaths(remainingPaths),
+  };
+}
+
 export async function inspectLocalGisFile(
   path: string,
   options?: { renderPreview?: boolean; maxPreviewDim?: number },
 ): Promise<DesktopLocalGisInspectResult> {
   const trimmed = path.trim();
   if (!trimmed) {
-    return { ok: false, error: "文件路径无效" };
+    return { ok: false, error: t("errors.bridgeText.localGisInvalidPath") };
   }
   const runner = getDesktopShellBridge().application.inspectLocalGisFile;
   if (typeof runner !== "function") {
     return {
       ok: false,
-      error: "当前桌面环境暂未提供本地 GIS 文件读取接口",
+      error: t("errors.bridgeText.localGisBridgeUnavailable"),
       code: "GUI003",
     };
   }
@@ -111,14 +128,14 @@ export async function inspectLocalGisFile(
         : {}),
     });
     if (!result || typeof result !== "object") {
-      return { ok: false, error: "本地 GIS 文件读取返回无效结果" };
+      return { ok: false, error: t("errors.bridgeText.localGisInvalidResponse") };
     }
     return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err ?? "");
     return {
       ok: false,
-      error: message.trim() || "本地 GIS 文件读取失败",
+      error: message.trim() || t("errors.bridgeText.localGisReadFailed"),
     };
   }
 }
@@ -137,30 +154,30 @@ export function pushLocalGisResultToMapLayer(
   result: DesktopLocalGisInspectResult,
 ): { ok: true; layer: GeeMapLayerItem } | { ok: false; error: string } {
   if (!result.ok) {
-    return { ok: false, error: result.error || "无法读取本地 GIS 文件" };
+    return { ok: false, error: result.error || t("errors.bridgeText.localGisReadFailed") };
   }
   if (!result.can_map_preview) {
     return {
       ok: false,
-      error: result.map_preview_reason || "该文件暂不支持直接叠加到地图（仍可拖入对话区交给 AI 分析）",
+      error: result.map_preview_reason || t("errors.bridgeText.localGisMapPreviewUnsupported"),
     };
   }
   if (!isValidBbox4(result.wgs84_bbox)) {
     return {
       ok: false,
-      error: result.map_preview_reason || "该文件缺少有效的 WGS84 地理范围，无法叠加到地图",
+      error: result.map_preview_reason || t("errors.bridgeText.localGisMissingWgs84Bbox"),
     };
   }
   if (result.kind === "raster" && !result.preview_data_url) {
     return {
       ok: false,
-      error: result.map_preview_reason || "未能生成该栅格的地图预览影像",
+      error: result.map_preview_reason || t("errors.bridgeText.localGisRasterPreviewMissing"),
     };
   }
   if (result.kind === "vector" && !result.vector_geojson) {
     return {
       ok: false,
-      error: result.map_preview_reason || "未能解析该矢量的地图几何",
+      error: result.map_preview_reason || t("errors.bridgeText.localGisVectorGeometryMissing"),
     };
   }
   const layer = pushGeeMapLayer(

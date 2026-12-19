@@ -367,3 +367,119 @@ fn planning_admission_accepts_above_two_gib_enforces_headroom_and_rejects_above_
         diag.reason_zh
     );
 }
+
+#[test]
+fn off_volume_staging_admission_checks_both_output_and_staging_free_space() {
+    let (case, intent, bootstrap, _source_path) = concrete_fixture(
+        "off-volume-staging-admission",
+        NisarSubsetFrequency::A,
+        &["HH"],
+    );
+    let work = work(&case, &intent);
+    let froze = AtomicBool::new(false);
+    let completed = plan_with_freeze_probe(&work, bootstrap.as_ref(), &froze).unwrap();
+    let plan = completed.physical_execution_plan();
+    let output_bytes =
+        crate::nisar_subset_stream_v2::v2_derived_output_logical_bytes(plan).unwrap();
+    let pending_bytes = 512 * 1024 * 1024_u64;
+    let headroom = crate::nisar_subset_stream_v2::V2_DISK_HEADROOM_BYTES;
+    let output_root = work.task.output_root.clone();
+    let staging_dir = output_root.parent().unwrap().join("sparse-cache-volume");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+
+    // Ample output space, insufficient staging space -> StagingDiskSpace refusal.
+    let refused = crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging_and_query(
+        plan,
+        &output_root,
+        Some(&staging_dir),
+        pending_bytes,
+        |path| {
+            if path == staging_dir {
+                Some(pending_bytes + headroom - 1)
+            } else {
+                Some(output_bytes + headroom + 1024 * 1024)
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused,
+        crate::nisar_subset_stream_v2::V2OutputAdmissionRefusal::StagingDiskSpace {
+            required: pending_bytes + headroom,
+            available: pending_bytes + headroom - 1,
+        }
+    );
+    let diag = crate::nisar_output_diagnostics_v2::nisar_v2_output_refusal(
+        "planning_admission",
+        refused,
+        "计划未冻结，没有发起科学数据请求；",
+    );
+    assert_eq!(diag.code, "NISAR_SUBSET_V2_STAGING_DISK_SPACE_INSUFFICIENT");
+    assert!(diag.retryable);
+    assert!(diag.reason_zh.contains("本机稀疏缓存所在磁盘剩余空间不足"));
+
+    // Sufficient staging space, insufficient output space -> DiskSpace refusal.
+    let output_refused =
+        crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging_and_query(
+            plan,
+            &output_root,
+            Some(&staging_dir),
+            pending_bytes,
+            |path| {
+                if path == staging_dir {
+                    Some(pending_bytes + headroom)
+                } else {
+                    Some(output_bytes + headroom - 1)
+                }
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        output_refused,
+        crate::nisar_subset_stream_v2::V2OutputAdmissionRefusal::DiskSpace {
+            required: output_bytes + headroom,
+            available: output_bytes + headroom - 1,
+        }
+    );
+
+    // Exact required free space on both volumes -> admitted.
+    let admitted = crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging_and_query(
+        plan,
+        &output_root,
+        Some(&staging_dir),
+        pending_bytes,
+        |path| {
+            if path == staging_dir {
+                Some(pending_bytes + headroom)
+            } else {
+                Some(output_bytes + headroom)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(admitted, output_bytes);
+
+    // Unknown staging volume free space (None) -> fail closed.
+    let unknown_refused =
+        crate::nisar_subset_stream_v2::v2_admit_planned_output_with_staging_and_query(
+            plan,
+            &output_root,
+            Some(&staging_dir),
+            pending_bytes,
+            |path| {
+                if path == staging_dir {
+                    None
+                } else {
+                    Some(output_bytes + headroom)
+                }
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        unknown_refused,
+        crate::nisar_subset_stream_v2::V2OutputAdmissionRefusal::StagingDiskSpace {
+            required: pending_bytes + headroom,
+            available: 0,
+        }
+    );
+}

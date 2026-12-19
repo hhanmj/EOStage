@@ -66,7 +66,7 @@ pub use runtime_roots::{
     validate_vertical_grid_dir, validate_vertical_grid_model, RuntimeRootInputs,
     LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
 };
-pub use vector::import_vector;
+pub use vector::{import_vector, normalize_geojson_polygon_rings};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
 
 pub const NATIVE_GIS_CONTRACT_VERSION: &str = "native_gis_v1";
@@ -1893,6 +1893,254 @@ mod tests {
         )
         .expect_err("Point is outside the AOI contract");
         assert_eq!(error.code().as_str(), "AOI_GEOMETRY_INVALID");
+    }
+
+    #[test]
+    fn kml_multi_geometry_polygon_collapses_consecutive_duplicates_and_normalizes_zero() {
+        let kml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Document>
+    <Placemark>
+      <name>QGIS Multi</name>
+      <MultiGeometry>
+        <Polygon>
+          <outerBoundaryIs>
+            <LinearRing>
+              <coordinates>
+                -0.0,30.0,0 0.0,30.0,0 1.0,30.0,0 1.0,30.0,0 1.0,31.0,0 0.0,30.0,0
+              </coordinates>
+            </LinearRing>
+          </outerBoundaryIs>
+        </Polygon>
+      </MultiGeometry>
+    </Placemark>
+  </Document>
+</kml>"#;
+        let preview = import_vector("qgis_multi.kml", kml, &[])
+            .expect("KML MultiGeometry Polygon with consecutive duplicates must import cleanly");
+        assert_eq!(preview["total_features"], 1);
+        assert_eq!(preview["features"][0]["name"], "QGIS Multi");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("outer ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring[0], json!([0.0, 30.0]));
+        assert_eq!(ring[1], json!([1.0, 30.0]));
+        assert_eq!(ring[2], json!([1.0, 31.0]));
+        assert_eq!(ring[3], json!([0.0, 30.0]));
+        assert!(!ring[0][0].as_f64().unwrap().is_sign_negative());
+        assert!(!ring[3][0].as_f64().unwrap().is_sign_negative());
+    }
+
+    #[test]
+    fn kml_unclosed_triangle_auto_closes_and_kmz_wrapper_deduplicates_vertices() {
+        let kml = br#"<kml><Placemark><name>Tri</name><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 101,30 101,31</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#;
+        let preview = import_vector("unclosed_tri.kml", kml, &[])
+            .expect("unclosed 3-point KML triangle should auto-close");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("outer ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring.first(), ring.last());
+
+        let dup_kml = br#"<kml><Placemark><name>DupKmz</name><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 100,30 101,30 101,31 100,30</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#;
+        let kmz = stored_zip(b"doc.kml", dup_kml);
+        let kmz_preview =
+            import_vector("dup.kmz", &kmz, &[]).expect("KMZ wrapper must deduplicate vertices");
+        let kmz_ring = kmz_preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("kmz outer ring");
+        assert_eq!(kmz_ring.len(), 4);
+        assert_eq!(kmz_ring.first(), kmz_ring.last());
+    }
+
+    #[test]
+    fn kml_degenerate_rings_fail_closed_with_aoi_geometry_invalid() {
+        let cases = [
+            ("all_identical", "100,30 100,30 100,30 100,30"),
+            ("collapsed_two_unique", "100,30 101,30 101,30 100,30"),
+            ("unclosed_two_unique", "100,30 101,30"),
+            ("empty", ""),
+            ("nan", "NaN,30 101,30 101,31 100,30"),
+            ("inf", "inf,30 101,30 101,31 100,30"),
+            ("neg_inf", "100,-inf 101,30 101,31 100,30"),
+            ("malformed", "100,30 101,not_a_num 101,31 100,30"),
+            ("missing_y", "100 101,30 101,31 100,30"),
+        ];
+        for (label, coords) in cases {
+            let kml = format!(
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#
+            );
+            let error = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML case {label} must fail closed"));
+            assert_eq!(
+                error.code(),
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "case {label} returned unexpected error: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn geojson_and_shapefile_polygons_collapse_consecutive_duplicates_and_fail_closed() {
+        let geojson = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": { "name": "DupGJ" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [-0.0, 30.0],
+                        [0.0, 30.0],
+                        [1.0, 30.0],
+                        [1.0, 30.0],
+                        [1.0, 31.0],
+                        [-0.0, 30.0]
+                    ]]
+                }
+            }]
+        });
+        let preview = import_vector("dup.geojson", geojson.to_string().as_bytes(), &[])
+            .expect("GeoJSON with consecutive duplicates must import cleanly");
+        let ring = preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("GeoJSON ring");
+        assert_eq!(ring.len(), 4);
+        assert_eq!(ring[0], json!([0.0, 30.0]));
+        assert_eq!(ring[3], json!([0.0, 30.0]));
+        assert!(!ring[0][0].as_f64().unwrap().is_sign_negative());
+
+        let degenerate_gj = json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0], [100.0, 30.0], [101.0, 30.0], [100.0, 30.0]]]
+        });
+        let err = import_vector("degen.geojson", degenerate_gj.to_string().as_bytes(), &[])
+            .expect_err("GeoJSON collapsing below 4 vertices must fail closed");
+        assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+
+        // Build a Shapefile Polygon with consecutive duplicate vertex + -0.0.
+        let build_shp = |points: &[(f64, f64)]| -> Vec<u8> {
+            let mut content = Vec::new();
+            content.extend_from_slice(&5i32.to_le_bytes());
+            for value in [0.0f64, 30.0, 1.0, 31.0] {
+                content.extend_from_slice(&value.to_le_bytes());
+            }
+            content.extend_from_slice(&1i32.to_le_bytes());
+            content.extend_from_slice(&(points.len() as i32).to_le_bytes());
+            content.extend_from_slice(&0i32.to_le_bytes());
+            for (x, y) in points {
+                content.extend_from_slice(&x.to_le_bytes());
+                content.extend_from_slice(&y.to_le_bytes());
+            }
+            let total_bytes = 100 + 8 + content.len();
+            let mut shp = vec![0u8; 100];
+            shp[0..4].copy_from_slice(&9994i32.to_be_bytes());
+            shp[24..28].copy_from_slice(&((total_bytes / 2) as i32).to_be_bytes());
+            shp[32..36].copy_from_slice(&5i32.to_le_bytes());
+            shp[36..44].copy_from_slice(&0.0f64.to_le_bytes());
+            shp[44..52].copy_from_slice(&30.0f64.to_le_bytes());
+            shp[52..60].copy_from_slice(&1.0f64.to_le_bytes());
+            shp[60..68].copy_from_slice(&31.0f64.to_le_bytes());
+            shp.extend_from_slice(&1i32.to_be_bytes());
+            shp.extend_from_slice(&((content.len() / 2) as i32).to_be_bytes());
+            shp.extend_from_slice(&content);
+            shp
+        };
+        let dup_shp = build_shp(&[
+            (-0.0, 30.0),
+            (0.0, 30.0),
+            (1.0, 30.0),
+            (1.0, 30.0),
+            (1.0, 31.0),
+            (0.0, 30.0),
+        ]);
+        let shp_preview = import_vector("dup.shp", &dup_shp, &[])
+            .expect("Shapefile with consecutive duplicates must import cleanly");
+        let shp_ring = shp_preview["geojson"]["features"][0]["geometry"]["coordinates"][0]
+            .as_array()
+            .expect("Shapefile ring");
+        assert_eq!(shp_ring.len(), 4);
+        assert_eq!(shp_ring[0], json!([0.0, 30.0]));
+        assert!(!shp_ring[0][0].as_f64().unwrap().is_sign_negative());
+
+        let degen_shp = build_shp(&[(0.0, 30.0), (0.0, 30.0), (1.0, 30.0), (0.0, 30.0)]);
+        let shp_err = import_vector("degen.shp", &degen_shp, &[])
+            .expect_err("Shapefile collapsing below 4 vertices must fail closed");
+        assert_eq!(shp_err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+    }
+
+    #[test]
+    fn kml_and_geojson_reject_malformed_extra_ordinates_and_empty_kml_boundaries() {
+        let bad_kml_ordinates = [
+            ("alpha_z", "100,30,abc 101,30,0 101,31,0 100,30,0"),
+            ("nan_z", "100,30,NaN 101,30,0 101,31,0 100,30,0"),
+            ("inf_z", "100,30,inf 101,30,0 101,31,0 100,30,0"),
+            ("trailing_comma", "100,30, 101,30,0 101,31,0 100,30,0"),
+        ];
+        for (label, coords) in bad_kml_ordinates {
+            let kml = format!(
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>{coords}</coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#
+            );
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must reject invalid extra ordinate"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let empty_boundary_kmls = [
+            (
+                "self_closing_outer_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates/></LinearRing></outerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_coords",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing><coordinates/></LinearRing></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "empty_inner_ring",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs><LinearRing/></innerBoundaryIs></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_inner_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs><LinearRing><coordinates>100,30 102,30 102,32 100,32 100,30</coordinates></LinearRing></outerBoundaryIs><innerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+            (
+                "self_closing_outer_boundary",
+                r#"<kml><Placemark><Polygon><outerBoundaryIs/></Polygon></Placemark></kml>"#,
+            ),
+        ];
+        for (label, kml) in empty_boundary_kmls {
+            let err = import_vector(&format!("{label}.kml"), kml.as_bytes(), &[])
+                .expect_err(&format!("KML {label} must fail closed on empty boundary"));
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let bad_geojson_ordinates = [
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,"bad"],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,null],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+            json!({"type":"Polygon","coordinates":[[[100.0,30.0,true],[101.0,30.0,0.0],[101.0,31.0,0.0],[100.0,30.0,0.0]]]}),
+        ];
+        for (idx, gj) in bad_geojson_ordinates.iter().enumerate() {
+            let err = import_vector(
+                &format!("bad_z_{idx}.geojson"),
+                gj.to_string().as_bytes(),
+                &[],
+            )
+            .expect_err("GeoJSON with malformed extra ordinate must fail closed");
+            assert_eq!(err.code(), NativeGisErrorCode::AoiGeometryInvalid);
+        }
+
+        let valid_3d_gj = json!({
+            "type": "Polygon",
+            "coordinates": [[[100.0, 30.0, -0.0], [101.0, 30.0, 12.5], [101.0, 31.0, 12.5], [100.0, 30.0, 0.0]]]
+        });
+        let preview = import_vector("valid_3d.geojson", valid_3d_gj.to_string().as_bytes(), &[])
+            .expect("valid finite 3D GeoJSON ordinates must pass");
+        let z0 = preview["geojson"]["features"][0]["geometry"]["coordinates"][0][0][2]
+            .as_f64()
+            .expect("z ordinate preserved");
+        assert_eq!(z0, 0.0);
+        assert!(!z0.is_sign_negative());
     }
 
     #[test]

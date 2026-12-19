@@ -1,5 +1,9 @@
 import { useEffect, useId, useRef, type RefObject } from "react";
+import { LOCALES, t } from "@/i18n";
+import { MESSAGES } from "@/i18n/locales";
+import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
 import {
+  AOI_IMPORT_CANCELLED_CODE,
   previewAoiFile,
   previewAoiFileBundle,
   previewAoiFileBytes,
@@ -58,15 +62,58 @@ export function pickPrimaryVectorPath(paths: readonly string[]): string | null {
 
 export type VectorImportFailure = { ok: false; error: string; code?: string | null; context?: string };
 
+function isGenericUnavailableText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return LOCALES.some(
+    (locale) =>
+      trimmed === MESSAGES[locale].errors.messageKeys.application_service.unavailable
+      || trimmed === MESSAGES[locale].errors.bridge.V3_APPLICATION_UNAVAILABLE
+      || trimmed === MESSAGES[locale].mapWorkbench.desktop.uncertainBridgeResponse,
+  );
+}
+
 export function vectorImportErrorMessage(err: unknown, fallback: string): string {
-  if (typeof err === "string" && err.trim()) return err;
-  if (err instanceof Error && err.message.trim()) return err.message;
+  if (typeof err === "string" && err.trim()) {
+    return err.trim();
+  }
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
   if (err && typeof err === "object") {
     const record = err as Record<string, unknown>;
-    const message = typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : "";
-    const context = typeof record.context === "string" ? record.context : "";
-    const detail = message && context && context !== message ? `${message}：${context}` : message || context;
-    if (detail.trim()) return detail;
+    const code = typeof record.code === "string" ? record.code.trim() : "";
+    const rawMessage = typeof record.error === "string" ? record.error.trim() : typeof record.message === "string" ? record.message.trim() : "";
+    const rawContext = typeof record.context === "string" ? record.context.trim() : "";
+    const hasAoiContextPrefix = /^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:/.test(rawContext);
+
+    // Genuine IPC/backend unavailability must remain distinguishable from AOI geometry errors.
+    if (code === "V3_APPLICATION_UNAVAILABLE" && !hasAoiContextPrefix) {
+      return rawMessage || t("errors.messageKeys.application_service.unavailable");
+    }
+
+    if (code && rawContext) {
+      const formatted = formatBridgeErrorValue({ code, error: rawMessage, context: rawContext });
+      const isGeneric = LOCALES.some((locale) => formatted === MESSAGES[locale].errors.bridgeText.generic);
+      if (formatted && !isGeneric && !isGenericUnavailableText(formatted)) {
+        return formatted;
+      }
+    }
+    if (rawContext) {
+      const formatted = formatBridgeErrorValue({
+        code: code || "AOI_PREVIEW_INVALID",
+        error: rawMessage,
+        context: rawContext,
+      });
+      const isGeneric = LOCALES.some((locale) => formatted === MESSAGES[locale].errors.bridgeText.generic);
+      if (formatted && !isGeneric && !isGenericUnavailableText(formatted)) {
+        return formatted;
+      }
+      return fallback;
+    }
+    if (rawMessage && (!isGenericUnavailableText(rawMessage) || !code)) {
+      return rawMessage;
+    }
   }
   return fallback;
 }
@@ -76,8 +123,11 @@ export type VectorPreviewResult =
   | VectorImportFailure;
 
 function previewFailure(error: string, code?: string | null, context?: string): VectorImportFailure {
-  const detail = context && context !== error ? `${error}：${context}` : error;
-  return { ok: false, error: detail || "无法解析矢量文件。", code, context };
+  const detail = vectorImportErrorMessage(
+    { error, code, context },
+    t("errors.bridgeText.aoiImportFailedFallback"),
+  );
+  return { ok: false, error: detail, code, context };
 }
 
 export async function previewVectorFromHtml5Files(
@@ -112,13 +162,21 @@ function featureIdsFromPreview(preview: AoiPreviewOk): string[] {
   );
 }
 
+function cancelledVectorImport(): VectorImportFailure {
+  return { ok: false, error: "AOI import superseded", code: AOI_IMPORT_CANCELLED_CODE };
+}
+
 async function normalizeOrPersistPreview(
   preview: AoiPreviewOk,
   fallbackName: string,
   persistWorkingAoi: boolean,
   selectedFeatureIds?: string[],
   displayName?: string,
+  shouldCommit?: () => boolean,
 ): Promise<VectorDropImportResult> {
+  if (shouldCommit && !shouldCommit()) {
+    return cancelledVectorImport();
+  }
   if (!preview.geojson) {
     return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
   }
@@ -133,7 +191,11 @@ async function normalizeOrPersistPreview(
       nameField,
       "merge",
       label,
+      shouldCommit ? { shouldCommit } : undefined,
     );
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledVectorImport();
+    }
     if (!result.ok) {
       return {
         ok: false,
@@ -176,18 +238,21 @@ async function normalizeOrPersistPreview(
       name_field: nameField,
       download_mode: "merge",
     });
+    if (shouldCommit && !shouldCommit()) {
+      return cancelledVectorImport();
+    }
     if (!normalized || typeof normalized !== "object") {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return { ok: false, error: t("errors.bridgeText.aoiNormalizeFailedFallback"), code: "AOI_NORMALIZE_INVALID" };
     }
     const rec = normalized as Record<string, unknown>;
     if (rec.ok === false) {
+      const code = typeof rec.code === "string" ? rec.code : undefined;
+      const context = typeof rec.context === "string" ? rec.context : undefined;
       return {
         ok: false,
-        error: typeof rec.context === "string" && rec.context !== rec.error
-          ? `${String(rec.error ?? "矢量要素归一化失败。")}：${rec.context}`
-          : String(rec.error ?? "矢量要素归一化失败。"),
-        code: typeof rec.code === "string" ? rec.code : undefined,
-        context: typeof rec.context === "string" ? rec.context : undefined,
+        error: vectorImportErrorMessage(rec, t("errors.bridgeText.aoiNormalizeFailedFallback")),
+        code,
+        context,
       };
     }
     if (rec.geometry && typeof rec.geometry === "object") {
@@ -224,10 +289,18 @@ async function normalizeOrPersistPreview(
 export async function importVectorPreview(
   preview: AoiPreviewOk,
   fallbackName: string,
-  options: { persistWorkingAoi: boolean; featureIds?: string[]; displayName?: string },
+  options: { persistWorkingAoi: boolean; featureIds?: string[]; displayName?: string; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!preview.geojson) return { ok: false, error: "矢量文件中没有可用的多边形边界。" };
-  return normalizeOrPersistPreview(preview, fallbackName, options.persistWorkingAoi, options.featureIds, options.displayName);
+  return normalizeOrPersistPreview(
+    preview,
+    fallbackName,
+    options.persistWorkingAoi,
+    options.featureIds,
+    options.displayName,
+    options.shouldCommit,
+  );
 }
 
 export async function previewVectorFromNativePaths(paths: readonly string[]): Promise<VectorPreviewResult> {
@@ -240,25 +313,29 @@ export async function previewVectorFromNativePaths(paths: readonly string[]): Pr
 
 export async function importVectorFromNativePaths(
   paths: readonly string[],
-  options: { persistWorkingAoi: boolean },
+  options: { persistWorkingAoi: boolean; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   const primaryPath = pickPrimaryVectorPath(paths);
   if (!primaryPath) {
     return previewFailure("请拖入 .shp、.zip (Shapefile 压缩包)、.geojson、.json、.kml 或 .kmz 矢量文件。");
   }
   const preview = await previewAoiFile(primaryPath);
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!preview.ok) return previewFailure(preview.error, preview.code, preview.context);
-  return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi);
+  return normalizeOrPersistPreview(preview, primaryPath, options.persistWorkingAoi, undefined, undefined, options.shouldCommit);
 }
 
 export async function importVectorFromHtml5Files(
   fileList: FileList | readonly File[],
-  options: { persistWorkingAoi: boolean },
+  options: { persistWorkingAoi: boolean; shouldCommit?: () => boolean },
 ): Promise<VectorDropImportResult> {
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   const files = Array.from(fileList).filter((f) => isVectorOrSidecarFileName(f.name));
   const result = await previewVectorFromHtml5Files(files);
+  if (options.shouldCommit && !options.shouldCommit()) return cancelledVectorImport();
   if (!result.ok) return result;
-  return normalizeOrPersistPreview(result.preview, result.primaryFile, options.persistWorkingAoi);
+  return normalizeOrPersistPreview(result.preview, result.primaryFile, options.persistWorkingAoi, undefined, undefined, options.shouldCommit);
 }
 
 type NativeDropRegistration = {

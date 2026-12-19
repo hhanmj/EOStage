@@ -1402,6 +1402,20 @@ unsafe fn enter_xyz_tile_gdal_scope(
 }
 
 /// Inspect either a local raster file or a remote COG/STAC asset via `/vsicurl/`
+/// Shared GDAL driver allowlist for raster inspection and local preview rendering.
+/// Keeps `JP2OpenJPEG` and `HFA` (`.img`) in parity across both paths.
+fn raster_inspect_preview_driver_cstrings() -> [CString; 6] {
+    [
+        CString::new("GTiff").expect("static GDAL driver"),
+        CString::new("JP2OpenJPEG").expect("static GDAL driver"),
+        CString::new("HFA").expect("static GDAL driver"),
+        CString::new("ENVI").expect("static GDAL driver"),
+        CString::new("PNG").expect("static GDAL driver"),
+        CString::new("JPEG").expect("static GDAL driver"),
+    ]
+}
+
+/// Inspect raster metadata (dimensions, CRS, bounds, band dtypes, nodata)
 /// using HTTP Range requests without downloading the full file.
 pub(crate) fn inspect_raster_source(
     runtime: &NativeGisRuntime,
@@ -1414,17 +1428,14 @@ pub(crate) fn inspect_raster_source(
     let source_c = CString::new(gdal_source.as_str())
         .map_err(|_| error(NativeGisErrorCode::DemInvalidRaster, "栅格源编码无效"))?;
     let _proj_context = runtime.create_proj_context()?;
-    let allowed_driver_names = [
-        CString::new("GTiff").expect("static GDAL driver"),
-        CString::new("ENVI").expect("static GDAL driver"),
-        CString::new("PNG").expect("static GDAL driver"),
-        CString::new("JPEG").expect("static GDAL driver"),
-    ];
+    let allowed_driver_names = raster_inspect_preview_driver_cstrings();
     let allowed_driver_ptrs = [
         allowed_driver_names[0].as_ptr(),
         allowed_driver_names[1].as_ptr(),
         allowed_driver_names[2].as_ptr(),
         allowed_driver_names[3].as_ptr(),
+        allowed_driver_names[4].as_ptr(),
+        allowed_driver_names[5].as_ptr(),
         std::ptr::null(),
     ];
     unsafe {
@@ -9360,19 +9371,14 @@ pub(crate) fn render_raster_preview_png(
             *runtime.gdal_symbol::<GdalGetRasterNoDataValue>(b"GDALGetRasterNoDataValue\0")?;
         let raster_io = *runtime.gdal_symbol::<GdalRasterIo>(b"GDALRasterIO\0")?;
 
-        let allowed_driver_names = [
-            CString::new("GTiff").expect("static GDAL driver"),
-            CString::new("JP2OpenJPEG").expect("static GDAL driver"),
-            CString::new("ENVI").expect("static GDAL driver"),
-            CString::new("PNG").expect("static GDAL driver"),
-            CString::new("JPEG").expect("static GDAL driver"),
-        ];
+        let allowed_driver_names = raster_inspect_preview_driver_cstrings();
         let allowed_driver_ptrs = [
             allowed_driver_names[0].as_ptr(),
             allowed_driver_names[1].as_ptr(),
             allowed_driver_names[2].as_ptr(),
             allowed_driver_names[3].as_ptr(),
             allowed_driver_names[4].as_ptr(),
+            allowed_driver_names[5].as_ptr(),
             std::ptr::null(),
         ];
         let vsi_from_mem =
@@ -12373,5 +12379,17 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_inspect_and_preview_driver_allowlist_includes_jp2_and_hfa() {
+        let names: Vec<String> = raster_inspect_preview_driver_cstrings()
+            .into_iter()
+            .map(|c| c.into_string().expect("utf-8 driver name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec!["GTiff", "JP2OpenJPEG", "HFA", "ENVI", "PNG", "JPEG"]
+        );
     }
 }
