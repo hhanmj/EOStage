@@ -1306,3 +1306,200 @@ fn ten_thousand_search_api_target_keeps_n_and_flags_unproven_exhaustion() {
         assert_eq!(response.stats.truncated, Some(false));
     }
 }
+
+struct WindowedConcaveTransport {
+    scenes: Vec<(String, Value)>,
+    geojson_params: Mutex<Vec<BTreeMap<String, String>>>,
+}
+
+impl MetadataTransport for WindowedConcaveTransport {
+    fn asf_geojson(
+        &self,
+        params: &BTreeMap<String, String>,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<Value> {
+        self.geojson_params.lock().unwrap().push(params.clone());
+        let start = params.get("start").map(String::as_str).unwrap_or("");
+        let end = params.get("end").map(String::as_str).unwrap_or("9999");
+        let max_results = params["maxResults"].parse::<usize>().unwrap();
+        let mut matched: Vec<&(String, Value)> = self
+            .scenes
+            .iter()
+            .filter(|(ts, _)| ts.as_str() >= start && ts.as_str() <= end)
+            .collect();
+        matched.sort_by(|left, right| right.0.cmp(&left.0));
+        let features: Vec<Value> = matched
+            .into_iter()
+            .take(max_results)
+            .map(|(_, feat)| feat.clone())
+            .collect();
+        Ok(json!({
+            "type": "FeatureCollection",
+            "features": features
+        }))
+    }
+
+    fn asf_count(
+        &self,
+        _params: &BTreeMap<String, String>,
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<Option<u64>> {
+        Ok(Some(self.scenes.len() as u64))
+    }
+
+    fn cmr_json(
+        &self,
+        _params: &[(String, String)],
+        _cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<Value> {
+        panic!("Sentinel-1 concave AOI search must not route to CMR")
+    }
+}
+
+fn concave_test_feature(index: usize, ts: &str, notch_only: bool) -> (String, Value) {
+    let coords = if notch_only {
+        json!([[
+            [111.2, 19.2],
+            [111.8, 19.2],
+            [111.8, 19.8],
+            [111.2, 19.8],
+            [111.2, 19.2]
+        ]])
+    } else {
+        json!([[
+            [110.2, 18.2],
+            [110.8, 18.2],
+            [110.8, 18.8],
+            [110.2, 18.8],
+            [110.2, 18.2]
+        ]])
+    };
+    let stamp = ts.replace(['-', ':'], "");
+    let scene_name = format!(
+        "S1A_IW_SLC__1SDV_{stamp}_{stamp}_{:06}_064ABC_{:04X}",
+        60_000 + index,
+        index
+    );
+    (
+        ts.to_string(),
+        json!({
+            "type": "Feature",
+            "properties": {
+                "sceneName": scene_name,
+                "startTime": ts,
+                "pathNumber": "88",
+                "frameNumber": "456",
+                "flightDirection": "ASCENDING"
+            },
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": coords
+            }
+        }),
+    )
+}
+
+#[test]
+fn concave_aoi_refills_past_notch_only_direct_hits_to_return_overlapping_scene() {
+    // L-shaped concave polygon over [110, 18]..[112, 20] with NE notch [111, 19]..[112, 20].
+    let concave_aoi = json!({
+        "type": "Polygon",
+        "coordinates": [[
+            [110.0, 18.0],
+            [112.0, 18.0],
+            [112.0, 19.0],
+            [111.0, 19.0],
+            [111.0, 20.0],
+            [110.0, 20.0],
+            [110.0, 18.0]
+        ]]
+    });
+
+    // Case 1: Narrow single-window date range (1 month). Direct call gets 52 notch-only scenes
+    // (query_limit for max_results=2 is 52), and temporal bisection reaches the genuine match.
+    let mut narrow_scenes = Vec::new();
+    for i in 0..60 {
+        let day = 20 + (i % 11);
+        let hour = i / 11;
+        let ts = format!("2024-01-{day:02}T{hour:02}:00:00Z");
+        narrow_scenes.push(concave_test_feature(i, &ts, true));
+    }
+    let narrow_hit = concave_test_feature(999, "2024-01-05T12:00:00Z", false);
+    let narrow_hit_name = narrow_hit.1["properties"]["sceneName"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    narrow_scenes.push(narrow_hit);
+
+    let narrow_provider = AsfProvider::with_transport(
+        WindowedConcaveTransport {
+            scenes: narrow_scenes,
+            geojson_params: Mutex::new(Vec::new()),
+        },
+        "2026-08-22T00:00:00Z",
+    );
+    let narrow_request: SarRemoteSearchRequest = serde_json::from_value(json!({
+        "query": {
+            "dataset": "SENTINEL-1",
+            "processing_levels": ["SLC"],
+            "aoi_geojson": concave_aoi,
+            "start": "2024-01-01T00:00:00Z",
+            "end": "2024-01-31T23:59:59Z",
+            "max_results": 2
+        }
+    }))
+    .unwrap();
+    let narrow_response = narrow_provider
+        .search_sar(&narrow_request, &|| false)
+        .unwrap();
+    assert_eq!(narrow_response.products.len(), 1);
+    assert_eq!(
+        narrow_response.products[0].scene_id.as_deref(),
+        Some(narrow_hit_name.as_str())
+    );
+    let narrow_calls = narrow_provider.transport().geojson_params.lock().unwrap();
+    assert!(narrow_calls.len() >= 2 && narrow_calls.len() <= 8);
+
+    // Case 2: Multi-window date range (1 year). Notch-only scenes fill the newest direct response;
+    // refill advances to the older window and finds the genuine overlapping scene.
+    let mut wide_scenes = Vec::new();
+    for i in 0..60 {
+        let day = 1 + (i % 28);
+        let hour = i / 28;
+        let ts = format!("2024-12-{day:02}T{hour:02}:00:00Z");
+        wide_scenes.push(concave_test_feature(i, &ts, true));
+    }
+    let wide_hit = concave_test_feature(1000, "2024-03-10T12:00:00Z", false);
+    let wide_hit_name = wide_hit.1["properties"]["sceneName"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wide_scenes.push(wide_hit);
+
+    let wide_provider = AsfProvider::with_transport(
+        WindowedConcaveTransport {
+            scenes: wide_scenes,
+            geojson_params: Mutex::new(Vec::new()),
+        },
+        "2026-08-22T00:00:00Z",
+    );
+    let wide_request: SarRemoteSearchRequest = serde_json::from_value(json!({
+        "query": {
+            "dataset": "SENTINEL-1",
+            "processing_levels": ["SLC"],
+            "aoi_geojson": concave_aoi,
+            "start": "2024-01-01T00:00:00Z",
+            "end": "2024-12-31T23:59:59Z",
+            "max_results": 2
+        }
+    }))
+    .unwrap();
+    let wide_response = wide_provider.search_sar(&wide_request, &|| false).unwrap();
+    assert_eq!(wide_response.products.len(), 1);
+    assert_eq!(
+        wide_response.products[0].scene_id.as_deref(),
+        Some(wide_hit_name.as_str())
+    );
+    let wide_calls = wide_provider.transport().geojson_params.lock().unwrap();
+    assert!(wide_calls.len() >= 2 && wide_calls.len() <= 8);
+}

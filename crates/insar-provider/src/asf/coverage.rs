@@ -105,28 +105,37 @@ fn score(
     CoverageScore { ratio, overlap }
 }
 
-pub(super) fn filter_sar_products_by_exact_aoi(
-    products: &mut Vec<SarProduct>,
+pub(super) fn prepare_exact_aoi_filter(
     query: &SarSearchQuery,
-) {
-    let Some(aoi_geojson) = query.aoi_geojson.as_ref() else {
-        return;
-    };
-    let Some(aoi) = authoritative_geometry_from_map(aoi_geojson) else {
-        return;
-    };
+) -> Option<crate::catalog::spatial::PreparedCatalogueAoi> {
+    let aoi_geojson = query.aoi_geojson.as_ref()?;
+    let aoi = authoritative_geometry_from_map(aoi_geojson)?;
     if crate::catalog::spatial::is_exact_axis_aligned_rect_geometry(&aoi) {
-        return;
+        return None;
     }
-    let Some(prepared) = crate::catalog::spatial::PreparedCatalogueAoi::new(&aoi) else {
-        return;
-    };
+    crate::catalog::spatial::PreparedCatalogueAoi::new(&aoi)
+}
+
+pub(super) fn filter_sar_products_with_prepared_aoi(
+    products: &mut Vec<SarProduct>,
+    prepared: &crate::catalog::spatial::PreparedCatalogueAoi,
+) {
     products.retain(|product| {
         product
             .footprint_geojson
             .as_ref()
             .is_some_and(|footprint| prepared.intersects_footprint(footprint))
     });
+}
+
+pub(super) fn filter_sar_products_by_exact_aoi(
+    products: &mut Vec<SarProduct>,
+    query: &SarSearchQuery,
+) {
+    let Some(prepared) = prepare_exact_aoi_filter(query) else {
+        return;
+    };
+    filter_sar_products_with_prepared_aoi(products, &prepared);
 }
 
 pub(super) fn prioritize_sar_products(

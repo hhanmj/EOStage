@@ -3,8 +3,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use geo::{
     coordinate_position::{CoordPos, CoordinatePosition},
     line_intersection::{line_intersection, LineIntersection},
-    Area, BooleanOps, BoundingRect, Coord, Intersects, Line, LineString, MultiLineString,
-    MultiPolygon, Polygon, Rect,
+    Area, BooleanOps, BoundingRect, Coord, Intersects, Line, MultiPolygon, Polygon, Rect,
 };
 use insar_core::{
     align_polygonal_to_longitude_domain, align_polygonal_to_longitude_reference,
@@ -113,25 +112,70 @@ impl PreparedCatalogueAoi {
     }
 
     pub fn intersects_linestrings(&self, lines: &[Vec<[f64; 2]>]) -> bool {
-        if lines.is_empty() {
+        if lines.is_empty() || self.polygons.is_empty() {
             return false;
         }
-        let multi_line = MultiLineString::new(
-            lines
-                .iter()
-                .filter(|line| line.len() >= 2)
-                .map(|line| {
-                    LineString::from(
-                        line.iter()
-                            .map(|pt| (pt[0], pt[1]))
-                            .collect::<Vec<(f64, f64)>>(),
-                    )
-                })
-                .collect(),
-        );
-        self.polygons
-            .iter()
-            .any(|aoi_poly| multi_line.intersects(&aoi_poly.single))
+        for line in lines {
+            for pair in line.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite()
+                {
+                    continue;
+                }
+                let raw_dx = b[0] - a[0];
+                let shift_b = if raw_dx.abs() > 180.0 {
+                    -(raw_dx / 360.0).round() * 360.0
+                } else {
+                    0.0
+                };
+                let x0 = a[0];
+                let y0 = a[1];
+                let x1 = b[0] + shift_b;
+                let y1 = b[1];
+                let seg_min_x = x0.min(x1);
+                let seg_max_x = x0.max(x1);
+                let seg_min_y = y0.min(y1);
+                let seg_max_y = y0.max(y1);
+                let raw_k_min = (self.display_west - seg_max_x) / 360.0;
+                let raw_k_max = (self.display_east - seg_min_x) / 360.0;
+                if !raw_k_min.is_finite()
+                    || !raw_k_max.is_finite()
+                    || raw_k_min.abs() > 1_000_000.0
+                    || raw_k_max.abs() > 1_000_000.0
+                {
+                    continue;
+                }
+                let k_min = raw_k_min.ceil() as i64;
+                let k_max = raw_k_max.floor() as i64;
+                if k_min > k_max || k_max.saturating_sub(k_min) > 4 {
+                    continue;
+                }
+                for k in k_min..=k_max {
+                    let shift = (k as f64) * 360.0;
+                    let sx0 = x0 + shift;
+                    let sx1 = x1 + shift;
+                    let s_min_x = sx0.min(sx1);
+                    let s_max_x = sx0.max(sx1);
+                    let segment = Line::new(Coord { x: sx0, y: y0 }, Coord { x: sx1, y: y1 });
+                    for aoi_poly in &self.polygons {
+                        if let Some(rect) = aoi_poly.rect {
+                            if s_max_x < rect.min().x
+                                || s_min_x > rect.max().x
+                                || seg_max_y < rect.min().y
+                                || seg_min_y > rect.max().y
+                            {
+                                continue;
+                            }
+                        }
+                        if segment.intersects(&aoi_poly.single) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Positive-area overlap (in squared degrees, for ordering only) between
@@ -1000,5 +1044,46 @@ mod tests {
             !prepared.intersects_footprint(strictly_outside.as_object().unwrap()),
             "completely disjoint scene outside AOI must be excluded"
         );
+    }
+
+    #[test]
+    fn intersects_linestrings_aligns_antimeridian_crossing_segments_to_aoi_domain() {
+        let east_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.7, -18.0], [180.0, -18.0], [180.0, -17.0], [179.7, -17.0], [179.7, -18.0]]]
+        });
+        let west_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[-180.0, -18.0], [-179.7, -18.0], [-179.7, -17.0], [-180.0, -17.0], [-180.0, -18.0]]]
+        });
+        let crossing_aoi = json!({
+            "type": "Polygon",
+            "coordinates": [[[179.5, -18.0], [-179.5, -18.0], [-179.5, -17.0], [179.5, -17.0], [179.5, -18.0]]]
+        });
+
+        let prepared_east = PreparedCatalogueAoi::from_geojson(east_aoi.as_object().unwrap())
+            .expect("east antimeridian-edge AOI");
+        let prepared_west = PreparedCatalogueAoi::from_geojson(west_aoi.as_object().unwrap())
+            .expect("west antimeridian-edge AOI");
+        let prepared_crossing =
+            PreparedCatalogueAoi::from_geojson(crossing_aoi.as_object().unwrap())
+                .expect("antimeridian-crossing AOI");
+
+        let fault_ew = [vec![[179.6, -17.5], [-179.7, -17.3]]];
+        let fault_we = [vec![[-179.7, -17.5], [179.6, -17.3]]];
+        let fault_seam = [vec![[180.0, -17.5], [180.0, -17.3]]];
+        let fault_disjoint_lon = [vec![[178.0, -17.5], [178.5, -17.3]]];
+        let fault_disjoint_lat = [vec![[179.6, -10.5], [-179.7, -10.3]]];
+
+        assert!(prepared_east.intersects_linestrings(&fault_ew));
+        assert!(prepared_west.intersects_linestrings(&fault_ew));
+        assert!(prepared_crossing.intersects_linestrings(&fault_ew));
+        assert!(prepared_east.intersects_linestrings(&fault_we));
+        assert!(prepared_west.intersects_linestrings(&fault_we));
+        assert!(prepared_west.intersects_linestrings(&fault_seam));
+        assert!(!prepared_east.intersects_linestrings(&fault_disjoint_lon));
+        assert!(!prepared_east.intersects_linestrings(&fault_disjoint_lat));
+        assert!(!prepared_west.intersects_linestrings(&fault_disjoint_lat));
+        assert!(!prepared_crossing.intersects_linestrings(&fault_disjoint_lat));
     }
 }
