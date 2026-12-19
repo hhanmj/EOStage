@@ -414,7 +414,7 @@ function safeProviderMessage(value: unknown, maxLength = 240): string | null {
     || /applicationservice|desktop api|worker|tauri|rust|sidecar|v3_|gui|does not expose|not implemented|task summary|task-view|snapshot|internal|ownership/i.test(value)
     || /[A-Za-z]:[\\/]/.test(value)
     || /[\\/]/.test(value)
-    || !/^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、]+$/u.test(value)
+    || !/^[\p{L}\p{N}\s_.,:;()+=><\-，。；：！？、（）]+$/u.test(value)
   ) {
     return null;
   }

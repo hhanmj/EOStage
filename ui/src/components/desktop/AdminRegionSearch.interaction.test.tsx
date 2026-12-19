@@ -515,3 +515,59 @@ test("preserves distinct polygons with same bbox and truncated label while dedup
   });
   clearAoiSearchHistory();
 });
+
+test("AdminRegionSearch error banner is dismissible and clears on history, bookmark, clear, or revision bump", async () => {
+  clearAoiSearchHistory();
+  saveAoiSearchHistory({
+    label: "合肥市, 安徽省, 中国",
+    bbox: { west: 116.6, south: 30.9, east: 117.9, north: 32.5 },
+    geometry: newGeometry,
+    adminLevel: "地级市",
+    authoritySource: "nominatim",
+  });
+
+  const view = render(
+    <AdminRegionSearch
+      workingAoi={oldBbox}
+      workingGeometry={oldGeometry}
+      aoiLabel="武汉市"
+      areaText=""
+      errorResetRevision={0}
+      onPreviewGeometry={() => {}}
+      onReplaceAoi={async () => {}}
+      services={{
+        search: async () => ({ ok: false, error: "行政区服务暂时不可用", code: "ADMIN_BOUNDARY_SEARCH_FAILED" }),
+        resolve: async () => candidate,
+      }}
+    />,
+  );
+  const input = view.getByRole("textbox", { name: "空间范围" });
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "合肥" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  assert.match(view.getByTestId("aoi-admin-error-banner").textContent || "", /行政区服务暂时不可用/);
+
+  // Dismiss button removes the error banner.
+  fireEvent.click(view.getByTestId("aoi-admin-error-dismiss"));
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") === null));
+
+  // Trigger error again, then select from History — error clears immediately.
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  fireEvent.click(view.getByTestId("aoi-history-trigger"));
+  const historyItemBtn = view.getByTestId("aoi-history-item").querySelector("button") as HTMLButtonElement;
+  assert.ok(historyItemBtn);
+  fireEvent.click(historyItemBtn);
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") === null));
+
+  // Trigger error again, then click clear X button — error clears.
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value: "合肥" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") !== null));
+  fireEvent.click(view.getByTestId("aoi-search-clear"));
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-admin-error-banner") === null));
+
+  clearAoiSearchHistory();
+});

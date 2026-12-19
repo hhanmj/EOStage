@@ -3459,6 +3459,7 @@ fn application_error(error: insar_application_service::ApplicationServiceError) 
         if context != "invalid request reason redacted" {
             return ShellError::application_service_with_context(code, context);
         }
+        return ShellError::new(code, "application_service.invalid_request");
     }
     if let insar_application_service::ApplicationServiceError::Provider(source) = &error {
         // The provider owns this numeric status. Never forward its raw response,
@@ -3648,7 +3649,26 @@ fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
             || character.is_whitespace()
             || matches!(
                 character,
-                '_' | '-' | '.' | ',' | ':' | ';' | '(' | ')' | '+' | '=' | '>' | '<'
+                '_' | '-'
+                    | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '('
+                    | ')'
+                    | '+'
+                    | '='
+                    | '>'
+                    | '<'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '、'
+                    | '（'
+                    | '）'
             )
     });
     let lower = trimmed.to_ascii_lowercase();
@@ -3808,10 +3828,36 @@ mod tests {
             error.context.as_deref(),
             Some("AOI 伴随文件 aoi.dbf 超过 67108864 字节上限")
         );
+        assert_eq!(error.message_key, "application_service.invalid_request");
+
+        let topology = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI 几何拓扑无效，无法完成布尔合并".to_owned(),
+        });
+        assert_eq!(
+            topology.context.as_deref(),
+            Some("AOI 几何拓扑无效，无法完成布尔合并")
+        );
+        assert_eq!(topology.message_key, "application_service.invalid_request");
+
+        let unsupported = application_error(ApplicationServiceError::InvalidRequest {
+            reason: "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ".to_owned(),
+        });
+        assert_eq!(
+            unsupported.context.as_deref(),
+            Some(
+                "AOI_FORMAT_UNSUPPORTED: AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ"
+            )
+        );
+        assert_eq!(
+            unsupported.message_key,
+            "application_service.invalid_request"
+        );
+
         let redacted = application_error(ApplicationServiceError::InvalidRequest {
             reason: "AOI token=secret-value".to_owned(),
         });
         assert_eq!(redacted.context, None);
+        assert_eq!(redacted.message_key, "application_service.invalid_request");
     }
 
     #[test]

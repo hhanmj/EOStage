@@ -69,7 +69,7 @@ pub(crate) fn import_vector_with_runtime(
         _ => {
             return Err(error(
                 NativeGisErrorCode::AoiFormatUnsupported,
-                "AOI 只支持 GeoJSON、JSON、Shapefile (.shp / .zip)、KML 或 KMZ",
+                "AOI 只支持 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ",
             ))
         }
     };
@@ -124,8 +124,157 @@ fn parse_geojson(bytes: &[u8]) -> Result<Value, NativeGisError> {
     })?;
     let value: Value = serde_json::from_str(text)
         .map_err(|_| error(NativeGisErrorCode::AoiGeometryInvalid, "AOI JSON 无法解析"))?;
-    let (_, features) = feature_collection(&value)?;
+    let (_, mut features) = feature_collection(&value)?;
+    for feature in &mut features {
+        normalize_geojson_polygon_rings(feature)?;
+    }
     Ok(json!({ "type": "FeatureCollection", "features": features }))
+}
+
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn push_deduped_point(coords: &mut Vec<[f64; 2]>, x: f64, y: f64) {
+    let point = [normalize_zero(x), normalize_zero(y)];
+    if coords.last() != Some(&point) {
+        coords.push(point);
+    }
+}
+
+fn finalize_closed_ring(
+    mut coords: Vec<[f64; 2]>,
+    min_error: &str,
+) -> Result<Vec<Value>, NativeGisError> {
+    if let (Some(first), Some(last)) = (coords.first().copied(), coords.last().copied()) {
+        if first != last {
+            coords.push(first);
+        }
+    }
+    if coords.len() < 4 {
+        return Err(error(NativeGisErrorCode::AoiGeometryInvalid, min_error));
+    }
+    Ok(coords.into_iter().map(|[x, y]| json!([x, y])).collect())
+}
+
+fn normalize_geojson_ring(ring: &mut Value) -> Result<(), NativeGisError> {
+    let Some(points) = ring.as_array() else {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON Polygon ring 无效",
+        ));
+    };
+    let mut normalized: Vec<Value> = Vec::with_capacity(points.len());
+    let mut last_xy: Option<[f64; 2]> = None;
+    for point in points {
+        let Some(coords) = point.as_array() else {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "GeoJSON Polygon 坐标无效",
+            ));
+        };
+        let (Some(x), Some(y)) = (
+            coords.first().and_then(Value::as_f64),
+            coords.get(1).and_then(Value::as_f64),
+        ) else {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "GeoJSON Polygon 坐标无效",
+            ));
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return Err(error(
+                NativeGisErrorCode::AoiGeometryInvalid,
+                "GeoJSON Polygon 坐标不是有限数值",
+            ));
+        }
+        let xy = [normalize_zero(x), normalize_zero(y)];
+        if last_xy == Some(xy) {
+            continue;
+        }
+        last_xy = Some(xy);
+        let mut entry = coords.clone();
+        entry[0] = json!(xy[0]);
+        entry[1] = json!(xy[1]);
+        normalized.push(Value::Array(entry));
+    }
+    if normalized.len() < 4 {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON Polygon ring 点数不足",
+        ));
+    }
+    *ring = Value::Array(normalized);
+    Ok(())
+}
+
+fn normalize_geojson_polygon_coords(coords: &mut Value) -> Result<(), NativeGisError> {
+    let Some(rings) = coords.as_array_mut() else {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON Polygon 坐标无效",
+        ));
+    };
+    if rings.is_empty() {
+        return Err(error(
+            NativeGisErrorCode::AoiGeometryInvalid,
+            "GeoJSON Polygon 缺少外环",
+        ));
+    }
+    for ring in rings {
+        normalize_geojson_ring(ring)?;
+    }
+    Ok(())
+}
+
+/// Normalize `-0.0` to `0.0` and collapse consecutive duplicate vertices in
+/// GeoJSON Polygon/MultiPolygon rings (including inside Feature,
+/// FeatureCollection, and GeometryCollection wrappers). Preserves GeoJSON
+/// closed-ring validation and fails closed with `AOI_GEOMETRY_INVALID` for
+/// non-finite coordinates or rings that collapse below four vertices.
+pub fn normalize_geojson_polygon_rings(value: &mut Value) -> Result<(), NativeGisError> {
+    let Some(kind) = value.get("type").and_then(Value::as_str).map(str::to_owned) else {
+        return Ok(());
+    };
+    match kind.as_str() {
+        "FeatureCollection" => {
+            if let Some(features) = value.get_mut("features").and_then(Value::as_array_mut) {
+                for feature in features {
+                    normalize_geojson_polygon_rings(feature)?;
+                }
+            }
+        }
+        "Feature" => {
+            if let Some(geometry) = value.get_mut("geometry") {
+                normalize_geojson_polygon_rings(geometry)?;
+            }
+        }
+        "GeometryCollection" => {
+            if let Some(geometries) = value.get_mut("geometries").and_then(Value::as_array_mut) {
+                for geometry in geometries {
+                    normalize_geojson_polygon_rings(geometry)?;
+                }
+            }
+        }
+        "Polygon" => {
+            if let Some(coords) = value.get_mut("coordinates") {
+                normalize_geojson_polygon_coords(coords)?;
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polygons) = value.get_mut("coordinates").and_then(Value::as_array_mut) {
+                for polygon in polygons {
+                    normalize_geojson_polygon_coords(polygon)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn json_features(value: &Value) -> Vec<Value> {
@@ -642,7 +791,7 @@ fn local_name(value: &[u8]) -> &[u8] {
 }
 
 fn parse_kml_coordinates(value: &str) -> Result<Vec<Value>, NativeGisError> {
-    let mut ring = Vec::new();
+    let mut coords: Vec<[f64; 2]> = Vec::new();
     for item in value.split_whitespace() {
         let mut fields = item.split(',');
         let x = fields.next().and_then(|value| value.parse::<f64>().ok());
@@ -659,19 +808,9 @@ fn parse_kml_coordinates(value: &str) -> Result<Vec<Value>, NativeGisError> {
                 "KML coordinates 不是有限数值",
             ));
         }
-        ring.push(json!([x, y]));
+        push_deduped_point(&mut coords, x, y);
     }
-    if ring.len() < 4 {
-        return Err(error(
-            NativeGisErrorCode::AoiGeometryInvalid,
-            "KML Polygon ring 点数不足",
-        ));
-    }
-    if ring.first() != ring.last() {
-        let first = ring.first().cloned().expect("ring has a first point");
-        ring.push(first);
-    }
-    Ok(ring)
+    finalize_closed_ring(coords, "KML Polygon ring 点数不足")
 }
 
 fn parse_kmz(bytes: &[u8]) -> Result<Value, NativeGisError> {
@@ -1006,7 +1145,7 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
                 "Shapefile Polygon ring 范围无效",
             ));
         }
-        let mut ring = Vec::new();
+        let mut coords: Vec<[f64; 2]> = Vec::new();
         for point_index in start as usize..end as usize {
             let offset = points_start + point_index * 16;
             let x = read_f64_le(content, offset).ok_or_else(|| {
@@ -1027,18 +1166,12 @@ fn parse_polygon_record(content: &[u8]) -> Result<Value, NativeGisError> {
                     "Shapefile 坐标不是有限数值",
                 ));
             }
-            ring.push(json!([x, y]));
+            push_deduped_point(&mut coords, x, y);
         }
-        if ring.len() < 4 {
-            return Err(error(
-                NativeGisErrorCode::AoiGeometryInvalid,
-                "Shapefile Polygon ring 点数不足",
-            ));
-        }
-        if ring.first() != ring.last() {
-            ring.push(ring.first().cloned().expect("ring has a first point"));
-        }
-        rings.push(ring);
+        rings.push(finalize_closed_ring(
+            coords,
+            "Shapefile Polygon ring 点数不足",
+        )?);
     }
     // Shapefile stores all parts flat. Nesting depth across every containing
     // ring distinguishes exteriors (even) from holes (odd), including islands

@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef } from "react";
+import { LOCALES, t } from "@/i18n";
+import { MESSAGES } from "@/i18n/locales";
 import {
   previewAoiFile,
   previewAoiFileBundle,
@@ -58,14 +60,31 @@ export function pickPrimaryVectorPath(paths: readonly string[]): string | null {
 
 export type VectorImportFailure = { ok: false; error: string; code?: string | null; context?: string };
 
+function isGenericUnavailableText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return LOCALES.some(
+    (locale) =>
+      trimmed === MESSAGES[locale].errors.messageKeys.application_service.unavailable
+      || trimmed === MESSAGES[locale].errors.bridge.V3_APPLICATION_UNAVAILABLE
+      || trimmed === MESSAGES[locale].mapWorkbench.desktop.uncertainBridgeResponse,
+  );
+}
+
 export function vectorImportErrorMessage(err: unknown, fallback: string): string {
-  if (typeof err === "string" && err.trim()) return err;
-  if (err instanceof Error && err.message.trim()) return err.message;
+  if (typeof err === "string" && err.trim()) {
+    return isGenericUnavailableText(err) ? fallback : err;
+  }
+  if (err instanceof Error && err.message.trim()) {
+    return isGenericUnavailableText(err.message) ? fallback : err.message;
+  }
   if (err && typeof err === "object") {
     const record = err as Record<string, unknown>;
-    const message = typeof record.error === "string" ? record.error : typeof record.message === "string" ? record.message : "";
-    const context = typeof record.context === "string" ? record.context : "";
-    const detail = message && context && context !== message ? `${message}：${context}` : message || context;
+    const rawMessage = typeof record.error === "string" ? record.error.trim() : typeof record.message === "string" ? record.message.trim() : "";
+    const message = rawMessage && !isGenericUnavailableText(rawMessage) ? rawMessage : "";
+    const context = typeof record.context === "string" ? record.context.trim() : "";
+    const strippedContext = context.replace(/^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:\s*/, "").trim();
+    const detail = message && strippedContext && strippedContext !== message ? `${message}：${strippedContext}` : message || strippedContext;
     if (detail.trim()) return detail;
   }
   return fallback;
@@ -76,8 +95,11 @@ export type VectorPreviewResult =
   | VectorImportFailure;
 
 function previewFailure(error: string, code?: string | null, context?: string): VectorImportFailure {
-  const detail = context && context !== error ? `${error}：${context}` : error;
-  return { ok: false, error: detail || "无法解析矢量文件。", code, context };
+  const detail = vectorImportErrorMessage(
+    { error, code, context },
+    t("errors.bridgeText.aoiImportFailedFallback"),
+  );
+  return { ok: false, error: detail, code, context };
 }
 
 export async function previewVectorFromHtml5Files(
@@ -177,17 +199,17 @@ async function normalizeOrPersistPreview(
       download_mode: "merge",
     });
     if (!normalized || typeof normalized !== "object") {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return { ok: false, error: t("errors.bridgeText.aoiNormalizeFailedFallback"), code: "AOI_NORMALIZE_INVALID" };
     }
     const rec = normalized as Record<string, unknown>;
     if (rec.ok === false) {
+      const code = typeof rec.code === "string" ? rec.code : undefined;
+      const context = typeof rec.context === "string" ? rec.context : undefined;
       return {
         ok: false,
-        error: typeof rec.context === "string" && rec.context !== rec.error
-          ? `${String(rec.error ?? "矢量要素归一化失败。")}：${rec.context}`
-          : String(rec.error ?? "矢量要素归一化失败。"),
-        code: typeof rec.code === "string" ? rec.code : undefined,
-        context: typeof rec.context === "string" ? rec.context : undefined,
+        error: vectorImportErrorMessage(rec, t("errors.bridgeText.aoiNormalizeFailedFallback")),
+        code,
+        context,
       };
     }
     if (rec.geometry && typeof rec.geometry === "object") {

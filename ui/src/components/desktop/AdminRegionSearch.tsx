@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, History, Layers, Loader2, Plus, RotateCcw, Search, ShieldCheck, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bookmark, History, Layers, Loader2, Plus, RotateCcw, Search, ShieldCheck, Trash2, X } from "lucide-react";
 import { useI18n, type t as I18nTranslateFn } from "@/i18n";
 import { cn } from "@/lib/utils";
 import type { AdminBoundary, AdminBoundaryResult, ApiError, Bbox, Json, NormalizedAoiGeometryResult } from "@/lib/bridge";
@@ -86,6 +86,7 @@ export function AdminRegionSearch({
   onReplaceAoi,
   onPreviewGeometry,
   onOpenAdminModal,
+  errorResetRevision = 0,
   services = defaultBoundaryServices,
 }: {
   workingAoi: Bbox | null;
@@ -99,6 +100,7 @@ export function AdminRegionSearch({
   ) => Promise<void>;
   onPreviewGeometry: (geometry: Record<string, unknown> | null) => void;
   onOpenAdminModal?: () => void;
+  errorResetRevision?: number;
   services?: BoundaryServices;
 }) {
   const { t } = useI18n();
@@ -130,6 +132,7 @@ export function AdminRegionSearch({
   const composing = useRef(false);
   const applyVersionRef = useRef(0);
   const mounted = useRef(true);
+  const lastErrorResetRef = useRef(errorResetRevision);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onPreviewGeometryRef = useRef(onPreviewGeometry);
   onPreviewGeometryRef.current = onPreviewGeometry;
@@ -146,6 +149,14 @@ export function AdminRegionSearch({
   useEffect(() => {
     onPreviewGeometryRef.current?.(mergeBasketPreviewGeometry);
   }, [mergeBasketPreviewGeometry]);
+
+  useEffect(() => {
+    if (errorResetRevision !== lastErrorResetRef.current) {
+      lastErrorResetRef.current = errorResetRevision;
+      applyVersionRef.current += 1;
+      setError(null);
+    }
+  }, [errorResetRevision]);
 
   useEffect(() => {
     mounted.current = true;
@@ -286,6 +297,7 @@ export function AdminRegionSearch({
         candidate.bbox.east,
         candidate.bbox.north,
       ]);
+      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
       const auth = resolveAdminBoundaryAuthority(candidate);
       setHistoryList(
         saveAoiSearchHistory({
@@ -418,6 +430,8 @@ export function AdminRegionSearch({
   }, [aoiLabel, t, workingAoi, workingGeometry]);
 
   const handleApplyBookmark = useCallback(async (bm: AoiBookmarkItem) => {
+    setError(null);
+    const applyVersion = ++applyVersionRef.current;
     const previous = currentSnapshot.current;
     try {
       await onReplaceAoi(bm.geometry, bm.label, [
@@ -426,15 +440,20 @@ export function AdminRegionSearch({
         bm.bbox.east,
         bm.bbox.north,
       ]);
+      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
       setUndo(previous);
       setNotice("replaced");
       setBookmarksOpen(false);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      if (mounted.current && applyVersion === applyVersionRef.current) {
+        setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      }
     }
   }, [onReplaceAoi, t]);
 
   const handleApplyHistory = useCallback(async (item: AoiHistoryItem) => {
+    setError(null);
+    const applyVersion = ++applyVersionRef.current;
     const previous = currentSnapshot.current;
     try {
       await onReplaceAoi(item.geometry, item.label, [
@@ -443,6 +462,7 @@ export function AdminRegionSearch({
         item.bbox.east,
         item.bbox.north,
       ]);
+      if (!mounted.current || applyVersion !== applyVersionRef.current) return;
       setHistoryList(
         saveAoiSearchHistory({
           label: item.label,
@@ -460,7 +480,9 @@ export function AdminRegionSearch({
       setCandidates([]);
       onPreviewGeometry(null);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      if (mounted.current && applyVersion === applyVersionRef.current) {
+        setError(reason instanceof Error ? reason.message : t("mapWorkbench.admin.replaceFailed"));
+      }
     }
   }, [onPreviewGeometry, onReplaceAoi, t]);
 
@@ -549,7 +571,26 @@ export function AdminRegionSearch({
               </span>
             ))}
           </div>
-          {error && <div role="alert" className="pt-0.5 text-xs text-sp-danger-text">{error}</div>}
+          {error && (
+            <div
+              role="alert"
+              data-testid="aoi-admin-error-banner"
+              className="flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-2 text-xs text-sp-danger-text"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="min-w-0 flex-1 break-words leading-snug">{error}</span>
+              <button
+                type="button"
+                data-testid="aoi-admin-error-dismiss"
+                aria-label={t("mapWorkbench.conditions.dismissAoiError")}
+                title={t("mapWorkbench.conditions.dismissAoiError")}
+                onClick={() => setError(null)}
+                className="h-4 w-4 shrink-0 inline-flex items-center justify-center rounded-sp-sm text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -643,6 +684,8 @@ export function AdminRegionSearch({
                   title={t("mapWorkbench.admin.clearSpatialExtentAria")}
                   aria-label={t("mapWorkbench.admin.clearSpatialExtentAria")}
                   onClick={() => {
+                    applyVersionRef.current += 1;
+                    setError(null);
                     setDraft(null);
                     setCandidates([]);
                     setNotice(null);
@@ -724,7 +767,26 @@ export function AdminRegionSearch({
         </button>
       </div>
 
-      {error && mergeBasket.length === 0 && <div role="alert" className="mt-1 text-xs text-sp-danger-text">{error}</div>}
+      {error && mergeBasket.length === 0 && (
+        <div
+          role="alert"
+          data-testid="aoi-admin-error-banner"
+          className="mt-2 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-2 py-2 text-xs text-sp-danger-text"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words leading-snug">{error}</span>
+          <button
+            type="button"
+            data-testid="aoi-admin-error-dismiss"
+            aria-label={t("mapWorkbench.conditions.dismissAoiError")}
+            title={t("mapWorkbench.conditions.dismissAoiError")}
+            onClick={() => setError(null)}
+            className="h-4 w-4 shrink-0 inline-flex items-center justify-center rounded-sp-sm text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
       {candidates.length > 0 && (
         <div role="listbox" aria-label={t("mapWorkbench.admin.candidates")} className="absolute left-0 right-[-34px] top-full z-[1100] mt-1 max-h-80 overflow-y-auto rounded-[10px] bg-sp-surface p-1.5 shadow-overlay border border-sp-line">
           {topCandidateAuthority && (

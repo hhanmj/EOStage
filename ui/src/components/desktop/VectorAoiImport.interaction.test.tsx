@@ -8,7 +8,9 @@ import { ManualConditionsPanel, type ManualConditionsPanelProps } from "./Manual
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
 import { emitLocalDesktopHostEvent } from "../../lib/desktopHostEvents";
 import type { AoiPreviewOk } from "../../lib/bridge";
-import { importVectorPreview } from "../../lib/vectorDropImport";
+import { previewAoiFileBytes, setWorkingAoiGeojsonFeatures } from "../../lib/bridge";
+import { importVectorPreview, vectorImportErrorMessage } from "../../lib/vectorDropImport";
+import { MESSAGES } from "../../i18n/locales";
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../../lib/desktopShellBridge";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 
@@ -250,4 +252,151 @@ test("feature picker filters, selects a subset and reports the chosen identities
   fireEvent.click(view.getByTestId("vector-feature-row-f2"));
   fireEvent.click(view.getByTestId("vector-picker-confirm"));
   assert.deepEqual(confirmed?.featureIds, ["f0"]);
+});
+
+test("AOI error banner shows readable AOI message with dismiss button and never sticks after Reset or revision bump", async () => {
+  installApi(() => ({
+    ok: false,
+    error: "当前操作未能取得有效的后台响应，暂时无法确认结果。请先刷新配置或已有任务状态；已发出的请求不要重复提交。",
+    code: "V3_APPLICATION_INVALID_REQUEST",
+    context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
+  }));
+  let resetCalls = 0;
+  const view = render(
+    <ManualConditionsPanel
+      {...panelProps({
+        aoiErrorResetRevision: 0,
+        onResetParams: () => { resetCalls += 1; },
+      })}
+    />,
+  );
+  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["<kml/>"], "bad.kml")] } });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") !== null));
+  const banner = view.getByTestId("aoi-vector-error-banner");
+  assert.match(banner.textContent || "", /KML Polygon ring 点数不足/);
+  assert.doesNotMatch(banner.textContent || "", /未能取得有效的后台响应/);
+
+  // Manual dismiss button clears banner.
+  const dismissBtn = view.getByTestId("aoi-vector-error-dismiss");
+  assert.equal(dismissBtn.getAttribute("aria-label"), "关闭范围错误提示");
+  fireEvent.click(dismissBtn);
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") === null));
+
+  // Trigger error again, then clear via Reset button.
+  fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, {
+    target: { files: [new File(["<kml/>"], "bad2.kml")] },
+  });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") !== null));
+  fireEvent.click(view.getByRole("button", { name: "重置" }));
+  assert.equal(resetCalls, 1);
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") === null));
+
+  // Trigger error again, then clear via aoiErrorResetRevision bump (simulating map draw / clear / admin load).
+  fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, {
+    target: { files: [new File(["<kml/>"], "bad3.kml")] },
+  });
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") !== null));
+  view.rerender(
+    <ManualConditionsPanel
+      {...panelProps({
+        aoiErrorResetRevision: 1,
+        onResetParams: () => { resetCalls += 1; },
+      })}
+    />,
+  );
+  await waitFor(() => assert.ok(view.queryByTestId("aoi-vector-error-banner") === null));
+});
+
+test("clearing AOI and out-of-order stale failed vector import do not resurrect error banner", async () => {
+  let rejectStale!: (value: unknown) => void;
+  const stalePromise = new Promise((resolve) => {
+    rejectStale = resolve;
+  });
+  installApi(() => stalePromise);
+  const view = render(<ManualConditionsPanel {...panelProps({ aoiErrorResetRevision: 0 })} />);
+  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["<kml/>"], "slow_bad.kml")] } });
+
+  // Simulate user clearing AOI via AdminRegionSearch clear button while the slow KML import is in flight.
+  fireEvent.click(view.getByTestId("aoi-search-clear"));
+
+  // Now the older KML import resolves with a failure — must NOT resurrect the banner.
+  rejectStale({
+    ok: false,
+    code: "AOI_GEOMETRY_INVALID",
+    error: "矢量文件预览失败",
+    context: "KML Polygon ring 点数不足",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(view.queryByTestId("aoi-vector-error-banner") === null);
+
+  // Also verify bumping aoiErrorResetRevision invalidates an in-flight failed promise.
+  let rejectStale2: ((value: unknown) => void) | null = null;
+  installApi(() => new Promise((resolve) => { rejectStale2 = resolve; }));
+  fireEvent.change(view.container.querySelector('input[type="file"]') as HTMLInputElement, {
+    target: { files: [new File(["<kml/>"], "slow_bad2.kml")] },
+  });
+  await waitFor(() => assert.equal(typeof rejectStale2, "function"));
+  view.rerender(<ManualConditionsPanel {...panelProps({ aoiErrorResetRevision: 1 })} />);
+  rejectStale2!({
+    ok: false,
+    code: "AOI_GEOMETRY_INVALID",
+    error: "矢量文件预览失败",
+    context: "KML Polygon ring 点数不足",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(view.queryByTestId("aoi-vector-error-banner") === null);
+});
+
+test("bridge AOI preview, normalize, and vectorImportErrorMessage never leak generic unavailable wording", async () => {
+  const uncertainZh = MESSAGES["zh-CN"].errors.messageKeys.application_service.unavailable;
+  assert.equal(
+    vectorImportErrorMessage(uncertainZh, MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback),
+    MESSAGES["zh-CN"].errors.bridgeText.aoiImportFailedFallback,
+  );
+  assert.equal(
+    vectorImportErrorMessage(
+      { ok: false, code: "V3_APPLICATION_INVALID_REQUEST", error: uncertainZh, context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足" },
+      "fallback",
+    ),
+    "KML Polygon ring 点数不足",
+  );
+
+  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { invoke: async () => null };
+  try {
+    const base = createWorkbenchTestDesktopShellBridge();
+    registerTestDesktopShellBridge({
+      ...base,
+      application: {
+        ...base.application,
+        aoiImport: async () => ({
+          ok: false,
+          code: "V3_APPLICATION_INVALID_REQUEST",
+          error: uncertainZh,
+          context: "AOI_GEOMETRY_INVALID: KML Polygon ring 点数不足",
+        }),
+        aoiNormalize: async () => ({
+          ok: false,
+          code: "V3_APPLICATION_INVALID_REQUEST",
+          error: uncertainZh,
+          context: "AOI 几何拓扑无效，无法完成布尔合并",
+        }),
+      },
+    });
+    const previewRes = await previewAoiFileBytes("bad.kml", "AAAA");
+    assert.equal(previewRes.ok, false);
+    if (!previewRes.ok) {
+      assert.equal(previewRes.error, "KML Polygon ring 点数不足");
+      assert.doesNotMatch(previewRes.error, /未能取得有效的后台响应|ApplicationService/);
+    }
+    const normRes = await setWorkingAoiGeojsonFeatures({ type: "FeatureCollection", features: [] }, []);
+    assert.equal(normRes.ok, false);
+    if (!normRes.ok) {
+      assert.match(normRes.error, /AOI 几何拓扑无效，无法完成布尔合并/);
+      assert.doesNotMatch(normRes.error, /未能取得有效的后台响应|ApplicationService/);
+    }
+  } finally {
+    Reflect.deleteProperty(window as unknown as Record<string, unknown>, "__TAURI_INTERNALS__");
+  }
 });

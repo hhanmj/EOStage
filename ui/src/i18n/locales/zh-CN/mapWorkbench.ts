@@ -74,6 +74,7 @@ export const mapWorkbench = {
     chooseLocalDem: "请选择待转换的本地 DEM",
     demConversionDescription: "支持将本地 GeoTIFF 或正高 DEM 自动解算并纠偏为 WGS84 椭球高",
     dismissNotice: "关闭提示",
+    dismissAoiError: "关闭范围错误提示",
     processing: "正在处理中…",
     changed: "条件已更改",
     planDem: "规划 DEM",

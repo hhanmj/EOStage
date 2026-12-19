@@ -1023,6 +1023,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
 
   // 2. 空间范围 (AOI) 核心状态
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [aoiErrorResetRevision, setAoiErrorResetRevision] = useState(0);
   const [runtimeComponentPrompt, setRuntimeComponentPrompt] = useState<{
     open: boolean;
     missingComponents: RequiredRuntimeComponentId[];
@@ -10800,6 +10801,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     setInlineToolResult(null);
     setSearchError(null);
     setFailoverBanner(null);
+    setAoiErrorResetRevision((revision) => revision + 1);
     const optSchema = SEARCH_FILTER_SCHEMA_CATALOG.schemas.find(
       (s) => s.resource_id === activeResourceId
     );
@@ -10838,6 +10840,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   }
 
   const handleClearAoi = useCallback(async () => {
+    setAoiErrorResetRevision((revision) => revision + 1);
     try {
       const res = await clearWorkingAoi();
       if (res && res.ok) {
@@ -10850,6 +10853,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           downloadConfirmationDraft.frozenAoiGeometry !== undefined;
         clearManualAoiSearchState(preserveFrozenDownload);
         setSyncedAgentLayers([]);
+        setAoiErrorResetRevision((revision) => revision + 1);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.clearAoiFailed")));
       }
@@ -10861,6 +10865,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handleAoiChange = useCallback(async (bbox: Bbox | null) => {
     setDrawActive(false);
     if (bbox) {
+      setAoiErrorResetRevision((revision) => revision + 1);
       const label = translate("mapWorkbench.desktop.drawnRectangle");
       const polygonGeojson: Json = {
         type: "Polygon",
@@ -10878,6 +10883,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           setWorkingAoiState(bbox);
           setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
           setAoiLabel(label);
+          setAoiErrorResetRevision((revision) => revision + 1);
         } else {
           alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAoiBackendFailed")));
         }
@@ -10892,6 +10898,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const handlePolygonDraw = useCallback(async (ring: [number, number][]) => {
     setDrawActive(false);
     if (!ring || ring.length < 3) return;
+    setAoiErrorResetRevision((revision) => revision + 1);
     const first = ring[0];
     const last = ring[ring.length - 1];
     const closedRing: [number, number][] =
@@ -10917,6 +10924,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setWorkingAoiState(bbox);
         setWorkingGeometry(polygonGeojson as unknown as Record<string, unknown>);
         setAoiLabel(label);
+        setAoiErrorResetRevision((revision) => revision + 1);
       } else {
         alert(formatAoiSaveError(res, translate("mapWorkbench.desktop.savePolygonFailed")));
       }
@@ -10950,6 +10958,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         }
         return;
       }
+      setAoiErrorResetRevision((revision) => revision + 1);
       const res = await clearWorkingAoi();
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.restoreEmptyFailed")));
       setWorkingAoiState(null);
@@ -10957,6 +10966,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
+      setAoiErrorResetRevision((revision) => revision + 1);
       return;
     }
     if (caller === "agent") {
@@ -10989,6 +10999,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       return;
     }
+    setAoiErrorResetRevision((revision) => revision + 1);
     try {
       const res = await setWorkingAoi(boundaryGeojson as unknown as Json, displayName, "administrative_boundary");
       if (!res.ok) throw new Error(formatAoiSaveError(res, translate("mapWorkbench.desktop.saveAdminFailed")));
@@ -11008,6 +11019,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       setAoiLabel(displayName);
       setSearchError(null);
       setFailoverBanner(null);
+      setAoiErrorResetRevision((revision) => revision + 1);
       saveAoiSearchHistory({
         label: displayName,
         bbox,
@@ -13629,7 +13641,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 setWorkingGeometry(geometry);
                 setWorkingAoiState(bbox);
                 setAoiLabel(label);
+                setAoiErrorResetRevision((revision) => revision + 1);
               }}
+              aoiErrorResetRevision={aoiErrorResetRevision}
               startDate={startDate}
               endDate={endDate}
               onStartDateChange={setStartDate}

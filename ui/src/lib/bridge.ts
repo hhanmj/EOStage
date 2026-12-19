@@ -9,6 +9,8 @@ import { ADMIN_BOUNDARY_INDEX, type AdminBoundaryLite } from "@/data/adminBounda
 import asfCapabilitiesFixture from "../../../contracts/v3/asf-capabilities.v1.json" with { type: "json" };
 import resourceRegistryFixture from "../../../contracts/v3/resource-registry.v1.json" with { type: "json" };
 import { formatBridgeErrorValue } from "./bridgeErrorFormat.ts";
+import { LOCALES, t } from "../i18n/index.ts";
+import { MESSAGES } from "../i18n/locales.ts";
 import { canonicalAdministrativeAoiGeometry } from "./administrativeAoiGeometry.ts";
 import { getTransferEnginePrefs } from "./transferEnginePrefs.ts";
 import {
@@ -4499,15 +4501,58 @@ export async function setRegionAoiFile(path: string): Promise<AoiResult> {
   };
 }
 
-function aoiPreviewFailure(value: Record<string, unknown> | null | undefined, fallback: string): AoiPreviewResult {
-  const error = String(value?.error ?? fallback);
-  const context = typeof value?.context === "string" ? value.context : undefined;
-  return {
-    ok: false,
-    error: context && context !== error ? `${error}：${context}` : error,
-    code: typeof value?.code === "string" ? value.code : "AOI_PREVIEW_INVALID",
-    context,
-  };
+function isUncertainUnavailableMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return LOCALES.some(
+    (locale) =>
+      trimmed === MESSAGES[locale].errors.messageKeys.application_service.unavailable
+      || trimmed === MESSAGES[locale].errors.bridge.V3_APPLICATION_UNAVAILABLE
+      || trimmed === MESSAGES[locale].mapWorkbench.desktop.uncertainBridgeResponse,
+  );
+}
+
+function formatAoiBridgeFailure(
+  value: Record<string, unknown> | null | undefined,
+  defaultCode: "AOI_PREVIEW_INVALID" | "AOI_NORMALIZE_INVALID",
+  fallbackMessageKey: "errors.bridgeText.aoiImportFailedFallback" | "errors.bridgeText.aoiNormalizeFailedFallback",
+): { ok: false; error: string; code: string; context?: string } {
+  const fallback = t(fallbackMessageKey);
+  const code = typeof value?.code === "string" && value.code.trim() ? value.code.trim() : defaultCode;
+  const rawContext = typeof value?.context === "string" ? value.context.trim() : "";
+  const rawError = typeof value?.error === "string" ? value.error.trim() : "";
+  const context = rawContext || undefined;
+  if (rawContext) {
+    const aoiFormatted = formatBridgeErrorValue({ code, error: rawError, context: rawContext });
+    const isGeneric = LOCALES.some((locale) => aoiFormatted === MESSAGES[locale].errors.bridgeText.generic);
+    if (rawError && !isUncertainUnavailableMessage(rawError) && rawError !== rawContext) {
+      const stripped = rawContext.replace(/^(?:AOI_GEOMETRY_INVALID|AOI_FORMAT_UNSUPPORTED)\s*:\s*/, "").trim();
+      if (stripped && stripped !== rawError && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
+        return { ok: false, error: `${rawError}：${stripped}`, code, context };
+      }
+    }
+    if (aoiFormatted && !isGeneric && !isUncertainUnavailableMessage(aoiFormatted)) {
+      return { ok: false, error: aoiFormatted, code, context };
+    }
+    return { ok: false, error: fallback, code, context };
+  }
+  if (rawError && !isUncertainUnavailableMessage(rawError) && !/ApplicationService|Tauri|Rust|Sidecar|V3_/i.test(rawError)) {
+    return { ok: false, error: rawError, code, context };
+  }
+  if (code === "AOI_GEOMETRY_INVALID") {
+    return { ok: false, error: t("errors.bridgeText.aoiGeometryInvalid"), code, context };
+  }
+  if (code === "AOI_FORMAT_UNSUPPORTED") {
+    return { ok: false, error: t("errors.bridgeText.aoiFormatUnsupported"), code, context };
+  }
+  if (code === "V3_APPLICATION_INVALID_REQUEST") {
+    return { ok: false, error: formatBridgeErrorValue({ code, error: "" }), code, context };
+  }
+  return { ok: false, error: fallback, code, context };
+}
+
+function aoiPreviewFailure(value: Record<string, unknown> | null | undefined, _fallback?: string): AoiPreviewResult {
+  return formatAoiBridgeFailure(value, "AOI_PREVIEW_INVALID", "errors.bridgeText.aoiImportFailedFallback");
 }
 
 export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
@@ -4520,7 +4565,7 @@ export async function previewAoiFile(path: string): Promise<AoiPreviewResult> {
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) return api().preview_aoi_file(path);
   if (!path.trim()) return { ok: false, error: "请提供矢量文件路径", code: "AOI001" };
@@ -4567,16 +4612,10 @@ export async function setWorkingAoiGeojsonFeatures(
       download_mode: downloadMode,
     }));
     if (!record) {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     if (record.ok !== true) {
-      return {
-        ok: false,
-        error: typeof record.context === "string" && record.context !== record.error
-          ? `${String(record.error ?? "AOI 要素归一化失败")}：${record.context}`
-          : String(record.error ?? "AOI 要素归一化失败"),
-        code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
-      };
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     // `geojson` is still a FeatureCollection here; Store authority accepts
     // only the normalizer's merged Polygon/MultiPolygon `geometry` field.
@@ -4627,16 +4666,10 @@ export async function normalizeMergedAoiGeometry(
       download_mode: "merge",
     }));
     if (!record) {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     if (record.ok !== true) {
-      return {
-        ok: false,
-        error: typeof record.context === "string" && record.context !== record.error
-          ? `${String(record.error ?? "AOI 要素归一化失败")}：${record.context}`
-          : String(record.error ?? "AOI 要素归一化失败"),
-        code: typeof record.code === "string" ? record.code : "AOI_NORMALIZE_INVALID",
-      };
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     const normalizedGeometry = canonicalAdministrativeAoiGeometry(record.geometry ?? record.aoi_geojson);
     if (!normalizedGeometry) {
@@ -4692,7 +4725,7 @@ export async function previewAoiFileContent(fileName: string, text: string): Pro
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_content;
@@ -4712,7 +4745,7 @@ export async function previewAoiFileBytes(fileName: string, base64Data: string):
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bytes;
@@ -4835,10 +4868,10 @@ export async function setRegionAoiGeojsonFeatures(
       download_mode: downloadMode,
     }));
     if (!record) {
-      return { ok: false, error: "ApplicationService 未返回有效 AOI 归一化结果", code: "AOI_NORMALIZE_INVALID" };
+      return formatAoiBridgeFailure(null, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     if (record.ok !== true) {
-      return { ok: false, error: String(record.error ?? "set_region_aoi_geojson_features failed"), code: record.code != null ? String(record.code) : null };
+      return formatAoiBridgeFailure(record, "AOI_NORMALIZE_INVALID", "errors.bridgeText.aoiNormalizeFailedFallback");
     }
     const normalizedGeojson = (record.geojson ?? record.aoi_geojson ?? geojson) as Json;
     const bbox = (record.bbox as Bbox | undefined) ?? bboxFromGeojson(normalizedGeojson);
@@ -10470,7 +10503,7 @@ export async function previewAoiFileBundle(
     if (value?.ok === true && Array.isArray(value.features) && typeof value.total_features === "number") {
       return value as unknown as AoiPreviewResult;
     }
-    return aoiPreviewFailure(value, "ApplicationService 未返回有效 AOI Bundle 预览");
+    return aoiPreviewFailure(value);
   }
   if (hasBridge()) {
     const previewer = api().preview_aoi_file_bundle;

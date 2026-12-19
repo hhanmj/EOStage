@@ -723,3 +723,91 @@ fn test_aoi_failure_boundaries() {
         .is_none());
     reopened.shutdown().unwrap();
 }
+
+#[test]
+fn kml_with_consecutive_duplicate_vertices_persists_working_aoi_across_restart() {
+    use insar_application_service::{ApplicationAoiImportRequest, ApplicationAoiNormalizeRequest};
+
+    let temp = TempStore::new("kml-dedup-restart");
+    let service = ApplicationService::new(ApplicationServiceConfig::business_store(&temp.database));
+
+    let kml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+  <Placemark>
+    <name>Dedup KML AOI</name>
+    <MultiGeometry>
+      <Polygon>
+        <outerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              117.1,31.7,0 117.1,31.7,0 117.5,31.7,0 117.5,32.0,0 117.5,32.0,0 117.1,32.0,0 117.1,31.7,0
+            </coordinates>
+          </LinearRing>
+        </outerBoundaryIs>
+      </Polygon>
+    </MultiGeometry>
+  </Placemark>
+</kml>"#;
+
+    let preview = service
+        .aoi_import(&ApplicationAoiImportRequest {
+            source: "text".to_owned(),
+            path: None,
+            file_name: Some("dedup_aoi.kml".to_owned()),
+            text: Some(kml.to_owned()),
+            base64_data: None,
+            files: None,
+        })
+        .expect("aoi_import must accept KML with consecutive duplicate vertices");
+    let geojson = preview["geojson"].clone();
+    let ring = geojson["features"][0]["geometry"]["coordinates"][0]
+        .as_array()
+        .expect("imported polygon ring");
+    assert_eq!(ring.len(), 5);
+    assert!(ring.windows(2).all(|edge| edge[0] != edge[1]));
+
+    let normalized = service
+        .aoi_normalize(&ApplicationAoiNormalizeRequest {
+            geojson,
+            feature_ids: vec!["0".to_owned()],
+            name_field: Some("name".to_owned()),
+            download_mode: Some("merge".to_owned()),
+        })
+        .expect("aoi_normalize must succeed on deduplicated KML polygon");
+    let geometry = normalized["geometry"]
+        .as_object()
+        .expect("normalized geometry object")
+        .clone();
+    let bbox_obj = normalized["bbox"].as_object().expect("normalized bbox object");
+    let bbox = vec![
+        bbox_obj["west"].as_f64().expect("west"),
+        bbox_obj["south"].as_f64().expect("south"),
+        bbox_obj["east"].as_f64().expect("east"),
+        bbox_obj["north"].as_f64().expect("north"),
+    ];
+    assert_eq!(bbox, vec![117.1, 31.7, 117.5, 32.0]);
+
+    let saved = service
+        .set_working_aoi(&ApplicationSetWorkingAoiRequest {
+            source_kind: "uploaded_geometry".to_owned(),
+            geometry: geometry.clone(),
+            bbox: bbox.clone(),
+            crs: "EPSG:4326".to_owned(),
+            display_name: "Dedup KML AOI".to_owned(),
+        })
+        .expect("set_working_aoi must persist normalized KML geometry");
+    assert_eq!(saved.display_name, "Dedup KML AOI");
+    assert_eq!(saved.bbox, bbox);
+    service.shutdown().unwrap();
+
+    let reopened =
+        ApplicationService::new(ApplicationServiceConfig::business_store(&temp.database));
+    let restored = reopened
+        .working_aoi()
+        .expect("working_aoi query after restart must succeed")
+        .expect("persisted KML working AOI must survive restart");
+    assert_eq!(restored.display_name, "Dedup KML AOI");
+    assert_eq!(restored.bbox, vec![117.1, 31.7, 117.5, 32.0]);
+    assert_eq!(restored.geometry, geometry);
+    reopened.shutdown().unwrap();
+}

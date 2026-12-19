@@ -328,6 +328,10 @@ export const errors: Messages["errors"] = {
     dlrEnmapPortalHint: "The DLR EOC public STAC catalogue is temporarily unavailable; once you identify a scene ID, sign in and download from eoweb.dlr.de.",
     tiandituTokenRequired: "Batch downloading Tianditu tiles requires your own Tianditu Key. Configure it in Settings -> Data Service Accounts and retry.",
     openTiandituAccount: "Configure Tianditu Token",
+    aoiGeometryInvalid: "The vector extent geometry is invalid. Check polygon closure, vertices, and coordinates, then try again.",
+    aoiFormatUnsupported: "Unsupported vector file format. Select a GeoJSON, JSON, Shapefile (.shp or .zip), KML, or KMZ file.",
+    aoiImportFailedFallback: "Could not import or parse this vector file. Check the file contents and try again.",
+    aoiNormalizeFailedFallback: "Could not normalize the vector extent. Check polygon topology and try again.",
   },
   messageKeys: {
     shell: {

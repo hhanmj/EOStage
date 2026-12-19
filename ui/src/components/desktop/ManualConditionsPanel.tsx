@@ -733,6 +733,7 @@ export interface ManualConditionsPanelProps {
   onReplaceAoi: (geometry: Record<string, unknown> | null, label: string, bbox: [number, number, number, number] | null) => Promise<void>;
   onPreviewAdminGeometry: (geometry: Record<string, unknown> | null) => void;
   onImportVectorSuccess: (geometry: Record<string, unknown>, bbox: Bbox, aoiLabel: string) => void;
+  aoiErrorResetRevision?: number;
   startDate: string | null;
   endDate: string | null;
   onStartDateChange: (startDate: string) => void;
@@ -929,6 +930,7 @@ export function ManualConditionsPanel({
   onReplaceAoi,
   onPreviewAdminGeometry,
   onImportVectorSuccess,
+  aoiErrorResetRevision = 0,
   startDate,
   endDate,
   onStartDateChange,
@@ -1046,6 +1048,19 @@ export function ManualConditionsPanel({
   const searchElapsedSeconds = searchElapsedMs / 1000;
   const showSearchElapsed = searching && searchElapsedSeconds >= 1;
   const [vectorError, setVectorError] = useState<string | null>(null);
+  const vectorImportVersionRef = useRef(0);
+  const lastAoiErrorResetRef = useRef(aoiErrorResetRevision);
+  const clearVectorError = useCallback(() => {
+    vectorImportVersionRef.current += 1;
+    setVectorError(null);
+  }, []);
+  useEffect(() => {
+    if (aoiErrorResetRevision !== lastAoiErrorResetRef.current) {
+      lastAoiErrorResetRef.current = aoiErrorResetRevision;
+      clearVectorError();
+      setVectorBusy(false);
+    }
+  }, [aoiErrorResetRevision, clearVectorError]);
   const [pendingVectorPreview, setPendingVectorPreview] = useState<AoiPreviewOk | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [vectorInputRevision, setVectorInputRevision] = useState(0);
@@ -1745,10 +1760,15 @@ export function ManualConditionsPanel({
     preview: AoiPreviewOk,
     featureIds: string[],
     displayField: string,
-    displayName: string
+    displayName: string,
+    existingVersion?: number,
   ) => {
+    const reqVersion = existingVersion ?? ++vectorImportVersionRef.current;
     if (!preview.geojson) {
-      setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorError(t("mapWorkbench.conditions.noGeometryFeatures"));
+        setVectorBusy(false);
+      }
       return;
     }
     setVectorBusy(true);
@@ -1761,6 +1781,7 @@ export function ManualConditionsPanel({
         "merge",
         displayName
       );
+      if (reqVersion !== vectorImportVersionRef.current) return;
       if (!result.ok) {
         setVectorError(result.error || t("mapWorkbench.conditions.vectorNormalizationFailed"));
         return;
@@ -1777,21 +1798,28 @@ export function ManualConditionsPanel({
         result.display_name || displayName
       );
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
   const processVectorFiles = async (files: readonly File[]) => {
+    const reqVersion = ++vectorImportVersionRef.current;
     if (!files.some((file) => isAcceptedVectorFileName(file.name))) {
       setVectorError(t("mapWorkbench.conditions.unsupportedVector"));
+      setVectorBusy(false);
       return;
     }
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromHtml5Files(files);
+      if (reqVersion !== vectorImportVersionRef.current) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         if (onRequireRuntimeComponents) {
@@ -1817,8 +1845,9 @@ export function ManualConditionsPanel({
           )
         : [];
       const displayName = vectorAoiDisplayName(parsed.primaryFile) || t("mapWorkbench.conditions.vectorSelectionName");
-      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName);
+      await finalizeVectorFeatures(preview, featureIds, preview.display_field || "", displayName, reqVersion);
     } catch (err) {
+      if (reqVersion !== vectorImportVersionRef.current) return;
       setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
       if (onRequireRuntimeComponents) {
         const missing = detectMissingComponentsFromError(err);
@@ -1827,7 +1856,9 @@ export function ManualConditionsPanel({
         }
       }
     } finally {
-      setVectorBusy(false);
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
@@ -1841,10 +1872,12 @@ export function ManualConditionsPanel({
   };
 
   const importDroppedPaths = async (paths: readonly string[]) => {
+    const reqVersion = ++vectorImportVersionRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
       const parsed = await previewVectorFromNativePaths(paths);
+      if (reqVersion !== vectorImportVersionRef.current) return;
       if (!parsed.ok) {
         setVectorError(parsed.error);
         return;
@@ -1854,6 +1887,7 @@ export function ManualConditionsPanel({
         return;
       }
       const imported = await importVectorPreview(parsed.preview, parsed.primaryFile, { persistWorkingAoi: true });
+      if (reqVersion !== vectorImportVersionRef.current) return;
       if (!imported.ok) {
         setVectorError(imported.error);
         return;
@@ -1861,9 +1895,13 @@ export function ManualConditionsPanel({
       setPendingVectorPreview(null);
       onImportVectorSuccess(imported.geometry, imported.bbox, imported.label);
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
@@ -1881,19 +1919,25 @@ export function ManualConditionsPanel({
       fileInputRef.current?.click();
       return;
     }
+    const reqVersion = ++vectorImportVersionRef.current;
     setVectorBusy(true);
     setVectorError(null);
     try {
       const picked = await pickOpenFiles(t("mapWorkbench.conditions.importVector"), [...VECTOR_FILE_DIALOG_FILTERS]);
+      if (reqVersion !== vectorImportVersionRef.current) return;
       if (!picked.ok) {
         setVectorError(vectorImportErrorMessage(picked, t("mapWorkbench.conditions.vectorImportFailed")));
         return;
       }
       if (picked.paths && picked.paths.length > 0) await importDroppedPaths(picked.paths);
     } catch (err) {
-      setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
+      }
     } finally {
-      setVectorBusy(false);
+      if (reqVersion === vectorImportVersionRef.current) {
+        setVectorBusy(false);
+      }
     }
   };
 
@@ -2115,7 +2159,13 @@ export function ManualConditionsPanel({
             workingGeometry={workingGeometry}
             aoiLabel={aoiLabel}
             areaText={aoiAreaText}
-            onReplaceAoi={onReplaceAoi}
+            errorResetRevision={aoiErrorResetRevision}
+            onReplaceAoi={async (geometry, displayName, bboxTuple) => {
+              clearVectorError();
+              setVectorBusy(false);
+              await onReplaceAoi(geometry, displayName, bboxTuple);
+              clearVectorError();
+            }}
             onPreviewGeometry={onPreviewAdminGeometry}
           />
           <button
@@ -2140,7 +2190,26 @@ export function ManualConditionsPanel({
           />
         </div>
       )}
-      {vectorError && <span className="mt-1 block text-xs text-sp-danger-text leading-tight">{vectorError}</span>}
+      {vectorError && (
+        <div
+          role="alert"
+          data-testid="aoi-vector-error-banner"
+          className="mx-3 mb-3 flex items-start gap-2 rounded-sp-sm border border-sp-line bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+        >
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+          <span className="min-w-0 flex-1 break-words leading-snug">{vectorError}</span>
+          <button
+            type="button"
+            data-testid="aoi-vector-error-dismiss"
+            aria-label={t("mapWorkbench.conditions.dismissAoiError")}
+            title={t("mapWorkbench.conditions.dismissAoiError")}
+            onClick={clearVectorError}
+            className="h-4 w-4 shrink-0 inline-flex items-center justify-center rounded-sp-sm text-sp-danger-text hover:bg-sp-hover cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -2234,7 +2303,11 @@ export function ManualConditionsPanel({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={onResetParams}
+            onClick={() => {
+              clearVectorError();
+              setVectorBusy(false);
+              onResetParams();
+            }}
             className="inline-flex items-center gap-1 text-xs text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover rounded-sp-sm px-2 py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <RotateCcw className="h-3.5 w-3.5 shrink-0" />
