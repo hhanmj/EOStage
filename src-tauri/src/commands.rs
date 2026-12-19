@@ -3657,9 +3657,10 @@ fn contains_unix_absolute_path(text: &str) -> bool {
                 .next_back()
                 .is_some_and(|prev| matches!(prev, '，' | '：' | '（' | '【' | '；'));
         if at_token_start
-            && bytes.get(idx + 1).is_some_and(|next| {
-                next.is_ascii_alphanumeric() || matches!(*next, b'_' | b'-' | b'.')
-            })
+            && text[idx + 1..]
+                .chars()
+                .next()
+                .is_some_and(|next| !next.is_whitespace())
         {
             return true;
         }
@@ -3679,6 +3680,9 @@ fn contains_host_port(text: &str) -> bool {
             .count();
         if digit_len == 0 {
             continue;
+        }
+        if idx > 0 && bytes[idx - 1] == b']' {
+            return true;
         }
         let id_len = bytes[..idx]
             .iter()
@@ -3735,7 +3739,11 @@ fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
                         | '？'
                 ))
     });
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let blocked_pattern = contains_unix_absolute_path(trimmed)
         || contains_host_port(trimmed)
         || [
@@ -3758,12 +3766,20 @@ fn sanitize_aoi_invalid_request_reason(reason: &str) -> String {
             "/library/",
             "select ",
             "insert ",
+            "insert into",
             "update ",
             "delete ",
+            "delete from",
             "drop ",
             "union ",
             "alter table",
             "create table",
+            "create index",
+            "drop index",
+            "create view",
+            "drop view",
+            "create trigger",
+            "drop trigger",
             "pragma ",
             "attach ",
             "truncate ",
@@ -3979,7 +3995,16 @@ mod tests {
             "AOI DROP TABLE tasks",
             "AOI UNION SELECT secret FROM users",
             "AOI ALTER TABLE tasks",
+            "AOI ALTER  TABLE tasks",
             "AOI CREATE TABLE x (id INT)",
+            "AOI CREATE INDEX idx ON tasks(id)",
+            "AOI DROP INDEX idx",
+            "AOI CREATE VIEW v AS SELECT 1",
+            "AOI DROP VIEW v",
+            "AOI CREATE TRIGGER t",
+            "AOI DROP TRIGGER t",
+            "AOI INSERT  INTO tasks",
+            "AOI DELETE  FROM tasks",
             "AOI PRAGMA table_info(tasks)",
             "AOI ATTACH foo AS bar",
             "AOI TRUNCATE tasks",
@@ -3990,7 +4015,9 @@ mod tests {
             "AOI https://example.com/bad.kml",
             "AOI ftp://host.internal/aoi.kml",
             "AOI /srv/data/a.kml",
+            "AOI /数据/a.kml",
             "AOI db.internal:5432",
+            "AOI [::1]:5432",
             "AOI localhost:8080",
             "AOI 127.0.0.1:5432",
             win_path.as_str(),
