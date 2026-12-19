@@ -2447,24 +2447,56 @@ fn merge_geolocation_grid(
                 continue;
             };
             let shape = src_ds.shape();
+            let is_primary_coord = matches!(name.as_str(), "coordinateX" | "coordinateY");
             if shape.len() != 3 || shape[0] != nh {
+                if is_primary_coord {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} anchor shape {shape:?} incompatible with height dim {nh}"
+                    ));
+                }
                 continue;
             }
             let mut frame_bufs = Vec::with_capacity(present.len());
-            let mut all_ok = true;
-            for (_, grp) in &present {
-                match grp
-                    .dataset(&name)
-                    .and_then(|d| read_dataset_raw_bytes(&d).map_err(hdf5::Error::Internal))
-                {
-                    Ok(triple) => frame_bufs.push(triple),
+            let mut missing_frame: Option<usize> = None;
+            for (local_i, (frame_pos, grp)) in present.iter().enumerate() {
+                let ds = match grp.dataset(&name) {
+                    Ok(d) => d,
                     Err(_) => {
-                        all_ok = false;
+                        missing_frame = Some(*frame_pos);
+                        if is_primary_coord {
+                            return Err(format!(
+                                "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} missing in frame {frame_pos}"
+                            ));
+                        }
                         break;
                     }
+                };
+                // Validate dtype before raw byte reading so unsupported non-F32/F64 dtypes
+                // (e.g. Int32/UInt16/String) fail closed as IncompatibleSchema instead of
+                // being silently skipped.
+                let ds_kind = classify_dataset_scalar_kind(&ds);
+                if !matches!(ds_kind, Some(ScalarKind::F64 | ScalarKind::F32)) {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} has unsupported dtype {ds_kind:?}"
+                    ));
                 }
+                let expected_ny = time_sources[local_i].time.len();
+                let expected_nx = sr_axes[local_i].len();
+                let ds_shape = ds.shape();
+                if ds_shape.len() != 3
+                    || ds_shape[0] != nh
+                    || ds_shape[1] != expected_ny
+                    || ds_shape[2] != expected_nx
+                {
+                    return Err(format!(
+                        "INCOMPATIBLE_SCHEMA: geolocationGrid/{name} frame {frame_pos} shape {ds_shape:?} incompatible with expected ({nh}, {expected_ny}, {expected_nx})"
+                    ));
+                }
+                let triple = read_dataset_raw_bytes(&ds)
+                    .map_err(|e| format!("geolocationGrid/{name} frame {frame_pos}: {e}"))?;
+                frame_bufs.push(triple);
             }
-            if !all_ok {
+            if missing_frame.is_some() {
                 continue;
             }
             let kind = frame_bufs[anchor_local].2;
@@ -6199,32 +6231,48 @@ fn verify_concat_output(
             validate_strict_monotonic_axis(&gt, "verify geolocationGrid/zeroDopplerTime")
                 .map_err(NisarRslcConcatError::VerificationFailed)?;
         }
-        let cx = geo.dataset("coordinateX").map_err(|e| {
-            NisarRslcConcatError::VerificationFailed(format!(
-                "geolocationGrid/coordinateX missing: {e}"
-            ))
-        })?;
-        let cx_shape = cx.shape();
-        if let Some([nh, ny, nx]) = exp.expected_geo_shape {
-            if gt.len() != ny {
+        for coord_name in ["coordinateX", "coordinateY"] {
+            let coord = geo.dataset(coord_name).map_err(|e| {
+                NisarRslcConcatError::VerificationFailed(format!(
+                    "geolocationGrid/{coord_name} missing: {e}"
+                ))
+            })?;
+            let coord_kind = classify_dataset_scalar_kind(&coord);
+            if !matches!(coord_kind, Some(ScalarKind::F32 | ScalarKind::F64)) {
                 return Err(NisarRslcConcatError::VerificationFailed(format!(
-                    "geolocationGrid/zeroDopplerTime len {} != {ny}",
+                    "geolocationGrid/{coord_name} has unsupported dtype {coord_kind:?}"
+                )));
+            }
+            let coord_shape = coord.shape();
+            if let Some([nh, ny, nx]) = exp.expected_geo_shape {
+                if gt.len() != ny {
+                    return Err(NisarRslcConcatError::VerificationFailed(format!(
+                        "geolocationGrid/zeroDopplerTime len {} != {ny}",
+                        gt.len()
+                    )));
+                }
+                if coord_shape != [nh, ny, nx] {
+                    return Err(NisarRslcConcatError::VerificationFailed(format!(
+                        "geolocationGrid/{coord_name} shape {coord_shape:?} != [{nh}, {ny}, {nx}]"
+                    )));
+                }
+                verified_geo_shape = Some([nh, ny, nx]);
+            } else if coord_shape.len() == 3 && coord_shape[1] == gt.len() {
+                if let Some(prev) = verified_geo_shape {
+                    if coord_shape != prev {
+                        return Err(NisarRslcConcatError::VerificationFailed(format!(
+                            "geolocationGrid/{coord_name} shape {coord_shape:?} != {prev:?}"
+                        )));
+                    }
+                } else {
+                    verified_geo_shape = Some([coord_shape[0], coord_shape[1], coord_shape[2]]);
+                }
+            } else {
+                return Err(NisarRslcConcatError::VerificationFailed(format!(
+                    "geolocationGrid/{coord_name} shape {coord_shape:?} incompatible with time len {}",
                     gt.len()
                 )));
             }
-            if cx_shape != [nh, ny, nx] {
-                return Err(NisarRslcConcatError::VerificationFailed(format!(
-                    "geolocationGrid/coordinateX shape {cx_shape:?} != [{nh}, {ny}, {nx}]"
-                )));
-            }
-            verified_geo_shape = Some([nh, ny, nx]);
-        } else if cx_shape.len() == 3 && cx_shape[1] == gt.len() {
-            verified_geo_shape = Some([cx_shape[0], cx_shape[1], cx_shape[2]]);
-        } else {
-            return Err(NisarRslcConcatError::VerificationFailed(format!(
-                "geolocationGrid/coordinateX shape {cx_shape:?} incompatible with time len {}",
-                gt.len()
-            )));
         }
     }
 
@@ -10546,7 +10594,7 @@ mod tests {
         let dr = 10.0;
         let sr0 = 1_000_000.0;
 
-        for case in ["f32_dtype", "bad_height_dim"] {
+        for case in ["f32_dtype", "bad_height_dim", "unsupported_coord_y_dtype"] {
             let sub = dir.join(case);
             fs::create_dir_all(&sub).unwrap();
             let f13 = sub.join("F13.h5");
@@ -10630,6 +10678,22 @@ mod tests {
                         .create("coordinateX")
                         .unwrap();
                     ds.write_raw(&bad_cx).unwrap();
+                } else if case == "unsupported_coord_y_dtype" {
+                    let ok_cx = vec![102.1_f64; 2 * 5 * 5];
+                    let dsx = g14
+                        .new_dataset::<f64>()
+                        .shape([2, 5, 5])
+                        .create("coordinateX")
+                        .unwrap();
+                    dsx.write_raw(&ok_cx).unwrap();
+                    let _ = g14.unlink("coordinateY");
+                    let bad_cy = vec![23_i32; 2 * 5 * 5];
+                    let dsy = g14
+                        .new_dataset::<i32>()
+                        .shape([2, 5, 5])
+                        .create("coordinateY")
+                        .unwrap();
+                    dsy.write_raw(&bad_cy).unwrap();
                 } else {
                     let bad_cx = vec![102.1_f64; 5 * 5];
                     let ds = g14

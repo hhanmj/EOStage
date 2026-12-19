@@ -3942,3 +3942,99 @@ test("Item 108: Task Detail surfaces fallback_separate honestly with static loca
     assert.ok(liveDetail.queryByTestId("detail-stitch-badge") !== null);
   });
 });
+
+test("Round 4: DownloadTaskRow paginates past 20 newer events to detect fallback_separate on page 2", async () => {
+  cleanup();
+  const f13 = "NISAR_L1_PR_RSLC_037_155_A_013_2005_DHDH_A_20261209T223104_20261209T223138_P05036_N_F_J_001";
+  const f14 = "NISAR_L1_PR_RSLC_037_155_A_014_2005_DHDH_A_20261209T223137_20261209T223212_P05036_N_F_J_001";
+  const requestedCursors: Array<number | null> = [];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskEventPage: async (req: {
+        task_id: string;
+        expected_revision: number;
+        before_sequence: number | null;
+        page_size: number;
+      }) => {
+        requestedCursors.push(req.before_sequence);
+        if (req.before_sequence === null) {
+          const page1Items = Array.from({ length: 20 }, (_, i) => ({
+            sequence: 25 - i,
+            occurred_at: "2026-12-19T00:00:00Z",
+            level: "info",
+            event_kind: "progress",
+            item_label: null,
+            code: null,
+            message_zh: "正在传输数据",
+          }));
+          return {
+            ok: true,
+            page: {
+              task_id: req.task_id,
+              revision: req.expected_revision,
+              page_size: req.page_size,
+              has_more: true,
+              next_before_sequence: 6,
+              items: page1Items,
+            },
+          };
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: req.task_id,
+            revision: req.expected_revision,
+            page_size: req.page_size,
+            has_more: false,
+            next_before_sequence: null,
+            items: [
+              {
+                sequence: 5,
+                occurred_at: "2026-12-19T00:00:00Z",
+                level: "warning",
+                event_kind: "updated",
+                item_label: "g1",
+                code: "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE",
+                message_zh: "跨帧合成已自动回退为分景输出 (fallback_separate)",
+              },
+            ],
+          },
+        };
+      },
+    } as never,
+  });
+
+  try {
+    const task = makeParentSarTask({
+      task_id: "nisar-rslc-page2-fallback",
+      revision: 25,
+      name: "NISAR RSLC page 2 fallback",
+      provider: "ASF",
+      source_provider_id: "nisar_hdf5_subset",
+      dataset: "NISAR_L1_RSLC",
+      task_type: "nisar_subset",
+      status: "completed",
+      items_count: 2,
+      completed_items_count: 2,
+      scene_ids: [f13, f14],
+      frozen_search_params: {
+        concat_adjacent_rslc_frames: true,
+      },
+    });
+    const row = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.deepEqual(requestedCursors, [null, 6]);
+    });
+    assert.ok(row.queryByTestId("stitch-badge") === null);
+  } finally {
+    registerTestDesktopShellBridge(fixtureBridge);
+  }
+});

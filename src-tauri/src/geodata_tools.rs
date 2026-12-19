@@ -29954,6 +29954,14 @@ fn prepare_nisar_batch_multiframe(
                     }
                 }
             } else {
+                mosaic_events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "l2_mosaic",
+                    "fallback_separate": true,
+                    "code": "NISAR_L2_MOSAIC_INCOMPLETE_GROUP",
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                }));
                 manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                     group_id: group.group_id,
                     cycle: group.cycle,
@@ -30063,6 +30071,14 @@ fn prepare_nisar_batch_multiframe(
                     }
                 }
             } else {
+                mosaic_events.push(serde_json::json!({
+                    "ok": false,
+                    "mode": "rslc_along_track_concat",
+                    "fallback_separate": true,
+                    "code": "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP",
+                    "task_id": task_id,
+                    "group_id": group.group_id,
+                }));
                 manifest_groups.push(insar_core::NisarMultiframeManifestGroup {
                     group_id: group.group_id,
                     cycle: group.cycle,
@@ -30112,11 +30128,11 @@ fn prepare_nisar_batch_multiframe(
                 let diag = format!("NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED: {err}");
                 eprintln!("[nisar-multiframe] task={task_id} {diag}");
                 mosaic_events.push(serde_json::json!({
-                    "ok": false,
-                    "fallback_separate": true,
+                    "ok": true,
+                    "warning_kind": "manifest_write_failed",
                     "manifest_written": false,
+                    "code": "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
                     "task_id": task_id,
-                    "error": diag,
                 }));
                 false
             }
@@ -30934,12 +30950,17 @@ fn persist_multiframe_synthesis_events(
         let is_manifest_warn = obj.get("warning_kind").and_then(serde_json::Value::as_str)
             == Some("manifest_write_failed");
         if is_manifest_warn {
-            // Do not forward raw filesystem/error paths in live frontend events.
+            // Do not forward raw filesystem/error paths in live frontend events,
+            // and never persist a manifest write warning as a group-less fallback_separate.
+            let warn_code = obj
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .and_then(extract_static_multiframe_code)
+                .unwrap_or_else(|| "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED".to_owned());
             obj.remove("warning");
-            obj.insert(
-                "code".to_owned(),
-                serde_json::Value::String("NISAR_RSLC_CONCAT_MANIFEST_WRITE_FAILED".to_owned()),
-            );
+            obj.remove("error");
+            obj.remove("fallback_separate");
+            obj.insert("code".to_owned(), serde_json::Value::String(warn_code));
             continue;
         }
         let raw_mode = obj
@@ -50347,20 +50368,33 @@ mod raster_probe_source_tests {
             .unwrap()
             .task_id;
 
-        let mut events = vec![serde_json::json!({
-            "ok": false,
-            "mode": "rslc_along_track_concat",
-            "fallback_separate": true,
-            "group_id": "cycle_037_track_155_A_f13_14",
-            "task_id": task_id,
-            "error": "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: Bearer leaked-secret /data/private user/out.h5",
-        })];
+        let mut events = vec![
+            serde_json::json!({
+                "ok": false,
+                "mode": "rslc_along_track_concat",
+                "fallback_separate": true,
+                "group_id": "cycle_037_track_155_A_f13_14",
+                "task_id": task_id,
+                "error": "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE: Bearer leaked-secret /data/private user/out.h5",
+            }),
+            serde_json::json!({
+                "ok": true,
+                "warning_kind": "manifest_write_failed",
+                "manifest_written": false,
+                "code": "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
+                "task_id": task_id,
+                "warning": "/data/private user/multiframe_manifest.json permission denied",
+            }),
+        ];
         persist_multiframe_synthesis_events(&service, &task_id, &mut events);
         assert_eq!(events[0]["code"], "NISAR_RSLC_CONCAT_LOW_OVERLAP_COHERENCE");
         assert!(
             events[0].get("error").is_none(),
             "raw error text must be stripped from emitted events"
         );
+        assert_eq!(events[1]["code"], "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED");
+        assert!(events[1].get("warning").is_none());
+        assert!(events[1].get("fallback_separate").is_none());
 
         let (_, rev) = service
             .task_lifecycle_status_and_revision(&task_id)
@@ -50374,11 +50408,17 @@ mod raster_probe_source_tests {
                 page_size: 20,
             })
             .unwrap();
-        let fallback_item = page
+        let fallback_items: Vec<_> = page
             .items
             .iter()
-            .find(|item| item.message_zh.contains("fallback_separate"))
-            .expect("persisted nisar_multiframe_fallback event must appear in task_event_page");
+            .filter(|item| item.message_zh.contains("fallback_separate"))
+            .collect();
+        assert_eq!(
+            fallback_items.len(),
+            1,
+            "manifest write warning must NOT be persisted as a group-less fallback_separate event"
+        );
+        let fallback_item = fallback_items[0];
         assert_eq!(fallback_item.level, "warning");
         assert_eq!(fallback_item.event_kind, "updated");
         assert_eq!(

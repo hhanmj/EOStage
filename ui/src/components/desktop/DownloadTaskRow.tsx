@@ -962,47 +962,70 @@ export function DownloadTaskRow({
     let cancelled = false;
     const taskId = task.task_id;
     const revision = task.revision;
-    void loadApplicationTaskEventPage({
-      task_id: taskId,
-      expected_revision: revision,
-      before_sequence: null,
-      page_size: 20,
-    })
-      .then((res) => {
-        if (cancelled) return;
-        if (res.ok) {
-          const mapped: TaskEventLike[] = res.items.map((ev) => ({
-            sequence: ev.sequence,
-            item_label: ev.item_label,
-            event_kind: ev.event_kind,
-            code: ev.code,
-            message_zh: ev.message_zh,
-          }));
-          setPersistedSynthesisEvents({
-            taskId,
-            revision,
-            status: "resolved",
-            events: mapped,
+    const MAX_SYNTHESIS_EVENT_PAGES = 25;
+    void (async () => {
+      const allEvents: TaskEventLike[] = [];
+      const seenCursors = new Set<number>();
+      let beforeSequence: number | null = null;
+      let fullyResolved = false;
+      try {
+        for (let page = 0; page < MAX_SYNTHESIS_EVENT_PAGES; page += 1) {
+          const res = await loadApplicationTaskEventPage({
+            task_id: taskId,
+            expected_revision: revision,
+            before_sequence: beforeSequence,
+            page_size: 20,
           });
-        } else {
+          if (cancelled) return;
+          if (!res.ok) {
+            fullyResolved = false;
+            break;
+          }
+          for (const ev of res.items) {
+            allEvents.push({
+              sequence: ev.sequence,
+              item_label: ev.item_label,
+              event_kind: ev.event_kind,
+              code: ev.code,
+              message_zh: ev.message_zh,
+            });
+          }
+          if (!res.has_more) {
+            fullyResolved = true;
+            break;
+          }
+          const nextCursor =
+            typeof res.next_before_sequence === "number" &&
+            Number.isFinite(res.next_before_sequence)
+              ? res.next_before_sequence
+              : null;
+          if (nextCursor === null || seenCursors.has(nextCursor)) {
+            // Backend reported more pages but cursor is missing/stalled: keep unresolved.
+            fullyResolved = false;
+            break;
+          }
+          seenCursors.add(nextCursor);
+          beforeSequence = nextCursor;
+        }
+        if (!cancelled) {
           setPersistedSynthesisEvents({
             taskId,
             revision,
-            status: "failed",
-            events: [],
+            status: fullyResolved ? "resolved" : "failed",
+            events: allEvents,
           });
         }
-      })
-      .catch(() => {
+      } catch {
         if (!cancelled) {
           setPersistedSynthesisEvents({
             taskId,
             revision,
             status: "failed",
-            events: [],
+            events: allEvents,
           });
         }
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
