@@ -2612,3 +2612,204 @@ export function nisarSubsetPlanSummary(
   if (!task || !isNisarRadarTask(task)) return null;
   return summarizeNisarSubset(task, loadedEnvelopeOrMeta);
 }
+
+export type TaskStitchMode = "l2_mosaic" | "rslc_concat";
+
+export interface TaskStitchMeta {
+  mode: TaskStitchMode;
+  constituentFrames: string[];
+  frameSpan: string | null;
+  frameCount: number | null;
+  sceneCount: number | null;
+}
+
+const CANONICAL_NISAR_CONCAT_FILE_RE =
+  /^NISAR_.*_CONCAT(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
+const CANONICAL_NISAR_MOSAIC_FILE_RE =
+  /^NISAR_.*_MOSAIC(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i;
+const STITCH_FRAME_SPAN_RE = /(?:^|[_-])F(\d{3})-(\d{3})(?:[_-]|$)/i;
+const CANONICAL_NISAR_FRAME_RE =
+  /^NISAR_[LS]\d_[A-Z]{2}_[A-Z0-9]{4}_\d{3}_\d{3}_[AD]_(\d{3})(?:_|$)/i;
+
+function readBoolFlag(record: unknown, key: string): boolean {
+  if (!record || typeof record !== "object") return false;
+  return (record as Record<string, unknown>)[key] === true;
+}
+
+function readEnvelopeBoolFlag(meta: Record<string, unknown>, key: string): boolean {
+  const envelope = meta.nisar_subset_prepared_intent_v2_envelope;
+  if (!envelope || typeof envelope !== "object") return false;
+  const envRec = envelope as Record<string, unknown>;
+  if (envRec[key] === true) return true;
+  if (envRec.intent && typeof envRec.intent === "object") {
+    return (envRec.intent as Record<string, unknown>)[key] === true;
+  }
+  return false;
+}
+
+function collectFrameTokensFromValue(val: unknown, out: string[]): void {
+  if (!val) return;
+  if (Array.isArray(val)) {
+    for (const entry of val) {
+      if (typeof entry === "string" || typeof entry === "number") {
+        const clean = String(entry).trim();
+        if (clean) out.push(clean);
+      }
+    }
+    return;
+  }
+  if (typeof val === "string") {
+    for (const part of val.split(/[,;\s]+/)) {
+      const clean = part.trim();
+      if (clean) out.push(clean);
+    }
+  }
+}
+
+/**
+ * Detects cross-frame stitched/mosaicked tasks (`l2_mosaic` or `rslc_concat`)
+ * ONLY from explicit backend stitching flags (`mosaic_adjacent_frames`,
+ * `concat_adjacent_rslc_frames`) or canonical NISAR stitched HDF5 outputs
+ * (`^NISAR_.*_(MOSAIC|CONCAT)(_SUBSET)?(-[0-9a-f]{8})?\.h5$`).
+ * Never infers stitching from arbitrary non-NISAR filenames or free-form task titles.
+ */
+export function taskStitchMeta(
+  task: NisarTaskClassificationInput | null | undefined,
+  extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
+): TaskStitchMeta | null {
+  if (!task) return null;
+  const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
+    ? []
+    : Array.isArray(extraItems)
+      ? extraItems
+      : [extraItems as NisarHierarchyItemInput];
+  const allItems: readonly NisarHierarchyItemInput[] = [
+    ...normalizedExtra,
+    ...(task.items ?? []),
+    ...(task.scene_items ?? []),
+  ];
+
+  let mode: TaskStitchMode | null = null;
+  const frozen = task.frozen_search_params as Record<string, unknown> | null | undefined;
+  if (readBoolFlag(frozen, "concat_adjacent_rslc_frames")) {
+    mode = "rslc_concat";
+  } else if (readBoolFlag(frozen, "mosaic_adjacent_frames")) {
+    mode = "l2_mosaic";
+  }
+
+  const candidateTexts: string[] = [];
+  for (const sceneId of task.scene_ids ?? []) {
+    if (typeof sceneId === "string" && sceneId.trim()) candidateTexts.push(sceneId.trim());
+  }
+
+  const explicitFrames: string[] = [];
+  const parsedGranuleFrames: string[] = [];
+  let explicitFrameSpan: string | null = null;
+  let spanFrameCount: number | null = null;
+
+  for (const item of allItems) {
+    const meta = item.metadata && typeof item.metadata === "object"
+      ? (item.metadata as Record<string, unknown>)
+      : null;
+    if (meta) {
+      if (
+        !mode &&
+        (readBoolFlag(meta, "concat_adjacent_rslc_frames") ||
+          readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames"))
+      ) {
+        mode = "rslc_concat";
+      }
+      if (
+        !mode &&
+        (readBoolFlag(meta, "mosaic_adjacent_frames") ||
+          readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames"))
+      ) {
+        mode = "l2_mosaic";
+      }
+      if (typeof meta.eostage_mosaic_frame_span === "string" && meta.eostage_mosaic_frame_span.trim()) {
+        explicitFrameSpan = explicitFrameSpan ?? meta.eostage_mosaic_frame_span.trim();
+      }
+      if (typeof meta.mosaic_frame_span === "string" && meta.mosaic_frame_span.trim()) {
+        explicitFrameSpan = explicitFrameSpan ?? meta.mosaic_frame_span.trim();
+      }
+      if (typeof meta.concat_frame_span === "string" && meta.concat_frame_span.trim()) {
+        explicitFrameSpan = explicitFrameSpan ?? meta.concat_frame_span.trim();
+      }
+      collectFrameTokensFromValue(meta.eostage_mosaic_frames, explicitFrames);
+      collectFrameTokensFromValue(meta.mosaic_frames, explicitFrames);
+      collectFrameTokensFromValue(meta.concat_frames, explicitFrames);
+      collectFrameTokensFromValue(meta.constituent_frames, explicitFrames);
+      collectFrameTokensFromValue(meta.source_frames, explicitFrames);
+      collectFrameTokensFromValue(meta.merged_frame_ids, explicitFrames);
+      collectFrameTokensFromValue(meta.mosaic_group_frame_numbers, explicitFrames);
+      for (const field of [
+        meta.output_filename,
+        meta.delivered_filename,
+        meta.filename,
+        meta.provider_product_id,
+      ]) {
+        if (typeof field === "string" && field.trim()) {
+          candidateTexts.push(field.trim());
+        }
+      }
+    }
+    for (const field of [item.destination, item.display_name, item.scene_id, item.item_id]) {
+      if (typeof field === "string" && field.trim()) {
+        candidateTexts.push(field.trim());
+      }
+    }
+  }
+
+  for (const raw of candidateTexts) {
+    const base = raw.split(/[\\/]/).pop() ?? raw;
+    if (!mode) {
+      if (CANONICAL_NISAR_CONCAT_FILE_RE.test(base)) {
+        mode = "rslc_concat";
+      } else if (CANONICAL_NISAR_MOSAIC_FILE_RE.test(base)) {
+        mode = "l2_mosaic";
+      }
+    }
+    if (/^NISAR_/i.test(base)) {
+      const spanMatch = STITCH_FRAME_SPAN_RE.exec(base);
+      if (spanMatch) {
+        if (!explicitFrameSpan) {
+          explicitFrameSpan = `F${spanMatch[1]}-${spanMatch[2]}`;
+        }
+        const startNum = Number.parseInt(spanMatch[1], 10);
+        const endNum = Number.parseInt(spanMatch[2], 10);
+        if (Number.isFinite(startNum) && Number.isFinite(endNum) && endNum >= startNum) {
+          spanFrameCount = spanFrameCount ?? endNum - startNum + 1;
+        }
+      } else {
+        const frameMatch = CANONICAL_NISAR_FRAME_RE.exec(base);
+        if (frameMatch) {
+          parsedGranuleFrames.push(frameMatch[1]);
+        }
+      }
+    }
+  }
+
+  if (!mode) return null;
+
+  const uniqueFrames = [
+    ...new Set(explicitFrames.length > 0 ? explicitFrames : parsedGranuleFrames),
+  ];
+  const distinctSceneIds = [
+    ...new Set(
+      (task.scene_ids ?? [])
+        .map((id) => (id || "").trim())
+        .filter(Boolean),
+    ),
+  ];
+  const frameCount =
+    uniqueFrames.length > 0 ? uniqueFrames.length : spanFrameCount;
+  const sceneCount = distinctSceneIds.length > 1 ? distinctSceneIds.length : null;
+
+  return {
+    mode,
+    constituentFrames: uniqueFrames,
+    frameSpan: explicitFrameSpan,
+    frameCount,
+    sceneCount,
+  };
+}

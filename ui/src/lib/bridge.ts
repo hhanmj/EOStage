@@ -12146,6 +12146,7 @@ export async function checkAppUpdate() {
 
 export async function downloadAndApplyAppUpdate(request: {
   version: string;
+  attempt_id?: string;
   asset_name?: string;
   expected_sha256?: string;
   launch_after_download?: boolean;
@@ -12158,6 +12159,20 @@ export async function downloadAndApplyAppUpdate(request: {
     return await bridge.application.downloadAndApplyAppUpdate(request);
   }
   return null;
+}
+
+export async function cancelAppUpdateDownload(request?: {
+  version?: string;
+  attempt_id?: string;
+}) {
+  const bridge = getDesktopShellBridge();
+  if (
+    bridge?.application &&
+    typeof bridge.application.cancelAppUpdateDownload === "function"
+  ) {
+    return await bridge.application.cancelAppUpdateDownload(request);
+  }
+  return { cancelled: false, version: null, attempt_id: null };
 }
 
 function _noopEndMarker() {

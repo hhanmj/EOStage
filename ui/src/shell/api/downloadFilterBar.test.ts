@@ -17,6 +17,7 @@ import {
   taskDataTypeLabel,
   taskProductBadgeMeta,
   taskScienceParamSummary,
+  taskStitchMeta,
 } from "../../components/desktop/downloadFilterLogic.ts";
 import { formatReadableSceneId, taskPageToSceneItems } from "./sceneProgress.ts";
 import { humanTaskLabel } from "./taskCardNaming.ts";
@@ -1140,6 +1141,142 @@ test("taskScienceParamSummary extracts real scientific parameters across all cat
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("taskStitchMeta detects L2 mosaic & RSLC concat for canonical NISAR outputs and explicit flags while rejecting arbitrary non-NISAR names and distinguishing frames from scenes", () => {
+  // 1. L2 mosaic cropped with canonical collision-safe filename
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      items: [
+        {
+          destination:
+            "/tmp/NISAR_L2_PR_GSLC_037_163_D_F073-074_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001_MOSAIC_SUBSET-a1b2c3d4.h5",
+          metadata: {
+            mosaic_adjacent_frames: true,
+            eostage_mosaic_frames: ["073", "074"],
+          },
+        },
+      ],
+    }),
+    {
+      mode: "l2_mosaic",
+      constituentFrames: ["073", "074"],
+      frameSpan: "F073-074",
+      frameCount: 2,
+      sceneCount: null,
+    },
+  );
+
+  // 2. RSLC concat via V2 envelope flag (even before output filename exists)
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      items: [
+        {
+          metadata: {
+            nisar_subset_prepared_intent_v2_envelope: {
+              intent: { concat_adjacent_rslc_frames: true },
+            },
+          },
+        },
+      ],
+    }),
+    {
+      mode: "rslc_concat",
+      constituentFrames: [],
+      frameSpan: null,
+      frameCount: null,
+      sceneCount: null,
+    },
+  );
+
+  // 3. Future uncropped canonical NISAR stitched filenames (*_MOSAIC.h5 / *_CONCAT.h5)
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_full_scene",
+      scene_ids: [
+        "NISAR_L1_PR_RSLC_037_112_A_F016-017_4005_DHDH_A_20261206T225743_P05036_N_P_J_001_CONCAT.h5",
+      ],
+    }),
+    {
+      mode: "rslc_concat",
+      constituentFrames: [],
+      frameSpan: "F016-017",
+      frameCount: 2,
+      sceneCount: null,
+    },
+  );
+
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_full_scene",
+      scene_ids: [
+        "NISAR_L2_PR_GCOV_037_163_D_F073-074_2005_DHDH_A_20261206T225743_MOSAIC.h5",
+      ],
+    }),
+    {
+      mode: "l2_mosaic",
+      constituentFrames: [],
+      frameSpan: "F073-074",
+      frameCount: 2,
+      sceneCount: null,
+    },
+  );
+
+  // 4. Multi-date same-frame scenes MUST report distinct frameCount=1 and sceneCount=2 (never conflate!)
+  assert.deepEqual(
+    taskStitchMeta({
+      dataset: "NISAR",
+      task_type: "nisar_subset",
+      scene_ids: [
+        "NISAR_L2_PR_GSLC_037_163_D_073_2005_DHDH_A_20261206T225743_20261206T225818_P05036_N_F_J_001.h5",
+        "NISAR_L2_PR_GSLC_037_163_D_073_2005_DHDH_A_20261218T225743_20261218T225818_P05036_N_F_J_001.h5",
+      ],
+      items: [
+        {
+          metadata: { mosaic_adjacent_frames: true },
+        },
+      ],
+    }),
+    {
+      mode: "l2_mosaic",
+      constituentFrames: ["073"],
+      frameSpan: null,
+      frameCount: 1,
+      sceneCount: 2,
+    },
+  );
+
+  // 5. Negative: ALOS_PALSAR_MOSAIC and arbitrary non-NISAR *_mosaic*.tif / *_concat*.h5 MUST NOT be classified as stitched
+  assert.equal(
+    taskStitchMeta({
+      dataset: "ALOS_PALSAR_MOSAIC",
+      task_type: "scene_download",
+      name: "ALOS_PALSAR_MOSAIC_2020",
+      scene_ids: ["ALOS_PALSAR_MOSAIC_N30E120"],
+    }),
+    null,
+  );
+  assert.equal(
+    taskStitchMeta({
+      dataset: "COP30",
+      task_type: "dem_download",
+      name: "region_MOSAIC.h5",
+      scene_ids: ["region_mosaic_2025.tif"],
+      items: [
+        {
+          destination: "/tmp/dem_output_mosaic_clip.tif",
+          display_name: "custom_concat_output.h5",
+        },
+      ],
+    }),
+    null,
+  );
 });
 
 test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badge, canonical IDs, and paired rows", () => {
