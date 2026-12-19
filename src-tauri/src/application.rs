@@ -4023,7 +4023,10 @@ impl ApplicationServiceState {
     pub fn record_source_view_batch(
         &self,
         request: insar_application_service::RecordSourceViewBatchRequest,
-    ) -> Result<insar_core::SourceView, insar_application_service::ApplicationServiceError> {
+    ) -> Result<
+        insar_application_service::RecordSourceViewBatchOutcome,
+        insar_application_service::ApplicationServiceError,
+    > {
         self.service.record_source_view_batch(request)
     }
 

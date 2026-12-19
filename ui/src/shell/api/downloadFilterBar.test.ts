@@ -1810,4 +1810,18 @@ test("Round-1 Finding 3: resolveSceneFocusBbox normalizes antimeridian/dateline 
   assert.ok(collapsedWithGeo !== null);
   assert.equal(collapsedWithGeo.west, 179.0);
   assert.equal(collapsedWithGeo.east, 181.0);
+
+  // Round-3 Finding 2: polygon using strictly -180 and 180 longitudes must NOT
+  // wrap to [180, 180] zero span; preserve [-180, 180].
+  const antimeridianOnly = resolveSceneFocusBbox({
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[-180.0, 10.0], [180.0, 10.0], [180.0, 15.0], [-180.0, 15.0], [-180.0, 10.0]]],
+    },
+  });
+  assert.ok(antimeridianOnly !== null);
+  assert.equal(antimeridianOnly.west, -180.0);
+  assert.equal(antimeridianOnly.east, 180.0);
+  assert.equal(antimeridianOnly.south, 10.0);
+  assert.equal(antimeridianOnly.north, 15.0);
 });

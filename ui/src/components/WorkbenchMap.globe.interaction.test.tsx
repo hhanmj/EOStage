@@ -1527,4 +1527,16 @@ test("Round-2 Finding 5: WorkbenchGlobeMap normalizes antimeridian and split dat
     resolveGlobeFocusBbox({ west: 180.0, south: 10.0, east: 180.0, north: 15.0, crs: "EPSG:4326" }),
     null,
   );
+
+  // Round-3 Finding 2: polygon with strictly -180 and 180 longitudes stays valid [-180, 180].
+  const antimeridianOnly = resolveGlobeFocusBbox(
+    { west: -180.0, south: 10.0, east: 180.0, north: 15.0, crs: "EPSG:4326" },
+    {
+      type: "Polygon",
+      coordinates: [[[-180.0, 10.0], [180.0, 10.0], [180.0, 15.0], [-180.0, 15.0], [-180.0, 10.0]]],
+    },
+  );
+  assert.ok(antimeridianOnly !== null);
+  assert.equal(antimeridianOnly.west, -180.0);
+  assert.equal(antimeridianOnly.east, 180.0);
 });

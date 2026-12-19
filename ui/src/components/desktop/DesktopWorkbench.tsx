@@ -3025,14 +3025,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     ): Promise<{ ok: boolean; retired: boolean; persisted?: boolean; errorMessage?: string }> => {
       if (mappedScenes.length > 0) {
         const persistReadRevision = ++sourceViewReadRevisionRef.current;
-        const priorKnownView =
-          agentKnownSourceViewsRef.current.find((v) => v.resource_id === resourceId) ??
-          sourceViewsRef.current.find((v) => v.resource_id === resourceId) ??
-          null;
-        const priorBatchId = priorKnownView?.batch_id ?? null;
-        const submittedCount = Math.min(mappedScenes.length, 2000);
         try {
-          const savedView = await recordSourceViewBatch({
+          const outcome = await recordSourceViewBatch({
             resource_id: resourceId,
             aoi_name: options.aoiName ?? null,
             aoi_geojson: options.aoiGeojson ?? null,
@@ -3047,18 +3041,14 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             expected_batch_id: options.expectedBatchId ?? null,
             cutoff_at: options.cutoffAt ?? null,
           });
-          if (savedView && savedView.pending_request_id) {
-            return { ok: true, retired: false, persisted: false };
-          }
-          if (savedView && savedView.batch_id) {
-            const declined =
-              (Boolean(options.expectedBatchId) && savedView.batch_id === options.expectedBatchId) ||
-              (Boolean(priorBatchId) && savedView.batch_id === priorBatchId) ||
-              (typeof savedView.item_count === "number" && savedView.item_count > submittedCount);
-            if (declined) {
+          if (outcome) {
+            if (outcome.persisted !== true) {
+              // Explicitly declined by backend guard (even when retained view.batch_id is null
+              // after retirement): never mark persisted and never fall through to retire.
               return { ok: true, retired: false, persisted: false };
             }
-            if (persistReadRevision === sourceViewReadRevisionRef.current) {
+            const savedView = outcome.view;
+            if (savedView.batch_id && persistReadRevision === sourceViewReadRevisionRef.current) {
               clearedSourceBatchesRef.current.delete(resourceId);
               const upsert = (views: SourceView[]): SourceView[] => {
                 const exists = views.some((v) => v.resource_id === resourceId);

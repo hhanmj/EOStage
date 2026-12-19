@@ -2797,8 +2797,13 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
             cutoff_at: None,
         })
         .unwrap();
-    let nisar_batch_id = nisar_saved.batch_id.clone().expect("batch_id must be set");
-    assert_eq!(nisar_saved.item_count, 1);
+    assert!(nisar_saved.persisted);
+    let nisar_batch_id = nisar_saved
+        .view
+        .batch_id
+        .clone()
+        .expect("batch_id must be set");
+    assert_eq!(nisar_saved.view.item_count, 1);
 
     // 2. Switch to Sentinel-1 and record a separate view.
     let s1_saved = service
@@ -2826,7 +2831,8 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
             cutoff_at: None,
         })
         .unwrap();
-    assert!(s1_saved.batch_id.is_some());
+    assert!(s1_saved.persisted);
+    assert!(s1_saved.view.batch_id.is_some());
     service.shutdown().unwrap();
 
     // 3. Reopen and switch back to NISAR L-Band -> exact results restore, secret stripped.
@@ -2884,8 +2890,9 @@ fn record_source_view_batch_persists_nisar_lband_across_source_switch_and_restar
             cutoff_at: None,
         })
         .unwrap();
-    assert_eq!(retired.batch_id, None);
-    assert_eq!(retired.item_count, 0);
+    assert!(!retired.persisted);
+    assert_eq!(retired.view.batch_id, None);
+    assert_eq!(retired.view.item_count, 0);
 
     // 5. Reject oversized AOI GeoJSON (> 1 MiB) and invalid expected_batch_id before writing.
     let huge_coords: Vec<serde_json::Value> = (0..60_000)

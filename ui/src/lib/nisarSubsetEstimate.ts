@@ -239,7 +239,7 @@ export function resolveSceneFocusBbox(scene: {
     if (!Number.isFinite(minLat) || !Number.isFinite(minLon)) return null;
     const directSpan = maxLon - minLon;
     const wrappedSpan = maxWrappedLon - minWrappedLon;
-    if (wrappedSpan < directSpan) {
+    if (wrappedSpan > 0 && wrappedSpan < directSpan) {
       return { west: minWrappedLon, south: minLat, east: maxWrappedLon, north: maxLat, crs: "EPSG:4326" };
     }
     return { west: minLon, south: minLat, east: maxLon, north: maxLat, crs: "EPSG:4326" };

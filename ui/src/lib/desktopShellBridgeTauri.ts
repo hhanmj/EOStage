@@ -5032,7 +5032,7 @@ export function createTauriDesktopShellBridge(
         recordSourceViewBatch: (request) =>
           dependencies.invoke("application_record_source_view_batch", {
             request,
-          }) as Promise<SourceView>,
+          }) as Promise<import("./desktopShellBridge").RecordSourceViewBatchOutcome>,
         searchStart: (request: UnifiedSearchRequest, options?: { bypassCache?: boolean }) =>
           dependencies.invoke(
             "application_search_start",

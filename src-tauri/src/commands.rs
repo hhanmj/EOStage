@@ -1341,7 +1341,7 @@ pub async fn application_retire_source_view(
 pub async fn application_record_source_view_batch(
     window: tauri::WebviewWindow,
     request: insar_application_service::RecordSourceViewBatchRequest,
-) -> Result<insar_core::SourceView, ShellError> {
+) -> Result<insar_application_service::RecordSourceViewBatchOutcome, ShellError> {
     validate_application_window(&window)?;
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {

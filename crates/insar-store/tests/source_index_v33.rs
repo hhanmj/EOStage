@@ -829,8 +829,9 @@ fn save_source_view_batch_persists_nisar_lband_across_reopen_without_touching_ot
                 None,
             )
             .unwrap();
-        assert_eq!(saved.batch_id.as_deref(), Some("batch-view-nisar-l-1"));
-        assert_eq!(saved.item_count, 1);
+        assert_eq!(saved.view.batch_id.as_deref(), Some("batch-view-nisar-l-1"));
+        assert_eq!(saved.view.item_count, 1);
+        assert!(saved.persisted);
 
         // Saving a Sentinel-1 view must leave the NISAR L-Band view untouched.
         let s1_batch = FrozenSearchBatch {
@@ -929,7 +930,8 @@ fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards(
             None,
         )
         .unwrap();
-    assert_eq!(saved.batch_id.as_deref(), Some("batch-v1"));
+    assert_eq!(saved.view.batch_id.as_deref(), Some("batch-v1"));
+    assert!(saved.persisted);
 
     // Mismatched expected_batch_id declines cleanly without overwriting.
     let declined_expected = store
@@ -941,7 +943,8 @@ fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards(
             None,
         )
         .unwrap();
-    assert_eq!(declined_expected.batch_id.as_deref(), Some("batch-v1"));
+    assert_eq!(declined_expected.view.batch_id.as_deref(), Some("batch-v1"));
+    assert!(!declined_expected.persisted);
 
     // Older cutoff_at declines cleanly without overwriting.
     let declined_cutoff = store
@@ -953,7 +956,8 @@ fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards(
             Some("2026-12-19T07:59:00Z"),
         )
         .unwrap();
-    assert_eq!(declined_cutoff.batch_id.as_deref(), Some("batch-v1"));
+    assert_eq!(declined_cutoff.view.batch_id.as_deref(), Some("batch-v1"));
+    assert!(!declined_cutoff.persisted);
 
     // Active pending_request_id declines cleanly without overwriting.
     store
@@ -972,9 +976,10 @@ fn save_source_view_batch_enforces_non_empty_pending_expected_and_cutoff_guards(
             None,
         )
         .unwrap();
-    assert_eq!(declined_pending.batch_id.as_deref(), Some("batch-v1"));
+    assert_eq!(declined_pending.view.batch_id.as_deref(), Some("batch-v1"));
+    assert!(!declined_pending.persisted);
     assert_eq!(
-        declined_pending.pending_request_id.as_deref(),
+        declined_pending.view.pending_request_id.as_deref(),
         Some("req-live")
     );
 }
@@ -1023,7 +1028,8 @@ fn save_source_view_batch_rejects_late_saves_after_retirement() {
             None,
         )
         .unwrap();
-    assert_eq!(saved.batch_id.as_deref(), Some("batch-old"));
+    assert_eq!(saved.view.batch_id.as_deref(), Some("batch-old"));
+    assert!(saved.persisted);
 
     // Retire clears batch_id and searched_at and stamps updated_at = 08:05.
     assert!(store
@@ -1054,7 +1060,8 @@ fn save_source_view_batch_rejects_late_saves_after_retirement() {
             None,
         )
         .unwrap();
-    assert_eq!(declined_removed_expected.batch_id, None);
+    assert_eq!(declined_removed_expected.view.batch_id, None);
+    assert!(!declined_removed_expected.persisted);
 
     // 2) Late save with cutoff_at predating retirement updated_at must be declined.
     let declined_old_cutoff = store
@@ -1066,7 +1073,8 @@ fn save_source_view_batch_rejects_late_saves_after_retirement() {
             Some("2026-12-19T08:04:00Z"),
         )
         .unwrap();
-    assert_eq!(declined_old_cutoff.batch_id, None);
+    assert_eq!(declined_old_cutoff.view.batch_id, None);
+    assert!(!declined_old_cutoff.persisted);
 
     // 3) Late save whose created_at <= retirement updated_at must be declined even without cutoff/expected.
     let declined_old_created = store
@@ -1078,7 +1086,8 @@ fn save_source_view_batch_rejects_late_saves_after_retirement() {
             None,
         )
         .unwrap();
-    assert_eq!(declined_old_created.batch_id, None);
+    assert_eq!(declined_old_created.view.batch_id, None);
+    assert!(!declined_old_created.persisted);
 
     // 4) Genuine fresh save created strictly after retirement succeeds.
     let accepted = store
@@ -1090,5 +1099,6 @@ fn save_source_view_batch_rejects_late_saves_after_retirement() {
             Some("2026-12-19T08:05:00Z"),
         )
         .unwrap();
-    assert_eq!(accepted.batch_id.as_deref(), Some("batch-fresh"));
+    assert_eq!(accepted.view.batch_id.as_deref(), Some("batch-fresh"));
+    assert!(accepted.persisted);
 }

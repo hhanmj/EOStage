@@ -321,6 +321,14 @@ pub struct RecordSourceViewBatchRequest {
     pub cutoff_at: Option<String>,
 }
 
+/// Explicit result of `record_source_view_batch`. `persisted` is `true` only
+/// when this call actually wrote the new batch and updated `source_views`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RecordSourceViewBatchOutcome {
+    pub view: insar_core::SourceView,
+    pub persisted: bool,
+}
+
 struct CanonicalRouteKeys {
     provider_id: String,
     logical_dataset: Option<String>,
@@ -621,7 +629,7 @@ impl ApplicationService {
     pub fn record_source_view_batch(
         &self,
         request: RecordSourceViewBatchRequest,
-    ) -> Result<insar_core::SourceView, ApplicationServiceError> {
+    ) -> Result<RecordSourceViewBatchOutcome, ApplicationServiceError> {
         let resource_id = request.resource_id.trim().to_owned();
         if resource_id.is_empty()
             || resource_id.len() > 128
@@ -701,7 +709,10 @@ impl ApplicationService {
                     pending_request_id: None,
                     last_error: None,
                 });
-            return Ok(view);
+            return Ok(RecordSourceViewBatchOutcome {
+                view,
+                persisted: false,
+            });
         }
 
         let mut seen = BTreeSet::new();
@@ -810,14 +821,17 @@ impl ApplicationService {
             request.expected_batch_id.as_deref(),
             request.cutoff_at.as_deref(),
         )?;
-        Ok(insar_core::SourceView {
-            resource_id: saved.resource_id,
-            batch_id: saved.batch_id.clone(),
-            revision: saved.batch_id.as_ref().map(|_| 0),
-            item_count: saved.item_count,
-            searched_at: saved.searched_at,
-            pending_request_id: saved.pending_request_id,
-            last_error: saved.last_error,
+        Ok(RecordSourceViewBatchOutcome {
+            view: insar_core::SourceView {
+                resource_id: saved.view.resource_id,
+                batch_id: saved.view.batch_id.clone(),
+                revision: saved.view.batch_id.as_ref().map(|_| 0),
+                item_count: saved.view.item_count,
+                searched_at: saved.view.searched_at,
+                pending_request_id: saved.view.pending_request_id,
+                last_error: saved.view.last_error,
+            },
+            persisted: saved.persisted,
         })
     }
 

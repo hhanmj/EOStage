@@ -2189,11 +2189,16 @@ export type RecordSourceViewBatchRequest = {
   cutoff_at?: string | null;
 };
 
+export type RecordSourceViewBatchOutcome = {
+  view: SourceView;
+  persisted: boolean;
+};
+
 export type DesktopUnifiedBridge = {
   listSources(): Promise<SourceDescriptor[]>;
   sourceViews(): Promise<SourceView[]>;
   retireSourceView?(resourceId: string, options?: RetireSourceViewOptions): Promise<boolean | void>;
-  recordSourceViewBatch?(request: RecordSourceViewBatchRequest): Promise<SourceView | null>;
+  recordSourceViewBatch?(request: RecordSourceViewBatchRequest): Promise<RecordSourceViewBatchOutcome | null>;
   searchStart(request: UnifiedSearchRequest, options?: { bypassCache?: boolean }): Promise<SearchProgress>;
   searchProgress(requestId: string): Promise<SearchProgress | null>;
   searchCancel(requestId: string): Promise<boolean>;

@@ -125,6 +125,16 @@ pub struct StoreSourceView {
     pub updated_at: String,
 }
 
+/// Explicit outcome of `TaskStore::save_source_view_batch`.
+/// `persisted` is `true` only when this call wrote the new batch and advanced
+/// `source_views`; `false` means a CAS, pending, cutoff, or retention guard
+/// declined the write and `view` reflects the retained row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveSourceViewBatchOutcome {
+    pub view: StoreSourceView,
+    pub persisted: bool,
+}
+
 fn query_text<'a>(query: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     query.get(key).and_then(Value::as_str)
 }
@@ -823,7 +833,7 @@ impl TaskStore {
         at: &str,
         expected_batch_id: Option<&str>,
         cutoff_at: Option<&str>,
-    ) -> Result<StoreSourceView, StoreError> {
+    ) -> Result<SaveSourceViewBatchOutcome, StoreError> {
         const MAX_SOURCE_VIEW_BATCH_JSON_BYTES: usize = 16 * 1024 * 1024;
         valid_view_key(resource_id, None)?;
         batch.validate().map_err(StoreError::invalid)?;
@@ -926,14 +936,17 @@ impl TaskStore {
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(StoreError::Corrupt)?;
-                return Ok(StoreSourceView {
-                    resource_id: resource_id.to_owned(),
-                    batch_id: cur.batch_id,
-                    item_count: u64::try_from(cur.item_count).unwrap_or(0),
-                    searched_at: cur.searched_at,
-                    pending_request_id: cur.pending_request_id,
-                    last_error,
-                    updated_at: cur.updated_at,
+                return Ok(SaveSourceViewBatchOutcome {
+                    view: StoreSourceView {
+                        resource_id: resource_id.to_owned(),
+                        batch_id: cur.batch_id,
+                        item_count: u64::try_from(cur.item_count).unwrap_or(0),
+                        searched_at: cur.searched_at,
+                        pending_request_id: cur.pending_request_id,
+                        last_error,
+                        updated_at: cur.updated_at,
+                    },
+                    persisted: false,
                 });
             }
         }
@@ -1012,14 +1025,17 @@ impl TaskStore {
             .map(serde_json::from_str)
             .transpose()
             .map_err(StoreError::Corrupt)?;
-        Ok(StoreSourceView {
-            resource_id: resource_id.to_owned(),
-            batch_id,
-            item_count: u64::try_from(item_count).unwrap_or(0),
-            searched_at,
-            pending_request_id,
-            last_error,
-            updated_at,
+        Ok(SaveSourceViewBatchOutcome {
+            view: StoreSourceView {
+                resource_id: resource_id.to_owned(),
+                batch_id,
+                item_count: u64::try_from(item_count).unwrap_or(0),
+                searched_at,
+                pending_request_id,
+                last_error,
+                updated_at,
+            },
+            persisted: true,
         })
     }
 }

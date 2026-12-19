@@ -82,7 +82,7 @@ export async function retireSourceView(
 
 export async function recordSourceViewBatch(
   request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
-): Promise<SourceView | null> {
+): Promise<import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome | null> {
   if (!isTauriDesktopHost()) {
     return null;
   }

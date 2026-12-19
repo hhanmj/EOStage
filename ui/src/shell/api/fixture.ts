@@ -1225,20 +1225,23 @@ class FixtureDatabase {
 
   public recordSourceViewBatch(
     request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
-  ): SourceView {
+  ): import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome {
     if (!request.candidates || request.candidates.length === 0) {
       this.retireSourceView(request.resource_id, {
         expectedBatchId: request.expected_batch_id ?? null,
         cutoffAt: request.cutoff_at ?? null,
       });
-      return this.sourceViews.get(request.resource_id) ?? {
-        resource_id: request.resource_id,
-        batch_id: null,
-        revision: null,
-        item_count: 0,
-        searched_at: null,
-        pending_request_id: null,
-        last_error: null,
+      return {
+        view: this.sourceViews.get(request.resource_id) ?? {
+          resource_id: request.resource_id,
+          batch_id: null,
+          revision: null,
+          item_count: 0,
+          searched_at: null,
+          pending_request_id: null,
+          last_error: null,
+        },
+        persisted: false,
       };
     }
     const batchId = `batch-view-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1265,7 +1268,7 @@ class FixtureDatabase {
       last_error: null,
     };
     this.sourceViews.set(request.resource_id, view);
-    return view;
+    return { view, persisted: true };
   }
 
   public retireSourceView(
@@ -1697,7 +1700,7 @@ export async function getSourceView(resourceId: string): Promise<SourceView | un
 
 export async function recordSourceViewBatch(
   request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
-): Promise<SourceView> {
+): Promise<import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome> {
   return getDb().recordSourceViewBatch(request);
 }
 

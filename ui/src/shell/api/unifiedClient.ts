@@ -267,10 +267,10 @@ export class UnifiedClient {
 
   public async recordSourceViewBatch(
     request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
-  ): Promise<SourceView | null> {
+  ): Promise<import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome | null> {
     return (await this.invoke("application_record_source_view_batch", {
       request,
-    })) as SourceView | null;
+    })) as import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchOutcome | null;
   }
 
   public async searchStart(
