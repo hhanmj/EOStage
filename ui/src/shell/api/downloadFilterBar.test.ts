@@ -2,8 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setCurrentLocale } from "../../i18n/index.ts";
 import {
+  burstExtensionSummary,
+  groupBurstCompanionItems,
   isInternalDatasetId,
   isNisarRadarTask,
+  isSentinel1BurstTask,
   nisarSubsetPlanSummary,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
@@ -13,6 +16,8 @@ import {
   taskProductBadgeMeta,
   taskScienceParamSummary,
 } from "../../components/desktop/downloadFilterLogic.ts";
+import { formatReadableSceneId, taskPageToSceneItems } from "./sceneProgress.ts";
+import { humanTaskLabel } from "./taskCardNaming.ts";
 
 test("taskDataTypeKey 纯逻辑单元测试", async (t) => {
   await t.test("DEM 转换类别恒映射为 'DEM 转换'", () => {
@@ -1133,4 +1138,120 @@ test("taskScienceParamSummary extracts real scientific parameters across all cat
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badge, canonical IDs, and paired rows", () => {
+  const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST";
+  const burstTask = {
+    category: "scene_download",
+    dataset: "SLC-BURST",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    name: "Sentinel-1 (132个产品)",
+    items_count: 132,
+  };
+
+  assert.equal(isSentinel1BurstTask(burstTask), true);
+  assert.equal(normalizeTaskDisplayName(burstTask), "Sentinel-1");
+  assert.equal(taskDataTypeKey(burstTask), "Sentinel-1");
+  assert.deepEqual(taskProductBadgeMeta(burstTask), {
+    label: "SLC-BURST",
+    isSubset: false,
+    modeLabel: null,
+  });
+
+  // Newly created Burst task titles never include "(132个产品)".
+  const label = humanTaskLabel({
+    provider_id: "asf.catalog",
+    dataset_id: "SLC-BURST",
+    selected_count: 132,
+  });
+  assert.equal(label.title, "Sentinel-1");
+
+  // Legacy Store row where dataset is "SENTINEL-1" and only item metadata identifies Burst.
+  const legacyTask = {
+    category: "scene_download",
+    dataset: "SENTINEL-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    name: "Sentinel-1 (132个产品)",
+    items_count: 132,
+  };
+  const legacyItems = [
+    {
+      item_id: "burst-tiff-1",
+      display_name: "3.tiff",
+      destination: `/downloads/${canonicalId}/3.tiff`,
+      metadata: {
+        dataset: "SLC-BURST",
+        product_family: "BURST",
+        product_id: canonicalId,
+        asset_basename: "3.tiff",
+      },
+    },
+  ];
+  assert.equal(normalizeTaskDisplayName(legacyTask, legacyItems), "Sentinel-1");
+  assert.equal(taskProductBadgeMeta(legacyTask, legacyItems).label, "SLC-BURST");
+
+  // Legacy bare filename fallback via destination parent *-BURST folder (no metadata needed).
+  assert.equal(
+    formatReadableSceneId("3.tiff", null, "item-1", `/downloads/${canonicalId}/3.tiff`),
+    canonicalId,
+  );
+  assert.equal(
+    formatReadableSceneId("3.xml", null, "item-2", `/downloads/${canonicalId}/3.xml`),
+    canonicalId,
+  );
+
+  // Paired grouping merges .tiff + .xml into 1 logical Burst row with combined bytes and member IDs.
+  const mapped = taskPageToSceneItems({
+    items: [
+      {
+        status: "active",
+        bytes_completed: 5_900_000,
+        total_bytes: 121_300_000,
+        source_total_bytes: null,
+        orbit_recheck: null,
+        failure: null,
+        destination: `/downloads/${canonicalId}/3.tiff`,
+        item: {
+          item_id: "burst-item-tiff",
+          display_name: "3.tiff",
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: canonicalId,
+            asset_basename: "3.tiff",
+          },
+        },
+      },
+      {
+        status: "completed",
+        bytes_completed: 42_000,
+        total_bytes: 42_000,
+        source_total_bytes: null,
+        orbit_recheck: null,
+        failure: null,
+        destination: `/downloads/${canonicalId}/3.xml`,
+        item: {
+          item_id: "burst-item-xml",
+          display_name: "3.xml",
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: canonicalId,
+            asset_basename: "3.xml",
+          },
+        },
+      },
+    ],
+  });
+  const grouped = groupBurstCompanionItems(mapped);
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0]!.scene_id, canonicalId);
+  assert.equal(grouped[0]!.status, "running");
+  assert.equal(grouped[0]!.done_bytes, 5_942_000);
+  assert.equal(grouped[0]!.total_bytes, 121_342_000);
+  assert.deepEqual(grouped[0]!.member_item_ids, ["burst-item-tiff", "burst-item-xml"]);
+  assert.equal(burstExtensionSummary(grouped[0]!.asset_basenames), ".tiff + .xml");
 });

@@ -29212,16 +29212,39 @@ fn build_nisar_subset_progress_callback(
     emit_event: impl Fn(serde_json::Value) + Send + Sync + 'static,
 ) -> insar_download::nisar_multilevel_subset::NisarMultilevelProgressCallback {
     let last_store_write = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let smoothed_speed =
+        std::sync::Arc::new(std::sync::Mutex::new(None::<(f64, std::time::Instant)>));
     let total_estimate = total_estimate.filter(|v| *v > 0);
     std::sync::Arc::new(move |ev| {
+        let reported_bps = if ev.stalled || ev.bytes_per_second <= 0.0 {
+            if let Ok(mut guard) = smoothed_speed.lock() {
+                *guard = None;
+            }
+            0.0
+        } else if let Ok(mut guard) = smoothed_speed.lock() {
+            let now = std::time::Instant::now();
+            let next = match *guard {
+                Some((prev, prev_at))
+                    if now.saturating_duration_since(prev_at)
+                        <= std::time::Duration::from_secs(5) =>
+                {
+                    prev * 0.65 + ev.bytes_per_second * 0.35
+                }
+                _ => ev.bytes_per_second,
+            };
+            *guard = Some((next, now));
+            next
+        } else {
+            ev.bytes_per_second
+        };
         emit_event(serde_json::json!({
             "task_id": task_id,
             "granule_id": granule_id,
             "bytes_fetched": ev.bytes_fetched,
-            "bytes_per_second": ev.bytes_per_second,
+            "bytes_per_second": reported_bps,
             "stalled": ev.stalled,
         }));
-        let should_persist = if ev.stalled || ev.bytes_per_second == 0.0 {
+        let should_persist = if ev.stalled || reported_bps == 0.0 {
             if let Ok(mut guard) = last_store_write.lock() {
                 *guard = Some(std::time::Instant::now());
             }
@@ -29244,7 +29267,7 @@ fn build_nisar_subset_progress_callback(
                 &granule_id,
                 ev.bytes_fetched,
                 total_opt,
-                ev.bytes_per_second,
+                reported_bps,
             );
         }
     })

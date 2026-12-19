@@ -1012,6 +1012,11 @@ test("Item 95: L2 adjacent same-pass frames show mosaic toggle defaulting ON and
 
   assert.ok(view.getByTestId("nisar-multiframe-l2-card") !== null);
   assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
+  const l2Tooltip = view.getByTestId("nisar-multiframe-l2-tooltip");
+  assert.match(l2Tooltip.getAttribute("title") ?? "", /_MOSAIC_SUBSET\.h5/);
+  assert.match(l2Tooltip.getAttribute("title") ?? "", /multiframe_manifest\.json/);
+  const l2Summary = view.getByText(/F073\+F074/);
+  assert.ok(l2Summary.className.includes("truncate"));
   const toggle = view.getByTestId("nisar-multiframe-mosaic-toggle") as HTMLInputElement;
   assert.equal(toggle.checked, true);
 
@@ -1053,7 +1058,10 @@ test("Item 102: L1 RSLC adjacent same-pass frames show along-track concat toggle
   assert.ok(view.getByTestId("nisar-multiframe-rslc-card") !== null);
   assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
   assert.ok(view.queryByTestId("nisar-multiframe-l1-banner") === null);
-  assert.ok(view.getByText(/F016\+F017/) !== null);
+  const rslcTooltip = view.getByTestId("nisar-multiframe-rslc-tooltip");
+  assert.match(rslcTooltip.getAttribute("title") ?? "", /_CONCAT_SUBSET\.h5/);
+  const rslcSummary = view.getByText(/F016\+F017/);
+  assert.ok(rslcSummary.className.includes("truncate"));
   const toggle = view.getByTestId("nisar-multiframe-rslc-concat-toggle") as HTMLInputElement;
   assert.equal(toggle.checked, true);
 

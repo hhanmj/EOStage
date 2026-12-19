@@ -7,6 +7,9 @@ export const MAP_TILE_Z_INDEX = {
 } as const;
 
 export const MAP_PREVIEW_PANE_Z_INDEX = 620;
+/** Keep AOI fill/boundary above base previews (620..622) yet strictly below scene footprints (625/627). */
+export const MAP_AOI_BOUNDARY_PANE_Z_INDEX = MAP_PREVIEW_PANE_Z_INDEX + 4;
+export const MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX = MAP_PREVIEW_PANE_Z_INDEX + 5;
 
 export type AnnotationOverlayPreference = {
   image: boolean;

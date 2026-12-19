@@ -435,6 +435,7 @@ export function buildTaskManifestCsvContent(
       entry.item.display_name,
       entry.item.metadata,
       entry.item.item_id,
+      deliveredPath,
     );
     const filename = extractPathBasename(deliveredPath) ?? readableSceneName;
     const startedAt = formatTaskTimestamp(entry.started_at) ?? "";

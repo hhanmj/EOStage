@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   FolderOpen,
+  Info,
   Layers,
   Loader2,
   Radar,
   X,
 } from "lucide-react";
+import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import {
   pickDirectory,
@@ -326,6 +328,7 @@ export function NisarMultiLevelSubsetModal({
   onClose,
   onSubmitted,
 }: NisarMultiLevelSubsetModalProps) {
+  const { t } = useI18n();
   const level = productLevel.toUpperCase();
   const baseChoices = LEVEL_DATASET_CHOICES[level] || LEVEL_DATASET_CHOICES.GSLC;
 
@@ -1170,11 +1173,11 @@ export function NisarMultiLevelSubsetModal({
               </div>
             </div>
 
-            {/* Same-pass adjacent-frame grouping / L2 seamless mosaic option */}
+            {/* Same-pass adjacent-frame grouping / L2 seamless mosaic option (compact 2-line card) */}
             {hasAdjacentGroups && hasL2MosaicGroups && (
               <div
                 data-testid="nisar-multiframe-l2-card"
-                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex flex-col gap-1.5"
+                className="rounded-xl border border-sp-line bg-sp-card px-3 py-2"
               >
                 <label className="flex items-start gap-2 text-xs cursor-pointer">
                   <input
@@ -1182,20 +1185,50 @@ export function NisarMultiLevelSubsetModal({
                     data-testid="nisar-multiframe-mosaic-toggle"
                     checked={mosaicAdjacentFrames}
                     onChange={(e) => setMosaicAdjacentFrames(e.target.checked)}
-                    className="mt-0.5"
+                    className="mt-0.5 shrink-0"
                   />
-                  <span className="flex flex-col gap-0.5 min-w-0">
-                    <span className="font-semibold text-sp-text">
-                      同过境相邻 Frame 自动裁剪并无缝拼接为单个 HDF5
-                    </span>
-                    <span className="text-sp-text-muted">
-                      已检测到 {adjacentFrameGroups.length} 组相邻帧（
-                      <span className="font-mono text-sp-text-secondary">
-                        {adjacentGroupSummaryLabel}
+                  <span className="flex flex-col gap-0.5 min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-semibold text-sp-text truncate">
+                        {t("panels.nisarMultiframe.l2Title")}
                       </span>
-                      ）。{mosaicAdjacentFrames
-                        ? "将输出保留官方命名的 *_MOSAIC_SUBSET.h5（跨 UTM 带或格网不一致时自动回退为分景 _SUBSET.h5 并附带清单）。"
-                        : "已选择保留各自独立的分景 _SUBSET.h5 文件。"}
+                      <span
+                        role="img"
+                        tabIndex={0}
+                        aria-label={t("panels.nisarMultiframe.infoAria")}
+                        data-testid="nisar-multiframe-l2-tooltip"
+                        title={t("panels.nisarMultiframe.l2Tooltip")}
+                        onClick={(e) => e.preventDefault()}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
+                      >
+                        <Info className="h-3.5 w-3.5" />
+                      </span>
+                    </span>
+                    <span
+                      className="text-sp-text-muted truncate"
+                      title={
+                        mosaicAdjacentFrames
+                          ? t("panels.nisarMultiframe.detectedEnabled", {
+                              count: adjacentFrameGroups.length,
+                              summary: adjacentGroupSummaryLabel,
+                              filename: "*_MOSAIC_SUBSET.h5",
+                            })
+                          : t("panels.nisarMultiframe.detectedDisabled", {
+                              count: adjacentFrameGroups.length,
+                              summary: adjacentGroupSummaryLabel,
+                            })
+                      }
+                    >
+                      {mosaicAdjacentFrames
+                        ? t("panels.nisarMultiframe.detectedEnabled", {
+                            count: adjacentFrameGroups.length,
+                            summary: adjacentGroupSummaryLabel,
+                            filename: "*_MOSAIC_SUBSET.h5",
+                          })
+                        : t("panels.nisarMultiframe.detectedDisabled", {
+                            count: adjacentFrameGroups.length,
+                            summary: adjacentGroupSummaryLabel,
+                          })}
                     </span>
                   </span>
                 </label>
@@ -1204,7 +1237,7 @@ export function NisarMultiLevelSubsetModal({
             {hasAdjacentGroups && !hasL2MosaicGroups && hasRslcConcatGroups && (
               <div
                 data-testid="nisar-multiframe-rslc-card"
-                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex flex-col gap-1.5"
+                className="rounded-xl border border-sp-line bg-sp-card px-3 py-2"
               >
                 <label className="flex items-start gap-2 text-xs cursor-pointer">
                   <input
@@ -1212,20 +1245,50 @@ export function NisarMultiLevelSubsetModal({
                     data-testid="nisar-multiframe-rslc-concat-toggle"
                     checked={mosaicAdjacentFrames}
                     onChange={(e) => setMosaicAdjacentFrames(e.target.checked)}
-                    className="mt-0.5"
+                    className="mt-0.5 shrink-0"
                   />
-                  <span className="flex flex-col gap-0.5 min-w-0">
-                    <span className="font-semibold text-sp-text">
-                      同过境相邻 RSLC Frame 沿轨拼接为单个 HDF5
-                    </span>
-                    <span className="text-sp-text-muted">
-                      已检测到 {adjacentFrameGroups.length} 组相邻帧（
-                      <span className="font-mono text-sp-text-secondary">
-                        {adjacentGroupSummaryLabel}
+                  <span className="flex flex-col gap-0.5 min-w-0 flex-1">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-semibold text-sp-text truncate">
+                        {t("panels.nisarMultiframe.rslcTitle")}
                       </span>
-                      ）。{mosaicAdjacentFrames
-                        ? "将合并斜距/方位时间轴与轨道/姿态/多普勒/地理查找表并输出 *_CONCAT_SUBSET.h5（网格或相位不一致时自动回退为分景 _SUBSET.h5 并附带清单）。"
-                        : "已选择保留各自独立的分景 _SUBSET.h5 文件。"}
+                      <span
+                        role="img"
+                        tabIndex={0}
+                        aria-label={t("panels.nisarMultiframe.infoAria")}
+                        data-testid="nisar-multiframe-rslc-tooltip"
+                        title={t("panels.nisarMultiframe.rslcTooltip")}
+                        onClick={(e) => e.preventDefault()}
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-sp-text-muted hover:text-sp-text focus:outline-none focus-visible:ring-1 focus-visible:ring-sp-accent cursor-help"
+                      >
+                        <Info className="h-3.5 w-3.5" />
+                      </span>
+                    </span>
+                    <span
+                      className="text-sp-text-muted truncate"
+                      title={
+                        mosaicAdjacentFrames
+                          ? t("panels.nisarMultiframe.detectedEnabled", {
+                              count: adjacentFrameGroups.length,
+                              summary: adjacentGroupSummaryLabel,
+                              filename: "*_CONCAT_SUBSET.h5",
+                            })
+                          : t("panels.nisarMultiframe.detectedDisabled", {
+                              count: adjacentFrameGroups.length,
+                              summary: adjacentGroupSummaryLabel,
+                            })
+                      }
+                    >
+                      {mosaicAdjacentFrames
+                        ? t("panels.nisarMultiframe.detectedEnabled", {
+                            count: adjacentFrameGroups.length,
+                            summary: adjacentGroupSummaryLabel,
+                            filename: "*_CONCAT_SUBSET.h5",
+                          })
+                        : t("panels.nisarMultiframe.detectedDisabled", {
+                            count: adjacentFrameGroups.length,
+                            summary: adjacentGroupSummaryLabel,
+                          })}
                     </span>
                   </span>
                 </label>
@@ -1234,13 +1297,18 @@ export function NisarMultiLevelSubsetModal({
             {hasAdjacentGroups && !hasL2MosaicGroups && !hasRslcConcatGroups && isL1Level && (
               <div
                 data-testid="nisar-multiframe-l1-banner"
-                className="rounded-xl border border-sp-line bg-sp-card px-3.5 py-2.5 flex items-start gap-2 text-xs"
+                className="rounded-xl border border-sp-line bg-sp-card px-3 py-2 flex items-center gap-2 text-xs min-w-0"
               >
-                <Layers className="w-3.5 h-3.5 text-sp-text-secondary shrink-0 mt-0.5" />
-                <span className="text-sp-text-secondary">
-                  检测到同过境跨 Frame 组（
-                  <span className="font-mono text-sp-text">{adjacentGroupSummaryLabel}</span>
-                  ），将按过境自动归组裁剪并输出配套清单（<span className="font-mono">multiframe_manifest.json</span>）。
+                <Layers className="w-3.5 h-3.5 text-sp-text-secondary shrink-0" />
+                <span
+                  className="text-sp-text-secondary truncate min-w-0 flex-1"
+                  title={t("panels.nisarMultiframe.l1Banner", {
+                    summary: adjacentGroupSummaryLabel,
+                  })}
+                >
+                  {t("panels.nisarMultiframe.l1Banner", {
+                    summary: adjacentGroupSummaryLabel,
+                  })}
                 </span>
               </div>
             )}

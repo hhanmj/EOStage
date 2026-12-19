@@ -79,7 +79,10 @@ import {
   type TaskOutputRef,
 } from "./DesktopDownloadDrawer.tsx";
 import {
+  burstExtensionSummary,
+  groupBurstCompanionItems,
   isNisarRadarTask,
+  isSentinel1BurstTask,
   nisarTaskHierarchyMeta,
   normalizeTaskDisplayName,
   normalizeTaskProviderLabel,
@@ -381,6 +384,15 @@ export function DownloadTaskRow({
     (!task.scene_items || task.scene_items.length === 0);
 
   const needExpandedLoad = expanded && !hasCachedSingleScene;
+  const isActiveTaskForLiveRefresh =
+    task.status === "queued" ||
+    task.status === "running" ||
+    (task.status as string) === "planning";
+  const liveProgressKey = `${task.done_bytes}:${task.network_bytes_received ?? ""}:${task.bytes_per_second ?? ""}:${task.updated_at ?? ""}:${task.completed_items_count ?? ""}:${task.failed_items_count ?? ""}`;
+  const liveRefreshInFlightRef = useRef(false);
+  const lastLiveRefreshAtRef = useRef(0);
+  const liveRefreshGenRef = useRef(0);
+  const prevLiveProgressKeyRef = useRef(liveProgressKey);
 
   useEffect(() => {
     if (
@@ -459,6 +471,7 @@ export function DownloadTaskRow({
             const rawItemId = result.page.items[index]?.item?.item_id;
             return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
           });
+          lastLiveRefreshAtRef.current = Date.now();
           setScenePage({
             taskId,
             revision,
@@ -484,12 +497,140 @@ export function DownloadTaskRow({
     };
   }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.status, task.category]);
 
+  // Live child-row progress refresh: byte/planning telemetry advances
+  // download_engine_state.revision without bumping task_runtime.revision.
+  // Refresh the expanded page smoothly (~800ms throttle on telemetry change +
+  // 1s heartbeat) with strict in-flight, generation, and unmount guards.
+  useEffect(() => {
+    if (
+      !expanded ||
+      !isActiveTaskForLiveRefresh ||
+      !hasCachedSingleScene ||
+      (task.category !== "scene_download" && task.category !== "dem_convert")
+    ) {
+      prevLiveProgressKeyRef.current = liveProgressKey;
+      return;
+    }
+    let cancelled = false;
+    let trailingTimer: number | null = null;
+    const taskId = task.task_id;
+    const revision = task.revision;
+    const taskStatus = task.status;
+
+    const refreshExpandedScenePage = async () => {
+      if (cancelled || liveRefreshInFlightRef.current) return;
+      const gen = ++liveRefreshGenRef.current;
+      liveRefreshInFlightRef.current = true;
+      lastLiveRefreshAtRef.current = Date.now();
+      try {
+        const result = await loadApplicationTaskPage({
+          task_id: taskId,
+          expected_revision: revision,
+          page_index: 0,
+          page_size: MAX_UI_TASK_PAGE_SIZE,
+        });
+        const current = latestTaskRef.current;
+        if (
+          cancelled ||
+          liveRefreshGenRef.current !== gen ||
+          current.task_id !== taskId ||
+          current.revision !== revision
+        ) {
+          return;
+        }
+        if (
+          !result.ok ||
+          result.page.task_id !== taskId ||
+          result.page.revision !== revision
+        ) {
+          return;
+        }
+        const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
+          .map((entry) => entry.item
+            ? {
+                item_id: entry.item.item_id,
+                display_name: entry.item.display_name,
+                destination: entry.destination ?? null,
+                metadata: entry.item.metadata ?? null,
+                payload: entry.item.payload ?? null,
+              }
+            : null)
+          .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
+        setNisarMetaState({
+          taskId,
+          revision,
+          status: taskStatus,
+          items: loadedHierarchyItems,
+          totalCount: result.page.total_count ?? null,
+          envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
+        });
+        const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
+          const rawItemId = result.page.items[index]?.item?.item_id;
+          return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
+        });
+        setScenePage({
+          taskId,
+          revision,
+          items: mappedItems,
+          hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+        });
+      } catch {
+        // Keep last rendered child-row snapshot on transient background refresh failures.
+      } finally {
+        if (liveRefreshGenRef.current === gen) {
+          liveRefreshInFlightRef.current = false;
+        }
+      }
+    };
+
+    const telemetryChanged = prevLiveProgressKeyRef.current !== liveProgressKey;
+    prevLiveProgressKeyRef.current = liveProgressKey;
+    if (telemetryChanged) {
+      const elapsed = Date.now() - lastLiveRefreshAtRef.current;
+      if (elapsed >= 800) {
+        void refreshExpandedScenePage();
+      } else {
+        trailingTimer = window.setTimeout(() => {
+          trailingTimer = null;
+          void refreshExpandedScenePage();
+        }, Math.max(50, 800 - elapsed));
+      }
+    }
+
+    const intervalId = window.setInterval(() => {
+      void refreshExpandedScenePage();
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      liveRefreshGenRef.current += 1;
+      liveRefreshInFlightRef.current = false;
+      if (trailingTimer !== null) {
+        window.clearTimeout(trailingTimer);
+      }
+      window.clearInterval(intervalId);
+    };
+  }, [
+    expanded,
+    isActiveTaskForLiveRefresh,
+    hasCachedSingleScene,
+    liveProgressKey,
+    task.task_id,
+    task.revision,
+    task.status,
+    task.category,
+  ]);
+
   const currentScenePage = scenePage?.taskId === task.task_id && scenePage.revision === task.revision
     ? scenePage
     : null;
   const rawSceneItems = currentScenePage?.items ?? task.scene_items;
   const sceneItems = useMemo(
-    () => (rawSceneItems ? sortTaskSceneItemsByPriority(rawSceneItems) : rawSceneItems),
+    () =>
+      rawSceneItems
+        ? sortTaskSceneItemsByPriority(groupBurstCompanionItems(rawSceneItems))
+        : rawSceneItems,
     [rawSceneItems]
   );
   const taskEstimatedBytes = lookupSubsetSizeEstimate(task.task_id, task.scene_ids);
@@ -594,12 +735,24 @@ export function DownloadTaskRow({
     item: TaskSceneItem,
     action: UnifiedTaskItemAction,
   ) => {
-    if (!onItemAction || !item.item_id || itemBusyKey) return;
-    const key = `${item.item_id}:${action}`;
+    const memberIds =
+      item.member_item_ids && item.member_item_ids.length > 0
+        ? item.member_item_ids
+        : item.item_id
+          ? [item.item_id]
+          : [];
+    if (!onItemAction || memberIds.length === 0 || itemBusyKey) return;
+    const key = `${memberIds[0]}:${action}`;
     setItemBusyKey(key);
     setActionError(null);
     try {
-      await onItemAction(task, item, action);
+      for (const memberId of memberIds) {
+        await onItemAction(
+          task,
+          memberId === item.item_id ? item : { ...item, item_id: memberId },
+          action,
+        );
+      }
     } catch (err: unknown) {
       setActionError(resolveTaskActionErrorText(err, t("downloads.task.actionFailed")));
     } finally {
@@ -619,13 +772,6 @@ export function DownloadTaskRow({
   const isGacosWebform = isGacosWebformTask(task);
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
-  const displayTitle = normalizeTaskDisplayName(task);
-  const providerLabel = normalizeTaskProviderLabel(task.provider);
-  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
-  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
-  const showDataChannel =
-    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
-  const isDem = task.category === "dem_convert";
   const currentNisarState =
     nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
       ? nisarMetaState
@@ -648,6 +794,14 @@ export function DownloadTaskRow({
             return fallbackMeta ? { ...item, metadata: fallbackMeta } : item;
           })
         : inlineItems;
+  const isBurstTask = isSentinel1BurstTask(task, currentNisarItems);
+  const displayTitle = normalizeTaskDisplayName(task, currentNisarItems);
+  const providerLabel = normalizeTaskProviderLabel(task.provider);
+  const dataChannelLabel = taskDataChannelLabel(task.data_channel);
+  const dataChannelKnown = dataChannelLabel !== t("downloads.row.unknownChannel");
+  const showDataChannel =
+    typeof task.data_channel === "string" && task.data_channel.trim().length > 0;
+  const isDem = task.category === "dem_convert";
   const currentNisarTotalCount =
     currentNisarState?.totalCount ??
     (currentScenePage ? currentScenePage.items.length + currentScenePage.hiddenCount : null) ??
@@ -832,7 +986,11 @@ export function DownloadTaskRow({
   // 拼接第二行摘要信息
   const line2Parts: Array<{ text: string; isSpeed?: boolean }> = [];
   if (providerLabel && !isDem) line2Parts.push({ text: providerLabel });
-  if (task.dataset && !shouldHideRedundantDatasetToken(task.dataset)) {
+  if (
+    task.dataset &&
+    !shouldHideRedundantDatasetToken(task.dataset) &&
+    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST")
+  ) {
     line2Parts.push({ text: task.dataset });
   }
   if (isGacosWebform) {
@@ -845,17 +1003,22 @@ export function DownloadTaskRow({
     }
   } else {
     if (typeof task.items_count === "number" && task.items_count > 0) {
-      const done =
-        typeof task.completed_items_count === "number"
+      const hasGroupedBurstPairs =
+        isBurstTask &&
+        Boolean(rawSceneItems && sceneItems && rawSceneItems.length > 0 && sceneItems.length < rawSceneItems.length);
+      const displayTotal = hasGroupedBurstPairs ? sceneItems!.length : task.items_count;
+      const displayDone = hasGroupedBurstPairs
+        ? sceneItems!.filter((item) => item.status === "completed").length
+        : typeof task.completed_items_count === "number"
           ? task.completed_items_count
           : task.status === "completed"
             ? task.items_count
             : 0;
       line2Parts.push({
         text:
-          task.items_unit === "files" || isOrbitTask
-            ? t("downloads.row.fileCount", { done, total: task.items_count })
-            : t("downloads.row.sceneCount", { done, total: task.items_count }),
+          !hasGroupedBurstPairs && (task.items_unit === "files" || isOrbitTask)
+            ? t("downloads.row.fileCount", { done: displayDone, total: displayTotal })
+            : t("downloads.row.sceneCount", { done: displayDone, total: displayTotal }),
       });
     }
     const hasNetworkBytes =
@@ -1422,6 +1585,18 @@ export function DownloadTaskRow({
                           text={item.scene_id}
                           className="font-mono text-xs flex-1 text-sp-text"
                         />
+                        {(() => {
+                          const extSummary = burstExtensionSummary(item.asset_basenames);
+                          return extSummary ? (
+                            <span
+                              data-testid="burst-pair-badge"
+                              className="shrink-0 rounded-sp-xs bg-sp-surface px-1.5 py-0.5 font-mono text-[10px] leading-none text-sp-text-muted border border-sp-line whitespace-nowrap"
+                              title={item.asset_basenames?.join(", ")}
+                            >
+                              {extSummary}
+                            </span>
+                          ) : null;
+                        })()}
                         <div className="w-24 h-1 rounded-full bg-sp-line overflow-hidden shrink-0">
                           {item.status === "running" && !itemDenominator ? (
                             <div

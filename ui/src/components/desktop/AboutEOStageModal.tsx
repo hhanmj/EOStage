@@ -308,49 +308,70 @@ export function AboutEOStageModal({
                 </button>
               </div>
 
-              {updateState.status !== "idle" && updateState.message && (
-                <div
-                  role="status"
-                  data-testid="about-update-status"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2 text-xs text-sp-text-secondary"
-                >
-                  <span>{updateState.message}</span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {updateState.status === "update_available" && updateState.updateResult && (onStartUpdate || updateState.releaseUrl) && (
-                      <button
-                        type="button"
-                        data-testid="about-download-update-btn"
-                        onClick={() => {
-                          if (onStartUpdate && updateState.updateResult) {
-                            onClose();
-                            onStartUpdate(updateState.updateResult);
-                            return;
-                          }
-                          if (updateState.releaseUrl) {
-                            void openExternalUrl(updateState.releaseUrl);
-                          }
-                        }}
-                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
-                      >
-                        {t("shell.appUpdate.downloadUpdateBtn")}
-                      </button>
-                    )}
-                    {updateState.releaseUrl &&
-                      (updateState.status === "update_available" ||
-                        updateState.status === "no_release" ||
-                        updateState.status === "offline_error") && (
+              {/* Fixed-height update status slot prevents vertical CLS when check resolves */}
+              <div
+                data-testid="about-update-status-slot"
+                className="h-10 min-h-[40px] flex items-center"
+              >
+                {updateState.status !== "idle" && updateState.message ? (
+                  <div
+                    role="status"
+                    data-testid="about-update-status"
+                    className="flex h-full w-full items-center justify-between gap-2 overflow-hidden rounded-sp-sm border border-sp-line bg-sp-surface px-3 text-xs text-sp-text-secondary transition-colors duration-fast ease-sp"
+                  >
+                    <span className="min-w-0 flex-1 truncate" title={updateState.message}>
+                      {updateState.message}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {updateState.status === "update_available" && updateState.updateResult && (onStartUpdate || updateState.releaseUrl) && (
                         <button
                           type="button"
-                          onClick={() => void openExternalUrl(updateState.releaseUrl!)}
-                          className="inline-flex items-center gap-1 font-medium text-sp-text hover:underline cursor-pointer"
+                          data-testid="about-download-update-btn"
+                          onClick={() => {
+                            if (onStartUpdate && updateState.updateResult) {
+                              onClose();
+                              onStartUpdate(updateState.updateResult);
+                              return;
+                            }
+                            if (updateState.releaseUrl) {
+                              void openExternalUrl(updateState.releaseUrl);
+                            }
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded-sp-sm bg-[#18181b] px-2.5 text-xs font-medium text-white transition-colors hover:bg-[#27272a] cursor-pointer whitespace-nowrap dark:bg-[#f4f4f5] dark:text-[#18181b] dark:hover:bg-[#e4e4e7]"
                         >
-                          <span>{t("shell.about.openReleasePage")}</span>
-                          <ExternalLink className="h-3 w-3" />
+                          {t("shell.appUpdate.downloadUpdateBtn")}
                         </button>
                       )}
+                      {updateState.releaseUrl &&
+                        (updateState.status === "update_available" ||
+                          updateState.status === "no_release" ||
+                          updateState.status === "offline_error") && (
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl(updateState.releaseUrl!)}
+                            className="inline-flex items-center gap-1 whitespace-nowrap font-medium text-sp-text hover:underline cursor-pointer"
+                          >
+                            <span>{t("shell.about.openReleasePage")}</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </button>
+                        )}
+                    </div>
                   </div>
-                </div>
-              )}
+                ) : updateState.status === "checking" ? (
+                  <div
+                    aria-live="polite"
+                    className="flex h-full w-full items-center gap-2 rounded-sp-sm border border-transparent bg-sp-surface/50 px-3 text-xs text-sp-text-muted transition-colors duration-fast ease-sp"
+                  >
+                    <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+                    <span className="truncate">{t("shell.about.checkUpdate")}…</span>
+                  </div>
+                ) : (
+                  <div
+                    aria-hidden="true"
+                    className="h-full w-full rounded-sp-sm border border-transparent bg-transparent"
+                  />
+                )}
+              </div>
 
               {/* 4 quick tiles: Author, Open-Source Repo, Feedback, Contact Author */}
               <div className="grid grid-cols-2 gap-3" data-testid="about-action-grid">

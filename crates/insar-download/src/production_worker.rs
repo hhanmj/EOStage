@@ -382,13 +382,20 @@ struct NisarSubsetV2PlanningFixtureRuntime {
 }
 
 #[cfg(feature = "nisar-subset-production")]
-const NISAR_SUBSET_PROGRESS_EMIT_BYTES: u64 = 1024 * 1024;
+const NISAR_SUBSET_PROGRESS_EMIT_BYTES: u64 = 256 * 1024;
+#[cfg(feature = "nisar-subset-production")]
+const NISAR_SUBSET_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(feature = "nisar-subset-production")]
+const NISAR_SUBSET_SPEED_EWMA_ALPHA: f64 = 0.35;
 
 #[cfg(feature = "nisar-subset-production")]
 struct NisarSubsetTransferProgressReporter<'a> {
     task_id: String,
     item_id: String,
-    started: Instant,
+    last_published_at: Instant,
+    last_rate_sample_at: Instant,
+    last_rate_sample_bytes: u64,
+    smoothed_bps: Option<f64>,
     observed_bytes: u64,
     last_published_bytes: u64,
     planned_total_bytes: Option<u64>,
@@ -404,10 +411,14 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
         item_id: impl Into<String>,
         sink: &'a mut dyn FnMut(DownloadItemProgress),
     ) -> Self {
+        let now = Instant::now();
         Self {
             task_id: task_id.into(),
             item_id: item_id.into(),
-            started: Instant::now(),
+            last_published_at: now,
+            last_rate_sample_at: now,
+            last_rate_sample_bytes: 0,
+            smoothed_bps: None,
             observed_bytes: 0,
             last_published_bytes: 0,
             planned_total_bytes: None,
@@ -419,10 +430,12 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
 
     fn observe(&mut self, delta: u64) {
         self.observed_bytes = self.observed_bytes.saturating_add(delta);
-        if self
+        let pending_bytes = self
             .observed_bytes
-            .saturating_sub(self.last_published_bytes)
-            >= NISAR_SUBSET_PROGRESS_EMIT_BYTES
+            .saturating_sub(self.last_published_bytes);
+        if pending_bytes >= NISAR_SUBSET_PROGRESS_EMIT_BYTES
+            || (pending_bytes > 0
+                && self.last_published_at.elapsed() >= NISAR_SUBSET_PROGRESS_EMIT_INTERVAL)
         {
             self.publish();
         }
@@ -513,7 +526,40 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
     }
 
     fn publish_row(&mut self, status: DownloadItemStatus, bytes_per_second: Option<f64>) {
-        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let now = Instant::now();
+        let computed_bps = if let Some(explicit) = bytes_per_second {
+            if explicit <= 0.0 {
+                self.smoothed_bps = None;
+                self.last_rate_sample_at = now;
+                self.last_rate_sample_bytes = self.observed_bytes;
+            } else {
+                self.smoothed_bps = Some(explicit);
+                self.last_rate_sample_at = now;
+                self.last_rate_sample_bytes = self.observed_bytes;
+            }
+            explicit
+        } else {
+            let sample_bytes = self
+                .observed_bytes
+                .saturating_sub(self.last_rate_sample_bytes);
+            let sample_elapsed = now.saturating_duration_since(self.last_rate_sample_at);
+            if sample_bytes > 0 {
+                let instant_bps = sample_bytes as f64 / sample_elapsed.as_secs_f64().max(0.05);
+                let smoothed = match self.smoothed_bps {
+                    Some(prev) if sample_elapsed <= Duration::from_secs(5) => {
+                        prev * (1.0 - NISAR_SUBSET_SPEED_EWMA_ALPHA)
+                            + instant_bps * NISAR_SUBSET_SPEED_EWMA_ALPHA
+                    }
+                    _ => instant_bps,
+                };
+                self.smoothed_bps = Some(smoothed);
+                self.last_rate_sample_at = now;
+                self.last_rate_sample_bytes = self.observed_bytes;
+                smoothed
+            } else {
+                self.smoothed_bps.unwrap_or(0.0)
+            }
+        };
         let row_total_bytes =
             if status == DownloadItemStatus::Active && !self.transfer_complete_published {
                 self.planned_total_bytes
@@ -526,11 +572,12 @@ impl<'a> NisarSubsetTransferProgressReporter<'a> {
             status,
             bytes_completed: self.observed_bytes,
             total_bytes: row_total_bytes,
-            bytes_per_second: bytes_per_second.unwrap_or(self.observed_bytes as f64 / elapsed),
+            bytes_per_second: computed_bps,
             attempt: 1,
             updated_at: timestamp_now(),
         });
         self.last_published_bytes = self.observed_bytes;
+        self.last_published_at = now;
     }
 }
 
@@ -6392,6 +6439,42 @@ mod tests {
     /// reporter publishes one zero-rate row of this run's bytes, also when no
     /// byte moved in this run. Review 2026-10-17 round 2, P2-2: that row has no
     /// total, so it never becomes a persisted total; it is published once.
+    #[cfg(feature = "nisar-subset-production")]
+    #[test]
+    fn nisar_subset_transfer_progress_reporter_emits_at_256k_and_500ms_heartbeat_with_ewma_speed() {
+        let updates = std::cell::RefCell::new(Vec::new());
+        let mut sink = |update| updates.borrow_mut().push(update);
+        {
+            let mut reporter = super::NisarSubsetTransferProgressReporter::new(
+                "task-ewma",
+                "item-ewma",
+                &mut sink,
+            );
+            assert_eq!(super::NISAR_SUBSET_PROGRESS_EMIT_BYTES, 256 * 1024);
+            // Sub-256 KiB chunk stays buffered until the 500ms heartbeat expires.
+            reporter.observe(64 * 1024);
+            assert_eq!(updates.borrow().len(), 0);
+            reporter.last_published_at =
+                std::time::Instant::now() - std::time::Duration::from_millis(550);
+            reporter.observe(1);
+            assert_eq!(updates.borrow().len(), 1);
+            assert_eq!(updates.borrow()[0].bytes_completed, 64 * 1024 + 1);
+            assert!(updates.borrow()[0].bytes_per_second > 0.0);
+
+            // Reaching 256 KiB immediately emits and smooths the speed with EWMA.
+            reporter.observe(256 * 1024);
+            assert_eq!(updates.borrow().len(), 2);
+            assert!(updates.borrow()[1].bytes_per_second > 0.0);
+
+            // Stall resets smoothed speed to 0.0 cleanly.
+            reporter.observe_science(
+                crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Stalled,
+            );
+            assert_eq!(updates.borrow().len(), 3);
+            assert_eq!(updates.borrow()[2].bytes_per_second, 0.0);
+        }
+    }
+
     #[cfg(feature = "nisar-subset-production")]
     #[test]
     fn nisar_subset_transfer_progress_reporter_marks_the_writer_boundary() {

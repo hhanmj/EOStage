@@ -3257,3 +3257,147 @@ test("Item 89 multi-page: 1000-page safety cap fails closed without copying or e
     clearTestDesktopShellBridge();
   }
 });
+
+test("Sentinel-1 Burst DownloadTaskRow displays clean Sentinel-1 title, SLC-BURST badge, paired canonical row, and pauses both companion items", async () => {
+  const canonicalId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_ABCD-BURST";
+  const invokedActions: Array<{ itemId: string; action: string }> = [];
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision: number }) => ({
+        ok: true,
+        page: {
+          task_id: "s1-burst-pair-1",
+          revision: req.expected_revision,
+          page_index: 0,
+          page_size: 100,
+          total_count: 2,
+          source_total_bytes: null,
+          network_bytes_received: 5_900_000,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "active" as const,
+              bytes_completed: 5_900_000,
+              total_bytes: 121_300_000,
+              source_total_bytes: null,
+              bytes_per_second: 1_500_000,
+              attempt: 1,
+              destination: `/downloads/${canonicalId}/3.tiff`,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-tiff-id",
+                provider_id: "asf.catalog",
+                display_name: "3.tiff",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {
+                  dataset: "SLC-BURST",
+                  product_family: "BURST",
+                  product_id: canonicalId,
+                  asset_basename: "3.tiff",
+                  burst_asset_policy: "all",
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+            {
+              ordinal: 1,
+              checked: true,
+              status: "queued" as const,
+              bytes_completed: 0,
+              total_bytes: null,
+              source_total_bytes: null,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: `/downloads/${canonicalId}/3.xml`,
+              failure: null,
+              finished_at: null,
+              retryable: false,
+              local_reuse: null,
+              orbit_recheck: null,
+              item: {
+                item_id: "burst-xml-id",
+                provider_id: "asf.catalog",
+                display_name: "3.xml",
+                acquisition_datetime: null,
+                footprint_geojson: null,
+                metadata: {
+                  dataset: "SLC-BURST",
+                  product_family: "BURST",
+                  product_id: canonicalId,
+                  asset_basename: "3.xml",
+                  burst_asset_policy: "all",
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  try {
+    const burstTask = makeParentSarTask({
+      task_id: "s1-burst-pair-1",
+      name: "Sentinel-1 (2个产品)",
+      provider: "ASF",
+      source_provider_id: "asf.catalog",
+      dataset: "SLC-BURST",
+      status: "running",
+      items_count: 2,
+      completed_items_count: 0,
+      done_bytes: 5_900_000,
+      total_bytes: 121_300_000,
+    });
+
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow
+          task={burstTask}
+          onItemAction={async (_task, item, action) => {
+            if (item.item_id) invokedActions.push({ itemId: item.item_id, action });
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    assert.ok(view.getByText("Sentinel-1") !== null);
+    assert.equal(view.queryByText(/2个产品/), null);
+    assert.ok(view.getByText("SLC-BURST") !== null);
+
+    fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+    await waitFor(() => {
+      assert.ok(view.getByTestId("burst-pair-badge") !== null);
+    });
+    assert.equal(view.getByTestId("burst-pair-badge").textContent, ".tiff + .xml");
+    assert.equal(view.container.querySelectorAll('[role="listitem"]').length, 1);
+    assert.equal(view.queryByText("3.tiff"), null);
+    assert.equal(view.queryByText("3.xml"), null);
+    assert.ok((view.getByTestId("task-summary-line").textContent || "").includes("0/1 景"));
+
+    fireEvent.click(view.getByRole("button", { name: `暂停 ${canonicalId}` }));
+    await waitFor(() => {
+      assert.equal(invokedActions.length, 2);
+    });
+    assert.deepEqual(invokedActions, [
+      { itemId: "burst-tiff-id", action: "pause" },
+      { itemId: "burst-xml-id", action: "pause" },
+    ]);
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

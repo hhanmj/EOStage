@@ -2688,13 +2688,32 @@ fn read_response_bytes_with_stall_watchdog(
     let mut last_stalled_emit_at = Instant::now();
     let mut rate_window_started = Instant::now();
     let mut rate_window_bytes: u64 = 0;
+    let mut smoothed_bps: Option<f64> = None;
     loop {
         if cancel.is_some_and(|check| check()) {
             saw_cancel.store(true, Ordering::Relaxed);
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
         }
         match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                if rate_window_bytes > 0 {
+                    if let Some(cb) = on_progress {
+                        let elapsed = Instant::now().saturating_duration_since(rate_window_started);
+                        let instant_bps =
+                            (rate_window_bytes as f64) / elapsed.as_secs_f64().max(0.05);
+                        let bps = match smoothed_bps {
+                            Some(prev) => prev * 0.65 + instant_bps * 0.35,
+                            None => instant_bps,
+                        };
+                        cb(NisarMultilevelProgressEvent {
+                            bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
+                            bytes_per_second: bps,
+                            stalled: false,
+                        });
+                    }
+                }
+                break;
+            }
             Ok(n) => {
                 let now = Instant::now();
                 last_stalled_emit_at = now;
@@ -2702,9 +2721,15 @@ fn read_response_bytes_with_stall_watchdog(
                 body.extend_from_slice(&buf[..n]);
                 rate_window_bytes = rate_window_bytes.saturating_add(n as u64);
                 let elapsed = now.saturating_duration_since(rate_window_started);
-                if elapsed >= Duration::from_millis(350) {
+                if elapsed >= Duration::from_millis(350) || rate_window_bytes >= 256 * 1024 {
                     if let Some(cb) = on_progress {
-                        let bps = (rate_window_bytes as f64) / elapsed.as_secs_f64().max(1e-3);
+                        let instant_bps =
+                            (rate_window_bytes as f64) / elapsed.as_secs_f64().max(0.05);
+                        let bps = match smoothed_bps {
+                            Some(prev) => prev * 0.65 + instant_bps * 0.35,
+                            None => instant_bps,
+                        };
+                        smoothed_bps = Some(bps);
                         cb(NisarMultilevelProgressEvent {
                             bytes_fetched: base_bytes_fetched.saturating_add(body.len() as u64),
                             bytes_per_second: bps,
@@ -2734,6 +2759,7 @@ fn read_response_bytes_with_stall_watchdog(
                     last_stalled_emit_at = now;
                     rate_window_started = now;
                     rate_window_bytes = 0;
+                    smoothed_bps = None;
                 }
                 if timed_out_or_stalled {
                     return Err(format!(

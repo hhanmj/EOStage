@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_NO_BYTE_STALL_TIMEOUT: Duration = Duration::from_secs(25);
-pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const STALL_SPEED_RESET_INTERVAL: Duration = Duration::from_secs(5);
 const WATCHDOG_POLL_TIMEOUT_MSG: &str = "watchdog poll interval elapsed";
 
 /// Tracks sustained 0-byte stalls on an active HTTP response body stream so a

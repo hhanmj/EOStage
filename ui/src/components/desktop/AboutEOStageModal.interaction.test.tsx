@@ -334,3 +334,103 @@ test("AboutEOStageModal renders one-click download button when an update is foun
   assert.equal(closed, 1);
   assert.deepEqual(startedUpdates, ["v0.2.0-beta.1"]);
 });
+
+test("AboutEOStageModal reserves a fixed-height update status slot for zero CLS across idle, checking, up-to-date, available, and error states", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge(base);
+
+  let resolveCheck!: (val: {
+    current_version: string;
+    latest_version: string | null;
+    has_update: boolean;
+    release_url: string | null;
+    release_notes: string | null;
+    checked_at: string;
+    status: string;
+    message_zh: string;
+  }) => void;
+  let rejectCheck!: (err: Error) => void;
+  let callIndex = 0;
+
+  const view = render(
+    <I18nProvider>
+      <AboutEOStageModal
+        open={true}
+        onClose={() => {}}
+        onCheckAppUpdate={() => {
+          callIndex += 1;
+          if (callIndex === 1) {
+            return new Promise((resolve) => {
+              resolveCheck = resolve;
+            });
+          }
+          if (callIndex === 2) {
+            return Promise.resolve({
+              current_version: "0.1.2",
+              latest_version: "v0.2.0",
+              has_update: true,
+              release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
+              release_notes: "Notes",
+              checked_at: "2026-12-18T10:00:00Z",
+              status: "update_available",
+              message_zh: "发现新版本 v0.2.0",
+            });
+          }
+          return new Promise((_resolve, reject) => {
+            rejectCheck = reject;
+          });
+        }}
+      />
+    </I18nProvider>,
+  );
+
+  const slot = view.getByTestId("about-update-status-slot");
+  const actionGrid = view.getByTestId("about-action-grid");
+  assert.ok(slot.className.includes("h-10"));
+  assert.ok(slot.className.includes("min-h-[40px]"));
+  assert.equal(slot.nextElementSibling === actionGrid, true);
+  assert.equal(view.queryByTestId("about-update-status") === null, true);
+
+  // checking state keeps exact same slot node & classes
+  fireEvent.click(view.getByTestId("about-check-update-btn"));
+  assert.ok(view.getByTestId("about-update-status-slot") === slot);
+  assert.ok(slot.className.includes("h-10"));
+  assert.equal(slot.nextElementSibling === actionGrid, true);
+
+  // up_to_date state
+  await act(async () => {
+    resolveCheck({
+      current_version: "0.1.2",
+      latest_version: "v0.1.2",
+      has_update: false,
+      release_url: null,
+      release_notes: null,
+      checked_at: "2026-12-18T10:00:00Z",
+      status: "up_to_date",
+      message_zh: "当前已是最新版本。",
+    });
+  });
+  await waitFor(() => assert.ok(view.getByTestId("about-update-status") !== null));
+  assert.ok(view.getByTestId("about-update-status-slot") === slot);
+  assert.ok(slot.className.includes("h-10"));
+  assert.equal(slot.nextElementSibling === actionGrid, true);
+
+  // update_available state
+  fireEvent.click(view.getByTestId("about-check-update-btn"));
+  await waitFor(() => assert.ok(view.getByTestId("about-download-update-btn") !== null));
+  assert.ok(view.getByTestId("about-update-status-slot") === slot);
+  assert.ok(slot.className.includes("h-10"));
+  assert.equal(slot.nextElementSibling === actionGrid, true);
+
+  // error state
+  fireEvent.click(view.getByTestId("about-check-update-btn"));
+  await act(async () => {
+    rejectCheck(new Error("network offline"));
+  });
+  await waitFor(() =>
+    assert.match(view.getByTestId("about-update-status").textContent || "", /检查|失败|离线|重试/),
+  );
+  assert.ok(view.getByTestId("about-update-status-slot") === slot);
+  assert.ok(slot.className.includes("h-10"));
+  assert.equal(slot.nextElementSibling === actionGrid, true);
+});
