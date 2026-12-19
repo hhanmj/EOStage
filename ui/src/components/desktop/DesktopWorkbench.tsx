@@ -191,6 +191,7 @@ import {
   setSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
   isSentinel1Resource,
+  mergeCompanionWarnings,
   resolveAuxiliaryExtent,
   startCompanionDemForExplicitBbox,
 } from "@/lib/companionDownloadLogic";
@@ -8333,6 +8334,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
       }
       let notice = createTaskOutcomeNotice(taskRef);
+      const companionWarnings: string[] = [];
+      if (taskRef.warning) {
+        companionWarnings.push(taskRef.warning);
+      }
       if (includeGacos === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
         const allKnownScenes = [
@@ -8385,7 +8390,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               companion_setup: true,
             } as TypedError & { companion_setup?: boolean });
           }
-          setTaskWarning(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
+          companionWarnings.push(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
         }
       }
       if (includeDem === true) {
@@ -8429,14 +8434,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...notice,
               text: translate("mapWorkbench.desktop.withCompanionDemSuffix", { base: notice.text }),
             };
+          } else if (!demRes.ok && !demRes.prompted && demRes.error && isCurrentRequest()) {
+            companionWarnings.push(`参考 DEM 配套创建未完成：${demRes.error}`);
           }
         }
       }
       if (notice && isCurrentRequest()) {
         setTaskOutcomeNotice(notice);
       }
-      if (taskRef && taskRef.warning && isCurrentRequest()) {
-        setTaskWarning(taskRef.warning);
+      const mergedWarning = mergeCompanionWarnings(companionWarnings);
+      if (mergedWarning && isCurrentRequest()) {
+        setTaskWarning(mergedWarning);
       }
       if (includeGacos === true || includeDem === true) {
         await taskOverviewSource.refreshNow().catch((refreshErr) => {
