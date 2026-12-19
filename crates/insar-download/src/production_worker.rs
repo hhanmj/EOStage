@@ -5131,7 +5131,7 @@ fn nisar_v2_planning_failure(
 /// enhancement D1c: the preflight; D1d: metadata prefix, metadata discovery and
 /// additional geolocation, each retried up to three times).
 #[cfg(feature = "nisar-subset-production")]
-fn nisar_v2_planning_failure_after(
+pub(crate) fn nisar_v2_planning_failure_after(
     work: &DownloadWork,
     destination: PathBuf,
     error: crate::NisarSubsetPlanningErrorV2,
