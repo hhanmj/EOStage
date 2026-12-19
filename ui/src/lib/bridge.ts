@@ -11854,11 +11854,35 @@ export async function submitNisarSubsetDownload(request: {
   return null;
 }
 
-export async function submitNisarSubsetDownloadBatch(requests: Parameters<typeof submitNisarSubsetDownload>[0][]): Promise<Json | null> {
+export async function submitNisarSubsetDownloadBatch(
+  requests: Parameters<typeof submitNisarSubsetDownload>[0][],
+  options?: { mosaic_adjacent_frames?: boolean },
+): Promise<Json | null> {
   if (isTauriDesktopHost()) {
     const bridge = getDesktopShellBridge();
     if (typeof (bridge?.application as any)?.nisarSubsetSubmitBackgroundBatch === "function") {
-      return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({ requests });
+      return await (bridge.application as any).nisarSubsetSubmitBackgroundBatch({
+        requests,
+        mosaic_adjacent_frames: options?.mosaic_adjacent_frames === true,
+      });
+    }
+  }
+  return null;
+}
+
+export async function writeNisarMultiframeManifest(request: {
+  output_dir: string;
+  product_level: string;
+  band: string;
+  bbox_wgs84: [number, number, number, number];
+  granule_ids: string[];
+  task_id?: string;
+  completed_outputs?: Record<string, string>;
+}): Promise<Json | null> {
+  if (isTauriDesktopHost()) {
+    const bridge = getDesktopShellBridge();
+    if (typeof (bridge?.application as any)?.nisarWriteMultiframeManifest === "function") {
+      return await (bridge.application as any).nisarWriteMultiframeManifest(request);
     }
   }
   return null;

@@ -10,6 +10,7 @@ mod frozen_task_graph;
 pub mod generated;
 mod longitude_envelope;
 mod network_policy;
+mod nisar_multiframe;
 mod nisar_subset;
 mod nisar_subset_plan_v2;
 mod operation_contract;
@@ -67,6 +68,7 @@ pub use network_policy::{
     NetworkSourceChannel, ParsedNetworkProxyFile, ProviderNetworkPolicy, ProxyPolicy,
     ResolvedProxyPolicy, SourceProxyOverride,
 };
+pub use nisar_multiframe::*;
 pub use nisar_subset::*;
 pub use nisar_subset_plan_v2::*;
 pub use operation_contract::{

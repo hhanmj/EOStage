@@ -6102,6 +6102,67 @@ pub async fn application_mapgis_convert(
 #[derive(Clone, Debug, Deserialize)]
 pub struct NisarSubsetBackgroundBatchRequest {
     pub requests: Vec<insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest>,
+    #[serde(default)]
+    pub mosaic_adjacent_frames: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NisarWriteMultiframeManifestRequest {
+    pub output_dir: std::path::PathBuf,
+    pub product_level: String,
+    pub band: String,
+    pub bbox_wgs84: [f64; 4],
+    pub granule_ids: Vec<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub completed_outputs: Option<std::collections::BTreeMap<String, std::path::PathBuf>>,
+}
+
+#[tauri::command]
+pub async fn application_nisar_write_multiframe_manifest(
+    window: tauri::WebviewWindow,
+    request: NisarWriteMultiframeManifestRequest,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let service = window
+        .app_handle()
+        .state::<ApplicationServiceState>()
+        .agent_application()
+        .0;
+    tauri::async_runtime::spawn_blocking(move || {
+        let completed_from_store = match (&request.completed_outputs, request.task_id.as_deref()) {
+            (Some(_), _) => None,
+            (None, Some(task_id)) => Some(
+                service
+                    .completed_download_destinations_for_task(task_id)
+                    .map_err(|err| {
+                        ShellError::application_service_with_context(
+                            "V3_NISAR_MULTIFRAME_MANIFEST_FAILED",
+                            err.to_string(),
+                        )
+                    })?,
+            ),
+            (None, None) => None,
+        };
+        let completed_ref = request
+            .completed_outputs
+            .as_ref()
+            .or(completed_from_store.as_ref());
+        crate::geodata_tools::write_nisar_multiframe_manifest_for_granules(
+            &request.output_dir,
+            &request.product_level,
+            &request.band,
+            request.bbox_wgs84,
+            &request.granule_ids,
+            completed_ref,
+        )
+        .map_err(|err| {
+            ShellError::application_service_with_context("V3_NISAR_MULTIFRAME_MANIFEST_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
 #[tauri::command]
@@ -6121,6 +6182,7 @@ pub async fn application_nisar_subset_submit_background_batch(
             &app,
             &service,
             &request.requests,
+            request.mosaic_adjacent_frames,
         )
         .map_err(|err| {
             ShellError::application_service_with_context("V3_NISAR_SUBSET_BATCH_SUBMIT_FAILED", err)

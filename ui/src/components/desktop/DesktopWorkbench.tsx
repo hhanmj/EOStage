@@ -14688,7 +14688,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
             }
           }}
-          onSubmitBackgroundBatchSubset={async ({ requests }) => {
+          onSubmitBackgroundBatchSubset={async ({ requests, mosaicAdjacentFrames }) => {
             const res = (await submitNisarSubsetDownloadBatch(
               requests.map((req) => ({
                 url: req.url,
@@ -14701,6 +14701,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 estimated_subset_bytes: req.estimatedSubsetBytes > 0 ? req.estimatedSubsetBytes : undefined,
                 datasets: req.datasets,
               })),
+              { mosaic_adjacent_frames: mosaicAdjacentFrames === true },
             )) as Record<string, any> | null;
             if (!res || res.ok !== true || res.queued !== true) {
               return { ok: false, queued: false, error: "AOI 裁剪任务提交失败，请稍后重试。" };

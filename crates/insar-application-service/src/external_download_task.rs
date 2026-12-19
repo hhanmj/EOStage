@@ -67,6 +67,10 @@ pub struct PendingExternalDownloadTaskRequest {
     /// for cleaning up sparse cache on task cancel/delete.
     #[serde(default)]
     pub cache_key: Option<String>,
+    /// Whether same-pass adjacent L2 frames should be stitched into a single
+    /// `*_MOSAIC_SUBSET.h5` (`true`) or kept as separate `*_SUBSET.h5` files (`false`).
+    #[serde(default)]
+    pub mosaic_adjacent_frames: bool,
 }
 
 fn build_pending_external_metadata(
@@ -106,6 +110,10 @@ fn build_pending_external_metadata(
     metadata.insert(
         "estimated_subset_bytes".to_owned(),
         json!(request.estimated_bytes),
+    );
+    metadata.insert(
+        "mosaic_adjacent_frames".to_owned(),
+        Value::Bool(request.mosaic_adjacent_frames),
     );
     if let Some(band) = request
         .band
@@ -691,6 +699,30 @@ impl ApplicationService {
                 .finalize_external_download_batch_atomic(task_id, &normalized_results, &now_sec)?
                 .is_some())
         })
+    }
+
+    /// Loads completed/skipped output destination paths persisted for a specific task.
+    pub fn completed_download_destinations_for_task(
+        &self,
+        task_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, PathBuf>, ApplicationServiceError> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        self.startup()?;
+        let store = self.store_handle()?;
+        let store = store
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+        let records = store.load_completed_download_destinations()?;
+        let mut out = std::collections::BTreeMap::new();
+        for record in records {
+            if record.task_id == trimmed {
+                out.insert(record.item_id, record.destination);
+            }
+        }
+        Ok(out)
     }
 
     /// Finalize a pending background download task once its file landed:
@@ -1472,6 +1504,7 @@ mod tests {
                 band: Some("S".to_owned()),
                 product_level: Some("GCOV".to_owned()),
                 cache_key: None,
+                mosaic_adjacent_frames: false,
             })
             .expect("record pending subset task");
 
