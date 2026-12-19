@@ -8035,7 +8035,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -8225,7 +8225,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req,
             "http://127.0.0.1:9/repos/hhanmj/EOStage/releases/latest",
             &in_flight,
@@ -8489,7 +8489,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let err = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -8588,7 +8588,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -8733,7 +8733,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req,
             &format!("http://127.0.0.1:{meta_port}/repos/hhanmj/EOStage/releases/latest"),
             &in_flight,
@@ -8881,7 +8881,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             let res = download_and_apply_app_update_inner_with_controls(
                 &app_1,
                 &out_dir_1,
-                "0.1.1",
+                "0.1.2",
                 &req_1,
                 &stall_meta_url,
                 &in_flight_1,
@@ -8949,7 +8949,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
         let res_2 = download_and_apply_app_update_inner_with_controls(
             &app,
             tmp.path(),
-            "0.1.1",
+            "0.1.2",
             &req_2,
             &ok_meta_url,
             &in_flight,
