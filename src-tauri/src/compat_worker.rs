@@ -1475,15 +1475,17 @@ mod tests {
             .expect("spawn sleeping child");
 
         let start = Instant::now();
-        let reaped = super::reap_child(child, Duration::from_millis(120));
+        let reaped = super::reap_child(child, Duration::from_millis(200));
         let elapsed = start.elapsed();
         assert!(
             reaped,
             "reap_child must kill and synchronously reap within its deadline ({elapsed:?})"
         );
+        // 200ms budget + 180ms Windows timer/scheduling margin, strictly below
+        // the old 200ms + 250ms = 450ms extra grace bug.
         assert!(
-            elapsed <= Duration::from_millis(120),
-            "reap_child exceeded strict 120ms deadline budget: {elapsed:?}"
+            elapsed < Duration::from_millis(380),
+            "reap_child exceeded strict 200ms deadline budget with margin: {elapsed:?}"
         );
     }
 

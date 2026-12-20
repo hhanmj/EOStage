@@ -1839,6 +1839,22 @@ struct LiveNetworkPolicy {
     generation: u64,
 }
 
+/// Lightweight handle that lets `ApplicationService::shutdown_with_timeout`
+/// signal the scheduler coordinator to stop even while `ApplicationService`'s
+/// outer `runtime` mutex is held by a slow call.
+#[derive(Clone)]
+pub struct SchedulerStopToken {
+    stopping: Arc<AtomicBool>,
+    sender: Sender<Message>,
+}
+
+impl SchedulerStopToken {
+    pub fn signal_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+    }
+}
+
 pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
@@ -2252,6 +2268,13 @@ impl DownloadScheduler {
         }
     }
 
+    pub fn stop_token(&self) -> SchedulerStopToken {
+        SchedulerStopToken {
+            stopping: Arc::clone(&self.coordinator_stopping),
+            sender: self.sender.clone(),
+        }
+    }
+
     pub fn wake(&self) {
         let _ = self.sender.send(Message::Wake);
     }
@@ -2308,7 +2331,9 @@ impl DownloadScheduler {
 
 impl Drop for DownloadScheduler {
     fn drop(&mut self) {
-        self.stop();
+        // Never block indefinitely inside Drop (for example during UI-thread
+        // StateManager teardown after a timed-out shutdown_with_timeout).
+        let _ = self.stop_with_timeout(Duration::from_millis(100));
     }
 }
 
@@ -5521,5 +5546,155 @@ mod tests {
         assert_eq!(latest_user_retry_sequence(&store, "nonexistent-task"), None);
         drop(store);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn drop_on_wedged_scheduler_is_bounded_and_stop_token_signals_independently() {
+        struct BlockingWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            cancelled: Arc<AtomicBool>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl DownloadWorker for BlockingWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (m, cv) = &*self.release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    if control.is_cancelled() {
+                        self.cancelled.store(true, Ordering::SeqCst);
+                    }
+                    let (guard, _) = cv.wait_timeout(done, Duration::from_millis(10)).unwrap();
+                    done = guard;
+                }
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = Arc::new(BlockingWorker {
+            started: Mutex::new(Some(started_tx)),
+            cancelled: Arc::clone(&cancelled),
+            release: Arc::clone(&release),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+
+        let token = scheduler.stop_token();
+        token.signal_stop();
+        let cancel_deadline = Instant::now() + Duration::from_secs(1);
+        while !cancelled.load(Ordering::SeqCst) && Instant::now() < cancel_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "stop_token must cancel worker independently of runtime mutex"
+        );
+
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "Drop on wedged DownloadScheduler must be bounded ({drop_elapsed:?})"
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

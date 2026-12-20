@@ -1118,33 +1118,57 @@ pub(crate) fn apply_task_item_rebinds(
         .and_then(|mut statement| {
             statement
                 .query_map([&task.snapshot.task_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    match (row.get::<_, String>(0), row.get::<_, String>(1)) {
+                        (Ok(event_id), Ok(payload_json)) => Ok(Some((event_id, payload_json))),
+                        (Err(err), _) | (_, Err(err))
+                            if crate::repository::is_per_row_sqlite_error(&err) =>
+                        {
+                            Ok(None)
+                        }
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
                 })?
                 .collect::<Result<Vec<_>, _>>()
         });
-    if let Ok(events) = orbit_events {
-        for (event_id, payload_json) in events {
-            if let Ok(req) =
-                serde_json::from_str::<insar_core::StoreUpdateTaskRequest>(&payload_json)
+    let events = match orbit_events {
+        Ok(events) => events,
+        Err(error) if missing_table(&error) => return Ok(task),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in events {
+        let Some((event_id, payload_json)) = entry else {
+            crate::repository::log_invalid_scheduler_row(
+                &task.snapshot.task_id,
+                "V3_STORE_ORBIT_EVENT_CONVERSION_ERROR",
+            );
+            continue;
+        };
+        let req = match serde_json::from_str::<insar_core::StoreUpdateTaskRequest>(&payload_json) {
+            Ok(req) => req,
+            Err(_) => {
+                crate::repository::log_invalid_scheduler_row(
+                    &task.snapshot.task_id,
+                    "V3_STORE_ORBIT_EVENT_INVALID_JSON",
+                );
+                continue;
+            }
+        };
+        let requested_type = if event_id.starts_with("orbit-resorb-") {
+            "RESORB"
+        } else {
+            "POEORB"
+        };
+        for candidate in &mut task.snapshot.candidates {
+            if req
+                .command
+                .item_ids
+                .iter()
+                .any(|id| id == &candidate.item_id)
             {
-                let requested_type = if event_id.starts_with("orbit-resorb-") {
-                    "RESORB"
-                } else {
-                    "POEORB"
-                };
-                for candidate in &mut task.snapshot.candidates {
-                    if req
-                        .command
-                        .item_ids
-                        .iter()
-                        .any(|id| id == &candidate.item_id)
-                    {
-                        candidate.payload.insert(
-                            "requested_orbit_type".to_owned(),
-                            Value::String(requested_type.to_owned()),
-                        );
-                    }
-                }
+                candidate.payload.insert(
+                    "requested_orbit_type".to_owned(),
+                    Value::String(requested_type.to_owned()),
+                );
             }
         }
     }

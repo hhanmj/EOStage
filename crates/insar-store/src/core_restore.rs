@@ -3139,7 +3139,7 @@ fn history_summary_from_sql(
     ))
 }
 
-fn parse_download_layout(value: &str) -> Option<DownloadLayout> {
+pub(crate) fn parse_download_layout(value: &str) -> Option<DownloadLayout> {
     match value {
         "direct" => Some(DownloadLayout::Direct),
         "sentinel1_slc" => Some(DownloadLayout::Sentinel1Slc),

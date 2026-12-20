@@ -1258,7 +1258,7 @@ impl ApplicationService {
                             let record = store
                                 .lock()
                                 .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                                .load_task_record(&task_id)
+                                .load_compact_task(&task_id)
                                 .map_err(|error| task_error(error.into()))?;
                             let Some(record) = record else {
                                 last_err = Some(err);
@@ -1435,7 +1435,7 @@ impl ApplicationService {
                     .lock()
                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
                 let record = store
-                    .load_task_record(&task_id)
+                    .load_compact_task(&task_id)
                     .map_err(|error| task_error(error.into()))?
                     .ok_or_else(|| TypedError {
                         code: "V3_STORE_NOT_FOUND".to_owned(),
@@ -1495,8 +1495,10 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
-                        .map_err(task_error)?;
+                    if runtime.task_paused {
+                        self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
+                            .map_err(task_error)?;
+                    }
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
                 }
@@ -1513,8 +1515,10 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
-                        .map_err(task_error)?;
+                    if runtime.task_paused {
+                        self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
+                            .map_err(task_error)?;
+                    }
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
                 }
@@ -1552,30 +1556,38 @@ impl ApplicationService {
                     store.resume_paused_task_items(&request)?;
                     Ok(())
                 })
-                .map(|_| ())
+                .map(|_| None)
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
                 let res = self
                     .mutate_business_store(|store| {
                         store.retry_archived_task_items(&request)?;
                         Ok(())
                     })
-                    .map(|_| ());
+                    .map(|_| None);
                 if res.is_ok() {
                     self.maybe_rearm_nisar_rslc_concat(&task_id);
                 }
                 res
             } else {
                 self.apply_download_task_update_with_resume_probe(&request, probe.clone())
-                    .map(|_| ())
             };
 
             match outcome {
-                Ok(()) => {
+                Ok(Some((updated_revision, updated_status))) => {
+                    return Ok(TaskRef {
+                        task_id,
+                        revision: updated_revision,
+                        status: updated_status,
+                        created: false,
+                        warning: None,
+                    });
+                }
+                Ok(None) => {
                     let store = self.store_handle().map_err(task_error)?;
                     let updated = store
                         .lock()
                         .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                        .load_task_record(&task_id)
+                        .load_compact_task(&task_id)
                         .map_err(|error| task_error(error.into()))?
                         .ok_or_else(|| invalid("任务状态暂不可用"))?;
                     return Ok(TaskRef {
@@ -2336,7 +2348,7 @@ impl ApplicationService {
         let task = store
             .lock()
             .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-            .load_task_record(task_id)
+            .load_compact_task(task_id)
             .map_err(|error| task_error(error.into()))?;
         let Some(task) = task else {
             return Ok(());
@@ -2401,7 +2413,7 @@ impl ApplicationService {
             let store = store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let Some(task) = store.load_task_record(task_id)? else {
+            let Some(task) = store.load_compact_task(task_id)? else {
                 return Ok(None);
             };
             let output_root = task.snapshot.output_root;

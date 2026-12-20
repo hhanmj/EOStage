@@ -414,3 +414,134 @@ fn hung_probe_does_not_block_item_resume() {
     }
     service.shutdown().unwrap();
 }
+
+#[test]
+fn task_resume_and_item_resume_bypass_corrupt_batch_snapshot_and_negative_cache_hung_probe() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("corrupt-batch-resume");
+    let (revision, rev2) = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "corrupt-batch-task", &fixture.output_root());
+        create_task(&mut store, "corrupt-batch-task-2", &fixture.output_root());
+        (
+            pause(&mut store, "corrupt-batch-task", None),
+            pause(&mut store, "corrupt-batch-task-2", None),
+        )
+    };
+    // Corrupt search_batches.snapshot_json on this throwaway test DB to prove
+    // task_action(Resume) and task_item_action(Resume) never read it.
+    {
+        let conn = rusqlite::Connection::open(fixture.database()).unwrap();
+        conn.execute("DROP TRIGGER search_batches_are_frozen", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE search_batches SET snapshot_json = '{corrupt' WHERE batch_id = 'corrupt-batch-task-batch'",
+            [],
+        )
+        .unwrap();
+    }
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service.startup().expect("warm up service");
+
+    // 1. Top-level task_action(Resume) succeeds despite corrupt search_batches.snapshot_json.
+    let resumed = service
+        .task_action_with_bounded_free_space_probe(
+            "corrupt-batch-task".to_owned(),
+            revision,
+            UnifiedTaskAction::Resume,
+            Arc::new(Volume(10 * GIB)),
+            Duration::from_millis(200),
+        )
+        .expect("task resume must not read search_batches.snapshot_json");
+    assert_ne!(resumed.status, TaskLifecycleStatus::Paused);
+
+    // 2. Pause the single item (leaving task_paused == false) and exercise the
+    // single non-redundant ResumeItems probe path against a hung probe.
+    let paused_item_rev = service
+        .task_item_action(
+            "corrupt-batch-task".to_owned(),
+            Some(resumed.revision),
+            "corrupt-batch-task-item".to_owned(),
+            UnifiedTaskItemAction::Pause,
+        )
+        .expect("pause item")
+        .revision;
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let hung = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+    let first_start = Instant::now();
+    let item_resumed = service
+        .task_item_action_with_bounded_free_space_probe(
+            "corrupt-batch-task".to_owned(),
+            Some(paused_item_rev),
+            "corrupt-batch-task-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("item resume must succeed without search_batches.snapshot_json");
+    let first_elapsed = first_start.elapsed();
+    assert_eq!(
+        hung.calls.load(Ordering::SeqCst),
+        1,
+        "item resume must issue at most one probe"
+    );
+    assert!(
+        first_elapsed < Duration::from_millis(350),
+        "single item resume must not double-pay probe timeout ({first_elapsed:?})"
+    );
+    assert_ne!(item_resumed.status, TaskLifecycleStatus::Paused);
+
+    // 3. Immediately resume a second paused task on the same output volume:
+    // must hit the timeout negative cache (< 60ms) without spawning another probe thread.
+    let second_start = Instant::now();
+    let _ = service
+        .task_item_action_with_bounded_free_space_probe(
+            "corrupt-batch-task-2".to_owned(),
+            Some(rev2),
+            "corrupt-batch-task-2-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("second item resume must hit timeout negative cache");
+    let second_elapsed = second_start.elapsed();
+    assert_eq!(hung.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        second_elapsed < Duration::from_millis(60),
+        "second resume must hit timeout negative cache immediately ({second_elapsed:?})"
+    );
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}

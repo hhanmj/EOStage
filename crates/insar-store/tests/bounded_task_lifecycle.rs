@@ -1370,3 +1370,108 @@ fn load_scheduler_tasks_isolates_non_json_row_conversion_error_in_membership_add
     assert!(ids.contains(&"nonjson-good-2"), "got {ids:?}");
     assert!(!ids.contains(&"nonjson-bad-row"), "got {ids:?}");
 }
+
+#[test]
+fn load_compact_task_returns_none_for_tombstoned_deleted_history_task() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "deleted-history-task".to_owned(),
+            batch_id,
+            selected_item_ids: vec!["ITEM-A".to_owned()],
+            checked_item_ids: vec!["ITEM-A".to_owned()],
+            page_index: 0,
+            page_size: 25,
+            output_root: root.join("deleted-history-task"),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-08-17T00:05:00Z".to_owned(),
+        })
+        .expect("create task");
+    let rev = store
+        .load_task("deleted-history-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "deleted-history-task".to_owned(),
+            expected_revision: rev,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelTask,
+                item_ids: vec![],
+            },
+            event_id: "cancel-deleted".to_owned(),
+            occurred_at: "2026-08-17T00:05:01Z".to_owned(),
+        })
+        .expect("cancel task");
+    drop(store);
+
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "INSERT INTO task_tombstones (task_id, deleted_at, identity_json) \
+         VALUES ('deleted-history-task', '2026-08-17T00:05:02Z', '{}')",
+        [],
+    )
+    .expect("insert tombstone");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    assert!(
+        store
+            .load_compact_task("deleted-history-task")
+            .expect("compact lookup on tombstoned task succeeds")
+            .is_none(),
+        "load_compact_task must never resurrect tombstoned deleted history tasks"
+    );
+}
+
+#[test]
+fn apply_task_item_rebinds_skips_invalid_orbit_json_and_propagates_db_fault() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let task_id = "bounded-task";
+    drop(store);
+
+    // 1. Malformed orbit event JSON is skipped cleanly without failing the task load.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "INSERT INTO task_events (event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json) \
+         VALUES ('orbit-resorb-bad', ?1, 999, '2026-08-17T00:06:00Z', 'orbit_resorb', NULL, '{bad-orbit-json', NULL)",
+        [task_id],
+    )
+    .expect("insert malformed orbit event");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_compact_task(task_id)
+        .expect("invalid orbit event JSON must be skipped, not fail load")
+        .expect("task still loaded");
+    assert_eq!(loaded.runtime.task_id, task_id);
+
+    // 2. Genuine SQLite schema fault on task_events (not missing_table) MUST propagate.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TABLE task_events", [])
+        .expect("drop task_events in throwaway test db");
+    conn.execute("CREATE TABLE task_events (wrong_col TEXT)", [])
+        .expect("create malformed task_events schema");
+    drop(conn);
+
+    let err = store
+        .load_compact_task(task_id)
+        .expect_err("genuine task_events DB error must propagate");
+    assert_eq!(err.code(), "V3_STORE_DATABASE_ERROR");
+}

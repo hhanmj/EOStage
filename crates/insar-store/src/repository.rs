@@ -3194,7 +3194,7 @@ fn sanitize_log_token(raw: &str) -> String {
     }
 }
 
-fn log_invalid_scheduler_row(task_id: &str, code: &str) {
+pub(crate) fn log_invalid_scheduler_row(task_id: &str, code: &str) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
@@ -3258,28 +3258,82 @@ pub(crate) fn load_compact_task_connection(
 ) -> Result<Option<StoredTask>, StoreError> {
     let row = connection
         .query_row(
-            "SELECT s.snapshot_json, r.state_json, \
+            "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
+                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json, \
                     v.checked_item_ids_json, v.page_index, v.page_size \
              FROM task_snapshots s \
              JOIN task_runtime r ON r.task_id = s.task_id \
              LEFT JOIN task_view_state v ON v.task_id = s.task_id \
-             WHERE s.task_id = ?1",
+             LEFT JOIN task_tombstones d ON d.task_id = s.task_id \
+             WHERE s.task_id = ?1 AND d.task_id IS NULL",
             [task_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(snapshot, runtime, checked_item_ids, page_index, page_size)| {
+        |(
+            row_task_id,
+            batch_id,
+            provider_id,
+            created_at,
+            output_root,
+            layout,
+            snapshot_json,
+            runtime_status,
+            runtime_revision,
+            runtime_updated_at,
+            runtime_json,
+            checked_item_ids,
+            page_index,
+            page_size,
+        )| {
+            let parsed_snapshot = decode_v2_only_snapshot(&snapshot_json)?;
+            let runtime: TaskRuntimeSnapshot =
+                serde_json::from_str(&runtime_json).map_err(StoreError::Corrupt)?;
+            let parsed_layout = crate::core_restore::parse_download_layout(&layout)
+                .ok_or_else(|| StoreError::invalid("task snapshot row layout is invalid"))?;
+            crate::snapshot_codec::validate_task_snapshot_row_envelope(
+                crate::snapshot_codec::TaskSnapshotRowEnvelope {
+                    task_id: &row_task_id,
+                    batch_id: &batch_id,
+                    provider_id: &provider_id,
+                    created_at: &created_at,
+                    output_root: std::path::Path::new(&output_root),
+                    layout: &parsed_layout,
+                },
+                &parsed_snapshot,
+            )?;
+            runtime.validate().map_err(StoreError::invalid)?;
+            let runtime_envelope_matches = runtime.task_id == row_task_id
+                && runtime_status == crate::core_restore::lifecycle_status_name(&runtime.status)
+                && u64::try_from(runtime_revision).ok() == Some(runtime.revision)
+                && runtime_updated_at == runtime.updated_at;
+            if !runtime_envelope_matches {
+                return Err(StoreError::invalid(
+                    "task runtime row envelope disagrees with state_json",
+                ));
+            }
             let additions = load_task_membership_additions(connection, task_id)?;
-            let task = decode_scheduler_task(&snapshot, &runtime, &additions)?;
+            let snapshot =
+                hydrate_task_snapshot_for_runtime(parsed_snapshot, &additions, &runtime)?;
+            let task = StoredTask { snapshot, runtime };
             let task = crate::source_index::apply_task_item_rebinds(connection, task)?;
             apply_task_view(task, checked_item_ids, page_index, page_size)
         },

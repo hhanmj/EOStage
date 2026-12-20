@@ -191,6 +191,7 @@ struct ProbeSlotState {
     running: bool,
     generation: u64,
     last: Option<Option<VolumeSpace>>,
+    timeout_until: Option<Instant>,
 }
 
 struct InFlightVolumeProbe {
@@ -207,26 +208,120 @@ impl Default for InFlightVolumeProbe {
     }
 }
 
+/// Pure cross-platform normalizer for Windows volume keys: strips `\\?\`
+/// verbatim prefixes, canonicalizes `\\?\UNC\server\share\...` to lowercase
+/// `\\server\share`, converts `/` to `\`, and uppercases drive letters
+/// (`z:/dir` -> `Z:\`).
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_volume_key_fallback(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let normalized = trimmed.replace('/', "\\");
+    if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
+    {
+        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return PathBuf::from(format!(
+                r"\\{}\{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ));
+        }
+    }
+    let without_verbatim = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+    if let Some(rest) = without_verbatim.strip_prefix(r"\\") {
+        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            return PathBuf::from(format!(
+                r"\\{}\{}",
+                server.to_ascii_lowercase(),
+                share.to_ascii_lowercase()
+            ));
+        }
+    }
+    let bytes = without_verbatim.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        return PathBuf::from(format!(r"{drive}:\"));
+    }
+    PathBuf::from(without_verbatim)
+}
+
+#[cfg(windows)]
+fn windows_volume_path_name(directory: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let wide = directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    let mut buf = vec![0_u16; wide.len().max(260)];
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path and `buf` is writable storage
+    // whose exact element capacity is passed to `GetVolumePathNameW`.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&unit| unit == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return None;
+    }
+    let resolved = std::ffi::OsString::from_wide(&buf[..len]);
+    Some(normalize_windows_volume_key_fallback(
+        &resolved.to_string_lossy(),
+    ))
+}
+
 /// Canonical key for single-flight deduplication of volume probes. On Windows,
-/// paths on the same mapped drive or share (`Z:`, `\\server\share`) share one
-/// probe slot so a wedged SMB mount never spawns more than one thread.
+/// resolves NTFS directory mount points and DFS targets to their real volume
+/// mount root via `GetVolumePathNameW` (falling back to normalized uppercase
+/// drive letter / lowercase UNC root with `\\?\` stripped) so paths on the same
+/// volume always share one probe slot and mount points never alias their host drive.
 pub fn volume_probe_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
-        if let Some(label) = drive_label(path) {
-            return PathBuf::from(label);
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if ancestor.exists() {
+                if let Some(root) = windows_volume_path_name(ancestor) {
+                    return root;
+                }
+                break;
+            }
         }
+        return normalize_windows_volume_key_fallback(&path.to_string_lossy());
     }
-    path.to_path_buf()
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
 }
+
+/// Default negative-cache window after a single-flight probe times out so
+/// repeated user clicks or optimistic-lock retries do not stack full `2s` waits.
+pub const DEFAULT_TIMEOUT_BACKOFF_FOR: Duration = Duration::from_secs(30);
 
 /// Runs at most one background free-space probe thread per volume key. Calls
 /// that exceed `timeout` return `TimedOut` while leaving the single in-flight
-/// thread marked running, so a wedged SMB/network mount can never spawn
-/// unbounded threads or block the caller indefinitely.
-#[derive(Default)]
+/// thread marked running and recording a short timeout negative cache, so a
+/// wedged SMB/network mount can never spawn unbounded threads or stall retries.
 pub struct SingleFlightFreeSpaceRunner {
     slots: Mutex<HashMap<PathBuf, Arc<InFlightVolumeProbe>>>,
+    timeout_backoff: Duration,
+}
+
+impl Default for SingleFlightFreeSpaceRunner {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            timeout_backoff: DEFAULT_TIMEOUT_BACKOFF_FOR,
+        }
+    }
 }
 
 impl SingleFlightFreeSpaceRunner {
@@ -284,6 +379,7 @@ impl SingleFlightFreeSpaceRunner {
                         .unwrap_or_else(|err| err.into_inner());
                     if state.generation == generation {
                         state.last = Some(result);
+                        state.timeout_until = None;
                         state.running = false;
                         worker_slot.done.notify_all();
                     }
@@ -310,6 +406,23 @@ impl SingleFlightFreeSpaceRunner {
             return BoundedProbeOutcome::Stopped;
         }
         let key = volume_probe_key(path);
+        // Short-circuit immediately during the timeout negative-cache window so
+        // repeated Resume clicks or lock retries never stack full probe waits.
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            let state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
+            if state
+                .timeout_until
+                .is_some_and(|until| Instant::now() < until)
+            {
+                return BoundedProbeOutcome::TimedOut;
+            }
+        }
         let Some((slot, target_generation)) = self.start_or_join_probe_for_key(probe, path, &key)
         else {
             return BoundedProbeOutcome::Completed(None);
@@ -325,6 +438,7 @@ impl SingleFlightFreeSpaceRunner {
             }
             let now = Instant::now();
             if now >= deadline {
+                state.timeout_until = Some(now + self.timeout_backoff);
                 return BoundedProbeOutcome::TimedOut;
             }
             let wait = deadline
@@ -1058,5 +1172,29 @@ mod tests {
         ));
         assert!(!guard.has_wanted());
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn normalize_windows_volume_key_handles_verbatim_case_and_unc() {
+        assert_eq!(
+            normalize_windows_volume_key_fallback(r"\\?\z:\Student\data"),
+            PathBuf::from(r"Z:\")
+        );
+        assert_eq!(
+            normalize_windows_volume_key_fallback("z:/other/dir"),
+            PathBuf::from(r"Z:\")
+        );
+        assert_eq!(
+            normalize_windows_volume_key_fallback(r"Z:\root"),
+            PathBuf::from(r"Z:\")
+        );
+        assert_eq!(
+            normalize_windows_volume_key_fallback(r"\\?\UNC\FileServer\ShareA\sub\dir"),
+            PathBuf::from(r"\\fileserver\sharea")
+        );
+        assert_eq!(
+            normalize_windows_volume_key_fallback(r"\\FILESERVER\SHAREA\other"),
+            PathBuf::from(r"\\fileserver\sharea")
+        );
     }
 }

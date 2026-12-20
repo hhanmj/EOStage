@@ -4117,6 +4117,7 @@ pub struct ApplicationService {
     /// bounded; never read by production paths.
     catalogue_streaming_max_chunk: std::sync::Mutex<usize>,
     unified_searches: Arc<unified_search::UnifiedSearchRegistry>,
+    scheduler_stop: Mutex<Option<insar_download::SchedulerStopToken>>,
     shutting_down: AtomicBool,
 }
 
@@ -4209,6 +4210,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4532,6 +4534,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4587,6 +4590,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4720,6 +4724,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4774,6 +4779,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4828,6 +4834,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4882,6 +4889,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -4936,6 +4944,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -5014,6 +5023,7 @@ impl ApplicationService {
             optical_preparations: optical_preparation::OpticalPreparationRegistry::default(),
             catalogue_streaming_max_chunk: std::sync::Mutex::new(0),
             unified_searches: Arc::default(),
+            scheduler_stop: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -12783,7 +12793,7 @@ impl ApplicationService {
                             .lock()
                             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
                         Ok(store
-                            .load_task_record(&request.task_id)?
+                            .load_compact_task(&request.task_id)?
                             .map(|record| (record.runtime.revision, record.runtime.status)))
                     });
                 }
@@ -12815,7 +12825,7 @@ impl ApplicationService {
                             .lock()
                             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
                         Ok(store
-                            .load_task_record(&request.task_id)?
+                            .load_compact_task(&request.task_id)?
                             .map(|record| (record.runtime.revision, record.runtime.status)))
                     });
                 }
@@ -12994,6 +13004,16 @@ impl ApplicationService {
         timeout: Duration,
     ) -> Result<bool, ApplicationServiceError> {
         self.shutting_down.store(true, Ordering::SeqCst);
+        // Signal the scheduler coordinator independently of `self.runtime` so
+        // a slow IPC holding the runtime mutex never delays stopping downloads.
+        if let Some(token) = self
+            .scheduler_stop
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            token.signal_stop();
+        }
         let deadline = std::time::Instant::now() + timeout;
         let runtime_taken = loop {
             match self.runtime.try_lock() {
@@ -13879,6 +13899,10 @@ impl ApplicationService {
             .expect("validated persisted DEM settings"),
         );
         scheduler.set_channel_proxy_policies(channel_policies);
+        *self
+            .scheduler_stop
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(scheduler.stop_token());
         Ok(ServiceRuntime {
             store,
             dispatcher: Some(Arc::new(dispatcher)),
