@@ -2487,6 +2487,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "insar-s1-safe"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "md-5",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "insar-service"
 version = "0.1.0"
 dependencies = [
