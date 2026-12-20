@@ -8,7 +8,7 @@ import { I18nProvider, setCurrentLocale } from "../../i18n/index.ts";
 import type { ApplicationTask } from "../../shell/api/types";
 import { DesktopTitlebar } from "./DesktopTitlebar";
 import { DesktopDownloadDrawer, TaskDetailView } from "./DesktopDownloadDrawer";
-import { DownloadTaskRow, clearTaskHierarchyMetaCacheForTest } from "./DownloadTaskRow";
+import { DownloadTaskRow } from "./DownloadTaskRow";
 import { TaskSourceBatchPanel } from "@/components/TaskSourceBatchPanel";
 import { NISAR_RECOVERY_STORAGE_PREFIX } from "@/lib/sourceOperationCoordination";
 import { taskProgressPercent, taskStatusLabel } from "../../shell/api/agentWork";
@@ -4620,117 +4620,6 @@ test("Round-2 Finding 4: event-only NISAR multi-scene task triggers lookup and c
       "canonical filename must NOT show stitch icon when fallback_separate is present",
     );
   } finally {
-    registerTestDesktopShellBridge(fixtureBridge);
-  }
-});
-
-test("collapsed SLC-BURST DownloadTaskRow caches frozen science summary across remount and revision bumps", async () => {
-  clearTaskHierarchyMetaCacheForTest();
-  setCurrentLocale("zh-CN");
-  let pageCalls = 0;
-  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
-  registerTestDesktopShellBridge({
-    ...fixtureBridge,
-    kind: "tauri",
-    application: {
-      ...fixtureBridge.application,
-      taskPage: async (req: { task_id: string; expected_revision: number; page_index: number; page_size: number }) => {
-        pageCalls += 1;
-        return {
-          ok: true,
-          page: {
-            task_id: req.task_id,
-            revision: req.expected_revision,
-            page_index: req.page_index,
-            page_size: req.page_size,
-            total_count: 414,
-            source_total_bytes: null,
-            network_bytes_received: null,
-            items: [
-              {
-                ordinal: 0,
-                checked: true,
-                status: "queued",
-                bytes_completed: 0,
-                total_bytes: null,
-                source_total_bytes: null,
-                bytes_per_second: 0,
-                attempt: 0,
-                destination: null,
-                failure: null,
-                finished_at: null,
-                retryable: false,
-                local_reuse: null,
-                orbit_recheck: null,
-                item: {
-                  item_id: "burst-1-tiff",
-                  provider_id: "asf.catalog",
-                  display_name: "S1A_IW_SLC__1SDV_20261201_001.tiff",
-                  acquisition_datetime: "2026-12-01T00:00:00Z",
-                  footprint_geojson: null,
-                  metadata: {
-                    beam_mode: "IW",
-                    subswath: "IW2",
-                    polarization: "VV",
-                    orbit_direction: "ASCENDING",
-                    relative_orbit: 26,
-                    burst_asset: true,
-                    dataset: "SLC-BURST",
-                  },
-                  payload: {},
-                  asset_access: null,
-                  execution_policy: null,
-                },
-              },
-            ],
-          },
-        };
-      },
-    } as never,
-  });
-  try {
-    const task = makeParentSarTask({
-      task_id: "s1-burst-cache-reuse",
-      revision: 3,
-      name: "Sentinel-1",
-      provider: "ASF",
-      source_provider_id: "asf.catalog",
-      dataset: "SLC-BURST",
-      status: "queued",
-      items_count: 414,
-      completed_items_count: 0,
-      scene_ids: [],
-      scene_items: undefined,
-    });
-    const first = render(
-      <I18nProvider>
-        <DownloadTaskRow task={task} />
-      </I18nProvider>,
-    );
-    await waitFor(() => {
-      assert.equal(pageCalls, 1);
-      assert.equal(
-        first.getByTestId("nisar-subset-plan-summary").textContent,
-        "模式 IW · 条带 IW2 · 极化 VV · 升轨 · Track 26",
-      );
-    });
-    cleanup();
-
-    // Simulate returning to Download Center after a revision bump: instant render, zero extra IPC.
-    const second = render(
-      <I18nProvider>
-        <DownloadTaskRow task={{ ...task, revision: 9, completed_items_count: 6 }} />
-      </I18nProvider>,
-    );
-    assert.equal(
-      second.getByTestId("nisar-subset-plan-summary").textContent,
-      "模式 IW · 条带 IW2 · 极化 VV · 升轨 · Track 26",
-    );
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(pageCalls, 1, "cached frozen science summary must not re-fetch on remount or revision bump");
-  } finally {
-    clearTaskHierarchyMetaCacheForTest();
-    clearTestDesktopShellBridge();
     registerTestDesktopShellBridge(fixtureBridge);
   }
 });

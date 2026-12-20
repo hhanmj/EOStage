@@ -243,36 +243,6 @@ function sceneProgressBarFill(status: TaskLifecycleStatus): string {
   }
 }
 
-interface CachedTaskHierarchyMeta {
-  taskId: string;
-  revision: number;
-  status: TaskLifecycleStatus;
-  items: NisarHierarchyItemInput[];
-  totalCount: number | null;
-  envelope: unknown;
-}
-
-const MAX_TASK_HIERARCHY_META_CACHE = 500;
-const taskHierarchyMetaCache = new Map<string, CachedTaskHierarchyMeta>();
-
-function writeTaskHierarchyMetaCache(entry: CachedTaskHierarchyMeta): void {
-  if (entry.items.length === 0) return;
-  if (taskHierarchyMetaCache.has(entry.taskId)) {
-    taskHierarchyMetaCache.delete(entry.taskId);
-  } else if (taskHierarchyMetaCache.size >= MAX_TASK_HIERARCHY_META_CACHE) {
-    const oldestKey = taskHierarchyMetaCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      taskHierarchyMetaCache.delete(oldestKey);
-    }
-  }
-  taskHierarchyMetaCache.set(entry.taskId, entry);
-}
-
-/** Test-only helper to isolate module-level frozen metadata cache between tests. */
-export function clearTaskHierarchyMetaCacheForTest(): void {
-  taskHierarchyMetaCache.clear();
-}
-
 export function DownloadTaskRow({
   task,
   compact = false,
@@ -313,9 +283,14 @@ export function DownloadTaskRow({
     message: string;
   } | null>(null);
   const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
-  const [nisarMetaState, setNisarMetaState] = useState<CachedTaskHierarchyMeta | null>(
-    () => taskHierarchyMetaCache.get(task.task_id) ?? null,
-  );
+  const [nisarMetaState, setNisarMetaState] = useState<{
+    taskId: string;
+    revision: number;
+    status: TaskLifecycleStatus;
+    items: NisarHierarchyItemInput[];
+    totalCount: number | null;
+    envelope: unknown;
+  } | null>(null);
   const latestTaskRef = useRef(task);
   latestTaskRef.current = task;
   const orbitTasks = independentOrbit ? [task] : companions;
@@ -334,14 +309,14 @@ export function DownloadTaskRow({
     task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
     task.dataset === "POEORB" ||
     task.dataset === "RESORB";
-  const effectiveNisarMetaState =
-    nisarMetaState?.taskId === task.task_id
-      ? nisarMetaState
-      : (taskHierarchyMetaCache.get(task.task_id) ?? null);
   const hasCachedSingleScene =
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
     scenePage.items.length > 0;
+  const hasLoadedNisarMeta =
+    nisarMetaState?.taskId === task.task_id &&
+    nisarMetaState.revision === task.revision &&
+    nisarMetaState.status === task.status;
   const inlineItems: NisarHierarchyItemInput[] =
     (task as { items?: NisarHierarchyItemInput[] | null }).items ??
     (task.scene_items as NisarHierarchyItemInput[] | undefined) ??
@@ -384,31 +359,6 @@ export function DownloadTaskRow({
     taskStitchMeta(task, inlineItems) !== null &&
     !hasInlineCanonicalStitchedOutput &&
     !hasInlineItemDestination;
-  const hasCachedStaticMeta = Boolean(
-    effectiveNisarMetaState && effectiveNisarMetaState.items.length > 0,
-  );
-  const cachedHasStitchOutput =
-    hasCachedStaticMeta &&
-    effectiveNisarMetaState !== null &&
-    (hasCanonicalNisarStitchedOutput(effectiveNisarMetaState.items) ||
-      effectiveNisarMetaState.items.some(
-        (item) => typeof item.destination === "string" && item.destination.trim().length > 0,
-      ));
-  const needsStitchRefreshAtCompleted =
-    needsStitchOutputLoad &&
-    !cachedHasStitchOutput &&
-    (effectiveNisarMetaState?.status !== "completed" ||
-      effectiveNisarMetaState?.revision !== task.revision);
-  const needsSubsetEnvelopeRefresh =
-    isNisarSubsetTask &&
-    !inlineSubsetEnvelope &&
-    !effectiveNisarMetaState?.envelope &&
-    effectiveNisarMetaState?.revision !== task.revision;
-  const hasLoadedNisarMeta =
-    (effectiveNisarMetaState !== null &&
-      effectiveNisarMetaState.revision === task.revision &&
-      effectiveNisarMetaState.status === task.status) ||
-    (hasCachedStaticMeta && !needsStitchRefreshAtCompleted && !needsSubsetEnvelopeRefresh);
   const needNisarMetaAutoLoad =
     (task.category === "scene_download" || task.category === "dem_convert") &&
     !isOrbitTask &&
@@ -538,16 +488,14 @@ export function DownloadTaskRow({
             : null)
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-        const nextMeta: CachedTaskHierarchyMeta = {
+        setNisarMetaState({
           taskId,
           revision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
-        };
-        writeTaskHierarchyMetaCache(nextMeta);
-        setNisarMetaState(nextMeta);
+        });
         if (fetchFullPage) {
           const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
             const rawItemId = result.page.items[index]?.item?.item_id;
@@ -678,16 +626,14 @@ export function DownloadTaskRow({
             : null)
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-        const nextMeta: CachedTaskHierarchyMeta = {
+        setNisarMetaState({
           taskId,
           revision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
-        };
-        writeTaskHierarchyMetaCache(nextMeta);
-        setNisarMetaState(nextMeta);
+        });
         const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
@@ -937,7 +883,10 @@ export function DownloadTaskRow({
   const isGacosWebform = isGacosWebformTask(task);
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
   const isHistoryRow = isTaskHistoryRow(task);
-  const currentNisarState = effectiveNisarMetaState;
+  const currentNisarState =
+    nisarMetaState?.taskId === task.task_id && nisarMetaState.revision === task.revision
+      ? nisarMetaState
+      : null;
   const currentNisarItems: readonly NisarHierarchyItemInput[] =
     currentNisarState && currentNisarState.items.length > 0
       ? currentNisarState.items
