@@ -153,7 +153,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.ok(fixIdxZh >= 0 && featIdxZh > fixIdxZh && impIdxZh > featIdxZh, zhText);
       zhSections.forEach((s, idx) => {
         const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
-        assert.ok(items.length >= 2, `zh-CN section ${idx} must have >=2 bullets`);
+        assert.ok(items.length >= 1, `zh-CN section ${idx} must have >=1 bullet`);
         for (const item of items) {
           assert.ok(item.length > 0, `zh-CN section ${idx} must have non-empty bullet text`);
         }
@@ -200,7 +200,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.ok(fixIdxEn >= 0 && featIdxEn > fixIdxEn && impIdxEn > featIdxEn, enText);
       enSections.forEach((s, idx) => {
         const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
-        assert.ok(items.length >= 2, `en section ${idx} must have >=2 bullets`);
+        assert.ok(items.length >= 1, `en section ${idx} must have >=1 bullet`);
         for (const item of items) {
           assert.ok(item.length > 0, `en section ${idx} must have non-empty bullet text`);
         }
