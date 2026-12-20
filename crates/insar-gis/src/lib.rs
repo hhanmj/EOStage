@@ -57,8 +57,9 @@ pub use stream_ops::{
 pub use vector_ops::VectorProcessRequest;
 
 pub use runtime::{
-    apply_no_window, measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
-    RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
+    apply_no_window, measure_directory_usage, probe_runtime_capabilities, NativeGisRuntimeIdentity,
+    NativeGisRuntimeManifest, RuntimeFileManifest, SubprocessScratchBudget,
+    SubprocessScratchOutcome, REQUIRED_EXTENDED_GIS_DRIVERS, SUPPORTED_GIS_DRIVERS,
 };
 pub use runtime_roots::{
     has_any_runtime_component, probe_gis_runtime_libraries, probe_gis_runtime_loadable,
