@@ -798,6 +798,115 @@ fn a_batch_selection_carries_the_selected_products_asset_access() {
     );
 }
 
+#[test]
+fn load_batch_candidate_items_deduplicates_requested_ids_in_frozen_order() {
+    let database = TempDatabase::new("dedupe-membership");
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        save(&mut store, batch("b-blob", &["x", "y", "z"]));
+    }
+    rewind_to_v38(database.path());
+    {
+        let mut store = TaskStore::open_existing(database.path()).unwrap();
+        save(&mut store, batch("b-rows", &["a", "b", "c"]));
+    }
+
+    let store = TaskStore::open_existing(database.path()).unwrap();
+    let row_items = store
+        .load_batch_candidate_items(
+            "b-rows",
+            &[
+                "c".to_owned(),
+                "a".to_owned(),
+                "c".to_owned(),
+                "a".to_owned(),
+                "c".to_owned(),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+
+    let blob_items = store
+        .load_batch_candidate_items("b-blob", &["z".to_owned(), "x".to_owned(), "z".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        blob_items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "z"]
+    );
+}
+
+#[test]
+fn membership_and_cross_check_queries_use_linear_plans() {
+    let database = TempDatabase::new("linear-query-plan");
+    {
+        let mut store = TaskStore::open(database.path()).unwrap();
+        store
+            .save_search_batch(&StoreSearchBatchRequest {
+                batch: batch("b-plan", &["a", "b"]),
+                workbench: workbench("b-plan"),
+                activate_workbench: true,
+            })
+            .unwrap();
+    }
+    let conn = Connection::open(database.path()).unwrap();
+    let plan_lines = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    let rows_plan = plan_lines(
+        "SELECT c.ordinal, c.item_id, c.item_json \
+         FROM json_each(?2) AS requested \
+         CROSS JOIN search_batch_candidates c \
+           ON c.batch_id = ?1 AND c.item_id = requested.value",
+        &[&"b-plan", &r#"["a"]"#],
+    );
+    assert!(
+        rows_plan
+            .iter()
+            .any(|line| line.contains("batch_id=? AND item_id=?")),
+        "rows query must probe PK by (batch_id, item_id): {rows_plan:?}"
+    );
+    assert_eq!(
+        rows_plan
+            .iter()
+            .filter(|line| line.contains("SCAN "))
+            .count(),
+        1,
+        "rows query must not nest a second SCAN: {rows_plan:?}"
+    );
+
+    let blob_plan = plan_lines(
+        "SELECT json_extract(candidate.value, '$.item_id'), candidate.value \
+         FROM search_batches b \
+         JOIN json_each(b.snapshot_json, '$.candidates') candidate \
+         WHERE b.batch_id = ?1",
+        &[&"b-plan"],
+    );
+    assert_eq!(
+        blob_plan
+            .iter()
+            .filter(|line| line.contains("SCAN "))
+            .count(),
+        1,
+        "blob/cross-check query must perform exactly one linear SCAN: {blob_plan:?}"
+    );
+}
+
 // `json!` is used by the seed helpers above through serde_json::json; keep a
 // direct use so the import is not flagged as unused when tests are trimmed.
 #[test]

@@ -20,6 +20,8 @@
 //! fails closed when the blob disagrees. This keeps the pre-slice-2
 //! fail-closed behavior for a malformed or rewritten blob item.
 
+use std::collections::{HashMap, HashSet};
+
 use insar_core::{FrozenSearchBatch, SnapshotItem};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -308,48 +310,70 @@ pub(crate) fn load_batch_candidate_items_connection(
     if item_ids.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let requested = serde_json::to_string(item_ids).map_err(StoreError::Corrupt)?;
+    let mut unique_ids = Vec::with_capacity(item_ids.len());
+    let mut requested_set = HashSet::with_capacity(item_ids.len());
+    for id in item_ids {
+        if requested_set.insert(id.as_str()) {
+            unique_ids.push(id.as_str());
+        }
+    }
     match kind {
         StoreCandidateKind::Rows => {
+            let requested = serde_json::to_string(&unique_ids).map_err(StoreError::Corrupt)?;
             let mut statement = connection.prepare_cached(
-                "SELECT c.item_id, c.item_json FROM search_batch_candidates c \
-                     JOIN json_each(?2) AS requested ON requested.value = c.item_id \
-                     WHERE c.batch_id = ?1 ORDER BY c.ordinal",
+                "SELECT c.ordinal, c.item_id, c.item_json \
+                 FROM json_each(?2) AS requested \
+                 CROSS JOIN search_batch_candidates c \
+                   ON c.batch_id = ?1 AND c.item_id = requested.value",
             )?;
-            let found = statement
+            let mut found = statement
                 .query_map(params![batch_id, requested], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })?
-                .map(|entry| -> Result<(String, SnapshotItem), StoreError> {
-                    let (item_id, json) = entry?;
-                    Ok((item_id, decode_candidate_json(json)?))
+                .map(|entry| -> Result<(i64, String, SnapshotItem), StoreError> {
+                    let (ordinal, item_id, json) = entry?;
+                    Ok((ordinal, item_id, decode_candidate_json(json)?))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            found.sort_by_key(|(ordinal, _, _)| *ordinal);
+            let found = found
+                .into_iter()
+                .map(|(_, item_id, item)| (item_id, item))
+                .collect::<Vec<_>>();
             // Dual write keeps the blob the frozen authority, so the
             // requested membership must also decode from the blob: a
             // malformed or rewritten blob item fails closed instead of
             // being answered from the rows alone.
-            cross_check_blob_membership(connection, batch_id, &requested, &found)?;
+            cross_check_blob_membership(connection, batch_id, &requested_set, &found)?;
             Ok(Some(found.into_iter().map(|(_, item)| item).collect()))
         }
         StoreCandidateKind::Blob => {
             let mut statement = connection.prepare_cached(
-                "SELECT json_extract(candidate.value, '$.item_id'), candidate.value \
-                     FROM search_batches b \
-                     JOIN json_each(b.snapshot_json, '$.candidates') candidate \
-                     JOIN json_each(?2) AS requested \
-                       ON requested.value = json_extract(candidate.value, '$.item_id') \
-                     WHERE b.batch_id = ?1 ORDER BY CAST(candidate.key AS INTEGER)",
+                "SELECT CAST(candidate.key AS INTEGER), \
+                        json_extract(candidate.value, '$.item_id'), \
+                        candidate.value \
+                 FROM search_batches b \
+                 JOIN json_each(b.snapshot_json, '$.candidates') candidate \
+                 WHERE b.batch_id = ?1",
             )?;
-            let found = statement
-                .query_map(params![batch_id, requested], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .map(|entry| -> Result<(String, SnapshotItem), StoreError> {
-                    let (item_id, json) = entry?;
-                    Ok((item_id, decode_candidate_json(json)?))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut rows = statement.query(params![batch_id])?;
+            let mut found = Vec::with_capacity(requested_set.len());
+            while let Some(row) = rows.next()? {
+                let Some(item_id) = row.get::<_, Option<String>>(1)? else {
+                    continue;
+                };
+                if !requested_set.contains(item_id.as_str()) {
+                    continue;
+                }
+                let ordinal = row.get::<_, i64>(0)?;
+                let json = row.get::<_, String>(2)?;
+                found.push((ordinal, decode_candidate_json(json)?));
+            }
+            found.sort_by_key(|(ordinal, _)| *ordinal);
             Ok(Some(found.into_iter().map(|(_, item)| item).collect()))
         }
     }
@@ -478,37 +502,46 @@ fn cross_check_blob_slice(
 fn cross_check_blob_membership(
     connection: &Connection,
     batch_id: &str,
-    requested_json: &str,
+    requested_set: &HashSet<&str>,
     found: &[(String, SnapshotItem)],
 ) -> Result<(), StoreError> {
+    let mut expected_by_id = HashMap::with_capacity(found.len());
+    for (item_id, item) in found {
+        if expected_by_id.insert(item_id.as_str(), item).is_some() {
+            return Err(StoreError::invalid(
+                "batch candidate rows disagree with the blob membership answer",
+            ));
+        }
+    }
     let mut statement = connection.prepare_cached(
         "SELECT json_extract(candidate.value, '$.item_id'), candidate.value \
          FROM search_batches b \
          JOIN json_each(b.snapshot_json, '$.candidates') candidate \
-         JOIN json_each(?2) AS requested \
-           ON requested.value = json_extract(candidate.value, '$.item_id') \
          WHERE b.batch_id = ?1",
     )?;
-    let blob_items = statement
-        .query_map(params![batch_id, requested_json], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .map(|entry| -> Result<(String, SnapshotItem), StoreError> {
-            let (item_id, json) = entry?;
-            let item = decode_candidate_json(json)?;
-            Ok((item_id, item))
-        })
-        .collect::<Result<Vec<(String, SnapshotItem)>, StoreError>>()?;
-    if blob_items.len() != found.len() {
-        return Err(StoreError::invalid(
-            "batch candidate rows disagree with the blob membership answer",
-        ));
+    let mut rows = statement.query(params![batch_id])?;
+    let mut seen_ids = HashSet::with_capacity(expected_by_id.len());
+    while let Some(row) = rows.next()? {
+        let Some(item_id) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        if !requested_set.contains(item_id.as_str()) {
+            continue;
+        }
+        let Some(expected_item) = expected_by_id.get(item_id.as_str()) else {
+            return Err(StoreError::invalid(
+                "batch candidate rows disagree with the blob membership answer",
+            ));
+        };
+        let json = row.get::<_, String>(1)?;
+        let item = decode_candidate_json(json)?;
+        if !seen_ids.insert(item_id) || &item != *expected_item {
+            return Err(StoreError::invalid(
+                "batch candidate rows disagree with the blob membership answer",
+            ));
+        }
     }
-    let mut blob_items = blob_items;
-    blob_items.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut found = found.to_vec();
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    if blob_items != found {
+    if seen_ids.len() != expected_by_id.len() {
         return Err(StoreError::invalid(
             "batch candidate rows disagree with the blob membership answer",
         ));
