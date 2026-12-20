@@ -1077,6 +1077,7 @@ export function DesktopDownloadDrawer({
           ) : selectedTaskDetail ? (
             /* 任务详情二级视图（同一信息只在这一处详细展示） */
             <TaskDetailView
+              key={selectedTaskDetail.task_id}
               task={allTasks.find((task) => task.task_id === selectedTaskDetail.task_id)!}
               parentTask={(() => {
                 const detailTask = allTasks.find((task) => task.task_id === selectedTaskDetail.task_id);
@@ -2050,6 +2051,17 @@ export function TaskDetailView({
     Extract<Awaited<ReturnType<typeof loadApplicationTaskPage>>, { ok: true }>["page"] | null
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
+  const [pageRefreshError, setPageRefreshError] = useState<{
+    taskId: string;
+    revision: number;
+    message: string;
+  } | null>(null);
+  const [gacosRefreshError, setGacosRefreshError] = useState<{
+    taskId: string;
+    revision: number;
+    message: string;
+  } | null>(null);
+  const [pageRetryVersion, setPageRetryVersion] = useState(0);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
   const [synthesisEvents, setSynthesisEvents] = useState<TaskEventProjection[]>([]);
   const liveSynthSeqRef = useRef(1_000_000_000);
@@ -2071,18 +2083,24 @@ export function TaskDetailView({
 
   const detailKind = useMemo(() => classifyDetailTaskKind(task), [task]);
   const isGacos = detailKind === "gacos";
-  const gacosLatestRecord = gacosStatus?.records?.[gacosStatus.records.length - 1] ?? null;
+  const isCurrentPageError =
+    pageRefreshError?.taskId === task.task_id && pageRefreshError.revision === task.revision;
+  const isCurrentGacosError =
+    gacosRefreshError?.taskId === task.task_id && gacosRefreshError.revision === task.revision;
+  const effectiveGacosStatus =
+    gacosStatus && !isCurrentPageError && !isCurrentGacosError ? gacosStatus : null;
+  const gacosLatestRecord = effectiveGacosStatus?.records?.[effectiveGacosStatus.records.length - 1] ?? null;
   const gacosExplicitlyRejected = Boolean(
-    gacosStatus &&
-      !gacosStatus.application_completed &&
-      (gacosLatestRecord?.state === "rejected" || gacosStatus.task_status === "failed")
+    effectiveGacosStatus &&
+      !effectiveGacosStatus.application_completed &&
+      (gacosLatestRecord?.state === "rejected" || effectiveGacosStatus.task_status === "failed")
   );
   const gacosUncertain = Boolean(
-    gacosStatus &&
-      !gacosStatus.application_completed &&
+    effectiveGacosStatus &&
+      !effectiveGacosStatus.application_completed &&
       !gacosExplicitlyRejected
   );
-  const isGacosSubmitted = isGacosSubmissionConfirmed(task, gacosStatus);
+  const isGacosSubmitted = isGacosSubmissionConfirmed(task, effectiveGacosStatus);
   const supportsSourceBatch = useMemo(() => hasSupportedCatalogSourceBatch(task), [task]);
   const pendingNisarRecovery = hasPendingNisarRecovery(task.task_id);
   const displayTitle = normalizeTaskDisplayName(task);
@@ -2122,16 +2140,31 @@ export function TaskDetailView({
     setCsvExportFeedback(null);
   }, [task.task_id]);
 
+  const retryDetailPage = () => {
+    setPageRefreshError(null);
+    setGacosRefreshError(null);
+    if (!taskPage || taskPage.task_id !== task.task_id || taskPage.revision !== task.revision) {
+      setPageLoading(true);
+    }
+    setPageRetryVersion((current) => current + 1);
+  };
+  const prevDetailTaskIdRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
     activeTaskEpochRef.current += 1;
+    const isSameTask = prevDetailTaskIdRef.current === task.task_id;
+    prevDetailTaskIdRef.current = task.task_id;
     setPathsCopying(false);
     setCsvExporting(false);
-    setTaskPage(null);
-    setEvents([]);
-    setSynthesisEvents([]);
-    setGacosStatus(null);
-    setPageLoading(true);
+    if (!isSameTask) {
+      setTaskPage(null);
+      setPageRefreshError(null);
+      setGacosRefreshError(null);
+      setEvents([]);
+      setSynthesisEvents([]);
+      setGacosStatus(null);
+      setPageLoading(true);
+    }
 
     const loadDetails = async () => {
       try {
@@ -2143,12 +2176,41 @@ export function TaskDetailView({
             page_index: 0,
             page_size: MAX_UI_TASK_PAGE_SIZE,
           });
-          if (!cancelled && pageRes.ok) {
+          if (cancelled) return;
+          if (!pageRes.ok) {
+            if (detailKind === "gacos") setGacosStatus(null);
+            setPageRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message:
+                typeof pageRes.error === "string" && pageRes.error.trim().length > 0
+                  ? pageRes.error.trim()
+                  : resolveTaskActionErrorText(pageRes.error, t("downloads.detail.refreshFailed")),
+            });
+          } else if (
+            pageRes.page.task_id !== task.task_id ||
+            pageRes.page.revision !== task.revision
+          ) {
+            if (detailKind === "gacos") setGacosStatus(null);
+            setPageRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message: t("downloads.detail.refreshFailed"),
+            });
+          } else {
+            setPageRefreshError(null);
             setTaskPage(pageRes.page);
           }
         }
       } catch {
-        // Bridge unavailable or rejected; keep fallback from task summary.
+        if (!cancelled) {
+          if (detailKind === "gacos") setGacosStatus(null);
+          setPageRefreshError({
+            taskId: task.task_id,
+            revision: task.revision,
+            message: t("downloads.detail.refreshFailed"),
+          });
+        }
       } finally {
         if (!cancelled) setPageLoading(false);
       }
@@ -2181,11 +2243,31 @@ export function TaskDetailView({
             : isTauriDesktopHost()
               ? await getGacosRequestStatus(task.task_id)
               : null;
-          if (!cancelled && statusRes && statusRes.ok) {
+          if (cancelled || !statusRes) return;
+          if (!statusRes.ok) {
+            setGacosStatus(null);
+            const rawErr = (statusRes as { error?: unknown }).error;
+            setGacosRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message:
+                typeof rawErr === "string" && rawErr.trim().length > 0
+                  ? rawErr.trim()
+                  : resolveTaskActionErrorText(rawErr, t("downloads.detail.refreshFailed")),
+            });
+          } else {
+            setGacosRefreshError(null);
             setGacosStatus(statusRes as Extract<DesktopGacosSubmissionResult, { ok: true }>);
           }
         } catch {
-          // Ignore unavailable GACOS ledger status.
+          if (!cancelled) {
+            setGacosStatus(null);
+            setGacosRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message: t("downloads.detail.refreshFailed"),
+            });
+          }
         }
       }
     };
@@ -2197,7 +2279,7 @@ export function TaskDetailView({
       setPathsCopying(false);
       setCsvExporting(false);
     };
-  }, [task.task_id, task.revision, detailKind]);
+  }, [task.task_id, task.revision, detailKind, pageRetryVersion, t]);
 
   useEffect(() => {
     setLiveSynthesisEvents([]);
@@ -2257,16 +2339,47 @@ export function TaskDetailView({
     }
   };
 
-  const pageItems = taskPage?.items ?? [];
-  const totalItemCount = taskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
-  const isPageTruncated = Boolean(taskPage && taskPage.total_count > pageItems.length);
+  const hasStalePageAfterError = Boolean(
+    taskPage &&
+      isCurrentPageError &&
+      (taskPage.task_id !== task.task_id || taskPage.revision !== task.revision),
+  );
+  const effectiveTaskPage =
+    taskPage && taskPage.task_id === task.task_id && !hasStalePageAfterError
+      ? taskPage
+      : null;
+  const pageItems = effectiveTaskPage?.items ?? [];
+  const totalItemCount = effectiveTaskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
+  const isPageTruncated = Boolean(effectiveTaskPage && effectiveTaskPage.total_count > pageItems.length);
+  const activeDetailErrorMessage =
+    (isCurrentPageError && pageRefreshError?.message) ||
+    (isCurrentGacosError && gacosRefreshError?.message) ||
+    null;
+  const detailRefreshErrorBanner = activeDetailErrorMessage ? (
+    <div
+      role="alert"
+      data-testid="detail-page-refresh-error"
+      className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+    >
+      <span className="truncate">{activeDetailErrorMessage}</span>
+      <button
+        type="button"
+        data-testid="detail-page-retry-btn"
+        onClick={retryDetailPage}
+        className="shrink-0 inline-flex items-center gap-1 rounded-sp-sm px-2 py-1 font-semibold text-sp-accent-strong hover:bg-sp-surface cursor-pointer"
+      >
+        <RefreshCw aria-hidden className="h-3 w-3" />
+        <span>{t("downloads.row.retryRefresh")}</span>
+      </button>
+    </div>
+  ) : null;
 
   const itemCounts = useMemo(() => {
     if (isGacos) {
-      if (gacosStatus) {
-        const total = Math.max(gacosStatus.request_groups.length, totalItemCount);
-        const completed = gacosStatus.submitted_count;
-        const failed = gacosStatus.records.filter((r) => r.state === "rejected").length;
+      if (effectiveGacosStatus) {
+        const total = Math.max(effectiveGacosStatus.request_groups.length, totalItemCount);
+        const completed = effectiveGacosStatus.submitted_count;
+        const failed = effectiveGacosStatus.records.filter((r) => r.state === "rejected").length;
         return { completed, failed, skipped: 0, total };
       }
       const total = totalItemCount;
@@ -2296,7 +2409,7 @@ export function TaskDetailView({
     const completed = task.completed_items_count ?? (task.status === "completed" ? totalItemCount : 0);
     const failed = task.failed_items_count ?? 0;
     return { completed, failed, skipped: 0, total: totalItemCount };
-  }, [isGacos, gacosStatus, isGacosSubmitted, pageItems, isPageTruncated, totalItemCount, task]);
+  }, [isGacos, effectiveGacosStatus, isGacosSubmitted, pageItems, isPageTruncated, totalItemCount, task]);
 
   const totalDeliveredBytes = useMemo(
     () => computeTaskDetailDeliveredBytes(task, detailKind, pageItems),
@@ -2307,24 +2420,24 @@ export function TaskDetailView({
     detailKind === "dem" ||
     task.task_type === "nisar_subset" ||
     typeof task.network_bytes_received === "number" ||
-    typeof taskPage?.network_bytes_received === "number";
+    typeof effectiveTaskPage?.network_bytes_received === "number";
   const effectiveNetworkBytes =
-    typeof taskPage?.network_bytes_received === "number"
-      ? taskPage.network_bytes_received
+    typeof effectiveTaskPage?.network_bytes_received === "number"
+      ? effectiveTaskPage.network_bytes_received
       : typeof task.network_bytes_received === "number"
         ? task.network_bytes_received
         : null;
 
   const effectiveBbox = useMemo(() => {
     if (task.bbox) return task.bbox;
-    const gacosBbox = gacosStatus?.request_groups?.[0]?.bbox;
+    const gacosBbox = effectiveGacosStatus?.request_groups?.[0]?.bbox;
     if (gacosBbox) return gacosBbox;
     const aoi = task.frozen_search_params?.aoi as Record<string, unknown> | null | undefined;
     if (aoi && typeof aoi.west === "number" && typeof aoi.south === "number" && typeof aoi.east === "number" && typeof aoi.north === "number") {
       return [aoi.west, aoi.south, aoi.east, aoi.north] as [number, number, number, number];
     }
     return null;
-  }, [task.bbox, task.frozen_search_params, gacosStatus]);
+  }, [task.bbox, task.frozen_search_params, effectiveGacosStatus]);
   const bboxLabel = formatTaskBbox(effectiveBbox);
 
   const domainLabel = t(classifyTaskDomain(task).labelKey);
@@ -2337,7 +2450,7 @@ export function TaskDetailView({
   }));
   const detailNisarMeta = nisarTaskHierarchyMeta(task, allPageHierarchyItems, {
     loadedCount: allPageHierarchyItems.length,
-    totalCount: taskPage?.total_count ?? task.items_count ?? null,
+    totalCount: effectiveTaskPage?.total_count ?? task.items_count ?? null,
   });
   const detailEventLikes: readonly TaskEventLike[] = useMemo(
     () => [
@@ -2649,7 +2762,7 @@ export function TaskDetailView({
     const firstItem = pageItems[0]?.item;
     const meta = (firstItem?.metadata ?? {}) as Record<string, unknown>;
     const payload = (firstItem?.payload ?? {}) as Record<string, unknown>;
-    const firstGroup = gacosStatus?.request_groups?.[0];
+    const firstGroup = effectiveGacosStatus?.request_groups?.[0];
     const utcFromGroup =
       firstGroup && typeof firstGroup.hour === "number" && typeof firstGroup.minute === "number"
         ? `${String(firstGroup.hour).padStart(2, "0")}:${String(firstGroup.minute).padStart(2, "0")} UTC`
@@ -2666,7 +2779,7 @@ export function TaskDetailView({
             ? payload.format
             : typeof meta.product_format === "string"
               ? meta.product_format
-              : firstItem || gacosStatus
+              : firstItem || effectiveGacosStatus
                 ? "GeoTIFF"
                 : null;
     const formatRaw =
@@ -2675,7 +2788,7 @@ export function TaskDetailView({
         : rawOutputFormat === "geotiff"
           ? "GeoTIFF"
           : rawOutputFormat;
-    const groups = gacosStatus?.request_groups ?? [];
+    const groups = effectiveGacosStatus?.request_groups ?? [];
     const payloadDates = pageItems.flatMap((entry) => {
       const p = (entry.item.payload ?? {}) as Record<string, unknown>;
       return Array.isArray(p.dates)
@@ -2689,7 +2802,7 @@ export function TaskDetailView({
           ? Array.from(new Set(payloadDates))
           : (task.scene_ids ?? []).filter((id) => !/^GACOS\s*请求\s*\d+$/i.test(id));
     return { utc: utcRaw, format: formatRaw, dates, groups };
-  }, [pageItems, gacosStatus, task.scene_ids]);
+  }, [pageItems, effectiveGacosStatus, task.scene_ids]);
 
   const localizedItemStatus = (rawStatus: string): string => {
     switch (rawStatus.trim().toLowerCase()) {
@@ -2951,7 +3064,7 @@ export function TaskDetailView({
                   {gacosExplicitlyRejected ? t("downloads.detail.gacosRejected") : t("downloads.detail.gacosUncertain")}
                 </div>
                 <p className="text-xs text-sp-text-secondary leading-relaxed">
-                  {gacosStatus?.message || gacosLatestRecord?.reason_code || ""}
+                  {effectiveGacosStatus?.message || gacosLatestRecord?.reason_code || ""}
                 </p>
               </>
             ) : (
@@ -3145,6 +3258,7 @@ export function TaskDetailView({
           className="rounded-card bg-sp-surface p-4 shadow-card border border-sp-line space-y-3"
         >
           <div className="text-xs font-semibold text-sp-text">{t("downloads.detail.gacosSectionTitle")}</div>
+          {detailRefreshErrorBanner}
           {(gacosMeta.utc || gacosMeta.format) && (
             <div className="grid grid-cols-2 gap-3 text-xs">
               {gacosMeta.utc && (
@@ -3199,13 +3313,13 @@ export function TaskDetailView({
               </div>
             </div>
           )}
-          {gacosStatus && gacosStatus.records.length > 0 && (
+          {effectiveGacosStatus && effectiveGacosStatus.records.length > 0 && (
             <div>
               <div className="text-xs text-sp-text-muted mb-2">
-                {t("downloads.detail.gacosAttempts", { count: gacosStatus.records.length })}
+                {t("downloads.detail.gacosAttempts", { count: effectiveGacosStatus.records.length })}
               </div>
               <div className="space-y-2">
-                {gacosStatus.records.map((rec) => {
+                {effectiveGacosStatus.records.map((rec) => {
                   const stateLabel =
                     rec.state === "submitted"
                       ? t("shell.titlebar.taskStatus.gacosSubmitted")
@@ -3261,6 +3375,7 @@ export function TaskDetailView({
               </span>
             </div>
           )}
+          {detailRefreshErrorBanner}
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
@@ -3313,7 +3428,7 @@ export function TaskDetailView({
                 );
               })}
             </div>
-          ) : (task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0) ? (
+          ) : !isCurrentPageError && ((task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0)) ? (
             <div className="space-y-2 max-h-72 overflow-y-auto">
               {(task.scene_items && task.scene_items.length > 0
                 ? task.scene_items.map((item) => ({
@@ -3379,6 +3494,7 @@ export function TaskDetailView({
               <span className="font-semibold text-sp-text">{displayTitle}</span>
             </div>
           )}
+          {detailRefreshErrorBanner}
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
@@ -3674,6 +3790,7 @@ export function TaskDetailView({
                 </div>
               )
             )}
+            {detailRefreshErrorBanner}
             {pageLoading && pageItems.length === 0 ? (
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
@@ -3796,7 +3913,7 @@ export function TaskDetailView({
               ) : (
                 <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
               )
-            ) : task.scene_items && task.scene_items.length > 0 ? (
+            ) : !isCurrentPageError && task.scene_items && task.scene_items.length > 0 ? (
               <div className="space-y-2 max-h-72 overflow-y-auto">
                 {task.scene_items.map((item) => (
                   <div
@@ -3814,7 +3931,7 @@ export function TaskDetailView({
                   </div>
                 ))}
               </div>
-            ) : task.scene_ids && task.scene_ids.length > 0 ? (
+            ) : !isCurrentPageError && task.scene_ids && task.scene_ids.length > 0 ? (
               <div className="max-h-48 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
                 {task.scene_ids.map((id, idx) => {
                   const readableId = formatReadableSceneId(id) || id;

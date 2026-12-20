@@ -8,7 +8,7 @@ import { I18nProvider, setCurrentLocale } from "../../i18n";
 import type { ApplicationTask } from "../../shell/api/types";
 import { DownloadFilterBar } from "./DownloadFilterBar";
 import { taskMatchesStatusFilter } from "./downloadFilterLogic";
-import { sortTaskSceneItemsByPriority } from "./DownloadTaskRow";
+import { DownloadTaskRow } from "./DownloadTaskRow";
 import {
   clearSubsetSizeEstimatesForTest,
   lookupSubsetSizeEstimate,
@@ -107,22 +107,41 @@ test("Round 5.1: DownloadFilterBar 渲染状态 + 数据源双筛选并精准计
   assert.deepEqual(selectedStatuses, ["paused"]);
 });
 
-test("Round 5.2: sortTaskSceneItemsByPriority 将活跃下载置顶，已完成置于排队之后", () => {
-  const sorted = sortTaskSceneItemsByPriority([
-    { scene_id: "done-1", status: "completed" },
-    { scene_id: "cancel-1", status: "cancelled" },
-    { scene_id: "wait-1", status: "queued" },
-    { scene_id: "pause-1", status: "paused" },
-    { scene_id: "err-1", status: "failed" },
-    { scene_id: "active-1", status: "running" },
-    { scene_id: "done-2", status: "completed" },
-    { scene_id: "active-2", status: "subsetting" },
-  ]);
-
-  assert.deepEqual(
-    sorted.map((s) => s.scene_id),
-    ["active-1", "active-2", "err-1", "pause-1", "wait-1", "done-1", "done-2", "cancel-1"]
+test("Round 5.2: DownloadTaskRow 保持分景提交顺序稳定，已完成项不跳到底部", () => {
+  const orderedIds = [
+    "done-1",
+    "cancel-1",
+    "wait-1",
+    "pause-1",
+    "err-1",
+    "active-1",
+    "done-2",
+    "active-2",
+  ];
+  const task = makeTask({
+    task_id: "stable-order-task",
+    items_count: orderedIds.length,
+    scene_items: [
+      { scene_id: "done-1", item_id: "done-1", status: "completed", done_bytes: 100, total_bytes: 100 },
+      { scene_id: "cancel-1", item_id: "cancel-1", status: "cancelled", done_bytes: 0, total_bytes: 100 },
+      { scene_id: "wait-1", item_id: "wait-1", status: "queued", done_bytes: 0, total_bytes: 100 },
+      { scene_id: "pause-1", item_id: "pause-1", status: "paused", done_bytes: 40, total_bytes: 100 },
+      { scene_id: "err-1", item_id: "err-1", status: "failed", done_bytes: 20, total_bytes: 100 },
+      { scene_id: "active-1", item_id: "active-1", status: "running", done_bytes: 50, total_bytes: 100 },
+      { scene_id: "done-2", item_id: "done-2", status: "completed", done_bytes: 100, total_bytes: 100 },
+      { scene_id: "active-2", item_id: "active-2", status: "running", done_bytes: 10, total_bytes: 100 },
+    ],
+  });
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={task} />
+    </I18nProvider>,
   );
+  fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+  const renderedIds = Array.from(view.container.querySelectorAll('[role="listitem"]')).map((el) =>
+    orderedIds.find((id) => (el.textContent ?? "").includes(id)) ?? "",
+  );
+  assert.deepEqual(renderedIds, orderedIds);
 });
 
 test("Round 5.3: 裁剪预估体积在运行中显示「预计 ~」，完成后切换真实磁盘字节", () => {

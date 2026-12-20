@@ -887,3 +887,215 @@ fn terminal_task_page_keeps_last_known_total_and_old_rows_remain_honest() {
     assert_eq!(page.items[1].total_bytes, Some(200));
     assert_eq!(page.items[2].total_bytes, None);
 }
+
+#[test]
+fn task_page_preserves_submission_order_across_pages_when_early_items_complete() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let output_root = database.path().parent().expect("parent").join("burst-out");
+    let item_count = 168usize; // 84 Sentinel-1 Burst .tiff/.xml pairs
+    let candidates: Vec<SnapshotItem> = (0..item_count)
+        .map(|idx| {
+            let burst_idx = idx / 2;
+            let is_xml = idx % 2 == 1;
+            let ext = if is_xml { "xml" } else { "tiff" };
+            let mut candidate = item(&format!("BURST-{burst_idx:03}-{ext}"));
+            candidate.provider_id = "asf.catalog".to_owned();
+            candidate.display_name = format!("3.{ext}");
+            candidate.metadata.insert(
+                "dataset".to_owned(),
+                serde_json::Value::String("SLC-BURST".to_owned()),
+            );
+            candidate.metadata.insert(
+                "size_bytes".to_owned(),
+                serde_json::Value::from(if is_xml { 1_024_u64 } else { 100_000_u64 }),
+            );
+            candidate
+        })
+        .collect();
+    let selected_ids: Vec<String> = candidates.iter().map(|c| c.item_id.clone()).collect();
+    let mut query = Map::new();
+    query.insert(
+        "dataset".to_owned(),
+        serde_json::Value::String("SLC-BURST".to_owned()),
+    );
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            activate_workbench: true,
+            batch: FrozenSearchBatch {
+                schema_version: 1,
+                batch_id: "burst-168-batch".to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                aoi_name: "Burst AOI".to_owned(),
+                aoi_geojson: Some(
+                    json!({
+                        "type": "Polygon",
+                        "coordinates": [[[100, 30], [101, 30], [101, 31], [100, 31], [100, 30]]]
+                    })
+                    .as_object()
+                    .expect("polygon")
+                    .clone(),
+                ),
+                query,
+                search_stats: None,
+                candidates,
+            },
+            workbench: SearchWorkbenchState {
+                batch_id: "burst-168-batch".to_owned(),
+                checked_item_ids: selected_ids.clone(),
+                page_index: 0,
+                page_size: 250,
+                revision: 0,
+            },
+        })
+        .expect("save batch");
+    let created = store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "burst-168-task".to_owned(),
+            batch_id: "burst-168-batch".to_owned(),
+            selected_item_ids: selected_ids.clone(),
+            checked_item_ids: selected_ids.clone(),
+            page_index: 0,
+            page_size: 250,
+            output_root: output_root.clone(),
+            layout: DownloadLayout::Direct,
+            concurrency: 4,
+            created_at: "2026-12-01T00:00:01Z".to_owned(),
+        })
+        .expect("create task");
+    let rev1 = store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "burst-168-task".to_owned(),
+            expected_revision: created.runtime.revision,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ActivateItems,
+                item_ids: vec![
+                    selected_ids[0].clone(),
+                    selected_ids[1].clone(),
+                    selected_ids[2].clone(),
+                    selected_ids[3].clone(),
+                ],
+            },
+            event_id: "activate-first-four".to_owned(),
+            occurred_at: "2026-12-01T00:00:02Z".to_owned(),
+        })
+        .expect("activate");
+    for (idx, item_id) in selected_ids.iter().enumerate().take(2) {
+        store
+            .save_scheduler_download_result(&DownloadItemResult {
+                task_id: "burst-168-task".to_owned(),
+                item_id: item_id.clone(),
+                outcome: DownloadOutcome::Completed,
+                destination: output_root.join(format!("{item_id}.dat")),
+                bytes_written: if idx == 0 { 100_000 } else { 1_024 },
+                attempt_count: 1,
+                failure: None,
+                finished_at: "2026-12-01T00:00:03Z".to_owned(),
+            })
+            .expect("save completed result");
+    }
+    let mut current_rev = rev1.runtime.revision;
+    for (idx, item_id) in selected_ids.iter().enumerate().take(2) {
+        let updated = store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: "burst-168-task".to_owned(),
+                expected_revision: current_rev,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkCompleted,
+                    item_ids: vec![item_id.clone()],
+                },
+                event_id: format!("complete-pair-0-{idx}"),
+                occurred_at: "2026-12-01T00:00:04Z".to_owned(),
+            })
+            .expect("mark pair 0 item completed");
+        current_rev = updated.runtime.revision;
+    }
+    let rev3 = store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "burst-168-task".to_owned(),
+            expected_revision: current_rev,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::ActivateItems,
+                item_ids: vec![selected_ids[4].clone()],
+            },
+            event_id: "activate-fifth".to_owned(),
+            occurred_at: "2026-12-01T00:00:05Z".to_owned(),
+        })
+        .expect("activate fifth");
+    store
+        .save_scheduler_download_result(&DownloadItemResult {
+            task_id: "burst-168-task".to_owned(),
+            item_id: selected_ids[4].clone(),
+            outcome: DownloadOutcome::Failed,
+            destination: output_root.join(format!("{}.dat", selected_ids[4])),
+            bytes_written: 0,
+            attempt_count: 1,
+            failure: Some(DownloadFailure {
+                code: "DL_TIMEOUT".to_owned(),
+                reason_zh: "连接超时".to_owned(),
+                retryable: true,
+            }),
+            finished_at: "2026-12-01T00:00:05Z".to_owned(),
+        })
+        .expect("save failed result");
+    let rev4 = store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "burst-168-task".to_owned(),
+            expected_revision: rev3.runtime.revision,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::MarkFailed,
+                item_ids: vec![selected_ids[4].clone()],
+            },
+            event_id: "fail-pair-2-tiff".to_owned(),
+            occurred_at: "2026-12-01T00:00:06Z".to_owned(),
+        })
+        .expect("mark item 4 failed");
+
+    let page0 = store
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: "burst-168-task".to_owned(),
+            expected_revision: rev4.runtime.revision,
+            page_index: 0,
+            page_size: 100,
+        })
+        .expect("page 0");
+    let page1 = store
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: "burst-168-task".to_owned(),
+            expected_revision: rev4.runtime.revision,
+            page_index: 1,
+            page_size: 100,
+        })
+        .expect("page 1");
+
+    assert_eq!(page0.total_count, 168);
+    assert_eq!(page0.items.len(), 100);
+    assert_eq!(page1.items.len(), 68);
+    let page0_ids: Vec<&str> = page0
+        .items
+        .iter()
+        .map(|entry| entry.item.item_id.as_str())
+        .collect();
+    let page1_ids: Vec<&str> = page1
+        .items
+        .iter()
+        .map(|entry| entry.item.item_id.as_str())
+        .collect();
+    let expected_p0: Vec<&str> = selected_ids[..100].iter().map(String::as_str).collect();
+    let expected_p1: Vec<&str> = selected_ids[100..].iter().map(String::as_str).collect();
+    assert_eq!(page0_ids, expected_p0);
+    assert_eq!(page1_ids, expected_p1);
+    assert_eq!(page0.items[0].ordinal, 0);
+    assert_eq!(page0.items[0].status, DownloadItemStatus::Completed);
+    assert_eq!(page0.items[1].ordinal, 1);
+    assert_eq!(page0.items[1].status, DownloadItemStatus::Completed);
+    assert_eq!(page0.items[2].ordinal, 2);
+    assert_eq!(page0.items[2].status, DownloadItemStatus::Active);
+    assert_eq!(page0.items[4].ordinal, 4);
+    assert_eq!(page0.items[4].status, DownloadItemStatus::Failed);
+    assert_eq!(page0.items[5].ordinal, 5);
+    assert_eq!(page0.items[5].status, DownloadItemStatus::Queued);
+    assert_eq!(page1.items[0].ordinal, 100);
+    assert_eq!(page1.items[67].ordinal, 167);
+}
