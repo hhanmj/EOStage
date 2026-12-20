@@ -1,3 +1,4 @@
+import { isOrbitTaskRecord } from "../../shell/api/orbitTask.ts";
 import { t } from "../../i18n/index.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import type {
@@ -601,13 +602,13 @@ export function taskDataTypeKey(
   task: NisarTaskClassificationInput | null | undefined
 ): string {
   if (!task) return "builtin:other";
+  if (isOrbitTaskRecord(task)) return "builtin:precise_orbit";
   const rawDataset = (task.dataset || "").trim();
   const dataset = rawDataset === "—" || rawDataset === "-" || rawDataset === "--" ? "" : rawDataset;
   const name = (task.name || "").trim();
   const taskType = (task.task_type || "").trim().toLowerCase();
   const providerLower = (task.provider || "").trim().toLowerCase();
   const sourceProviderLower = (task.source_provider_id || "").trim().toLowerCase();
-  const auxKindLower = (task.auxiliary_kind || "").trim().toLowerCase();
 
   if (
     task.category === "dem_convert" ||
@@ -628,9 +629,6 @@ export function taskDataTypeKey(
   if (
     providerLower.includes("orbit") ||
     sourceProviderLower.includes("orbit") ||
-    auxKindLower === "aux_poeorb" ||
-    auxKindLower === "aux_resorb" ||
-    taskType === "orbit" ||
     dataset.toLowerCase().includes("orbit") ||
     dataset.toLowerCase() === "poeorb" ||
     dataset.toLowerCase() === "resorb" ||
@@ -880,6 +878,7 @@ export function isSentinel1BurstTask(
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): boolean {
   if (!task) return false;
+  if (isOrbitTaskRecord(task)) return false;
   if (task.card_summary?.is_burst_task) return true;
   const dsUpper = (task.dataset || "").trim().toUpperCase();
   const taskTypeLower = (task.task_type || "").trim().toLowerCase();
@@ -1231,6 +1230,7 @@ export function computeBurstDisplayCounts(input: {
       : taskStatus === "completed"
         ? itemsCount
         : 0;
+  if (isOrbitTask) return { done: fallbackDone, total: itemsCount, unit: "files" };
   const hasLoadedFullPage =
     isBurstTask &&
     Boolean(
@@ -1282,7 +1282,7 @@ export function computeBurstDisplayCounts(input: {
     return {
       done: fallbackDone,
       total: itemsCount,
-      unit: itemsUnit === "files" || isOrbitTask ? "files" : "scenes",
+      unit: itemsUnit === "files" ? "files" : "scenes",
     };
   }
   // Multi-page task: never clamp total to page-0 length and never estimate
@@ -1310,6 +1310,16 @@ export function taskProductBadgeMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): { label: string; isSubset: boolean; modeLabel: string | null } {
+  const typeKey = taskDataTypeKey(task);
+  if (typeKey === "builtin:precise_orbit") {
+    const auxUpper = (task?.auxiliary_kind || "").trim().toUpperCase();
+    const dsUpper = (task?.dataset || "").trim().toUpperCase();
+    return {
+      label: auxUpper === "AUX_RESORB" || dsUpper === "RESORB" ? "RESORB" : "POEORB",
+      isSubset: false,
+      modeLabel: null,
+    };
+  }
   const nisarMeta = nisarTaskHierarchyMeta(task, extraItems);
   if (nisarMeta) {
     return {
@@ -1321,16 +1331,6 @@ export function taskProductBadgeMeta(
   if (isSentinel1BurstTask(task, extraItems)) {
     return {
       label: "SLC-BURST",
-      isSubset: false,
-      modeLabel: null,
-    };
-  }
-  const typeKey = taskDataTypeKey(task);
-  if (typeKey === "builtin:precise_orbit") {
-    const auxUpper = (task?.auxiliary_kind || "").trim().toUpperCase();
-    const dsUpper = (task?.dataset || "").trim().toUpperCase();
-    return {
-      label: auxUpper === "AUX_RESORB" || dsUpper === "RESORB" ? "RESORB" : "POEORB",
       isSubset: false,
       modeLabel: null,
     };
@@ -1466,14 +1466,14 @@ export function normalizeTaskDisplayName(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): string {
+  if (taskDataTypeKey(task) === "builtin:precise_orbit") {
+    return t("downloads.row.preciseOrbitTitle");
+  }
   if (isNisarRadarTask(task)) {
     return "NISAR";
   }
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
-  }
-  if (taskDataTypeKey(task) === "builtin:precise_orbit") {
-    return t("downloads.row.preciseOrbitTitle");
   }
   const rawName = (task?.name || "").trim();
   const fallbackDs = (task?.dataset || "").trim();

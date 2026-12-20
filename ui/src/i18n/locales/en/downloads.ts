@@ -342,6 +342,7 @@ export const downloads: Messages["downloads"] = {
     createdAt: "Created {time}",
     finishedAt: "Finished {time}",
     directoryLabel: "Directory {path}",
+    singleOrbitLabel: "Orbit: {name}",
     singleSceneLabel: "Scene: {name}",
     pinnedBadge: "Pinned",
     unpinTaskAria: "Unpin task",

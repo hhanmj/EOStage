@@ -525,6 +525,16 @@ pub(crate) struct CachedTaskSnapshotHeader {
     pub(crate) card_summary_attempted: bool,
 }
 
+fn needs_card_backfill(cs: &insar_core::TaskCardSummaryV1, provider: &str) -> bool {
+    (cs.is_burst_task && cs.burst_logical_count.is_none())
+        || (crate::card_summary::is_orbit_task(None, None, provider)
+            && (cs.is_burst_task
+                || cs
+                    .single_scene_name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("::ASSET::"))))
+}
+
 #[derive(Debug)]
 struct TaskRow {
     task_id: String,
@@ -1251,13 +1261,13 @@ impl TaskStore {
         items.truncate(request.page_size as usize);
         keys.truncate(request.page_size as usize);
         for item in &mut items {
-            let needs_burst_backfill = item.task.selected_count > 0
+            let needs_backfill = item.task.selected_count > 0
                 && item
                     .task
                     .card_summary
                     .as_ref()
-                    .is_some_and(|cs| cs.is_burst_task && cs.burst_logical_count.is_none());
-            if item.task.card_summary.is_none() || needs_burst_backfill {
+                    .is_some_and(|cs| needs_card_backfill(cs, &item.task.provider_id));
+            if item.task.card_summary.is_none() || needs_backfill {
                 self.backfill_history_card_summary_row(&mut item.task)?;
             }
         }
@@ -3389,7 +3399,7 @@ impl TaskStore {
                     if cached
                         .card_summary
                         .as_ref()
-                        .is_some_and(|cs| cs.is_burst_task && cs.burst_logical_count.is_none())
+                        .is_some_and(|cs| needs_card_backfill(cs, &row.provider_id))
                     {
                         None
                     } else if cached.card_summary.is_some()
@@ -3401,9 +3411,8 @@ impl TaskStore {
                     }
                 } else if let Some(raw) = row.card_summary_json.as_deref() {
                     if let Ok(parsed) = crate::parse_card_summary_json(raw) {
-                        let needs_burst_backfill =
-                            parsed.is_burst_task && parsed.burst_logical_count.is_none();
-                        if needs_burst_backfill {
+                        let needs_backfill = needs_card_backfill(&parsed, &row.provider_id);
+                        if needs_backfill {
                             None
                         } else {
                             cached.card_summary_raw = row.card_summary_json.clone();
@@ -3528,7 +3537,7 @@ impl TaskStore {
             .card_summary_json
             .as_deref()
             .and_then(|raw| crate::parse_card_summary_json(raw).ok())
-            .filter(|cs| !(cs.is_burst_task && cs.burst_logical_count.is_none()));
+            .filter(|cs| !needs_card_backfill(cs, &row.provider_id));
 
         let (projection, maybe_cached) = match decoded {
             StoredTaskSnapshot::CompactV2(snapshot) => {

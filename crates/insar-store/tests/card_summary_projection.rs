@@ -1597,3 +1597,45 @@ fn reused_burst_pairs_count_until_reacquired() {
         );
     }
 }
+
+#[test]
+fn orbit_overrides_parent_burst_on_create_and_cold_restore() {
+    let db = TempDatabase::new("orbit-burst");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    let raw = "IW1_111436-BURST::ASSET::IW1_111436-BURST:0.tiff";
+    let file = "S1D_OPER_AUX_POEORB_OPOD_20261218T071415.EOF";
+    seed_batch_and_create_task(
+        &mut store,
+        SeedTaskSpec {
+            task_id: "orbit-burst",
+            batch_id: "orbit-batch",
+            provider_id: "sentinel1.orbit",
+            query: map(json!({"dataset":"SLC-BURST","auxiliary_kind":"AUX_POEORB"})),
+            candidates: vec![make_item(
+                "orbit-item",
+                "sentinel1.orbit",
+                raw,
+                map(
+                    json!({"dataset":"SLC-BURST","scene_id":raw,"destination":format!("/orbit/{file}")}),
+                ),
+                Map::new(),
+            )],
+            layout: DownloadLayout::Direct,
+            created_at: "2026-12-01T00:00:00Z",
+        },
+    );
+    for legacy in [false, true] {
+        if legacy {
+            drop(store);
+            let conn = Connection::open(db.path()).unwrap();
+            conn.execute("UPDATE task_snapshots SET card_summary_json = ?1", [json!({"schema_version":1,"is_burst_task":true,"burst_logical_count":1,"burst_completed_count":1,"single_scene_name":raw}).to_string()]).unwrap();
+            drop(conn);
+            store = TaskStore::open(db.path()).unwrap();
+        }
+        let restored = store.core_restore(true).unwrap();
+        let cs = restored.tasks[0].card_summary.as_ref().unwrap();
+        assert!(!cs.is_burst_task);
+        assert_eq!(cs.burst_logical_count, None);
+        assert_eq!(cs.single_scene_name.as_deref(), Some(file));
+    }
+}

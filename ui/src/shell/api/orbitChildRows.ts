@@ -45,25 +45,7 @@ export function groupOrbitCompanionTasks(tasks: ApplicationTask[]): OrbitTaskGro
   return tasks.map((task) => ({ task, companions: [] }));
 }
 
-export function isOrbitTaskRecord(
-  task: Pick<ApplicationTask, "auxiliary_kind" | "source_provider_id" | "dataset" | "task_type" | "provider">
-): boolean {
-  const auxLower = (task.auxiliary_kind ?? "").trim().toLowerCase();
-  const spLower = (task.source_provider_id ?? "").trim().toLowerCase();
-  const dsLower = (task.dataset ?? "").trim().toLowerCase();
-  const ttLower = (task.task_type ?? "").trim().toLowerCase();
-  const provLower = (task.provider ?? "").trim().toLowerCase();
-  return (
-    auxLower === "aux_poeorb" ||
-    auxLower === "aux_resorb" ||
-    spLower === "orbit.sentinel-1.poeorb.v1" ||
-    spLower === "sentinel1.orbit" ||
-    provLower === "sentinel1.orbit" ||
-    ttLower === "orbit" ||
-    dsLower === "poeorb" ||
-    dsLower === "resorb"
-  );
-}
+export { isOrbitTaskRecord } from "./orbitTask.ts";
 
 export function isOrbitCompanion(task: ApplicationTask): boolean {
   return task.auxiliary_kind === ORBIT_AUXILIARY_KIND && Boolean(task.source_task_id?.trim());
@@ -157,10 +139,14 @@ export function isOrbitPublicationLate(recheck: OrbitRecheckInfo | null | undefi
   return Number.isFinite(deadline) && now >= deadline - 35 * 24 * 60 * 60 * 1000;
 }
 
+export function orbitFileName(item: TaskSceneItem): string | null {
+  return extractEofFileName(item.destination) ?? extractEofFileName(item.orbit_recheck?.expected_file_name);
+}
+
 export function orbitFileInfoLines(item: TaskSceneItem): string[] {
   const recheck = isPoeorb(item) ? item.orbit_recheck : null;
-  const fileName = recheck?.expected_file_name?.trim() || extractEofFileName(item.destination);
-  const lines = fileName ? [fileName] : [item.scene_id, t("downloads.orbit.fileNameAfterRelease")];
+  const fileName = orbitFileName(item);
+  const lines = fileName ? [fileName] : [item.scene_id.split("::ASSET::")[0], t("downloads.orbit.fileNameAfterRelease")];
   if (recheck?.state === "exhausted") {
     lines.push(t("downloads.orbit.exhausted"));
   } else if (item.status === "failed" && item.failure) {

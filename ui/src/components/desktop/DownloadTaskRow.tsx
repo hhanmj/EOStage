@@ -40,6 +40,7 @@ import {
 } from "../../shell/api/taskLogic.ts";
 import {
   isOrbitTaskRecord,
+  orbitFileName,
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
@@ -1225,16 +1226,18 @@ export function DownloadTaskRow({
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
   const materializedSingleScene =
     !isGacosWebform ? (task.card_summary?.single_scene_name ?? null) : null;
+  const orbitItem = isOrbitTask ? orbitPages[task.task_id]?.items[0] ?? task.scene_items?.[0] : null;
   const rawSingleSceneName =
     !isGacosWebform && sceneCount === 1
-      ? materializedSingleScene ||
+      ? (orbitItem && orbitFileName(orbitItem)) ||
+        materializedSingleScene ||
         sceneItems?.[0]?.scene_id ||
         cachedSingleSceneId ||
         task.scene_ids?.[0] ||
         null
       : null;
   const singleSceneName = rawSingleSceneName
-    ? formatReadableSceneId(rawSingleSceneName) || rawSingleSceneName
+    ? formatReadableSceneId(rawSingleSceneName)
     : null;
 
   const hasTotalBytes =
@@ -1382,7 +1385,7 @@ export function DownloadTaskRow({
     task.dataset &&
     !shouldHideRedundantDatasetToken(task.dataset) &&
     !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST") &&
-    !(isOrbitTask && task.dataset.trim().toUpperCase() === badgeMeta.label.toUpperCase())
+    !isOrbitTask
   ) {
     line2Parts.push({ text: task.dataset });
   }
@@ -1648,7 +1651,7 @@ export function DownloadTaskRow({
               className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              <MiddleTruncateText text={t("downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full" title={singleSceneName} />
+              <MiddleTruncateText text={t(isOrbitTask ? "downloads.row.singleOrbitLabel" : "downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full" title={singleSceneName} />
             </div>
           ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
             <div

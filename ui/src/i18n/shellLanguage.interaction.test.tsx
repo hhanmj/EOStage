@@ -488,6 +488,33 @@ test("SLC-BURST and independent companion AUX_POEORB cards render logical counts
     updated_at: "2026-12-01T01:05:00Z",
   };
 
+  const rawOrbitScene = "IW1_111436-BURST::ASSET::IW1_111436-BURST:0.tiff";
+  for (const [locale, title, prefix, count] of [
+    ["zh-CN", "Sentinel-1 精密轨道", "轨道", "1/1 文件"],
+    ["en", "Sentinel-1 Precise Orbit", "Orbit", "1/1 files"],
+    ["ja", "Sentinel-1 精密軌道", "軌道", "1/1 ファイル"],
+  ] as const) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+    for (const legacy of [true, false]) {
+      const task = {
+        ...orbitTask, dataset: "SLC-BURST", name: "Sentinel-1", provider: "sentinel1.orbit",
+        scene_ids: [rawOrbitScene],
+        card_summary: {
+          schema_version: 1, is_burst_task: legacy, burst_logical_count: legacy ? 1 : null,
+          single_scene_name: legacy ? rawOrbitScene : eofName,
+        },
+      };
+      const view = render(<I18nProvider><DownloadTaskRow task={task} compact={false} /></I18nProvider>);
+      const text = view.container.textContent ?? "";
+      assert.ok(text.includes(title), text);
+      assert.equal(view.getAllByText(/^POEORB$/).length, 1);
+      assert.ok(text.includes(count), text);
+      assert.ok(text.includes(prefix + ": " + (legacy ? "IW1_111436-BURST" : eofName)), text);
+      assert.doesNotMatch(text, /SLC-BURST|::ASSET::|0\.tiff|影像:|Scene:|シーン:/);
+      cleanup();
+    }
+  }
+
   for (const locale of ["en", "ja"] as const) {
     window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
 

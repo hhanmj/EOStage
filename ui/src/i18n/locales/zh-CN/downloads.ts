@@ -336,6 +336,7 @@ export const downloads = {
     createdAt: "创建时间 {time}",
     finishedAt: "结束时间 {time}",
     directoryLabel: "目录 {path}",
+    singleOrbitLabel: "轨道: {name}",
     singleSceneLabel: "影像: {name}",
     pinnedBadge: "置顶",
     unpinTaskAria: "取消置顶",

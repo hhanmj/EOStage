@@ -338,6 +338,7 @@ export const downloads: Messages["downloads"] = {
     createdAt: "作成日時 {time}",
     finishedAt: "完了日時 {time}",
     directoryLabel: "フォルダ {path}",
+    singleOrbitLabel: "軌道: {name}",
     singleSceneLabel: "シーン: {name}",
     pinnedBadge: "固定",
     unpinTaskAria: "固定を解除",

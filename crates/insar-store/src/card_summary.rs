@@ -259,7 +259,7 @@ fn resolve_source_provider_id<'a>(
         .unwrap_or(provider_id)
 }
 
-fn is_orbit_task(
+pub(crate) fn is_orbit_task(
     auxiliary_kind: Option<&str>,
     dataset_id: Option<&str>,
     source_provider_id: &str,
@@ -1952,7 +1952,11 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
     let auxiliary_kind = ctx
         .operation
         .and_then(|op| json_str(op.payload.get("auxiliary_kind")));
-    let orbit = is_orbit_task(auxiliary_kind, ctx.dataset_id, source_provider_id);
+    let orbit = is_orbit_task(auxiliary_kind, ctx.dataset_id, source_provider_id)
+        || is_orbit_task(None, None, ctx.provider_id)
+        || ctx
+            .task_type
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("orbit"));
 
     let selected_count = if !ctx.selected_item_ids.is_empty() {
         ctx.selected_item_ids.len()
@@ -1962,23 +1966,40 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
     let single_scene_name = if selected_count == 1 {
         selected_items.first().and_then(|item| {
             let dest = item_effective_destination(item, ctx.destinations_by_item);
+            if orbit {
+                let expected = item_metadata(item)
+                    .and_then(|m| m.get("orbit_recheck"))
+                    .and_then(|r| json_str(r.get("expected_file_name")));
+                if let Some(file) = [dest, expected, Some(item.display_name.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| path.trim().rsplit(['/', '\\']).next())
+                    .find(|name| {
+                        name.to_ascii_uppercase().ends_with(".EOF") && !name.contains("::ASSET::")
+                    })
+                {
+                    return Some(truncate_unicode_and_utf16(file, 256));
+                }
+                return format_readable_scene_id(item, dest)
+                    .and_then(|name| name.split("::ASSET::").next().map(str::to_owned))
+                    .filter(|name| !name.is_empty());
+            }
             format_readable_scene_id(item, dest)
         })
     } else {
         None
     };
 
-    let mut is_burst_task = ctx.dataset_id.is_some_and(|ds| {
-        ds.to_ascii_uppercase().contains("SLC-BURST") || ds.eq_ignore_ascii_case("S1-BURST")
-    }) || ctx
-        .task_type
-        .is_some_and(|tt| tt.to_ascii_lowercase().contains("burst"));
-    if !is_burst_task {
-        is_burst_task = selected_items.iter().any(|item| {
-            let dest = item_effective_destination(item, ctx.destinations_by_item);
-            is_burst_entry(&item.display_name, item_metadata(item), dest)
-        });
-    }
+    let is_burst_task = !orbit
+        && (ctx.dataset_id.is_some_and(|ds| {
+            ds.to_ascii_uppercase().contains("SLC-BURST") || ds.eq_ignore_ascii_case("S1-BURST")
+        }) || ctx
+            .task_type
+            .is_some_and(|tt| tt.to_ascii_lowercase().contains("burst"))
+            || selected_items.iter().any(|item| {
+                let dest = item_effective_destination(item, ctx.destinations_by_item);
+                is_burst_entry(&item.display_name, item_metadata(item), dest)
+            }));
 
     let is_nisar = is_nisar_radar_task(
         ctx.dataset_id,
