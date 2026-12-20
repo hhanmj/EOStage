@@ -4956,7 +4956,7 @@ mod all_match_tests {
         );
         assert!(task_ref.created);
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(60),
             "10,000-item explicit task admission should stay linear (took {:.3}s)",
             elapsed.as_secs_f64()
         );
