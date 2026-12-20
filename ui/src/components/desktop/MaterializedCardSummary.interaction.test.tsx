@@ -476,3 +476,103 @@ test("DownloadTaskRow shows stitch badge for completed card_summary with has_can
     "fallback_separate must never light up stitch badge even when has_canonical_output is true",
   );
 });
+
+test("DownloadTaskRow preserves event-backed card_summary stitch badge across expand with plain items and re-collapse", async () => {
+  const spy = makeBridgeSpy([
+    {
+      ordinal: 0,
+      checked: true,
+      status: "completed",
+      bytes_completed: 512,
+      total_bytes: 512,
+      source_total_bytes: null,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: "/tmp/out/raw_granule_1.h5",
+      failure: null,
+      finished_at: "2026-12-01T00:01:00Z",
+      retryable: false,
+      local_reuse: null,
+      orbit_recheck: null,
+      item: {
+        item_id: "plain-1",
+        provider_id: "asf.nisar",
+        display_name: "NISAR_L2_PR_GCOV_001_042_A_001_2005_DHDH_A",
+        acquisition_datetime: null,
+        footprint_geojson: null,
+        // Intentionally lacks stitch flags, canonical filenames, and task_events
+        metadata: { dataset: "NISAR", processing_level: "GCOV" },
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+    },
+  ]);
+
+  const eventBackedTask: ApplicationTask = {
+    task_id: "t-event-only-stitched",
+    revision: 5,
+    category: "scene_download",
+    name: "NISAR Event-Only Stitch",
+    provider: "ASF",
+    source_provider_id: "asf.nisar",
+    dataset: "NISAR",
+    task_type: "nisar_complete",
+    status: "completed",
+    done_bytes: 1024,
+    total_bytes: 1024,
+    items_count: 2,
+    completed_items_count: 2,
+    failed_items_count: 0,
+    card_summary: emptyCardSummary({
+      nisar_bands: vlist(["L-Band"]),
+      nisar_bands_complete: true,
+      nisar_product_types: vlist(["GCOV"]),
+      nisar_product_types_complete: true,
+      stitch_outcome: {
+        mode: "l2_mosaic",
+        status: "stitched",
+        has_canonical_output: false,
+        constituent_frames: ["001", "002"],
+        frame_span: "F001-002",
+        frame_count: 2,
+        scene_count: 2,
+      },
+    }),
+  };
+
+  const view = render(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(DownloadTaskRow, { task: eventBackedTask, onAction: () => {} }),
+    ),
+  );
+  await flushMicrotasks();
+
+  assert.strictEqual(spy.getTaskPageCalls(), 0);
+  assert.strictEqual(spy.getTaskEventsCalls(), 0);
+  assert.ok(
+    view.container.querySelector('[data-task-id="t-event-only-stitched"] [data-testid="stitch-badge"]'),
+    "collapsed card displays stitch badge from card_summary.stitch_outcome",
+  );
+
+  // Expand to load plain source items lacking synthesis metadata
+  const toggle = view.container.querySelector('button[aria-expanded]') as HTMLButtonElement;
+  fireEvent.click(toggle);
+  await flushMicrotasks();
+  assert.strictEqual(spy.getTaskPageCalls(), 1, "expanding fetches scene page 0");
+  assert.strictEqual(spy.getTaskEventsCalls(), 0);
+  assert.ok(
+    view.container.querySelector('[data-task-id="t-event-only-stitched"] [data-testid="stitch-badge"]'),
+    "stitch badge remains visible while expanded with plain source items",
+  );
+
+  // Collapse again -> stitch badge must remain visible
+  fireEvent.click(toggle);
+  await flushMicrotasks();
+  assert.ok(
+    view.container.querySelector('[data-task-id="t-event-only-stitched"] [data-testid="stitch-badge"]'),
+    "stitch badge remains visible after re-collapsing",
+  );
+});

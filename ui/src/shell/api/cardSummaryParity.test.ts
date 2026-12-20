@@ -4,8 +4,10 @@ import { setCurrentLocale } from "../../i18n/index.ts";
 import {
   isSentinel1BurstTask,
   nisarTaskHierarchyMeta,
+  taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
+  taskStitchMeta,
   type NisarTaskClassificationInput,
 } from "../../components/desktop/downloadFilterLogic.ts";
 import { parseTaskCardSummaryV1 } from "../../lib/taskCardSummaryParser.ts";
@@ -494,4 +496,54 @@ test("parseTaskCardSummaryV1 measures string lengths by Unicode code points (acc
     ),
     undefined,
   );
+});
+
+test("taskStitchMeta and taskMultiframeSynthesisSummary preserve card_summary stitch_outcome when plain items load and detect nisar_rslc_concat_adjacent_frames", () => {
+  const taskWithEventOnlyStitch = {
+    dataset: "NISAR",
+    source_provider_id: "asf.nisar",
+    card_summary: emptyCardSummary({
+      stitch_outcome: {
+        mode: "l2_mosaic",
+        status: "stitched",
+        has_canonical_output: false,
+        constituent_frames: ["001", "002"],
+        frame_span: "F001-002",
+        frame_count: 2,
+        scene_count: 2,
+      },
+    }),
+  };
+  const plainItems = [
+    { display_name: "raw_scene_1.h5", metadata: { dataset: "NISAR" } },
+    { display_name: "raw_scene_2.h5", metadata: { dataset: "NISAR" } },
+  ];
+  const synth = taskMultiframeSynthesisSummary(taskWithEventOnlyStitch, plainItems, []);
+  assert.strictEqual(synth.hasAnyCompleted, true);
+  assert.strictEqual(synth.completedMode, "l2_mosaic");
+  const meta = taskStitchMeta(taskWithEventOnlyStitch, plainItems, []);
+  assert.deepStrictEqual(meta, {
+    mode: "l2_mosaic",
+    constituentFrames: ["001", "002"],
+    frameSpan: "F001-002",
+    frameCount: 2,
+    sceneCount: 2,
+  });
+
+  const externalConcatMeta = taskStitchMeta(
+    {
+      dataset: "nisar_hdf5_subset",
+      items: [
+        {
+          metadata: {
+            dataset: "nisar_hdf5_subset",
+            nisar_rslc_concat_adjacent_frames: true,
+          },
+        },
+      ],
+    },
+    null,
+    null,
+  );
+  assert.strictEqual(externalConcatMeta?.mode, "rslc_concat");
 });

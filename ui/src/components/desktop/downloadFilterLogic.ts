@@ -1,6 +1,7 @@
 import { t } from "../../i18n/index.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import type {
+  TaskCardSummaryStitchOutcome,
   TaskCardSummaryV1,
   TaskCardSummaryValueList,
 } from "../../lib/generated/v3-contracts.ts";
@@ -3255,7 +3256,12 @@ function readModeFromRecord(record: Record<string, unknown> | null | undefined):
     if (lm.includes("rslc") || lm.includes("concat")) return "rslc_concat";
     if (lm.includes("mosaic") || lm.includes("l2")) return "l2_mosaic";
   }
-  if (readBoolFlag(record, "concat_adjacent_rslc_frames")) return "rslc_concat";
+  if (
+    readBoolFlag(record, "concat_adjacent_rslc_frames") ||
+    readBoolFlag(record, "nisar_rslc_concat_adjacent_frames")
+  ) {
+    return "rslc_concat";
+  }
   if (readBoolFlag(record, "mosaic_adjacent_frames")) return "l2_mosaic";
   return null;
 }
@@ -3374,6 +3380,60 @@ function absorbMultiframeRecordIntoMap(
   return recMode;
 }
 
+function synthesisSummaryFromCardSummary(
+  so: TaskCardSummaryStitchOutcome | null | undefined,
+): TaskMultiframeSynthesisSummary {
+  if (!so) {
+    return {
+      hasAnyFallback: false,
+      hasAnyCompleted: false,
+      isMixed: false,
+      fallbackGroupCount: 0,
+      completedGroupCount: 0,
+      fallbackMeta: null,
+      completedMode: null,
+    };
+  }
+  const hasAnyFallback = so.status === "fallback_separate" || so.status === "mixed";
+  const hasAnyCompleted = so.status === "stitched" || so.status === "mixed";
+  const isMixed = so.status === "mixed";
+  return {
+    hasAnyFallback,
+    hasAnyCompleted,
+    isMixed,
+    fallbackGroupCount: hasAnyFallback ? 1 : 0,
+    completedGroupCount: hasAnyCompleted ? 1 : 0,
+    fallbackMeta: hasAnyFallback
+      ? {
+          mode: so.mode,
+          code: null,
+          reason: resolveMultiframeFallbackReason(null),
+          frameSpan: so.frame_span ?? null,
+          constituentFrames: [...so.constituent_frames],
+          fallbackGroupCount: 1,
+          completedGroupCount: hasAnyCompleted ? 1 : 0,
+          isMixed,
+        }
+      : null,
+    completedMode: hasAnyCompleted ? so.mode : null,
+  };
+}
+
+function stitchMetaFromCardSummary(
+  so: TaskCardSummaryStitchOutcome | null | undefined,
+): TaskStitchMeta | null {
+  if (!so || so.status === "fallback_separate") {
+    return null;
+  }
+  return {
+    mode: so.mode,
+    constituentFrames: [...so.constituent_frames],
+    frameSpan: so.frame_span ?? null,
+    frameCount: so.frame_count ?? null,
+    sceneCount: so.scene_count ?? null,
+  };
+}
+
 /**
  * Resolves latest multiframe synthesis outcome independently per `group_id`.
  * A newer successful event for group X supersedes an earlier `fallback_separate` for group X,
@@ -3385,15 +3445,7 @@ export function taskMultiframeSynthesisSummary(
   events?: readonly TaskEventLike[] | null,
 ): TaskMultiframeSynthesisSummary {
   if (!task) {
-    return {
-      hasAnyFallback: false,
-      hasAnyCompleted: false,
-      isMixed: false,
-      fallbackGroupCount: 0,
-      completedGroupCount: 0,
-      fallbackMeta: null,
-      completedMode: null,
-    };
+    return synthesisSummaryFromCardSummary(null);
   }
   const hasExtraOrEvents =
     (Array.isArray(extraItems) ? extraItems.length > 0 : Boolean(extraItems)) ||
@@ -3401,41 +3453,7 @@ export function taskMultiframeSynthesisSummary(
     (task.scene_items?.length ?? 0) > 0 ||
     (events?.length ?? 0) > 0;
   if (task.card_summary && !hasExtraOrEvents) {
-    const so = task.card_summary.stitch_outcome;
-    if (!so) {
-      return {
-        hasAnyFallback: false,
-        hasAnyCompleted: false,
-        isMixed: false,
-        fallbackGroupCount: 0,
-        completedGroupCount: 0,
-        fallbackMeta: null,
-        completedMode: null,
-      };
-    }
-    const hasAnyFallback = so.status === "fallback_separate" || so.status === "mixed";
-    const hasAnyCompleted = so.status === "stitched" || so.status === "mixed";
-    const isMixed = so.status === "mixed";
-    return {
-      hasAnyFallback,
-      hasAnyCompleted,
-      isMixed,
-      fallbackGroupCount: hasAnyFallback ? 1 : 0,
-      completedGroupCount: hasAnyCompleted ? 1 : 0,
-      fallbackMeta: hasAnyFallback
-        ? {
-            mode: so.mode,
-            code: null,
-            reason: resolveMultiframeFallbackReason(null),
-            frameSpan: so.frame_span ?? null,
-            constituentFrames: [...so.constituent_frames],
-            fallbackGroupCount: 1,
-            completedGroupCount: hasAnyCompleted ? 1 : 0,
-            isMixed,
-          }
-        : null,
-      completedMode: hasAnyCompleted ? so.mode : null,
-    };
+    return synthesisSummaryFromCardSummary(task.card_summary.stitch_outcome);
   }
   const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
     ? []
@@ -3462,8 +3480,14 @@ export function taskMultiframeSynthesisSummary(
     if (!meta) continue;
     inferredMode = absorbMultiframeRecordIntoMap(meta, byGroup, inferredMode);
     if (!inferredMode) {
-      if (readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames")) inferredMode = "rslc_concat";
-      else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) inferredMode = "l2_mosaic";
+      if (
+        readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames") ||
+        readEnvelopeBoolFlag(meta, "nisar_rslc_concat_adjacent_frames")
+      ) {
+        inferredMode = "rslc_concat";
+      } else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) {
+        inferredMode = "l2_mosaic";
+      }
     }
     const envelope = meta.nisar_subset_prepared_intent_v2_envelope;
     if (envelope && typeof envelope === "object") {
@@ -3581,6 +3605,9 @@ export function taskMultiframeSynthesisSummary(
     }
   }
 
+  if (byGroup.size === 0 && task.card_summary?.stitch_outcome) {
+    return synthesisSummaryFromCardSummary(task.card_summary.stitch_outcome);
+  }
   const fallbackGroups: GroupOutcomeEntry[] = [];
   const completedGroups: GroupOutcomeEntry[] = [];
   for (const entry of byGroup.values()) {
@@ -3670,17 +3697,7 @@ export function taskStitchMeta(
     (task.scene_items?.length ?? 0) > 0 ||
     (events?.length ?? 0) > 0;
   if (task.card_summary && !hasExtraOrEvents) {
-    const so = task.card_summary.stitch_outcome;
-    if (!so || so.status === "fallback_separate") {
-      return null;
-    }
-    return {
-      mode: so.mode,
-      constituentFrames: [...so.constituent_frames],
-      frameSpan: so.frame_span ?? null,
-      frameCount: so.frame_count ?? null,
-      sceneCount: so.scene_count ?? null,
-    };
+    return stitchMetaFromCardSummary(task.card_summary.stitch_outcome);
   }
   const synthesis = taskMultiframeSynthesisSummary(task, extraItems, events);
   if (synthesis.hasAnyFallback && !synthesis.hasAnyCompleted) {
@@ -3699,7 +3716,10 @@ export function taskStitchMeta(
 
   let mode: TaskStitchMode | null = null;
   const frozen = task.frozen_search_params as Record<string, unknown> | null | undefined;
-  if (readBoolFlag(frozen, "concat_adjacent_rslc_frames")) {
+  if (
+    readBoolFlag(frozen, "concat_adjacent_rslc_frames") ||
+    readBoolFlag(frozen, "nisar_rslc_concat_adjacent_frames")
+  ) {
     mode = "rslc_concat";
   } else if (readBoolFlag(frozen, "mosaic_adjacent_frames")) {
     mode = "l2_mosaic";
@@ -3723,7 +3743,9 @@ export function taskStitchMeta(
       if (
         !mode &&
         (readBoolFlag(meta, "concat_adjacent_rslc_frames") ||
-          readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames"))
+          readBoolFlag(meta, "nisar_rslc_concat_adjacent_frames") ||
+          readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames") ||
+          readEnvelopeBoolFlag(meta, "nisar_rslc_concat_adjacent_frames"))
       ) {
         mode = "rslc_concat";
       }
@@ -3800,11 +3822,18 @@ export function taskStitchMeta(
   if (!mode && synthesis.hasAnyCompleted && synthesis.completedMode) {
     mode = synthesis.completedMode;
   }
-  if (!mode) return null;
+  if (!mode) {
+    return stitchMetaFromCardSummary(task.card_summary?.stitch_outcome);
+  }
 
-  const uniqueFrames = [
+  const csStitchFallback = stitchMetaFromCardSummary(task.card_summary?.stitch_outcome);
+  const itemUniqueFrames = [
     ...new Set(explicitFrames.length > 0 ? explicitFrames : parsedGranuleFrames),
   ];
+  const uniqueFrames =
+    itemUniqueFrames.length > 0
+      ? itemUniqueFrames
+      : [...(csStitchFallback?.constituentFrames ?? [])];
   const distinctSceneIds = [
     ...new Set(
       (task.scene_ids ?? [])
@@ -3812,14 +3841,20 @@ export function taskStitchMeta(
         .filter(Boolean),
     ),
   ];
+  const frameSpan = explicitFrameSpan ?? csStitchFallback?.frameSpan ?? null;
   const frameCount =
-    uniqueFrames.length > 0 ? uniqueFrames.length : spanFrameCount;
-  const sceneCount = distinctSceneIds.length > 1 ? distinctSceneIds.length : null;
+    itemUniqueFrames.length > 0
+      ? itemUniqueFrames.length
+      : (spanFrameCount ?? csStitchFallback?.frameCount ?? null);
+  const sceneCount =
+    distinctSceneIds.length > 1
+      ? distinctSceneIds.length
+      : (csStitchFallback?.sceneCount ?? null);
 
   return {
     mode,
     constituentFrames: uniqueFrames,
-    frameSpan: explicitFrameSpan,
+    frameSpan,
     frameCount,
     sceneCount,
   };
