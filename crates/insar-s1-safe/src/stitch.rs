@@ -85,7 +85,8 @@ pub fn compute_stitched_grid(
         return Err(S1SafeError::EmptyInput);
     }
 
-    let ref_rate = bursts[0].range_sampling_rate;
+    let first = &bursts[0];
+    let ref_rate = first.range_sampling_rate;
     if !ref_rate.is_finite() || ref_rate <= 0.0 {
         return Err(S1SafeError::InvalidBurstParameter {
             field: "range_sampling_rate".to_string(),
@@ -95,7 +96,54 @@ pub fn compute_stitched_grid(
     }
 
     let mut t_r_min = f64::INFINITY;
+    let mut prev_az: Option<(crate::types::UtcTimestamp, u32)> = None;
     for b in bursts {
+        if b.platform != first.platform {
+            return Err(S1SafeError::IncompatibleBurstGroup {
+                field: "platform".to_string(),
+                expected: first.platform.to_string(),
+                actual: b.platform.to_string(),
+            });
+        }
+        if b.mission_data_take_id != first.mission_data_take_id {
+            return Err(S1SafeError::IncompatibleBurstGroup {
+                field: "mission_data_take_id".to_string(),
+                expected: first.mission_data_take_id.to_string(),
+                actual: b.mission_data_take_id.to_string(),
+            });
+        }
+        if b.subswath != first.subswath {
+            return Err(S1SafeError::IncompatibleBurstGroup {
+                field: "subswath".to_string(),
+                expected: first.subswath.to_string(),
+                actual: b.subswath.to_string(),
+            });
+        }
+        if b.polarization != first.polarization {
+            return Err(S1SafeError::IncompatibleBurstGroup {
+                field: "polarization".to_string(),
+                expected: first.polarization.to_string(),
+                actual: b.polarization.to_string(),
+            });
+        }
+        if b.pass_direction != first.pass_direction {
+            return Err(S1SafeError::IncompatibleBurstGroup {
+                field: "pass_direction".to_string(),
+                expected: first.pass_direction.to_string(),
+                actual: b.pass_direction.to_string(),
+            });
+        }
+        if let Some((prev_time, prev_id)) = prev_az {
+            if b.azimuth_time <= prev_time {
+                return Err(S1SafeError::NonMonotonicAzimuthTime {
+                    group_key: first.group_key().to_string(),
+                    prev_burst_id: prev_id,
+                    next_burst_id: b.relative_burst_id,
+                });
+            }
+        }
+        prev_az = Some((b.azimuth_time, b.relative_burst_id));
+
         if !b.slant_range_time.is_finite() || b.slant_range_time <= 0.0 {
             return Err(S1SafeError::InvalidBurstParameter {
                 field: "slant_range_time".to_string(),

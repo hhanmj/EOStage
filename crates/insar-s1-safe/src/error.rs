@@ -85,6 +85,9 @@ pub enum S1SafeError {
     #[error("missing required metadata field '{field}'")]
     MissingRequiredMetadata { field: String },
 
+    #[error("ambiguous XML selection in {context}: {reason}")]
+    AmbiguousXmlSelection { context: String, reason: String },
+
     #[error("invalid TIFF format: {reason}")]
     TiffFormat { reason: String },
 

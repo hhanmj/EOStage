@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use insar_s1_safe::{
-    align_sbas_stacks, compute_measurement_tiff_layout, parse_asf_burst_xml_reader,
-    parse_tiff_metadata, plan_burst_topology, stitch_bursts_to_tiff, suggest_esd_neighbor_bursts,
-    validate_asset_pairs, BurstMetadata, DedupReason, GeoPoint, MeasurementTiffSpec,
-    MeasurementTiffWriter, NeighborDirection, ParsedBurstId, PassDirection, PlannerOptions,
-    Platform, Polarization, S1SafeError, SbasAlignmentOptions, SbasBurstObservation, SbasTrackKey,
-    StitchOptions, Subswath, TiffByteOrder, TiffReader, TiffVersion, UtcTimestamp,
-    XmlBurstSelector, MAX_CLASSIC_TIFF_BYTES,
+    align_sbas_stacks, compute_measurement_tiff_layout, compute_stitched_grid,
+    parse_asf_burst_xml_reader, parse_tiff_metadata, plan_burst_topology, stitch_bursts_to_tiff,
+    suggest_esd_neighbor_bursts, validate_asset_pairs, BurstMetadata, DedupReason, GeoPoint,
+    MeasurementTiffSpec, MeasurementTiffWriter, NeighborDirection, ParsedBurstId, PassDirection,
+    PlannerOptions, Platform, Polarization, S1SafeError, SbasAlignmentOptions,
+    SbasBurstObservation, SbasTrackKey, StitchOptions, Subswath, TiffByteOrder, TiffReader,
+    TiffVersion, UtcTimestamp, XmlBurstSelector, MAX_CLASSIC_TIFF_BYTES,
 };
 use md5::{Digest, Md5};
 
@@ -91,14 +91,46 @@ fn write_synthetic_tiff(
     sample_format: &[u16],
     pixels_i16: &[(i16, i16)],
 ) -> Vec<u8> {
+    write_synthetic_tiff_with_planar(
+        width,
+        height,
+        rows_per_strip,
+        big_endian,
+        big_tiff,
+        compression,
+        predictor,
+        bits_per_sample,
+        samples_per_pixel,
+        sample_format,
+        None,
+        pixels_i16,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_tiff_with_planar(
+    width: u32,
+    height: u32,
+    rows_per_strip: u32,
+    big_endian: bool,
+    big_tiff: bool,
+    compression: u16,
+    predictor: u16,
+    bits_per_sample: &[u16],
+    samples_per_pixel: u16,
+    sample_format: &[u16],
+    planar_configuration: Option<u16>,
+    pixels_i16: &[(i16, i16)],
+) -> Vec<u8> {
     assert_eq!(pixels_i16.len(), (width * height) as usize);
 
     // Encode strips.
-    let num_strips = height.div_ceil(rows_per_strip) as usize;
+    let effective_rps = rows_per_strip.min(height);
+    let num_strips = height.div_ceil(effective_rps) as usize;
     let mut strip_payloads: Vec<Vec<u8>> = Vec::with_capacity(num_strips);
     for s in 0..num_strips {
-        let row_start = (s as u32) * rows_per_strip;
-        let row_end = (row_start + rows_per_strip).min(height);
+        let row_start = (s as u32) * effective_rps;
+        let row_end = (row_start + effective_rps).min(height);
         let mut raw_strip = Vec::new();
 
         for r in row_start..row_end {
@@ -108,32 +140,27 @@ fn write_synthetic_tiff(
             for c in 0..width {
                 let (re, im) = pixels_i16[(r * width + c) as usize];
                 if samples_per_pixel == 1 && bits_per_sample == [32] {
-                    // Store each 16-bit (I, Q) component in file byte order (matching GDAL CInt16).
-                    let file_bytes = if big_endian {
-                        let re_be = re.to_be_bytes();
-                        let im_be = im.to_be_bytes();
-                        [re_be[0], re_be[1], im_be[0], im_be[1]]
-                    } else {
-                        let re_le = re.to_le_bytes();
-                        let im_le = im.to_le_bytes();
-                        [re_le[0], re_le[1], im_le[0], im_le[1]]
-                    };
-                    let word = if big_endian {
-                        u32::from_be_bytes(file_bytes)
-                    } else {
-                        u32::from_le_bytes(file_bytes)
-                    };
-                    let emit = if predictor == 2 {
-                        let d = word.wrapping_sub(prev_u32);
+                    if predictor == 2 {
+                        // Matches libtiff tif_predict.c swabHorDiff32 / horDiff32:
+                        // native 32-bit word ((Q_u16 << 16) | I_u16), differenced as u32,
+                        // and byte-swapped as a 32-bit word on Big-Endian files.
+                        let word = (u32::from(im as u16) << 16) | u32::from(re as u16);
+                        let emit = word.wrapping_sub(prev_u32);
                         prev_u32 = word;
-                        d
+                        if big_endian {
+                            raw_strip.extend_from_slice(&emit.to_be_bytes());
+                        } else {
+                            raw_strip.extend_from_slice(&emit.to_le_bytes());
+                        }
                     } else {
-                        word
-                    };
-                    if big_endian {
-                        raw_strip.extend_from_slice(&emit.to_be_bytes());
-                    } else {
-                        raw_strip.extend_from_slice(&emit.to_le_bytes());
+                        // Unpredicted CInt16 stores each 16-bit (I, Q) half in file byte order.
+                        if big_endian {
+                            raw_strip.extend_from_slice(&re.to_be_bytes());
+                            raw_strip.extend_from_slice(&im.to_be_bytes());
+                        } else {
+                            raw_strip.extend_from_slice(&re.to_le_bytes());
+                            raw_strip.extend_from_slice(&im.to_le_bytes());
+                        }
                     }
                 } else {
                     let u_i = re as u16;
@@ -234,7 +261,11 @@ fn write_synthetic_tiff(
         put_u32(&mut header, 8);
     }
 
-    let num_tags: u64 = 10;
+    let num_tags: u64 = if planar_configuration.is_some() {
+        11
+    } else {
+        10
+    };
     let ifd_offset = header.len() as u64;
     let ifd_size = if big_tiff {
         8 + num_tags * 20 + 8
@@ -294,6 +325,16 @@ fn write_synthetic_tiff(
             data: sf_data,
         },
     ];
+    if let Some(pc) = planar_configuration {
+        let mut pc_data = Vec::new();
+        put_u16(&mut pc_data, pc);
+        preliminary_entries.push(Entry {
+            tag: 284,
+            typ: 3,
+            count: 1,
+            data: pc_data,
+        });
+    }
     let inline_cap = if big_tiff { 8usize } else { 4usize };
     let strip_arr_typ = if big_tiff { 16u16 } else { 4u16 };
     let strip_arr_bytes = num_strips * if big_tiff { 8 } else { 4 };
@@ -621,7 +662,7 @@ fn rejects_burst_gap_exceeding_3s() {
 
 #[test]
 fn normalizes_cross_equator_anx_rollover_monotonically() {
-    // Frame 1 right before ascending node crossing; Frame 2 right after ascending node crossing.
+    // Frame 1 right before ascending node crossing (orbit O); Frame 2 right after ANX (orbit O + 1).
     let b1 = make_burst(
         1,
         "2025-01-01T10:00:00.000000",
@@ -631,7 +672,7 @@ fn normalizes_cross_equator_anx_rollover_monotonically() {
         -0.05,
         PathBuf::from("f1.tiff"),
     );
-    let b2 = make_burst(
+    let mut b2 = make_burst(
         2,
         "2025-01-01T10:00:02.758000",
         1.186571,
@@ -640,10 +681,17 @@ fn normalizes_cross_equator_anx_rollover_monotonically() {
         0.05,
         PathBuf::from("f2.tiff"),
     );
+    b2.absolute_orbit = b1.absolute_orbit + 1;
 
-    let plan =
-        plan_burst_topology(vec![b1, b2], &PlannerOptions::default()).expect("rollover plan");
+    let plan = plan_burst_topology(vec![b1.clone(), b2.clone()], &PlannerOptions::default())
+        .expect("rollover plan");
+    assert_eq!(
+        plan.groups.len(),
+        1,
+        "cross-equator O -> O+1 slices sharing missionDataTakeId must merge into ONE group"
+    );
     let g = &plan.groups[0];
+    assert_eq!(g.group_key.absolute_orbit, b1.absolute_orbit);
     assert!(g.anx_rollover_adjusted);
     assert!(
         g.bursts[1].normalized_anx_time > g.bursts[0].normalized_anx_time,
@@ -651,6 +699,25 @@ fn normalizes_cross_equator_anx_rollover_monotonically() {
         g.bursts[0].normalized_anx_time,
         g.bursts[1].normalized_anx_time
     );
+
+    // ESD neighbor suggestion must also work across the equator O <-> O + 1 rollover.
+    let eq_suggestions = suggest_esd_neighbor_bursts(
+        std::slice::from_ref(&b1),
+        std::slice::from_ref(&b2),
+        None,
+        3.0,
+    );
+    assert_eq!(eq_suggestions.len(), 1);
+    assert_eq!(eq_suggestions[0].candidate.relative_burst_id, 2);
+    assert_eq!(eq_suggestions[0].direction, NeighborDirection::After);
+
+    // Fail closed on orbit jumps > 1 within the same missionDataTakeId.
+    let mut b_jump = b2.clone();
+    b_jump.absolute_orbit = b1.absolute_orbit + 2;
+    assert!(matches!(
+        plan_burst_topology(vec![b1, b_jump], &PlannerOptions::default()),
+        Err(S1SafeError::IncompatibleBurstGroup { field, .. }) if field == "absolute_orbit"
+    ));
 
     // Also verify fallback wrap protection when upstream did NOT update ascending_node_time.
     let b1_wrap = make_burst(
@@ -960,10 +1027,18 @@ fn rejects_corrupted_unsupported_and_truncated_tiffs() {
         Err(S1SafeError::TiffTruncated { .. })
     ));
 
-    // Reader buffer budget too small.
+    // Reader buffer budget smaller than a single row (16 bytes) fails closed.
     let ok = write_synthetic_tiff(4, 2, 2, false, false, 1, 1, &[32], 1, &[5], &[(1, 1); 8]);
     assert!(matches!(
-        TiffReader::from_reader(Cursor::new(ok), 16),
+        TiffReader::from_reader(Cursor::new(ok), 15),
+        Err(S1SafeError::TiffBufferLimitExceeded { .. })
+    ));
+
+    // Compressed strip exceeding buffer budget fails closed.
+    let ok_deflate =
+        write_synthetic_tiff(4, 2, 2, false, false, 8, 1, &[32], 1, &[5], &[(1, 1); 8]);
+    assert!(matches!(
+        TiffReader::from_reader(Cursor::new(ok_deflate), 16),
         Err(S1SafeError::TiffBufferLimitExceeded { .. })
     ));
 }
@@ -1347,4 +1422,610 @@ fn parses_asf_multi_swath_burst_xml() {
     assert_eq!(meta.lines_per_burst, 1491);
     assert_eq!(meta.samples_per_burst, 21_402);
     assert_eq!(meta.source_byte_offset, Some(127_771_585));
+}
+
+#[test]
+fn decodes_libtiff_big_endian_predictor2_horacc32_exact_vector() {
+    // Exact libtiff BE swabHorDiff32 bytes for [(1000, -2000), (3000, 4000), (-500, 600)].
+    let expected_pixels: [(i16, i16); 3] = [(1000, -2000), (3000, 4000), (-500, 600)];
+    let expected_raw_be: [u8; 12] = [
+        0xf8, 0x30, 0x03, 0xe8, 0x17, 0x70, 0x07, 0xd0, 0xf2, 0xb8, 0xf2, 0x54,
+    ];
+
+    let bytes = write_synthetic_tiff(3, 1, 1, true, false, 1, 2, &[32], 1, &[5], &expected_pixels);
+    let meta = parse_tiff_metadata(&mut Cursor::new(&bytes)).expect("parse BE pred2 meta");
+    let strip_start = meta.strip_offsets[0] as usize;
+    let strip_len = meta.strip_byte_counts[0] as usize;
+    assert_eq!(
+        &bytes[strip_start..strip_start + strip_len],
+        &expected_raw_be,
+        "synthetic BE Predictor=2 bytes must match libtiff swabHorDiff32 verbatim"
+    );
+
+    let mut reader =
+        TiffReader::from_reader(Cursor::new(bytes), 1024).expect("open BE pred2 reader");
+    let mut row = vec![0u8; 12];
+    assert!(reader.read_next_row(&mut row).expect("read row"));
+    let decoded: Vec<(i16, i16)> = row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            (
+                i16::from_le_bytes([p[0], p[1]]),
+                i16::from_le_bytes([p[2], p[3]]),
+            )
+        })
+        .collect();
+    assert_eq!(decoded, expected_pixels);
+}
+
+#[test]
+fn parses_3_swath_xml_rejects_ambiguity_and_preserves_nested_product_source() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<burst>
+  <metadata>
+    <product source_filename="s1a-iw1-slc-vv-frame.xml">
+      <content>
+        <product>
+          <adsHeader>
+            <missionId>S1A</missionId>
+            <polarisation>VV</polarisation>
+            <swath>IW1</swath>
+            <absoluteOrbitNumber>50001</absoluteOrbitNumber>
+            <missionDataTakeId>22222</missionDataTakeId>
+          </adsHeader>
+          <generalAnnotation>
+            <productInformation>
+              <pass>Ascending</pass>
+              <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+            </productInformation>
+          </generalAnnotation>
+          <imageAnnotation>
+            <imageInformation>
+              <ascendingNodeTime>2025-05-01T00:00:00.000000</ascendingNodeTime>
+              <slantRangeTime>5.330e-03</slantRangeTime>
+            </imageInformation>
+          </imageAnnotation>
+          <swathTiming>
+            <linesPerBurst>1500</linesPerBurst>
+            <samplesPerBurst>21000</samplesPerBurst>
+            <burstList count="1">
+              <burst>
+                <azimuthTime>2025-05-01T00:10:00.000000</azimuthTime>
+                <azimuthAnxTime>600.0</azimuthAnxTime>
+                <byteOffset>100</byteOffset>
+                <burstId absolute="1001">101</burstId>
+              </burst>
+            </burstList>
+          </swathTiming>
+        </product>
+      </content>
+    </product>
+    <product source_filename="s1a-iw2-slc-vv-frame.xml">
+      <content>
+        <product>
+          <adsHeader>
+            <missionId>S1A</missionId>
+            <polarisation>VV</polarisation>
+            <swath>IW2</swath>
+            <absoluteOrbitNumber>50001</absoluteOrbitNumber>
+            <missionDataTakeId>22222</missionDataTakeId>
+          </adsHeader>
+          <generalAnnotation>
+            <productInformation>
+              <pass>Ascending</pass>
+              <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+            </productInformation>
+          </generalAnnotation>
+          <imageAnnotation>
+            <imageInformation>
+              <ascendingNodeTime>2025-05-01T00:00:00.000000</ascendingNodeTime>
+              <slantRangeTime>5.850e-03</slantRangeTime>
+            </imageInformation>
+          </imageAnnotation>
+          <swathTiming>
+            <linesPerBurst>1502</linesPerBurst>
+            <samplesPerBurst>22000</samplesPerBurst>
+            <burstList count="1">
+              <burst>
+                <azimuthTime>2025-05-01T00:10:01.000000</azimuthTime>
+                <azimuthAnxTime>601.0</azimuthAnxTime>
+                <byteOffset>200</byteOffset>
+                <burstId absolute="2002">202</burstId>
+              </burst>
+            </burstList>
+          </swathTiming>
+        </product>
+      </content>
+    </product>
+    <product source_filename="s1a-iw3-slc-vv-frame.xml">
+      <content>
+        <product>
+          <adsHeader>
+            <missionId>S1A</missionId>
+            <polarisation>VV</polarisation>
+            <swath>IW3</swath>
+            <absoluteOrbitNumber>50001</absoluteOrbitNumber>
+            <missionDataTakeId>22222</missionDataTakeId>
+          </adsHeader>
+          <generalAnnotation>
+            <productInformation>
+              <pass>Ascending</pass>
+              <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+            </productInformation>
+          </generalAnnotation>
+          <imageAnnotation>
+            <imageInformation>
+              <ascendingNodeTime>2025-05-01T00:00:00.000000</ascendingNodeTime>
+              <slantRangeTime>6.350e-03</slantRangeTime>
+            </imageInformation>
+          </imageAnnotation>
+          <swathTiming>
+            <linesPerBurst>1504</linesPerBurst>
+            <samplesPerBurst>23000</samplesPerBurst>
+            <burstList count="1">
+              <burst>
+                <azimuthTime>2025-05-01T00:10:02.000000</azimuthTime>
+                <azimuthAnxTime>602.0</azimuthAnxTime>
+                <byteOffset>300</byteOffset>
+                <burstId absolute="3003">303</burstId>
+              </burst>
+            </burstList>
+          </swathTiming>
+        </product>
+      </content>
+    </product>
+  </metadata>
+</burst>"#;
+
+    // Omitting subswath selector must fail closed instead of silently picking IW1.
+    let err = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("multi.xml"),
+        Path::new("multi.tiff"),
+        &XmlBurstSelector::default(),
+    )
+    .expect_err("multi-swath XML without selector must fail closed");
+    assert!(matches!(err, S1SafeError::AmbiguousXmlSelection { .. }));
+
+    // Selecting IW2 extracts IW2 accurately and preserves outer source_filename across nested <product>.
+    let iw2 = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("multi.xml"),
+        Path::new("iw2.tiff"),
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW2),
+            polarization: Some(Polarization::VV),
+            ..XmlBurstSelector::default()
+        },
+    )
+    .expect("extract IW2");
+    assert_eq!(iw2.subswath, Subswath::IW2);
+    assert_eq!(iw2.relative_burst_id, 202);
+    assert_eq!(iw2.samples_per_burst, 22_000);
+    assert_eq!(
+        iw2.source_frame_id.as_deref(),
+        Some("s1a-iw2-slc-vv-frame.xml")
+    );
+
+    // Selecting IW3 extracts IW3 accurately and preserves outer source_filename across nested <product>.
+    let iw3 = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("multi.xml"),
+        Path::new("iw3.tiff"),
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW3),
+            polarization: Some(Polarization::VV),
+            ..XmlBurstSelector::default()
+        },
+    )
+    .expect("extract IW3");
+    assert_eq!(iw3.subswath, Subswath::IW3);
+    assert_eq!(iw3.relative_burst_id, 303);
+    assert_eq!(iw3.samples_per_burst, 23_000);
+    assert_eq!(
+        iw3.source_frame_id.as_deref(),
+        Some("s1a-iw3-slc-vv-frame.xml")
+    );
+}
+
+#[test]
+fn parses_pre_ipf_340_xml_without_burst_id() {
+    // Pre-IPF-3.40 (2014-Nov 2021) annotation XMLs omit <burstId> under <burst>.
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<product source_filename="s1a-iw1-slc-vv-20190601.xml">
+  <adsHeader>
+    <missionId>S1A</missionId>
+    <polarisation>VV</polarisation>
+    <swath>IW1</swath>
+    <absoluteOrbitNumber>27488</absoluteOrbitNumber>
+    <missionDataTakeId>184512</missionDataTakeId>
+  </adsHeader>
+  <generalAnnotation>
+    <productInformation>
+      <pass>Descending</pass>
+      <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+    </productInformation>
+  </generalAnnotation>
+  <imageAnnotation>
+    <imageInformation>
+      <ascendingNodeTime>2019-06-01T00:00:00.000000</ascendingNodeTime>
+      <slantRangeTime>5.330e-03</slantRangeTime>
+    </imageInformation>
+  </imageAnnotation>
+  <swathTiming>
+    <linesPerBurst>1500</linesPerBurst>
+    <samplesPerBurst>21000</samplesPerBurst>
+    <burstList count="2">
+      <burst>
+        <azimuthTime>2019-06-01T00:15:00.120000</azimuthTime>
+        <azimuthAnxTime>900.12</azimuthAnxTime>
+        <byteOffset>1024</byteOffset>
+      </burst>
+      <burst>
+        <azimuthTime>2019-06-01T00:15:02.878000</azimuthTime>
+        <azimuthAnxTime>902.878</azimuthAnxTime>
+        <byteOffset>126001024</byteOffset>
+      </burst>
+    </burstList>
+  </swathTiming>
+</product>"#;
+
+    // Select by burst_index + relative_burst_id fallback.
+    let by_index = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("pre340.xml"),
+        Path::new("b1.tiff"),
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW1),
+            polarization: Some(Polarization::VV),
+            relative_burst_id: Some(77_001),
+            burst_index: Some(1),
+            ..XmlBurstSelector::default()
+        },
+    )
+    .expect("parse pre-IPF-3.40 by burst_index");
+    assert_eq!(by_index.relative_burst_id, 77_001);
+    assert_eq!(by_index.source_byte_offset, Some(126_001_024));
+
+    // Select via ASF burst ID (azimuth_time + relative_burst_id fallback when <burstId> is absent).
+    let by_asf_id = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("pre340.xml"),
+        Path::new("b0.tiff"),
+        &XmlBurstSelector::from_burst_id("S1A_077000_IW1_20190601T001500_VV_ABCD-BURST").unwrap(),
+    )
+    .expect("parse pre-IPF-3.40 by ASF burst ID azimuth_time fallback");
+    assert_eq!(by_asf_id.relative_burst_id, 77_000);
+    assert_eq!(by_asf_id.source_byte_offset, Some(1024));
+
+    // Multi-burst pre-IPF-3.40 without burst_index or azimuth_time fails closed.
+    let ambig = parse_asf_burst_xml_reader(
+        Cursor::new(xml.as_bytes()),
+        Path::new("pre340.xml"),
+        Path::new("b.tiff"),
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW1),
+            polarization: Some(Polarization::VV),
+            ..XmlBurstSelector::default()
+        },
+    )
+    .expect_err("ambiguous pre-IPF-3.40 multi-burst must fail closed");
+    assert!(matches!(ambig, S1SafeError::AmbiguousXmlSelection { .. }));
+}
+
+#[test]
+fn supports_rows_per_strip_u32_max_uncompressed_chunk_streaming_and_int_sample_format() {
+    let w = 4u32;
+    let h = 4u32;
+    let pixels: Vec<(i16, i16)> = (0..(w * h) as i32)
+        .map(|k| ((k * 17 - 30) as i16, (k * -13 + 25) as i16))
+        .collect();
+    let expected_row = |r: u32| -> Vec<u8> {
+        let mut v = Vec::with_capacity((w * 4) as usize);
+        for c in 0..w {
+            let (re, im) = pixels[(r * w + c) as usize];
+            v.extend_from_slice(&re.to_le_bytes());
+            v.extend_from_slice(&im.to_le_bytes());
+        }
+        v
+    };
+
+    // 1. RowsPerStrip = u32::MAX (TIFF 6.0 default) + bounded 1-row (16-byte) chunk streaming
+    //    on a single-strip 64-byte uncompressed TIFF!
+    let rps_max_bytes =
+        write_synthetic_tiff(w, h, u32::MAX, false, false, 1, 1, &[32], 1, &[5], &pixels);
+    let mut reader = TiffReader::from_reader(Cursor::new(rps_max_bytes), 16).expect(
+        "single-strip uncompressed TIFF with RowsPerStrip=u32::MAX must stream under 16B cap",
+    );
+    assert_eq!(reader.metadata().rows_per_strip, u32::MAX);
+    let mut row_buf = vec![0u8; 16];
+    for r in 0..h {
+        assert!(reader.read_next_row(&mut row_buf).expect("stream row"));
+        assert_eq!(row_buf, expected_row(r));
+        assert!(
+            reader.buffer_bytes() <= 16,
+            "uncompressed chunk buffer exceeded 16B cap: {}",
+            reader.buffer_bytes()
+        );
+    }
+    assert!(!reader.read_next_row(&mut row_buf).expect("eof"));
+
+    // 2. PlanarConfiguration = 2 (separate planes) must fail closed.
+    let planar2 = write_synthetic_tiff_with_planar(
+        w,
+        h,
+        h,
+        false,
+        false,
+        1,
+        1,
+        &[16, 16],
+        2,
+        &[5, 5],
+        Some(2),
+        &pixels,
+    );
+    assert!(matches!(
+        TiffReader::from_reader(Cursor::new(planar2), 1024),
+        Err(S1SafeError::TiffFormat { .. })
+    ));
+
+    // 3. SamplesPerPixel = 2, BitsPerSample = [16, 16], SampleFormat = [2, 2] (SAMPLEFORMAT_INT) accepted.
+    let int_pair =
+        write_synthetic_tiff(w, h, 2, false, false, 1, 1, &[16, 16], 2, &[2, 2], &pixels);
+    let mut int_reader =
+        TiffReader::from_reader(Cursor::new(int_pair), 1024).expect("accept SampleFormat=[2,2]");
+    for r in 0..h {
+        assert!(int_reader
+            .read_next_row(&mut row_buf)
+            .expect("read int row"));
+        assert_eq!(row_buf, expected_row(r));
+    }
+    assert!(!int_reader.read_next_row(&mut row_buf).expect("eof"));
+}
+
+#[test]
+fn aligns_sbas_fallback_subrun_for_ten_complete_and_one_shifted_date() {
+    let track = SbasTrackKey {
+        relative_orbit: 121,
+        pass_direction: PassDirection::Ascending,
+        subswath: Subswath::IW2,
+        polarization: Polarization::VV,
+    };
+    let mut obs = Vec::new();
+    for day in 1..=10u32 {
+        let date = format!("2025-01-{day:02}");
+        for id in [10u32, 11, 12] {
+            obs.push(SbasBurstObservation {
+                acquisition_date: date.clone(),
+                track,
+                relative_burst_id: id,
+                azimuth_time: UtcTimestamp::parse("2025-01-01T00:00:00.000000").unwrap(),
+                center_lon: Some(87.5),
+                center_lat: Some(28.5 + f64::from(id) * 0.1),
+                burst_id: None,
+            });
+        }
+    }
+    // 11th date is shifted/partial: only [9, 10].
+    for id in [9u32, 10] {
+        obs.push(SbasBurstObservation {
+            acquisition_date: "2025-01-11".to_string(),
+            track,
+            relative_burst_id: id,
+            azimuth_time: UtcTimestamp::parse("2025-01-11T00:00:00.000000").unwrap(),
+            center_lon: Some(87.5),
+            center_lat: Some(28.5 + f64::from(id) * 0.1),
+            burst_id: None,
+        });
+    }
+
+    let report = align_sbas_stacks(&obs, &SbasAlignmentOptions::default()).expect("sbas subrun");
+    let tr = &report.tracks[0];
+    assert_eq!(tr.recommended_contiguous_burst_ids, vec![10, 11, 12]);
+    assert_eq!(tr.complete_dates.len(), 10);
+    assert_eq!(tr.incomplete_dates.len(), 1);
+    assert_eq!(tr.incomplete_dates[0].acquisition_date, "2025-01-11");
+    assert_eq!(
+        tr.incomplete_dates[0].missing_relative_burst_ids,
+        vec![11, 12]
+    );
+}
+
+#[test]
+fn rejects_duplicate_burst_conflicts_and_grid_group_or_order_violations() {
+    // 1. Matching absolute_burst_id diverging by >= overlap_threshold_secs fails closed.
+    let b1 = make_burst(
+        10,
+        "2025-01-01T10:00:00.000000",
+        100.0,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Ascending,
+        28.0,
+        PathBuf::from("a.tiff"),
+    );
+    let mut b1_conflict = make_burst(
+        10,
+        "2025-01-01T10:00:02.758000",
+        102.758,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Ascending,
+        28.1,
+        PathBuf::from("b.tiff"),
+    );
+    b1_conflict.absolute_burst_id = b1.absolute_burst_id;
+    assert!(matches!(
+        plan_burst_topology(vec![b1.clone(), b1_conflict], &PlannerOptions::default()),
+        Err(S1SafeError::DuplicateBurstConflict { .. })
+    ));
+
+    // 2. Remaining duplicate relative_burst_id after dedup (distinct abs IDs, diverging azimuth_time) fails closed.
+    let mut b1_dup_rel = make_burst(
+        10,
+        "2025-01-01T10:00:02.758000",
+        102.758,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Ascending,
+        28.1,
+        PathBuf::from("c.tiff"),
+    );
+    b1_dup_rel.absolute_burst_id = Some(99_999_999);
+    b1_dup_rel.full_burst_id = None;
+    b1_dup_rel.source_byte_offset = Some(999_999);
+    assert!(matches!(
+        plan_burst_topology(vec![b1.clone(), b1_dup_rel], &PlannerOptions::default()),
+        Err(S1SafeError::DuplicateBurstConflict { .. })
+    ));
+
+    // 3. compute_stitched_grid validates group consistency and strictly increasing azimuth_time.
+    let spec = MeasurementTiffSpec::new(6, 8);
+    let mut b2_subswath = make_burst(
+        11,
+        "2025-01-01T10:00:02.758000",
+        102.758,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Ascending,
+        28.2,
+        PathBuf::from("d.tiff"),
+    );
+    b2_subswath.subswath = Subswath::IW2;
+    assert!(matches!(
+        compute_stitched_grid(&[b1.clone(), b2_subswath], &spec),
+        Err(S1SafeError::IncompatibleBurstGroup { field, .. }) if field == "subswath"
+    ));
+
+    let mut b2_pass = make_burst(
+        11,
+        "2025-01-01T10:00:02.758000",
+        102.758,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Descending,
+        28.2,
+        PathBuf::from("e.tiff"),
+    );
+    b2_pass.subswath = Subswath::IW1;
+    assert!(matches!(
+        compute_stitched_grid(&[b1.clone(), b2_pass], &spec),
+        Err(S1SafeError::IncompatibleBurstGroup { field, .. }) if field == "pass_direction"
+    ));
+
+    let b_earlier = make_burst(
+        9,
+        "2025-01-01T09:59:57.242000",
+        97.242,
+        "2025-01-01T09:58:20.000000",
+        PassDirection::Ascending,
+        27.8,
+        PathBuf::from("f.tiff"),
+    );
+    assert!(matches!(
+        compute_stitched_grid(&[b1, b_earlier], &spec),
+        Err(S1SafeError::NonMonotonicAzimuthTime { .. })
+    ));
+}
+
+#[test]
+fn extracts_xml_geolocation_grid_center_for_esd_aoi_ranking() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<product source_filename="s1a-iw1-slc-vv-geo.xml">
+  <adsHeader>
+    <missionId>S1A</missionId>
+    <polarisation>VV</polarisation>
+    <swath>IW1</swath>
+    <absoluteOrbitNumber>55000</absoluteOrbitNumber>
+    <missionDataTakeId>33333</missionDataTakeId>
+  </adsHeader>
+  <generalAnnotation>
+    <productInformation>
+      <pass>Ascending</pass>
+      <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+    </productInformation>
+  </generalAnnotation>
+  <imageAnnotation>
+    <imageInformation>
+      <ascendingNodeTime>2025-06-01T00:00:00.000000</ascendingNodeTime>
+      <slantRangeTime>5.330e-03</slantRangeTime>
+    </imageInformation>
+  </imageAnnotation>
+  <geolocationGrid>
+    <geolocationGridPointList count="8">
+      <geolocationGridPoint><line>0</line><pixel>0</pixel><latitude>28.0</latitude><longitude>87.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>0</line><pixel>1000</pixel><latitude>28.0</latitude><longitude>88.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>1500</line><pixel>0</pixel><latitude>28.2</latitude><longitude>87.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>1500</line><pixel>1000</pixel><latitude>28.2</latitude><longitude>88.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>3000</line><pixel>0</pixel><latitude>28.4</latitude><longitude>87.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>3000</line><pixel>1000</pixel><latitude>28.4</latitude><longitude>88.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>4500</line><pixel>0</pixel><latitude>28.6</latitude><longitude>87.0</longitude></geolocationGridPoint>
+      <geolocationGridPoint><line>4500</line><pixel>1000</pixel><latitude>28.6</latitude><longitude>88.0</longitude></geolocationGridPoint>
+    </geolocationGridPointList>
+  </geolocationGrid>
+  <swathTiming>
+    <linesPerBurst>1500</linesPerBurst>
+    <samplesPerBurst>21000</samplesPerBurst>
+    <burstList count="3">
+      <burst>
+        <azimuthTime>2025-06-01T00:10:00.000000</azimuthTime>
+        <azimuthAnxTime>600.0</azimuthAnxTime>
+        <byteOffset>100</byteOffset>
+        <burstId absolute="5001">501</burstId>
+      </burst>
+      <burst>
+        <azimuthTime>2025-06-01T00:10:02.758000</azimuthTime>
+        <azimuthAnxTime>602.758</azimuthAnxTime>
+        <byteOffset>200</byteOffset>
+        <burstId absolute="5002">502</burstId>
+      </burst>
+      <burst>
+        <azimuthTime>2025-06-01T00:10:05.516000</azimuthTime>
+        <azimuthAnxTime>605.516</azimuthAnxTime>
+        <byteOffset>300</byteOffset>
+        <burstId absolute="5003">503</burstId>
+      </burst>
+    </burstList>
+  </swathTiming>
+</product>"#;
+
+    let parse_id = |id: u32| {
+        parse_asf_burst_xml_reader(
+            Cursor::new(xml.as_bytes()),
+            Path::new("geo.xml"),
+            Path::new(&format!("{id}.tiff")),
+            &XmlBurstSelector {
+                subswath: Some(Subswath::IW1),
+                polarization: Some(Polarization::VV),
+                relative_burst_id: Some(id),
+                ..XmlBurstSelector::default()
+            },
+        )
+        .expect("parse geo burst")
+    };
+
+    let b501 = parse_id(501);
+    let b502 = parse_id(502);
+    let b503 = parse_id(503);
+
+    assert!((b501.center_lon.unwrap() - 87.5).abs() < 1e-9);
+    assert!((b501.center_lat.unwrap() - 28.1).abs() < 1e-9);
+    assert!((b502.center_lon.unwrap() - 87.5).abs() < 1e-9);
+    assert!((b502.center_lat.unwrap() - 28.3).abs() < 1e-9);
+    assert!((b503.center_lon.unwrap() - 87.5).abs() < 1e-9);
+    assert!((b503.center_lat.unwrap() - 28.5).abs() < 1e-9);
+
+    // AOI is closer to b503 (lat 28.5) than b501 (lat 28.1), so b503 must rank first!
+    let suggestions = suggest_esd_neighbor_bursts(
+        &[b502],
+        &[b501, b503],
+        Some(GeoPoint {
+            lon: 87.5,
+            lat: 28.48,
+        }),
+        3.0,
+    );
+    assert_eq!(suggestions.len(), 2);
+    assert_eq!(suggestions[0].candidate.relative_burst_id, 503);
+    assert!(
+        suggestions[0].distance_to_aoi_km.unwrap() < suggestions[1].distance_to_aoi_km.unwrap()
+    );
 }

@@ -113,13 +113,14 @@ const COMPRESSION_DEFLATE_LEGACY: u16 = 32_946;
 const PREDICTOR_NONE: u16 = 1;
 const PREDICTOR_HORIZONTAL: u16 = 2;
 
+const SAMPLE_FORMAT_INT: u16 = 2;
 const SAMPLE_FORMAT_COMPLEX_INT: u16 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PixelEncoding {
     /// `BitsPerSample = [32], SamplesPerPixel = 1, SampleFormat = [5]`
     PackedCInt16,
-    /// `BitsPerSample = [16, 16], SamplesPerPixel = 2, SampleFormat = [5, 5]`
+    /// `BitsPerSample = [16, 16], SamplesPerPixel = 2, SampleFormat = [5, 5] | [2, 2]`
     InterleavedI16Pair,
 }
 
@@ -128,11 +129,13 @@ pub struct TiffReader<R: Read + Seek> {
     reader: R,
     metadata: TiffMetadata,
     encoding: PixelEncoding,
+    effective_rows_per_strip: u32,
     max_buffer_bytes: usize,
     row_byte_len: usize,
     current_strip_idx: usize,
-    row_in_strip: u32,
-    strip_rows_loaded: u32,
+    strip_row_offset: u32,
+    row_in_chunk: u32,
+    chunk_rows_loaded: u32,
     next_row_idx: u32,
     strip_buf: Vec<u8>,
     compressed_buf: Vec<u8>,
@@ -169,25 +172,30 @@ impl<R: Read + Seek> TiffReader<R> {
             });
         }
 
-        let max_strip_uncompressed = u64::from(metadata.rows_per_strip)
-            .checked_mul(row_byte_len as u64)
-            .ok_or_else(|| S1SafeError::overflow("TIFF strip buffer size"))?;
-        if max_strip_uncompressed > max_buffer_bytes as u64 {
-            return Err(S1SafeError::TiffBufferLimitExceeded {
-                required_bytes: max_strip_uncompressed,
-                limit_bytes: max_buffer_bytes as u64,
-            });
+        let effective_rows_per_strip = metadata.rows_per_strip.min(metadata.height);
+        if metadata.compression != COMPRESSION_NONE {
+            let max_strip_uncompressed = u64::from(effective_rows_per_strip)
+                .checked_mul(row_byte_len as u64)
+                .ok_or_else(|| S1SafeError::overflow("TIFF strip buffer size"))?;
+            if max_strip_uncompressed > max_buffer_bytes as u64 {
+                return Err(S1SafeError::TiffBufferLimitExceeded {
+                    required_bytes: max_strip_uncompressed,
+                    limit_bytes: max_buffer_bytes as u64,
+                });
+            }
         }
 
         Ok(Self {
             reader,
             metadata,
             encoding,
+            effective_rows_per_strip,
             max_buffer_bytes,
             row_byte_len,
             current_strip_idx: 0,
-            row_in_strip: 0,
-            strip_rows_loaded: 0,
+            strip_row_offset: 0,
+            row_in_chunk: 0,
+            chunk_rows_loaded: 0,
             next_row_idx: 0,
             strip_buf: Vec::new(),
             compressed_buf: Vec::new(),
@@ -226,13 +234,12 @@ impl<R: Read + Seek> TiffReader<R> {
             });
         }
 
-        if self.row_in_strip >= self.strip_rows_loaded {
-            self.load_strip(self.current_strip_idx)?;
-            self.current_strip_idx += 1;
-            self.row_in_strip = 0;
+        if self.row_in_chunk >= self.chunk_rows_loaded {
+            self.load_next_chunk()?;
+            self.row_in_chunk = 0;
         }
 
-        let start = (self.row_in_strip as usize)
+        let start = (self.row_in_chunk as usize)
             .checked_mul(self.row_byte_len)
             .ok_or_else(|| S1SafeError::overflow("strip row slice start"))?;
         let end = start
@@ -245,12 +252,13 @@ impl<R: Read + Seek> TiffReader<R> {
                 reason: format!("decoded strip truncated at row {}", self.next_row_idx),
             })?;
         out.copy_from_slice(src);
-        self.row_in_strip += 1;
+        self.row_in_chunk += 1;
         self.next_row_idx += 1;
         Ok(true)
     }
 
-    fn load_strip(&mut self, strip_idx: usize) -> Result<(), S1SafeError> {
+    fn load_next_chunk(&mut self) -> Result<(), S1SafeError> {
+        let strip_idx = self.current_strip_idx;
         let offset = *self.metadata.strip_offsets.get(strip_idx).ok_or_else(|| {
             S1SafeError::TiffTruncated {
                 reason: format!("missing strip offset for strip {strip_idx}"),
@@ -264,19 +272,6 @@ impl<R: Read + Seek> TiffReader<R> {
                 reason: format!("missing strip byte count for strip {strip_idx}"),
             })?;
 
-        let rows_remaining = self.metadata.height - self.next_row_idx;
-        let expected_rows = rows_remaining.min(self.metadata.rows_per_strip);
-        let expected_bytes = (expected_rows as usize)
-            .checked_mul(self.row_byte_len)
-            .ok_or_else(|| S1SafeError::overflow("expected strip byte count"))?;
-
-        if expected_bytes > self.max_buffer_bytes {
-            return Err(S1SafeError::TiffBufferLimitExceeded {
-                required_bytes: expected_bytes as u64,
-                limit_bytes: self.max_buffer_bytes as u64,
-            });
-        }
-
         let end_off = offset
             .checked_add(byte_count)
             .ok_or_else(|| S1SafeError::overflow("strip offset + byte count"))?;
@@ -289,34 +284,74 @@ impl<R: Read + Seek> TiffReader<R> {
             });
         }
 
-        self.reader
-            .seek(SeekFrom::Start(offset))
-            .map_err(|e| S1SafeError::io(format!("seek strip {strip_idx}"), e))?;
+        let strip_start_row = self.next_row_idx - self.strip_row_offset;
+        let total_strip_rows =
+            (self.metadata.height - strip_start_row).min(self.effective_rows_per_strip);
+        let strip_rows_remaining = total_strip_rows - self.strip_row_offset;
+        let total_strip_bytes = u64::from(total_strip_rows)
+            .checked_mul(self.row_byte_len as u64)
+            .ok_or_else(|| S1SafeError::overflow("expected strip byte count"))?;
 
-        self.strip_buf.resize(expected_bytes, 0);
-
-        match self.metadata.compression {
+        let loaded_rows = match self.metadata.compression {
             COMPRESSION_NONE => {
-                if byte_count < expected_bytes as u64 {
+                if byte_count < total_strip_bytes {
                     return Err(S1SafeError::TiffTruncated {
                         reason: format!(
-                            "uncompressed strip {strip_idx} has {byte_count} bytes, expected at least {expected_bytes}"
+                            "uncompressed strip {strip_idx} has {byte_count} bytes, expected at least {total_strip_bytes}"
                         ),
                     });
                 }
+                let max_chunk_rows =
+                    u32::try_from((self.max_buffer_bytes / self.row_byte_len).max(1))
+                        .unwrap_or(u32::MAX);
+                let chunk_rows = strip_rows_remaining.min(max_chunk_rows);
+                let chunk_bytes = (chunk_rows as usize)
+                    .checked_mul(self.row_byte_len)
+                    .ok_or_else(|| S1SafeError::overflow("chunk byte count"))?;
+                let chunk_offset = offset
+                    .checked_add(
+                        u64::from(self.strip_row_offset)
+                            .checked_mul(self.row_byte_len as u64)
+                            .ok_or_else(|| S1SafeError::overflow("chunk strip row offset"))?,
+                    )
+                    .ok_or_else(|| S1SafeError::overflow("chunk file offset"))?;
+
                 self.reader
-                    .read_exact(&mut self.strip_buf[..expected_bytes])
+                    .seek(SeekFrom::Start(chunk_offset))
+                    .map_err(|e| S1SafeError::io(format!("seek strip {strip_idx}"), e))?;
+                self.strip_buf.resize(chunk_bytes, 0);
+                self.reader
+                    .read_exact(&mut self.strip_buf[..chunk_bytes])
                     .map_err(|e| S1SafeError::TiffTruncated {
                         reason: format!("read uncompressed strip {strip_idx}: {e}"),
                     })?;
+
+                self.strip_row_offset += chunk_rows;
+                if self.strip_row_offset >= total_strip_rows {
+                    self.current_strip_idx += 1;
+                    self.strip_row_offset = 0;
+                }
+                chunk_rows
             }
             COMPRESSION_ADOBE_DEFLATE | COMPRESSION_DEFLATE_LEGACY => {
+                let expected_bytes = usize::try_from(total_strip_bytes)
+                    .map_err(|_| S1SafeError::overflow("expected strip byte count usize"))?;
+                if expected_bytes > self.max_buffer_bytes {
+                    return Err(S1SafeError::TiffBufferLimitExceeded {
+                        required_bytes: total_strip_bytes,
+                        limit_bytes: self.max_buffer_bytes as u64,
+                    });
+                }
                 if byte_count > self.max_buffer_bytes as u64 {
                     return Err(S1SafeError::TiffBufferLimitExceeded {
                         required_bytes: byte_count,
                         limit_bytes: self.max_buffer_bytes as u64,
                     });
                 }
+                self.reader
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| S1SafeError::io(format!("seek strip {strip_idx}"), e))?;
+                self.strip_buf.resize(expected_bytes, 0);
                 let comp_len = byte_count as usize;
                 self.compressed_buf.resize(comp_len, 0);
                 self.reader
@@ -343,14 +378,17 @@ impl<R: Read + Seek> TiffReader<R> {
                         ),
                     });
                 }
+                self.current_strip_idx += 1;
+                self.strip_row_offset = 0;
+                total_strip_rows
             }
             other => {
                 return Err(S1SafeError::UnsupportedTiffCompression { compression: other });
             }
-        }
+        };
 
         // Apply horizontal differencing predictor and normalize to little-endian CInt16.
-        for r in 0..(expected_rows as usize) {
+        for r in 0..(loaded_rows as usize) {
             let start = r * self.row_byte_len;
             let row = &mut self.strip_buf[start..start + self.row_byte_len];
             decode_and_normalize_row(
@@ -361,7 +399,7 @@ impl<R: Read + Seek> TiffReader<R> {
             )?;
         }
 
-        self.strip_rows_loaded = expected_rows;
+        self.chunk_rows_loaded = loaded_rows;
         Ok(())
     }
 }
@@ -390,8 +428,10 @@ fn decode_and_normalize_row(
             }
         }
         (PREDICTOR_HORIZONTAL, PixelEncoding::PackedCInt16) => {
-            // horAcc32: wrapping u32 accumulation across each row in file endianness,
-            // then normalize each 16-bit (I, Q) half from file endianness to little-endian.
+            // libtiff horAcc32 / swabHorAcc32: Big-Endian files suppress TIFFSwabArrayOfShort,
+            // difference native 32-bit words ((Q_u16 << 16) | I_u16), and byte-swap 32-bit words.
+            // After wrapping_add in file byte order, `acc.to_le_bytes()` is already canonical
+            // little-endian `[I_lo, I_hi, Q_lo, Q_hi]` for both endiannesses.
             let mut acc: u32 = 0;
             for px in pixels {
                 let delta = match byte_order {
@@ -399,13 +439,7 @@ fn decode_and_normalize_row(
                     TiffByteOrder::BigEndian => u32::from_be_bytes(*px),
                 };
                 acc = acc.wrapping_add(delta);
-                *px = match byte_order {
-                    TiffByteOrder::LittleEndian => acc.to_le_bytes(),
-                    TiffByteOrder::BigEndian => {
-                        let be = acc.to_be_bytes();
-                        [be[1], be[0], be[3], be[2]]
-                    }
-                };
+                *px = acc.to_le_bytes();
             }
         }
         (PREDICTOR_HORIZONTAL, PixelEncoding::InterleavedI16Pair) => {
@@ -448,6 +482,13 @@ fn validate_s1_cint16_format(meta: &TiffMetadata) -> Result<PixelEncoding, S1Saf
         }
     }
 
+    let planar_cfg = meta.planar_configuration.unwrap_or(1);
+    if planar_cfg != 1 {
+        return Err(S1SafeError::TiffFormat {
+            reason: format!("unsupported PlanarConfiguration {planar_cfg} (expected 1 / chunky)"),
+        });
+    }
+
     let encoding = if meta.samples_per_pixel == 1
         && meta.bits_per_sample == [32]
         && meta.sample_format == [SAMPLE_FORMAT_COMPLEX_INT]
@@ -456,7 +497,9 @@ fn validate_s1_cint16_format(meta: &TiffMetadata) -> Result<PixelEncoding, S1Saf
     } else if meta.samples_per_pixel == 2
         && meta.bits_per_sample == [16, 16]
         && (meta.sample_format == [SAMPLE_FORMAT_COMPLEX_INT, SAMPLE_FORMAT_COMPLEX_INT]
-            || meta.sample_format == [SAMPLE_FORMAT_COMPLEX_INT])
+            || meta.sample_format == [SAMPLE_FORMAT_COMPLEX_INT]
+            || meta.sample_format == [SAMPLE_FORMAT_INT, SAMPLE_FORMAT_INT]
+            || meta.sample_format == [SAMPLE_FORMAT_INT])
     {
         PixelEncoding::InterleavedI16Pair
     } else {
@@ -484,7 +527,8 @@ fn validate_s1_cint16_format(meta: &TiffMetadata) -> Result<PixelEncoding, S1Saf
         });
     }
 
-    let expected_strips = meta.height.div_ceil(meta.rows_per_strip) as usize;
+    let effective_rows_per_strip = meta.rows_per_strip.min(meta.height);
+    let expected_strips = meta.height.div_ceil(effective_rows_per_strip) as usize;
     if meta.strip_offsets.len() != expected_strips
         || meta.strip_byte_counts.len() != expected_strips
     {

@@ -260,8 +260,45 @@ fn select_recommended_run(
         return best.clone();
     }
 
-    // Fall back to evaluating contiguous runs from the union of all dates so partial/gapped
-    // dates are explicitly reported under `incomplete_dates` instead of shrinking below min_len.
+    // Fall back to evaluating all contiguous sub-runs of `union_runs` with `len >= min_len`
+    // so a single partial/shifted date does not drag `complete_date_count` down to 0.
+    let effective_min = min_len.max(1);
+    let mut best_subrun: Option<&[u32]> = None;
+    for run in union_runs {
+        if run.len() < effective_min {
+            continue;
+        }
+        for i in 0..run.len() {
+            for j in (i + effective_min - 1)..run.len() {
+                let candidate = &run[i..=j];
+                let should_replace = match best_subrun {
+                    None => true,
+                    Some(current) => {
+                        let cand_complete = complete_date_count(matrix, candidate);
+                        let curr_complete = complete_date_count(matrix, current);
+                        cand_complete
+                            .cmp(&curr_complete)
+                            .then_with(|| {
+                                compare_runs_len_and_aoi(
+                                    candidate,
+                                    current,
+                                    burst_centers,
+                                    options.aoi_centroid,
+                                )
+                            })
+                            .is_gt()
+                    }
+                };
+                if should_replace {
+                    best_subrun = Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some(best) = best_subrun {
+        return best.to_vec();
+    }
+
     if let Some(best) = union_runs.iter().max_by(|a, b| {
         let a_complete = complete_date_count(matrix, a);
         let b_complete = complete_date_count(matrix, b);

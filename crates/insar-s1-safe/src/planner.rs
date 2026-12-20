@@ -302,14 +302,20 @@ pub fn plan_burst_topology(
         });
     }
 
-    let mut grouped: BTreeMap<BurstGroupKey, Vec<BurstMetadata>> = BTreeMap::new();
+    // Group continuous datatake bursts by (platform, mission_data_take_id, subswath, polarization)
+    // so Ascending slices crossing the equator (ANX orbit O -> O + 1) merge into one swath group.
+    let mut grouped: BTreeMap<(Platform, u32, Subswath, Polarization), Vec<BurstMetadata>> =
+        BTreeMap::new();
     for burst in bursts {
         validate_burst_metadata(&burst)?;
-        grouped.entry(burst.group_key()).or_default().push(burst);
+        grouped
+            .entry(burst.group_key().datatake_key())
+            .or_default()
+            .push(burst);
     }
 
     let mut groups = Vec::with_capacity(grouped.len());
-    for (group_key, mut members) in grouped {
+    for ((platform, mission_data_take_id, subswath, polarization), mut members) in grouped {
         // Strict temporal sorting by azimuth_time ascending (NEVER by latitude!).
         members.sort_by(|a, b| {
             a.azimuth_time
@@ -320,8 +326,30 @@ pub fn plan_burst_topology(
                 .then_with(|| a.tiff_path.cmp(&b.tiff_path))
         });
 
+        // Anchor group_key.absolute_orbit to the earliest burst's orbit and allow only O or O + 1
+        // across a cross-equator ANX rollover (fail closed on larger orbit jumps or backward orbit).
+        let anchor_orbit = members[0].absolute_orbit;
+        for member in &members {
+            let orbit_ok = member.absolute_orbit == anchor_orbit
+                || anchor_orbit.checked_add(1) == Some(member.absolute_orbit);
+            if !orbit_ok {
+                return Err(S1SafeError::IncompatibleBurstGroup {
+                    field: "absolute_orbit".to_string(),
+                    expected: format!("{anchor_orbit} or {}", anchor_orbit.saturating_add(1)),
+                    actual: member.absolute_orbit.to_string(),
+                });
+            }
+        }
+        let group_key = BurstGroupKey {
+            platform,
+            absolute_orbit: anchor_orbit,
+            mission_data_take_id,
+            subswath,
+            polarization,
+        };
+
         let (unique_members, deduplicated) =
-            deduplicate_group(members, options.overlap_dedup_threshold_secs);
+            deduplicate_group(members, options.overlap_dedup_threshold_secs)?;
 
         // Anchor ANX time to the earliest frame's ascending_node_time for rollover monotonicity.
         let anchor_anx_ts = unique_members[0].ascending_node_time;
@@ -414,6 +442,7 @@ pub fn plan_burst_topology(
         });
     }
 
+    groups.sort_by_key(|g| g.group_key);
     Ok(TopologyPlan { groups })
 }
 
@@ -459,7 +488,7 @@ fn validate_burst_metadata(burst: &BurstMetadata) -> Result<(), S1SafeError> {
 fn deduplicate_group(
     sorted_members: Vec<BurstMetadata>,
     overlap_threshold_secs: f64,
-) -> (Vec<BurstMetadata>, Vec<DeduplicatedBurst>) {
+) -> Result<(Vec<BurstMetadata>, Vec<DeduplicatedBurst>), S1SafeError> {
     let mut kept: Vec<BurstMetadata> = Vec::with_capacity(sorted_members.len());
     let mut deduped: Vec<DeduplicatedBurst> = Vec::new();
 
@@ -471,6 +500,14 @@ fn deduplicate_group(
                     .azimuth_time
                     .seconds_since(existing.azimuth_time)
                     .abs();
+                if delta >= overlap_threshold_secs {
+                    return Err(S1SafeError::DuplicateBurstConflict {
+                        burst_key: format!("rel={}", candidate.relative_burst_id),
+                        reason: format!(
+                            "{reason:?} matched bursts whose azimuth_time diverges by {delta:.6}s (>= threshold {overlap_threshold_secs:.6}s)"
+                        ),
+                    });
+                }
                 matched = Some((idx, reason, delta));
                 break;
             }
@@ -500,7 +537,32 @@ fn deduplicate_group(
         }
     }
 
-    (kept, deduped)
+    // Fail closed if any duplicate relative_burst_id remains in the same group after dedup.
+    let mut seen_rel_ids: BTreeMap<u32, UtcTimestamp> = BTreeMap::new();
+    for b in &kept {
+        if let Some(prev_az) = seen_rel_ids.insert(b.relative_burst_id, b.azimuth_time) {
+            let delta = b.azimuth_time.seconds_since(prev_az).abs();
+            return Err(S1SafeError::DuplicateBurstConflict {
+                burst_key: format!("rel={}", b.relative_burst_id),
+                reason: format!(
+                    "duplicate relative_burst_id {} remains in group after deduplication (|Δazimuth_time| = {delta:.6}s)",
+                    b.relative_burst_id
+                ),
+            });
+        }
+    }
+
+    // Re-sort kept bursts by azimuth_time ascending so winner replacement never breaks ordering.
+    kept.sort_by(|a, b| {
+        a.azimuth_time
+            .cmp(&b.azimuth_time)
+            .then_with(|| a.relative_burst_id.cmp(&b.relative_burst_id))
+            .then_with(|| a.absolute_burst_id.cmp(&b.absolute_burst_id))
+            .then_with(|| a.source_byte_offset.cmp(&b.source_byte_offset))
+            .then_with(|| a.tiff_path.cmp(&b.tiff_path))
+    });
+
+    Ok((kept, deduped))
 }
 
 fn detect_duplicate(
@@ -593,8 +655,14 @@ pub fn suggest_esd_neighbor_bursts(
         return Vec::new();
     }
 
-    let group_key = selected[0].group_key();
-    if selected.iter().any(|b| b.group_key() != group_key) {
+    let datatake_key = selected[0].group_key().datatake_key();
+    let min_selected_orbit = selected.iter().map(|b| b.absolute_orbit).min().unwrap_or(0);
+    let max_selected_orbit = selected.iter().map(|b| b.absolute_orbit).max().unwrap_or(0);
+    if max_selected_orbit.abs_diff(min_selected_orbit) > 1
+        || selected
+            .iter()
+            .any(|b| b.group_key().datatake_key() != datatake_key)
+    {
         return Vec::new();
     }
 
@@ -608,7 +676,13 @@ pub fn suggest_esd_neighbor_bursts(
     let mut suggestions = Vec::new();
 
     for cand in candidates {
-        if cand.group_key() != group_key {
+        if cand.group_key().datatake_key() != datatake_key {
+            continue;
+        }
+        if selected
+            .iter()
+            .any(|s| cand.absolute_orbit.abs_diff(s.absolute_orbit) > 1)
+        {
             continue;
         }
         if selected_rel_ids.contains(&cand.relative_burst_id) {
@@ -674,6 +748,10 @@ pub struct XmlBurstSelector {
     pub polarization: Option<Polarization>,
     pub relative_burst_id: Option<u32>,
     pub full_burst_id: Option<String>,
+    /// Zero-based burst index under `<swathTiming><burstList>` (useful for pre-IPF-3.40 XMLs lacking `<burstId>`).
+    pub burst_index: Option<usize>,
+    /// Target burst azimuth time (used as a fallback selector when `<burstId>` is absent in pre-IPF-3.40 XMLs).
+    pub azimuth_time: Option<UtcTimestamp>,
 }
 
 impl XmlBurstSelector {
@@ -684,6 +762,8 @@ impl XmlBurstSelector {
             polarization: Some(parsed.polarization),
             relative_burst_id: Some(parsed.relative_burst_id),
             full_burst_id: Some(parsed.canonical_id),
+            burst_index: None,
+            azimuth_time: Some(parsed.acquisition_timestamp),
         })
     }
 }
@@ -721,6 +801,13 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
     }
 
     #[derive(Default)]
+    struct RawGeoGridPoint {
+        line: Option<u64>,
+        latitude: Option<f64>,
+        longitude: Option<f64>,
+    }
+
+    #[derive(Default)]
     struct RawProduct {
         source_filename: Option<String>,
         mission_id: Option<String>,
@@ -735,13 +822,16 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         lines_per_burst: Option<String>,
         samples_per_burst: Option<String>,
         bursts: Vec<RawBurstEntry>,
+        geo_grid_points: Vec<RawGeoGridPoint>,
     }
 
     let mut stack: Vec<String> = Vec::new();
     let mut buf: Vec<u8> = Vec::new();
     let mut products: Vec<RawProduct> = Vec::new();
     let mut current_product: Option<RawProduct> = None;
+    let mut product_depth: usize = 0;
     let mut current_burst: Option<RawBurstEntry> = None;
+    let mut current_geo_point: Option<RawGeoGridPoint> = None;
     let mut manifest_relative_orbit: Option<u32> = None;
     let mut manifest_ascending_node_time: Option<String> = None;
     let mut current_rel_orbit_is_start = false;
@@ -752,21 +842,26 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
             Ok(Event::Start(e)) => {
                 let name = local_tag_name(e.name().as_ref());
                 if name == "product" {
-                    let mut prod = RawProduct::default();
-                    for attr in e.attributes().flatten() {
-                        if local_tag_name(attr.key.as_ref()) == "source_filename" {
-                            if let Ok(val) =
-                                attr.normalized_value(quick_xml::XmlVersion::Explicit1_0)
-                            {
-                                prod.source_filename = Some(val.into_owned());
+                    if product_depth == 0 {
+                        let mut prod = RawProduct::default();
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "source_filename" {
+                                if let Ok(val) =
+                                    attr.normalized_value(quick_xml::XmlVersion::Explicit1_0)
+                                {
+                                    prod.source_filename = Some(val.into_owned());
+                                }
                             }
                         }
+                        current_product = Some(prod);
                     }
-                    current_product = Some(prod);
+                    product_depth += 1;
                 } else if name == "burst" && current_product.is_some() {
                     if stack.last().map(String::as_str) == Some("burstList") {
                         current_burst = Some(RawBurstEntry::default());
                     }
+                } else if name == "geolocationGridPoint" && current_product.is_some() {
+                    current_geo_point = Some(RawGeoGridPoint::default());
                 } else if name == "burstId" && current_burst.is_some() {
                     current_burst_abs_attr = None;
                     for attr in e.attributes().flatten() {
@@ -888,6 +983,31 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
                                 }
                             }
                         }
+                        ("geolocationGridPoint", "line") => {
+                            if let Some(pt) = current_geo_point.as_mut() {
+                                if let Ok(v) = text.parse::<u64>() {
+                                    pt.line = Some(v);
+                                }
+                            }
+                        }
+                        ("geolocationGridPoint", "latitude") => {
+                            if let Some(pt) = current_geo_point.as_mut() {
+                                if let Ok(v) = text.parse::<f64>() {
+                                    if v.is_finite() {
+                                        pt.latitude = Some(v);
+                                    }
+                                }
+                            }
+                        }
+                        ("geolocationGridPoint", "longitude") => {
+                            if let Some(pt) = current_geo_point.as_mut() {
+                                if let Ok(v) = text.parse::<f64>() {
+                                    if v.is_finite() {
+                                        pt.longitude = Some(v);
+                                    }
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -898,14 +1018,23 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
                     current_burst_abs_attr = None;
                 } else if name == "relativeOrbitNumber" {
                     current_rel_orbit_is_start = false;
+                } else if name == "geolocationGridPoint" && current_geo_point.is_some() {
+                    if let (Some(prod), Some(pt)) =
+                        (current_product.as_mut(), current_geo_point.take())
+                    {
+                        prod.geo_grid_points.push(pt);
+                    }
                 } else if name == "burst" && current_burst.is_some() {
                     if let (Some(prod), Some(b)) = (current_product.as_mut(), current_burst.take())
                     {
                         prod.bursts.push(b);
                     }
-                } else if name == "product" && current_product.is_some() {
-                    if let Some(prod) = current_product.take() {
-                        products.push(prod);
+                } else if name == "product" && product_depth > 0 {
+                    product_depth -= 1;
+                    if product_depth == 0 {
+                        if let Some(prod) = current_product.take() {
+                            products.push(prod);
+                        }
                     }
                 }
                 stack.pop();
@@ -928,9 +1057,9 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         });
     }
 
-    let selected_prod = products
+    let mut matching_products: Vec<RawProduct> = products
         .into_iter()
-        .find(|p| {
+        .filter(|p| {
             let sw_ok = match (selector.subswath, p.swath.as_deref()) {
                 (Some(want), Some(have)) => Subswath::parse(have).ok() == Some(want),
                 (None, _) => true,
@@ -943,12 +1072,44 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
             };
             sw_ok && pol_ok
         })
-        .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
+        .collect();
+
+    if matching_products.is_empty() {
+        return Err(S1SafeError::MissingRequiredMetadata {
             field: format!(
                 "matching product for subswath={:?} polarization={:?}",
                 selector.subswath, selector.polarization
             ),
-        })?;
+        });
+    }
+    if matching_products.len() > 1 {
+        let candidates: Vec<String> = matching_products
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}/{}",
+                    p.swath.as_deref().unwrap_or("?"),
+                    p.polarisation.as_deref().unwrap_or("?")
+                )
+            })
+            .collect();
+        return Err(S1SafeError::AmbiguousXmlSelection {
+            context,
+            reason: format!(
+                "matched {} <product> entries ({}) for subswath={:?} polarization={:?}; specify subswath and polarization explicitly",
+                matching_products.len(),
+                candidates.join(", "),
+                selector.subswath,
+                selector.polarization
+            ),
+        });
+    }
+    let selected_prod =
+        matching_products
+            .pop()
+            .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
+                field: "product".to_string(),
+            })?;
 
     let platform = Platform::parse(req_field(&selected_prod.mission_id, "adsHeader/missionId")?)?;
     let subswath = Subswath::parse(req_field(&selected_prod.swath, "adsHeader/swath")?)?;
@@ -1007,30 +1168,146 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         })?;
     let ascending_node_time = UtcTimestamp::parse(ascending_node_time_raw)?;
 
-    let selected_burst = if let Some(want_id) = selector.relative_burst_id {
-        selected_prod
-            .bursts
-            .into_iter()
-            .find(|b| {
-                b.relative_burst_id
-                    .as_deref()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    == Some(want_id)
-            })
-            .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
-                field: format!("swathTiming/burstList/burst[burstId={want_id}]"),
-            })?
-    } else if selected_prod.bursts.len() == 1 {
-        selected_prod.bursts.into_iter().next().ok_or_else(|| {
-            S1SafeError::MissingRequiredMetadata {
-                field: "swathTiming/burstList/burst".to_string(),
-            }
-        })?
-    } else {
+    let total_bursts_in_product = selected_prod.bursts.len();
+    if total_bursts_in_product == 0 {
         return Err(S1SafeError::MissingRequiredMetadata {
-            field: "relative_burst_id selector for multi-burst product XML".to_string(),
+            field: "swathTiming/burstList/burst".to_string(),
+        });
+    }
+
+    let match_by_azimuth_time =
+        |bursts: &[RawBurstEntry], want_az: UtcTimestamp| -> Result<Vec<usize>, S1SafeError> {
+            let mut hits = Vec::new();
+            for (idx, b) in bursts.iter().enumerate() {
+                if let Some(raw_az) = b.azimuth_time.as_deref() {
+                    if let Ok(parsed_az) = UtcTimestamp::parse(raw_az) {
+                        if parsed_az.seconds_since(want_az).abs() < 1.0 {
+                            hits.push(idx);
+                        }
+                    }
+                }
+            }
+            Ok(hits)
+        };
+
+    let selected_burst_idx = if let Some(idx) = selector.burst_index {
+        if idx >= total_bursts_in_product {
+            return Err(S1SafeError::InvalidBurstParameter {
+                field: "burst_index".to_string(),
+                value: idx.to_string(),
+                reason: format!("out of bounds for burstList of length {total_bursts_in_product}"),
+            });
+        }
+        if let (Some(want_id), Some(have_raw)) = (
+            selector.relative_burst_id,
+            selected_prod.bursts[idx].relative_burst_id.as_deref(),
+        ) {
+            let have_id = parse_required_u32(have_raw, "burst/burstId")?;
+            if have_id != want_id {
+                return Err(S1SafeError::InvalidBurstParameter {
+                    field: "burst_index".to_string(),
+                    value: idx.to_string(),
+                    reason: format!(
+                        "burst at index {idx} has burstId={have_id}, expected {want_id}"
+                    ),
+                });
+            }
+        }
+        idx
+    } else if let Some(want_id) = selector.relative_burst_id {
+        let any_has_burst_id = selected_prod
+            .bursts
+            .iter()
+            .any(|b| b.relative_burst_id.is_some());
+        if any_has_burst_id {
+            let mut id_hits: Vec<usize> = selected_prod
+                .bursts
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, b)| {
+                    (b.relative_burst_id
+                        .as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        == Some(want_id))
+                    .then_some(idx)
+                })
+                .collect();
+            if id_hits.is_empty() {
+                return Err(S1SafeError::MissingRequiredMetadata {
+                    field: format!("swathTiming/burstList/burst[burstId={want_id}]"),
+                });
+            }
+            if id_hits.len() > 1 {
+                return Err(S1SafeError::AmbiguousXmlSelection {
+                    context,
+                    reason: format!(
+                        "matched {} bursts with burstId={want_id}; specify burst_index explicitly",
+                        id_hits.len()
+                    ),
+                });
+            }
+            id_hits.pop().unwrap()
+        } else if let Some(want_az) = selector.azimuth_time {
+            // Pre-IPF-3.40 (2014-Nov 2021) XMLs lack <burstId>; fall back to azimuth_time match.
+            let mut az_hits = match_by_azimuth_time(&selected_prod.bursts, want_az)?;
+            if az_hits.len() == 1 {
+                az_hits.pop().unwrap()
+            } else if az_hits.len() > 1 {
+                return Err(S1SafeError::AmbiguousXmlSelection {
+                    context,
+                    reason: format!(
+                        "matched {} pre-IPF-3.40 bursts within 1s of azimuth_time={want_az}",
+                        az_hits.len()
+                    ),
+                });
+            } else if total_bursts_in_product == 1 {
+                0
+            } else {
+                return Err(S1SafeError::MissingRequiredMetadata {
+                    field: format!(
+                        "swathTiming/burstList/burst[azimuthTime~={want_az}] (pre-IPF-3.40 XML without <burstId>)"
+                    ),
+                });
+            }
+        } else if total_bursts_in_product == 1 {
+            0
+        } else {
+            return Err(S1SafeError::AmbiguousXmlSelection {
+                context,
+                reason: format!(
+                    "pre-IPF-3.40 product XML has {total_bursts_in_product} bursts without <burstId>; specify burst_index or azimuth_time"
+                ),
+            });
+        }
+    } else if let Some(want_az) = selector.azimuth_time {
+        let mut az_hits = match_by_azimuth_time(&selected_prod.bursts, want_az)?;
+        if az_hits.is_empty() {
+            return Err(S1SafeError::MissingRequiredMetadata {
+                field: format!("swathTiming/burstList/burst[azimuthTime~={want_az}]"),
+            });
+        }
+        if az_hits.len() > 1 {
+            return Err(S1SafeError::AmbiguousXmlSelection {
+                context,
+                reason: format!(
+                    "matched {} bursts within 1s of azimuth_time={want_az}",
+                    az_hits.len()
+                ),
+            });
+        }
+        az_hits.pop().unwrap()
+    } else if total_bursts_in_product == 1 {
+        0
+    } else {
+        return Err(S1SafeError::AmbiguousXmlSelection {
+            context,
+            reason: format!(
+                "multi-burst product XML has {total_bursts_in_product} bursts; specify relative_burst_id, burst_index, or azimuth_time"
+            ),
         });
     };
+
+    let selected_burst = &selected_prod.bursts[selected_burst_idx];
 
     let azimuth_time = UtcTimestamp::parse(req_field(
         &selected_burst.azimuth_time,
@@ -1040,10 +1317,14 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         req_field(&selected_burst.azimuth_anx_time, "burst/azimuthAnxTime")?,
         "burst/azimuthAnxTime",
     )?;
-    let relative_burst_id = parse_required_u32(
-        req_field(&selected_burst.relative_burst_id, "burst/burstId")?,
-        "burst/burstId",
-    )?;
+    let relative_burst_id = match selected_burst.relative_burst_id.as_deref() {
+        Some(raw) => parse_required_u32(raw, "burst/burstId")?,
+        None => match selector.relative_burst_id {
+            Some(id) => id,
+            None => u32::try_from(selected_burst_idx)
+                .map_err(|_| S1SafeError::overflow("burst_index u32"))?,
+        },
+    };
     let absolute_burst_id = match selected_burst.absolute_burst_id.as_deref() {
         Some(raw) => Some(
             raw.parse::<u64>()
@@ -1067,6 +1348,37 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         None => None,
     };
 
+    // Compute burst center_lon / center_lat by averaging the burst's top/bottom geolocationGridPoints.
+    let top_line = (selected_burst_idx as u64).saturating_mul(u64::from(lines_per_burst));
+    let bottom_line = ((selected_burst_idx as u64) + 1).saturating_mul(u64::from(lines_per_burst));
+    let mut matched_coords: Vec<(f64, f64)> = selected_prod
+        .geo_grid_points
+        .iter()
+        .filter_map(|pt| {
+            let line = pt.line?;
+            if line >= top_line && line <= bottom_line {
+                Some((pt.longitude?, pt.latitude?))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if matched_coords.is_empty() && total_bursts_in_product == 1 {
+        matched_coords = selected_prod
+            .geo_grid_points
+            .iter()
+            .filter_map(|pt| Some((pt.longitude?, pt.latitude?)))
+            .collect();
+    }
+    let (center_lon, center_lat) = if matched_coords.is_empty() {
+        (None, None)
+    } else {
+        let count = matched_coords.len() as f64;
+        let sum_lon: f64 = matched_coords.iter().map(|(lon, _)| *lon).sum();
+        let sum_lat: f64 = matched_coords.iter().map(|(_, lat)| *lat).sum();
+        (Some(sum_lon / count), Some(sum_lat / count))
+    };
+
     let metadata = BurstMetadata {
         platform,
         absolute_orbit,
@@ -1086,8 +1398,8 @@ pub fn parse_asf_burst_xml_reader<R: Read>(
         range_sampling_rate,
         lines_per_burst,
         samples_per_burst,
-        center_lon: None,
-        center_lat: None,
+        center_lon,
+        center_lat,
         tiff_path: tiff_path.to_path_buf(),
         xml_path: xml_path.to_path_buf(),
         source_frame_id: selected_prod.source_filename,

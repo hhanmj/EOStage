@@ -517,6 +517,9 @@ impl ParsedBurstId {
 }
 
 /// Canonical grouping key for stitching bursts into a single ESA measurement swath file.
+///
+/// For cross-equator Ascending datatakes, `absolute_orbit` is anchored to the earliest burst's
+/// orbit number (`O`) while contiguous post-ANX bursts at `O + 1` share the same group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BurstGroupKey {
     pub platform: Platform,
@@ -524,6 +527,18 @@ pub struct BurstGroupKey {
     pub mission_data_take_id: u32,
     pub subswath: Subswath,
     pub polarization: Polarization,
+}
+
+impl BurstGroupKey {
+    /// Returns the datatake/swath/polarization identity shared across a cross-equator ANX rollover.
+    pub const fn datatake_key(&self) -> (Platform, u32, Subswath, Polarization) {
+        (
+            self.platform,
+            self.mission_data_take_id,
+            self.subswath,
+            self.polarization,
+        )
+    }
 }
 
 impl fmt::Display for BurstGroupKey {
