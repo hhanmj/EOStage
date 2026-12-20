@@ -1698,7 +1698,196 @@ test("Round 3: fixed-code allowlist rejects unknown prefix codes, latest event p
     assert.equal(mixedSummary.fallbackGroupCount, 1);
     assert.equal(mixedSummary.fallbackMeta?.code, "NISAR_RSLC_CONCAT_INCOMPLETE_GROUP");
     assert.ok(taskStitchMeta(baseTask, null, mixedEvents) !== null);
+
+    // Round-1 Finding 6: code-only completion events without frozen flags, filename,
+    // payload.mode, or message_zh must still resolve taskStitchMeta cleanly.
+    const plainTask = {
+      task_id: "nisar-code-only-completion",
+      items_count: 2,
+      scene_ids: [],
+    };
+    const rslcCodeOnly = taskStitchMeta(plainTask, null, [{ sequence: 1, code: "rslc_concat_completed" }]);
+    assert.ok(rslcCodeOnly !== null);
+    assert.equal(rslcCodeOnly.mode, "rslc_concat");
+
+    const l2CodeOnly = taskStitchMeta(plainTask, null, [{ sequence: 1, code: "l2_mosaic_completed" }]);
+    assert.ok(l2CodeOnly !== null);
+    assert.equal(l2CodeOnly.mode, "l2_mosaic");
+
+    assert.equal(
+      taskStitchMeta(plainTask, null, [{ sequence: 1, code: "fallback_separate" }]),
+      null,
+    );
   } finally {
     setCurrentLocale("zh-CN");
   }
+});
+
+test("Round-1 Finding 3: resolveSceneFocusBbox normalizes antimeridian/dateline footprints to minimal continuous span", async () => {
+  const { resolveSceneFocusBbox } = await import("../../lib/nisarSubsetEstimate.ts");
+
+  // Explicit wrapped bbox [west: 179, east: -179] -> [179, 181] (2 deg span, not globe).
+  const wrappedBbox = resolveSceneFocusBbox({
+    footprint_bbox: { west: 179.0, south: -17.0, east: -179.0, north: -15.0 },
+  });
+  assert.ok(wrappedBbox !== null);
+  assert.equal(wrappedBbox.west, 179.0);
+  assert.equal(wrappedBbox.east, 181.0);
+  assert.equal(wrappedBbox.south, -17.0);
+  assert.equal(wrappedBbox.north, -15.0);
+
+  // GeoJSON Polygon straddling +/-180 deg -> minimal wrapped span [179, 181].
+  const geoWrapped = resolveSceneFocusBbox({
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, -17.0], [-179.0, -17.0], [-179.0, -15.0], [179.0, -15.0], [179.0, -17.0]]],
+    },
+  });
+  assert.ok(geoWrapped !== null);
+  assert.equal(geoWrapped.west, 179.0);
+  assert.equal(geoWrapped.east, 181.0);
+  assert.equal(geoWrapped.east - geoWrapped.west, 2.0);
+
+  // Ordinary mid-latitude bbox stays untouched.
+  const normal = resolveSceneFocusBbox({
+    footprint_bbox: { west: 114.0, south: 30.0, east: 115.5, north: 31.2 },
+  });
+  assert.deepEqual(normal, { west: 114.0, south: 30.0, east: 115.5, north: 31.2, crs: "EPSG:4326" });
+
+  // Invalid latitude fails closed.
+  assert.equal(
+    resolveSceneFocusBbox({ footprint_bbox: { west: 10, south: -95, east: 12, north: 10 } }),
+    null,
+  );
+
+  // Round-2 Finding 5: split dateline bbox [-180, 180] with antimeridian GeoJSON
+  // MUST resolve to [179, 181] from GeoJSON instead of collapsing to [180, 180].
+  const splitWithGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, 10.0], [-179.0, 10.0], [-179.0, 15.0], [179.0, 15.0], [179.0, 10.0]]],
+    },
+  });
+  assert.ok(splitWithGeo !== null);
+  assert.equal(splitWithGeo.west, 179.0);
+  assert.equal(splitWithGeo.east, 181.0);
+  assert.equal(splitWithGeo.south, 10.0);
+  assert.equal(splitWithGeo.north, 15.0);
+
+  // Split dateline bbox [-180, 180] inside a Feature wrapper also resolves properly.
+  const splitWithFeature = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Feature",
+      properties: {},
+      geometry: {
+        type: "Polygon",
+        coordinates: [[[178.5, 10.0], [-178.5, 10.0], [-178.5, 14.0], [178.5, 14.0], [178.5, 10.0]]],
+      },
+    },
+  });
+  assert.ok(splitWithFeature !== null);
+  assert.equal(splitWithFeature.west, 178.5);
+  assert.equal(splitWithFeature.east, 181.5);
+
+  // Split dateline bbox [-180, 180] without GeoJSON must NOT collapse to [180, 180].
+  const splitNoGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: -180.0, south: 10.0, east: 180.0, north: 15.0 },
+  });
+  assert.ok(splitNoGeo !== null);
+  assert.equal(splitNoGeo.west, -180.0);
+  assert.equal(splitNoGeo.east, 180.0);
+
+  // Collapsed [180, 180] bbox falls through to GeoJSON when available.
+  const collapsedWithGeo = resolveSceneFocusBbox({
+    footprint_bbox: { west: 180.0, south: 10.0, east: 180.0, north: 15.0 },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[179.0, 10.0], [-179.0, 10.0], [-179.0, 15.0], [179.0, 15.0], [179.0, 10.0]]],
+    },
+  });
+  assert.ok(collapsedWithGeo !== null);
+  assert.equal(collapsedWithGeo.west, 179.0);
+  assert.equal(collapsedWithGeo.east, 181.0);
+
+  // Round-3 Finding 2: polygon using strictly -180 and 180 longitudes must NOT
+  // wrap to [180, 180] zero span; preserve [-180, 180].
+  const antimeridianOnly = resolveSceneFocusBbox({
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[-180.0, 10.0], [180.0, 10.0], [180.0, 15.0], [-180.0, 15.0], [-180.0, 10.0]]],
+    },
+  });
+  assert.ok(antimeridianOnly !== null);
+  assert.equal(antimeridianOnly.west, -180.0);
+  assert.equal(antimeridianOnly.east, 180.0);
+  assert.equal(antimeridianOnly.south, 10.0);
+  assert.equal(antimeridianOnly.north, 15.0);
+});
+
+test("PR #106 P1: NISAR L-Band download_url survives source_views round-trip while stripping credential query params", async () => {
+  const {
+    sceneRowToSnapshotItem,
+    projectSnapshotItemToSceneRow,
+    sanitizeDownloadUrlForPersistence,
+  } = await import("./rowProjection.ts");
+  const { asfFullSceneTaskItemFromScene } = await import("../../lib/asfFullSceneTask.ts");
+
+  const cleanUrl =
+    "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5";
+  const scene = {
+    scene_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    product_key: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    product_id: "NISAR_L1_PR_RSLC_037_155_A_013_20261209",
+    provider: "asf.nasa.earthdata",
+    file_name: "NISAR_L1_PR_RSLC_037_155_A_013_20261209.h5",
+    acquisition_datetime: "2026-12-09T22:31:04Z",
+    platform: "NISAR",
+    product_type: "NISAR_RSLC",
+    beam_mode: "",
+    polarization: "HH+HV",
+    orbit_direction: "Ascending",
+    relative_orbit: 37,
+    path: 37,
+    frame: 13,
+    file_size_remote: 1_234_567_890,
+    download_url: cleanUrl,
+    has_url: true,
+    native_metadata: {
+      release_tier: "validated",
+      product_level: "RSLC",
+      short_name: "NISAR_L1_RSLC_BETA_V1",
+      collection_concept_id: "C2853145197-ASF",
+    },
+  };
+
+  // Serialize -> restore -> full-scene task confirmation must succeed cleanly.
+  const snapshot = sceneRowToSnapshotItem(scene as any, "asf.nasa.earthdata");
+  assert.equal((snapshot.metadata as Record<string, unknown>).download_url, cleanUrl);
+
+  const restored = projectSnapshotItemToSceneRow(snapshot);
+  assert.equal(restored.download_url, cleanUrl);
+  assert.equal(restored.has_url, true);
+
+  const taskItem = asfFullSceneTaskItemFromScene(restored as any);
+  assert.ok(taskItem !== null, "restored NISAR L-Band row must pass asfFullSceneTaskItemFromScene");
+  assert.equal(taskItem.download_url, cleanUrl);
+  assert.equal(taskItem.file_size_bytes, 1_234_567_890);
+
+  // Credential/token/signature query params and userinfo MUST be stripped while keeping clean path.
+  const dirtyUrl =
+    "https://user:pass@datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1&access_token=secret123&X-Amz-Signature=deadbeef&sig=xyz";
+  const sanitized = sanitizeDownloadUrlForPersistence(dirtyUrl);
+  assert.equal(sanitized, "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1");
+  assert.equal(sanitizeDownloadUrlForPersistence("javascript:alert(1)"), null);
+
+  const dirtySnapshot = sceneRowToSnapshotItem(
+    { ...scene, download_url: dirtyUrl, native_metadata: { ...scene.native_metadata, download_url: dirtyUrl } } as any,
+    "asf.nasa.earthdata",
+  );
+  assert.equal(
+    (dirtySnapshot.metadata as Record<string, unknown>).download_url,
+    "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1",
+  );
 });

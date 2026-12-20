@@ -129,8 +129,8 @@ pub use snapshot_codec::{
     TaskSnapshotRowEnvelope,
 };
 pub use source_index::{
-    is_replayable_optical_delivery_kind, StoreBatchRouteHeader, StoreBatchRouteKey,
-    StoreRetryFallbackRequest, StoreSourceView, RETRY_FALLBACK_BATCH_PREFIX,
+    is_replayable_optical_delivery_kind, SaveSourceViewBatchOutcome, StoreBatchRouteHeader,
+    StoreBatchRouteKey, StoreRetryFallbackRequest, StoreSourceView, RETRY_FALLBACK_BATCH_PREFIX,
 };
 pub use source_receipts::{
     BurstAppendReceiptStatus, BurstSuccessorReceiptStatus, HistoricalSuccessorReceiptStatus,

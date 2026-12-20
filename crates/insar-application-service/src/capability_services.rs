@@ -91,7 +91,7 @@ fn gacos_is_sentinel1_label(value: &str) -> bool {
         .filter(|character| character.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_lowercase();
-    normalized == "sentinel1"
+    matches!(normalized.as_str(), "sentinel1" | "slcburst")
 }
 
 fn gacos_snapshot_scene_id(candidate: &insar_core::SnapshotItem) -> Option<String> {
@@ -1845,11 +1845,34 @@ mod tests {
         let valid = make_batch("asf.catalog", "SENTINEL-1", "SENTINEL-1");
         assert!(super::gacos_sentinel1_source_batch(&valid));
 
+        let valid_burst = make_batch("asf.catalog", "SLC-BURST", "SLC-BURST");
+        assert!(super::gacos_sentinel1_source_batch(&valid_burst));
+        let burst_scenes = super::gacos_scenes_from_source_batch(&valid_burst)
+            .expect("SLC-BURST scenes should extract cleanly");
+        let (burst_times, duplicates, conflicts) =
+            super::merged_gacos_scene_times(&burst_scenes, None)
+                .expect("SLC-BURST RFC3339 datetimes should parse");
+        assert_eq!(
+            burst_times,
+            vec![("2024-01-02".to_owned(), Some((3, 4)), false)]
+        );
+        assert_eq!(duplicates, 0);
+        assert_eq!(conflicts, 0);
+
+        let wrong_burst_provider = make_batch("asf.nasa.earthdata", "SLC-BURST", "SLC-BURST");
+        assert!(!super::gacos_sentinel1_source_batch(&wrong_burst_provider));
+
         let mut wrong_query = valid.clone();
         wrong_query
             .query
             .insert("dataset".to_owned(), json!("ALOS-2"));
         assert!(!super::gacos_sentinel1_source_batch(&wrong_query));
+
+        let mut wrong_nisar = valid.clone();
+        wrong_nisar
+            .query
+            .insert("dataset".to_owned(), json!("RSLC"));
+        assert!(!super::gacos_sentinel1_source_batch(&wrong_nisar));
 
         let wrong_candidate = make_batch("asf.catalog", "SENTINEL-1", "ALOS-2");
         assert!(!super::gacos_sentinel1_source_batch(&wrong_candidate));

@@ -248,6 +248,8 @@ export const downloads = {
     rangeSubsetBadge: "字节区间裁剪",
     stitchL2MosaicTooltip: "跨帧无缝拼接",
     stitchRslcConcatTooltip: "同轨跨帧拼接",
+    rateLimitCooldownIsro: "ISRO 限流冷却中（约 {seconds} 秒后自动续传）",
+    rateLimitCooldownGeneric: "限流冷却中（约 {seconds} 秒后自动续传）",
     subsetParamBand: "频段 {value}",
     subsetParamPolarization: "极化 {value}",
     subsetParamLayers: "图层 {value}",

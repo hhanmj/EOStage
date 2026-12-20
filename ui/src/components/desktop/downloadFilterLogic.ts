@@ -2688,6 +2688,36 @@ function readEnvelopeBoolFlag(meta: Record<string, unknown>, key: string): boole
   return false;
 }
 
+export function hasCanonicalNisarStitchedOutput(
+  items: readonly NisarHierarchyItemInput[],
+): boolean {
+  for (const item of items) {
+    const candidates: unknown[] = [item.destination, item.display_name, item.scene_id, item.item_id];
+    const meta = item.metadata && typeof item.metadata === "object"
+      ? (item.metadata as Record<string, unknown>)
+      : null;
+    if (meta) {
+      candidates.push(
+        meta.output_filename,
+        meta.delivered_filename,
+        meta.filename,
+        meta.provider_product_id,
+      );
+    }
+    for (const raw of candidates) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const base = raw.trim().split(/[\\/]/).pop() ?? "";
+      if (
+        CANONICAL_NISAR_CONCAT_FILE_RE.test(base) ||
+        CANONICAL_NISAR_MOSAIC_FILE_RE.test(base)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isFallbackStatusValue(val: unknown): boolean {
   return typeof val === "string" && val.trim().toLowerCase() === "fallback_separate";
 }
@@ -2696,6 +2726,12 @@ function isCompletedMultiframeStatusValue(val: unknown): boolean {
   if (typeof val !== "string") return false;
   const s = val.trim().toLowerCase();
   return s === "rslc_concat_completed" || s === "l2_mosaic_completed" || s === "completed";
+}
+
+function isExplicitCompletedMultiframeCodeValue(val: unknown): boolean {
+  if (typeof val !== "string") return false;
+  const s = val.trim().toLowerCase();
+  return s === "rslc_concat_completed" || s === "l2_mosaic_completed";
 }
 
 const ALLOWLISTED_MULTIFRAME_CODES: ReadonlySet<string> = new Set([
@@ -2927,7 +2963,8 @@ function absorbMultiframeRecordIntoMap(
     (record.ok === true ||
       isCompletedMultiframeStatusValue(record.multiframe_status) ||
       isCompletedMultiframeStatusValue(record.stitch_status) ||
-      isCompletedMultiframeStatusValue(record.status));
+      isCompletedMultiframeStatusValue(record.status) ||
+      isExplicitCompletedMultiframeCodeValue(record.code));
   if (!isFallback && !isCompleted) {
     return recMode;
   }
@@ -2957,9 +2994,17 @@ function absorbMultiframeRecordIntoMap(
       frames,
     });
   } else {
+    const codeStr =
+      typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
+    const inferredCompletedMode: TaskStitchMode =
+      codeStr === "l2_mosaic_completed"
+        ? "l2_mosaic"
+        : codeStr === "rslc_concat_completed"
+          ? "rslc_concat"
+          : (recMode ?? "rslc_concat");
     byGroup.set(gKey, {
       status: "completed",
-      mode: recMode ?? "rslc_concat",
+      mode: inferredCompletedMode,
       code: null,
       frameSpan,
       frames,
@@ -3086,6 +3131,7 @@ export function taskMultiframeSynthesisSummary(
     const isCompletedMsg =
       !isFallbackMsg &&
       (evType === "nisar_multiframe_completed" ||
+        isExplicitCompletedMultiframeCodeValue(codeText) ||
         msgText.includes("跨帧合成已完成"));
 
     if (isFallbackMsg) {
@@ -3111,7 +3157,11 @@ export function taskMultiframeSynthesisSummary(
       });
     } else if (isCompletedMsg) {
       const m: TaskStitchMode =
-        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText) ? "l2_mosaic" : null) ??
+        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
+          ? "l2_mosaic"
+          : /rslc|concat/i.test(codeText) || /rslc|concat/i.test(msgText)
+            ? "rslc_concat"
+            : null) ??
         readModeFromRecord(payloadRec) ??
         readModeFromRecord(dataRec) ??
         prevMode ??
@@ -3326,6 +3376,9 @@ export function taskStitchMeta(
     }
   }
 
+  if (!mode && synthesis.hasAnyCompleted && synthesis.completedMode) {
+    mode = synthesis.completedMode;
+  }
   if (!mode) return null;
 
   const uniqueFrames = [

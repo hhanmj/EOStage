@@ -6269,7 +6269,7 @@ fn planning_max_attempts_for_status(http_status: Option<u16>) -> u32 {
     }
 }
 const NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2: std::time::Duration =
-    std::time::Duration::from_secs(185);
+    std::time::Duration::from_secs(310);
 const NISAR_PLANNING_CUMULATIVE_WAIT_BUDGET_V2: std::time::Duration =
     std::time::Duration::from_secs(600);
 
