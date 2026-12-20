@@ -484,6 +484,14 @@ export function NisarMultiLevelSubsetModal({
     });
   }, [layerChoices]);
   const [outputDir, setOutputDir] = useState<string>(initialOutputRoot);
+  const prevInitialOutputRootRef = useRef<string>(initialOutputRoot);
+  useEffect(() => {
+    const prevInitial = prevInitialOutputRootRef.current;
+    prevInitialOutputRootRef.current = initialOutputRoot;
+    if (prevInitial !== initialOutputRoot) {
+      setOutputDir((current) => (current === prevInitial ? initialOutputRoot : current));
+    }
+  }, [initialOutputRoot]);
   const [preflightBusy, setPreflightBusy] = useState(false);
   const [preflightInfo, setPreflightInfo] = useState<{
     sceneId: string;

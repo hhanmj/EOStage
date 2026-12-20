@@ -200,11 +200,16 @@ export function OpticalAoiClipModal({
   const [writeLineageSidecar, setWriteLineageSidecar] = useState(true);
   const [writeProvenanceSidecars, setWriteProvenanceSidecars] = useState(false);
   const [outputRoot, setOutputRoot] = useState(initialOutputRoot);
+  const prevInitialOutputRootRef = useRef(initialOutputRoot);
   useEffect(() => {
-    if (!outputRoot && initialOutputRoot) {
-      setOutputRoot(initialOutputRoot);
+    const prevInitial = prevInitialOutputRootRef.current;
+    prevInitialOutputRootRef.current = initialOutputRoot;
+    if (prevInitial !== initialOutputRoot) {
+      setOutputRoot((current) =>
+        current === prevInitial || (!current && initialOutputRoot) ? initialOutputRoot : current,
+      );
     }
-  }, [initialOutputRoot, outputRoot]);
+  }, [initialOutputRoot]);
   const [overwrite, setOverwrite] = useState(true);
 
   const [precheckBusy, setPrecheckBusy] = useState(false);

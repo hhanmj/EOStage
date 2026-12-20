@@ -233,7 +233,67 @@ fn is_temporary_system_download_path(raw: &str) -> bool {
         || norm.starts_with("c:/windows/temp/")
 }
 
-fn validate_last_download_dir(raw: &str) -> Result<Option<String>, String> {
+fn collect_temp_dir_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_with_canonical = |candidate: PathBuf| {
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            if !roots.contains(&canon) {
+                roots.push(canon);
+            }
+        }
+        if !roots.contains(&candidate) {
+            roots.push(candidate);
+        }
+    };
+    push_with_canonical(std::env::temp_dir());
+    #[cfg(unix)]
+    {
+        for raw in ["/tmp", "/private/tmp", "/var/tmp"] {
+            push_with_canonical(PathBuf::from(raw));
+        }
+    }
+    roots
+}
+
+fn canonical_is_under_temp(
+    canonical_path: &Path,
+    temp_roots: &[PathBuf],
+    enforce_lexical_temp_check: bool,
+) -> bool {
+    if enforce_lexical_temp_check {
+        let as_text = canonical_path.to_string_lossy();
+        if is_temporary_system_download_path(&as_text) {
+            return true;
+        }
+    }
+    temp_roots.iter().any(|root| {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            if canonical_path.starts_with(&canon_root) {
+                return true;
+            }
+        }
+        canonical_path.starts_with(root)
+    })
+}
+
+fn display_canonical_path(canonical: &Path) -> String {
+    let text = canonical.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            if stripped.len() >= 3 && stripped.as_bytes()[1] == b':' {
+                return stripped.to_owned();
+            }
+        }
+    }
+    text.into_owned()
+}
+
+fn validate_and_canonicalize_last_download_dir_with(
+    raw: &str,
+    temp_roots: &[PathBuf],
+    enforce_lexical_temp_check: bool,
+) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -241,38 +301,55 @@ fn validate_last_download_dir(raw: &str) -> Result<Option<String>, String> {
     if trimmed.chars().count() > 4096 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("无效的下载目录路径".to_owned());
     }
-    if is_temporary_system_download_path(trimmed) {
-        return Err("不能将系统临时目录设为下载目录".to_owned());
-    }
     if !Path::new(trimmed).is_absolute() {
         return Err("下载目录必须是绝对路径".to_owned());
     }
-    Ok(Some(trimmed.to_owned()))
+    if enforce_lexical_temp_check && is_temporary_system_download_path(trimmed) {
+        return Err("不能将系统临时目录设为下载目录".to_owned());
+    }
+    let canonical =
+        std::fs::canonicalize(trimmed).map_err(|_| "下载目录不存在或无法访问".to_owned())?;
+    if !canonical.is_dir() {
+        return Err("下载目录必须是文件夹，不能是文件".to_owned());
+    }
+    if canonical_is_under_temp(&canonical, temp_roots, enforce_lexical_temp_check) {
+        return Err("不能将系统临时目录设为下载目录".to_owned());
+    }
+    let resolved = display_canonical_path(&canonical);
+    if resolved.chars().count() > 4096 || resolved.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("无效的下载目录路径".to_owned());
+    }
+    Ok(Some(resolved))
 }
 
-fn get_last_download_dir_with_check<F>(app_data_dir: &Path, is_dir: F) -> Option<String>
-where
-    F: FnOnce(&str) -> bool,
-{
+fn get_last_download_dir_with_roots(
+    app_data_dir: &Path,
+    temp_roots: &[PathBuf],
+    enforce_lexical_temp_check: bool,
+) -> Option<String> {
     let raw = read_prefs_file(&prefs_path(app_data_dir))?.last_download_dir?;
-    let valid = validate_last_download_dir(&raw).ok().flatten()?;
-    if is_dir(&valid) {
-        Some(valid)
-    } else {
-        None
-    }
+    validate_and_canonicalize_last_download_dir_with(&raw, temp_roots, enforce_lexical_temp_check)
+        .ok()
+        .flatten()
 }
 
 pub fn get_last_download_dir(app_data_dir: &Path) -> Option<String> {
-    get_last_download_dir_with_check(app_data_dir, |p| Path::new(p).is_dir())
+    let temp_roots = collect_temp_dir_roots();
+    get_last_download_dir_with_roots(app_data_dir, &temp_roots, true)
 }
 
-pub fn set_last_download_dir(
+fn set_last_download_dir_with_roots(
     app_data_dir: &Path,
     raw_dir: &str,
     has_existing_tasks: bool,
+    temp_roots: &[PathBuf],
+    enforce_lexical_temp_check: bool,
 ) -> Result<Option<String>, String> {
-    let normalized = validate_last_download_dir(raw_dir)?;
+    let normalized = validate_and_canonicalize_last_download_dir_with(
+        raw_dir,
+        temp_roots,
+        enforce_lexical_temp_check,
+    )?;
     let path = prefs_path(app_data_dir);
     let mut prefs = match read_prefs_file(&path) {
         Some(existing) => existing,
@@ -292,6 +369,15 @@ pub fn set_last_download_dir(
     prefs.last_download_dir = normalized.clone();
     write_prefs_file_atomic(app_data_dir, &prefs)?;
     Ok(normalized)
+}
+
+pub fn set_last_download_dir(
+    app_data_dir: &Path,
+    raw_dir: &str,
+    has_existing_tasks: bool,
+) -> Result<Option<String>, String> {
+    let temp_roots = collect_temp_dir_roots();
+    set_last_download_dir_with_roots(app_data_dir, raw_dir, has_existing_tasks, &temp_roots, true)
 }
 
 #[cfg(test)]
@@ -415,46 +501,129 @@ mod tests {
     }
 
     #[test]
-    fn last_download_dir_validates_persists_and_hides_missing_dirs_without_erasing() {
+    fn last_download_dir_validates_canonicalizes_and_rejects_files_temp_aliases_and_missing_dirs() {
         let dir = temp_app_dir("last-download-dir");
-        assert_eq!(get_last_download_dir_with_check(&dir, |_| true), None);
+        let sandbox = temp_app_dir("last-download-sandbox");
+        let real_target = sandbox.join("campaign_a");
+        let sub_dir = sandbox.join("sub");
+        let fake_temp = sandbox.join("fake_tmp");
+        let regular_file = sandbox.join("not_a_dir.txt");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&fake_temp).unwrap();
+        std::fs::write(&regular_file, b"hello").unwrap();
 
-        // Reject temporary and relative paths without mutating prefs
+        let fake_temp_roots = vec![std::fs::canonicalize(&fake_temp).unwrap()];
+        let canon_target = display_canonical_path(&std::fs::canonicalize(&real_target).unwrap());
+
+        assert_eq!(get_last_download_dir(&dir), None);
+
+        // Production validator rejects temporary, relative, dot-alias into /tmp, and regular files
         assert!(set_last_download_dir(&dir, "/tmp/eostage-temp", false).is_err());
         assert!(set_last_download_dir(&dir, "/private/var/folders/xx/yy", false).is_err());
         assert!(set_last_download_dir(&dir, "relative/folder", false).is_err());
-        assert_eq!(get_last_download_dir_with_check(&dir, |_| true), None);
+        assert!(set_last_download_dir(&dir, &regular_file.to_string_lossy(), false).is_err());
+        #[cfg(unix)]
+        {
+            // Dot-segment alias resolving into /tmp must be rejected on production save
+            let dot_alias_tmp = format!("{}/../../../../../tmp", real_target.to_string_lossy());
+            assert!(set_last_download_dir(&dir, &dot_alias_tmp, false).is_err());
+            // Symlink pointing into real /tmp must be rejected on production save
+            let sym_to_real_tmp = sandbox.join("link_to_real_tmp");
+            std::os::unix::fs::symlink("/tmp", &sym_to_real_tmp).unwrap();
+            assert!(
+                set_last_download_dir(&dir, &sym_to_real_tmp.to_string_lossy(), false).is_err()
+            );
+        }
+        assert_eq!(get_last_download_dir(&dir), None);
 
-        // Preserve sibling fields when saving valid absolute non-temp dir
+        // Preserve sibling fields when saving a valid canonicalized directory (with `.` / `..`)
         set_active_resource_id(&dir, "science.sentinel-1.standard.v1", false).unwrap();
-        let target = if cfg!(windows) {
-            r"D:\EOStage\CampaignA"
-        } else {
-            "/data/EOStage/CampaignA"
-        };
-        let saved = set_last_download_dir(&dir, target, false).expect("save last download dir");
-        assert_eq!(saved.as_deref(), Some(target));
+        let dot_path = format!("{}/../campaign_a", sub_dir.to_string_lossy());
+        let saved =
+            set_last_download_dir_with_roots(&dir, &dot_path, false, &fake_temp_roots, false)
+                .expect("save canonicalized valid dir");
+        assert_eq!(saved.as_deref(), Some(canon_target.as_str()));
         assert_eq!(
-            get_last_download_dir_with_check(&dir, |_| true).as_deref(),
-            Some(target)
+            get_last_download_dir_with_roots(&dir, &fake_temp_roots, false).as_deref(),
+            Some(canon_target.as_str())
         );
         assert_eq!(
             get_active_resource_id(&dir).as_deref(),
             Some("science.sentinel-1.standard.v1")
         );
 
-        // Unmounted / deleted folder returns None on read without wiping saved preference
-        assert_eq!(get_last_download_dir_with_check(&dir, |_| false), None);
+        // Regular file, dot-segment into temp root, and symlink into temp root rejected in sandbox
+        assert!(set_last_download_dir_with_roots(
+            &dir,
+            &regular_file.to_string_lossy(),
+            false,
+            &fake_temp_roots,
+            false,
+        )
+        .is_err());
+        let dot_into_temp = format!("{}/../fake_tmp", sub_dir.to_string_lossy());
+        assert!(set_last_download_dir_with_roots(
+            &dir,
+            &dot_into_temp,
+            false,
+            &fake_temp_roots,
+            false,
+        )
+        .is_err());
+        #[cfg(unix)]
+        {
+            let link_to_temp = sandbox.join("link_to_fake_tmp");
+            std::os::unix::fs::symlink(&fake_temp, &link_to_temp).unwrap();
+            assert!(set_last_download_dir_with_roots(
+                &dir,
+                &link_to_temp.to_string_lossy(),
+                false,
+                &fake_temp_roots,
+                false,
+            )
+            .is_err());
+            // Tampering persisted file with symlink-to-temp must return None on read
+            let mut tampered = read_prefs_file(&prefs_path(&dir)).unwrap();
+            tampered.last_download_dir = Some(link_to_temp.to_string_lossy().into_owned());
+            write_prefs_file_atomic(&dir, &tampered).unwrap();
+            assert_eq!(
+                get_last_download_dir_with_roots(&dir, &fake_temp_roots, false),
+                None
+            );
+            // Restore valid target for unmounted test below
+            tampered.last_download_dir = Some(canon_target.clone());
+            write_prefs_file_atomic(&dir, &tampered).unwrap();
+        }
+
+        // Deleted / unmounted folder returns None on read without wiping saved preference
+        std::fs::remove_dir_all(&real_target).unwrap();
         assert_eq!(
-            get_last_download_dir_with_check(&dir, |_| true).as_deref(),
-            Some(target)
+            get_last_download_dir_with_roots(&dir, &fake_temp_roots, false),
+            None
+        );
+        // Recreating the folder (simulating drive remount) restores the preference
+        std::fs::create_dir_all(&real_target).unwrap();
+        assert_eq!(
+            get_last_download_dir_with_roots(&dir, &fake_temp_roots, false).as_deref(),
+            Some(canon_target.as_str())
+        );
+
+        // Tampering persisted file with a regular file path must return None on read
+        let mut file_prefs = read_prefs_file(&prefs_path(&dir)).unwrap();
+        file_prefs.last_download_dir = Some(regular_file.to_string_lossy().into_owned());
+        write_prefs_file_atomic(&dir, &file_prefs).unwrap();
+        assert_eq!(
+            get_last_download_dir_with_roots(&dir, &fake_temp_roots, false),
+            None
         );
 
         // Empty string clears the saved dir
         let cleared = set_last_download_dir(&dir, "   ", false).expect("clear last download dir");
         assert_eq!(cleared, None);
-        assert_eq!(get_last_download_dir_with_check(&dir, |_| true), None);
+        assert_eq!(get_last_download_dir(&dir), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sandbox);
     }
 }

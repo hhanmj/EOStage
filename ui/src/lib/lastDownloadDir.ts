@@ -3,14 +3,38 @@ import { getDesktopShellBridge } from "./desktopShellBridge.ts";
 
 export const LAST_DOWNLOAD_DIR_STORAGE_KEY = "eostage.lastDownloadDir.v1";
 
+type LastDownloadDirListener = (dir: string) => void;
+
 /**
- * In-memory flag tracking whether the backend `desktop_ui_prefs.v1.json` has
+ * In-memory state tracking whether the backend `desktop_ui_prefs.v1.json` has
  * already validated the saved directory on disk. When hydration completes and
- * reports `null` (unset or unmounted/deleted folder), stale `localStorage` is
- * cleared so modals fall back cleanly to Settings `default_output_root`.
+ * reports `null` (unset, unmounted, or deleted folder), or when a persist call
+ * fails/rejects, stale `localStorage` is rolled back/cleared so modals fall
+ * back cleanly to Settings `default_output_root`.
  */
 let hydratedDirOverride: string | null = null;
 let hydrationEpoch = 0;
+let rejectedDesktopWriteDirs = new Set<string>();
+const changeListeners = new Set<LastDownloadDirListener>();
+
+function notifyListeners(dir: string): void {
+  for (const listener of changeListeners) {
+    try {
+      listener(dir);
+    } catch {
+      // keep listener errors isolated
+    }
+  }
+}
+
+export function subscribeLastDownloadDirChange(
+  listener: LastDownloadDirListener,
+): () => void {
+  changeListeners.add(listener);
+  return () => {
+    changeListeners.delete(listener);
+  };
+}
 
 function safeReadStorage(): string {
   if (typeof window === "undefined" || !window.localStorage) return "";
@@ -34,6 +58,28 @@ function safeWriteStorage(value: string): void {
   }
 }
 
+function hasDesktopDirGetter(): boolean {
+  try {
+    return (
+      typeof getDesktopShellBridge()?.application?.desktopLastDownloadDirGet ===
+      "function"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasDesktopDirSetter(): boolean {
+  try {
+    return (
+      typeof getDesktopShellBridge()?.application?.desktopLastDownloadDirSet ===
+      "function"
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Normalize a directory string purely for equality checks (collapsing trailing
  * slashes and unifying slash direction without altering case-sensitive POSIX paths).
@@ -51,13 +97,25 @@ export function normalizeOutputDirForCompare(rawPath?: string | null): string {
 
 /**
  * Read the last confirmed non-temporary download directory synchronously.
- * Returns `""` when unset, temporary, or invalidated by desktop disk check.
+ * On desktop hosts before backend disk-validation completes, returns `""`
+ * rather than risking a stale/unmounted `localStorage` path on startup.
  */
 export function readLastDownloadDir(): string {
   if (hydratedDirOverride !== null) {
-    return nonTemporaryOutputDir(hydratedDirOverride);
+    const clean = nonTemporaryOutputDir(hydratedDirOverride);
+    if (!clean) return "";
+    return rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(clean))
+      ? ""
+      : clean;
   }
-  return nonTemporaryOutputDir(safeReadStorage());
+  if (hasDesktopDirGetter()) {
+    return "";
+  }
+  const clean = nonTemporaryOutputDir(safeReadStorage());
+  if (!clean) return "";
+  return rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(clean))
+    ? ""
+    : clean;
 }
 
 /**
@@ -69,15 +127,20 @@ export function writeLastDownloadDir(rawDir?: string | null): string {
   const clean = nonTemporaryOutputDir(rawDir);
   if (!clean) return "";
   hydrationEpoch += 1;
+  rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
   hydratedDirOverride = clean;
   safeWriteStorage(clean);
+  notifyListeners(clean);
   return clean;
 }
 
 /**
  * Persist a confirmed download directory to both `localStorage` (sync, for
  * zero-flash modal prefill) and `desktop_ui_prefs.v1.json` (durable across
- * WebView origin resets and validated against disk on startup).
+ * WebView origin resets and validated/canonicalized against disk on backend).
+ *
+ * If the backend rejects or fails to persist the path, rolls back memory and
+ * `localStorage` so the rejected path is never left cached.
  *
  * Never modifies Settings `default_output_root` or Agent security roots.
  */
@@ -85,29 +148,84 @@ export function rememberLastDownloadDir(
   rawDir?: string | null,
   persistDesktop?: (path: string) => Promise<unknown>,
 ): string {
-  const clean = writeLastDownloadDir(rawDir);
+  const clean = nonTemporaryOutputDir(rawDir);
   if (!clean) return "";
+
+  const prevOverride = hydratedDirOverride;
+  const prevStorage = safeReadStorage();
+  const prevEffective =
+    prevOverride !== null
+      ? nonTemporaryOutputDir(prevOverride)
+      : hasDesktopDirGetter()
+        ? ""
+        : nonTemporaryOutputDir(prevStorage);
+
+  const hasWriter =
+    typeof persistDesktop === "function" || hasDesktopDirSetter();
+  const writeEpoch = ++hydrationEpoch;
+  rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
+  hydratedDirOverride = clean;
+  safeWriteStorage(clean);
+  notifyListeners(clean);
+
+  if (!hasWriter) {
+    return clean;
+  }
+
   const writer =
     persistDesktop ??
     ((path: string) => {
       const fn = getDesktopShellBridge()?.application?.desktopLastDownloadDirSet;
-      return typeof fn === "function" ? fn(path) : Promise.resolve(null);
+      return typeof fn === "function" ? fn(path) : Promise.resolve(path);
     });
-  void writer(clean).catch(() => {
-    // localStorage remains updated even when desktop IPC is unavailable
-  });
+
+  const rollbackToPrevious = () => {
+    if (hydrationEpoch !== writeEpoch) return;
+    rejectedDesktopWriteDirs.add(normalizeOutputDirForCompare(clean));
+    hydratedDirOverride = prevEffective;
+    safeWriteStorage(prevEffective);
+    notifyListeners(prevEffective);
+  };
+
+  void writer(clean)
+    .then((result) => {
+      if (hydrationEpoch !== writeEpoch) return;
+      if (typeof result === "string") {
+        const canonical = nonTemporaryOutputDir(result);
+        if (canonical) {
+          hydratedDirOverride = canonical;
+          safeWriteStorage(canonical);
+          if (canonical !== clean) {
+            notifyListeners(canonical);
+          }
+          return;
+        }
+        rollbackToPrevious();
+        return;
+      }
+      if (result === null) {
+        rollbackToPrevious();
+      }
+    })
+    .catch(() => {
+      rollbackToPrevious();
+    });
+
   return clean;
 }
 
 /**
  * Reconcile the synchronous `localStorage` value with the desktop backend's
  * disk-validated `desktop_last_download_dir_get`. If the saved folder is
- * missing or unmounted, returns `""` and clears the active cache so modals
- * fall back to Settings `default_output_root`.
+ * missing, unmounted, replaced by a file, or symlinked into temp, returns `""`
+ * and clears the active cache so modals fall back to Settings `default_output_root`.
  */
 export async function hydrateLastDownloadDirFromDesktop(
   loader?: () => Promise<string | null>,
 ): Promise<string> {
+  if (!loader && !hasDesktopDirGetter()) {
+    return readLastDownloadDir();
+  }
   const startEpoch = hydrationEpoch;
   const reader =
     loader ??
@@ -124,9 +242,17 @@ export async function hydrateLastDownloadDirFromDesktop(
     const clean = nonTemporaryOutputDir(raw);
     hydratedDirOverride = clean;
     safeWriteStorage(clean);
+    notifyListeners(clean);
     return clean;
   } catch {
-    return readLastDownloadDir();
+    // Fail closed on desktop validation errors so stale/unmounted paths are not reused.
+    if (hydrationEpoch !== startEpoch) {
+      return readLastDownloadDir();
+    }
+    hydratedDirOverride = "";
+    safeWriteStorage("");
+    notifyListeners("");
+    return "";
   }
 }
 
@@ -172,5 +298,7 @@ export function shouldShowResetToDefaultDir(
 export function resetLastDownloadDirCacheForTests(): void {
   hydratedDirOverride = null;
   hydrationEpoch = 0;
+  rejectedDesktopWriteDirs = new Set();
+  changeListeners.clear();
   safeWriteStorage("");
 }

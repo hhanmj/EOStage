@@ -10,9 +10,14 @@ import {
   resetLastDownloadDirCacheForTests,
   resolvePreferredDownloadDir,
   shouldShowResetToDefaultDir,
+  subscribeLastDownloadDirChange,
   writeLastDownloadDir,
 } from "./lastDownloadDir.ts";
 import { createTauriDesktopShellBridge } from "./desktopShellBridgeTauri.ts";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "./desktopShellBridge.ts";
 
 function installMemoryLocalStorage() {
   const store = new Map<string, string>();
@@ -218,4 +223,91 @@ test("tauri bridge pickDirectory forwards defaultPath only when non-empty", asyn
     multiple: false,
     directory: true,
   });
+});
+
+test("desktop host hides unverified localStorage before hydration and fails closed on hydration error", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    ready: async () => true,
+    application: {
+      desktopLastDownloadDirGet: async () => {
+        throw new Error("disk check failed");
+      },
+    } as never,
+    window: {} as never,
+    dialog: {
+      pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
+      pickDirectory: async () => ({ ok: true, path: "" }),
+    },
+  });
+  try {
+    env.store.set(LAST_DOWNLOAD_DIR_STORAGE_KEY, "/mnt/stale-drive/SAR");
+    // Unverified localStorage MUST NOT be returned on a desktop host before hydration.
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(
+      resolvePreferredDownloadDir({ defaultRoot: "/data/default-root" }),
+      "/data/default-root",
+    );
+
+    const hydrated = await hydrateLastDownloadDirFromDesktop();
+    assert.equal(hydrated, "");
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+    assert.deepEqual(seenNotifications, [""]);
+  } finally {
+    unsubscribe();
+    clearTestDesktopShellBridge();
+    env.restore();
+  }
+});
+
+test("rememberLastDownloadDir rolls back localStorage on backend rejection or null and canonicalizes on success", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  try {
+    // Establish a known-good previous value
+    writeLastDownloadDir("/data/good-prev");
+    seenNotifications.length = 0;
+
+    // 1. Backend rejects (throws) -> rolls back to /data/good-prev and never keeps rejected path
+    rememberLastDownloadDir("/data/symlink-to-tmp", async () => {
+      throw new Error("rejected temp symlink");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/good-prev");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/good-prev");
+    assert.deepEqual(seenNotifications, ["/data/symlink-to-tmp", "/data/good-prev"]);
+
+    // 2. Backend returns null -> rolls back to /data/good-prev
+    seenNotifications.length = 0;
+    rememberLastDownloadDir("/data/missing-dir", async () => null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/good-prev");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/good-prev");
+    assert.deepEqual(seenNotifications, ["/data/missing-dir", "/data/good-prev"]);
+
+    // 3. Backend returns canonicalized path -> stores canonical path
+    seenNotifications.length = 0;
+    rememberLastDownloadDir("/data/sub/../canonical", async () => "/data/canonical");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/canonical");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/canonical");
+    assert.deepEqual(seenNotifications, ["/data/sub/../canonical", "/data/canonical"]);
+
+    // 4. Subsequent hydration returning null clears cached path cleanly
+    seenNotifications.length = 0;
+    const afterUnmount = await hydrateLastDownloadDirFromDesktop(async () => null);
+    assert.equal(afterUnmount, "");
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+    assert.deepEqual(seenNotifications, [""]);
+  } finally {
+    unsubscribe();
+    env.restore();
+  }
 });
