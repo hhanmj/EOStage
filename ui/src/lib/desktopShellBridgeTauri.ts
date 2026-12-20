@@ -662,6 +662,7 @@ type ApplicationCommand =
   | "application_list_sources"
   | "application_source_views"
   | "application_retire_source_view"
+  | "application_record_source_view_batch"
   | "application_search_start"
   | "application_search_progress"
   | "application_search_cancel"
@@ -5040,6 +5041,10 @@ export function createTauriDesktopShellBridge(
             ...(options?.expectedBatchId ? { expectedBatchId: options.expectedBatchId } : {}),
             ...(options?.cutoffAt ? { cutoffAt: options.cutoffAt } : {}),
           }) as Promise<boolean | void>,
+        recordSourceViewBatch: (request) =>
+          dependencies.invoke("application_record_source_view_batch", {
+            request,
+          }) as Promise<import("./desktopShellBridge").RecordSourceViewBatchOutcome>,
         searchStart: (request: UnifiedSearchRequest, options?: { bypassCache?: boolean }) =>
           dependencies.invoke(
             "application_search_start",

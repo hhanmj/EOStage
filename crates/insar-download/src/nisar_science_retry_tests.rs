@@ -762,7 +762,7 @@ fn science_transfer_v2_reports_transfer_complete_before_the_final_verification()
         .iter()
         .map(|event| match event {
             Progress::Bytes(bytes) => *bytes,
-            Progress::Stalled | Progress::TransferComplete => 0,
+            Progress::Stalled | Progress::TransferComplete | Progress::Committed(_) => 0,
         })
         .sum();
     let total: u64 = case.ranges.iter().map(|range| range.len().unwrap()).sum();
@@ -1070,16 +1070,42 @@ fn coalesced_science_execution_fetches_500_plus_chunks_across_26_clusters_and_ex
             crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
         )
         .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let mut progress_events = Vec::new();
     let result = executor
-        .execute(
+        .execute_with_progress(
             &case.work,
             &case.completed,
             &authority,
             &WorkerControl::default(),
+            &mut |event| progress_events.push(event),
         )
         .expect("coalesced execution must succeed");
     done.store(true, Ordering::SeqCst);
     handle.join().unwrap();
+
+    let committed_events: Vec<u64> = progress_events
+        .iter()
+        .filter_map(|event| match event {
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(bytes) => {
+                Some(*bytes)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !committed_events.is_empty(),
+        "coalesced range commits must emit NisarScienceTransferProgressV2::Committed"
+    );
+    assert!(
+        committed_events.windows(2).all(|w| w[0] <= w[1]),
+        "Committed progress must be monotonically non-decreasing: {committed_events:?}"
+    );
+    let expected_committed_total: u64 = ranges.iter().map(|r| r.len().unwrap()).sum();
+    assert_eq!(
+        committed_events.last().copied(),
+        Some(expected_committed_total),
+        "last Committed event must equal total committed science bytes"
+    );
 
     let actual_requests = request_count.load(Ordering::SeqCst) as u64;
     assert_eq!(result.completed_range_request_counts().len(), ranges.len());
@@ -1256,16 +1282,42 @@ fn coalesced_science_cluster_persists_durable_reservation_before_send_and_record
             crate::nisar_science_transfer_v2::NISAR_BHOONIDHI_SCIENCE_COALESCE_MAX_SPAN_BYTES_V2,
         )
         .with_retry_backoff_for_test(Arc::new(|_, _| Duration::ZERO));
+    let mut progress_events = Vec::new();
     let result = executor
-        .execute(
+        .execute_with_progress(
             &case.work,
             &case.completed,
             &authority,
             &WorkerControl::default(),
+            &mut |event| progress_events.push(event),
         )
         .expect("coalesced execution must succeed");
     done.store(true, Ordering::SeqCst);
     handle.join().unwrap();
+
+    let committed_events: Vec<u64> = progress_events
+        .iter()
+        .filter_map(|event| match event {
+            crate::nisar_science_transfer_v2::NisarScienceTransferProgressV2::Committed(bytes) => {
+                Some(*bytes)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !committed_events.is_empty(),
+        "coalesced range commits must emit NisarScienceTransferProgressV2::Committed"
+    );
+    assert!(
+        committed_events.windows(2).all(|w| w[0] <= w[1]),
+        "Committed progress must be monotonically non-decreasing: {committed_events:?}"
+    );
+    let expected_committed_total: u64 = ranges.iter().map(|r| r.len().unwrap()).sum();
+    assert_eq!(
+        committed_events.last().copied(),
+        Some(expected_committed_total),
+        "last Committed event must equal total committed science bytes"
+    );
 
     assert!(
         saw_durable_reservation_before_reply.load(Ordering::SeqCst),

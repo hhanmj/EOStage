@@ -2135,6 +2135,27 @@ fn run_desktop_with_application_service(
                 eprintln!("DESKTOP_EVENT_TARGET_GUARD_MISSING no tao event target window found");
             }
             let startup_service_state = app.state::<application::ApplicationServiceState>();
+            {
+                let cooldown_app = app.handle().clone();
+                insar_download::set_bhoonidhi_rate_limit_cooldown_listener(Some(
+                    std::sync::Arc::new(move |remaining_seconds: u64| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        let payload = serde_json::json!({
+                            "provider_id": insar_provider::catalog::BHOONIDHI_PROVIDER_ID,
+                            "remaining_seconds": remaining_seconds,
+                            "cooldown_until_ms": if remaining_seconds > 0 {
+                                now_ms.saturating_add(remaining_seconds.saturating_mul(1000))
+                            } else {
+                                0
+                            },
+                        });
+                        emit_host_event(&cooldown_app, "download:rate-limit-cooldown", payload);
+                    }),
+                ));
+            }
             crate::geodata_tools::install_nisar_rslc_concat_rearm_hook(
                 app.handle().clone(),
                 startup_service_state.agent_application().0,
@@ -2510,6 +2531,7 @@ fn run_desktop_with_application_service(
             commands::application_list_sources,
             commands::application_source_views,
             commands::application_retire_source_view,
+            commands::application_record_source_view_batch,
             commands::application_provider_capabilities,
             commands::application_effective_capability,
             commands::application_search_start,

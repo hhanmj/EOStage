@@ -198,6 +198,7 @@ import {
   setSavedCompanionGacosPreference,
   getSavedCompanionExtentMode,
   isSentinel1Resource,
+  mergeCompanionWarnings,
   resolveAuxiliaryExtent,
   startCompanionDemForExplicitBbox,
 } from "@/lib/companionDownloadLogic";
@@ -327,11 +328,13 @@ import type {
   UnifiedSearchRequest,
 } from "@/lib/generated/v3-contracts";
 import { formatBridgeErrorValue } from "@/lib/bridgeErrorFormat";
+import { sceneRowToSnapshotItem } from "@/shell/api/rowProjection";
 import { asfFullSceneTaskItemFromScene } from "@/lib/asfFullSceneTask";
 import {
   listSources,
   getSourceViews,
   retireSourceView,
+  recordSourceViewBatch,
   searchStart,
   getSearchProgress,
   getBatchPage,
@@ -3008,6 +3011,81 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
     },
     [translate, filterVisibleSourceViews],
+  );
+
+  // Persist dedicated / non-batch search results (such as NISAR L-Band `nisar_products`
+  // and S-Band `bhoonidhi_sband_products`) into `search_batches` + `source_views` so
+  // switching sources and restarting both restore the latest results immediately.
+  // Falls back to PR #92's stale-view retirement when empty, unavailable, or on failure.
+  const persistOrRetireNonBatchSourceView = useCallback(
+    async (
+      resourceId: string,
+      mappedScenes: SceneRow[],
+      options: {
+        providerId: string;
+        aoiName?: string | null;
+        aoiGeojson?: Record<string, unknown> | null;
+        query?: Record<string, unknown>;
+        remoteTotal?: number | null;
+        expectedBatchId?: string | null;
+        cutoffAt?: string | null;
+      },
+    ): Promise<{ ok: boolean; retired: boolean; persisted?: boolean; errorMessage?: string }> => {
+      if (mappedScenes.length > 0) {
+        const persistReadRevision = ++sourceViewReadRevisionRef.current;
+        try {
+          const outcome = await recordSourceViewBatch({
+            resource_id: resourceId,
+            aoi_name: options.aoiName ?? null,
+            aoi_geojson: options.aoiGeojson ?? null,
+            query: options.query ?? {},
+            candidates: mappedScenes
+              .slice(0, 2000)
+              .map((sc) => sceneRowToSnapshotItem(sc, options.providerId)),
+            remote_total:
+              typeof options.remoteTotal === "number" && Number.isFinite(options.remoteTotal)
+                ? options.remoteTotal
+                : mappedScenes.length,
+            expected_batch_id: options.expectedBatchId ?? null,
+            cutoff_at: options.cutoffAt ?? null,
+          });
+          if (outcome) {
+            if (outcome.persisted !== true) {
+              // Explicitly declined by backend guard (even when retained view.batch_id is null
+              // after retirement): never mark persisted and never fall through to retire.
+              return { ok: true, retired: false, persisted: false };
+            }
+            const savedView = outcome.view;
+            if (savedView.batch_id && persistReadRevision === sourceViewReadRevisionRef.current) {
+              clearedSourceBatchesRef.current.delete(resourceId);
+              const upsert = (views: SourceView[]): SourceView[] => {
+                const exists = views.some((v) => v.resource_id === resourceId);
+                return exists
+                  ? views.map((v) => (v.resource_id === resourceId ? savedView : v))
+                  : [...views, savedView];
+              };
+              const nextKnown = upsert(agentKnownSourceViewsRef.current);
+              agentKnownSourceViewsRef.current = nextKnown;
+              agentKnownSourceViewsInitializedRef.current = true;
+              const nextVisible = filterVisibleSourceViews(upsert(sourceViewsRef.current));
+              sourceViewsRef.current = nextVisible;
+              setSourceViews(nextVisible);
+            }
+            return { ok: true, retired: false, persisted: true };
+          }
+        } catch (persistErr) {
+          console.warn("[DesktopWorkbench] Failed to persist non-batch source view batch; falling back to retire:", {
+            resourceId,
+            error: formatBridgeErrorValue(persistErr) || String(persistErr),
+          });
+        }
+      }
+      return retireStaleSourceViewForResource(resourceId, {
+        expectedBatchId: options.expectedBatchId,
+        cutoffAt: options.cutoffAt,
+      });
+    },
+    [filterVisibleSourceViews, retireStaleSourceViewForResource],
   );
 
   // Drop the old source immediately, before any request for the next source.
@@ -5978,9 +6056,22 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               };
               activateNonBatchSceneList(mapped);
               const postActivateResultVersion = geodataResultVersionRef.current;
-              const retireOutcome = await retireStaleSourceViewForResource(
+              const retireOutcome = await persistOrRetireNonBatchSourceView(
                 effectiveResourceId,
-                staleRetirementCtx,
+                mapped,
+                {
+                  providerId: currentProvider,
+                  aoiName: effectiveAoiLabel,
+                  aoiGeojson: (effectiveWorkingGeometry ?? resolvedGeometry ?? null) as Record<string, unknown> | null,
+                  query: {
+                    source_kind: "gee_catalog",
+                    gee_asset_id: geeAsset,
+                    start_date: effectiveStartDate,
+                    end_date: effectiveEndDate,
+                  },
+                  remoteTotal: mapped.length,
+                  ...staleRetirementCtx,
+                },
               );
               const isPostActivateCtx = () =>
                 canUpdateActiveView() &&
@@ -6040,6 +6131,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             lastTriggerErrorRef.current = errMsg;
             if (isCurrentSearch() && isCurrentResultContext()) {
+              if (!isExplicitDownload) {
+                geodataResultVersionRef.current += 1;
+                lastCompletedGeodataSearchRef.current = null;
+                displayedBatchRef.current = null;
+                setNonBatchScenesActive(false);
+                checkedScenesRef.current.clear();
+                setCheckedSceneIds(new Set());
+                setAllMatchingSelected(false);
+                setExcludedSceneIds(new Set());
+                setSelectedSceneId(null);
+                setScenes([]);
+                setBatchTotalCount(null);
+                setBatchDelivery(null);
+                setRowStates(new Map());
+              }
               setInlineToolResult({ ok: false, message: errMsg });
               setSearchError(errMsg);
             }
@@ -6616,9 +6722,25 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               };
               activateNonBatchSceneList(mapped);
               const postActivateResultVersion = geodataResultVersionRef.current;
-              const retireOutcome = await retireStaleSourceViewForResource(
+              const retireOutcome = await persistOrRetireNonBatchSourceView(
                 effectiveResourceId,
-                staleRetirementCtx,
+                mapped,
+                {
+                  providerId: getActiveDatasetProvider(effectiveResourceId),
+                  aoiName: effectiveAoiLabel,
+                  aoiGeojson: (effectiveWorkingGeometry ?? resolvedGeometry ?? null) as Record<string, unknown> | null,
+                  query: {
+                    source_kind: dedicatedDataset,
+                    start_date: openStartDate,
+                    end_date: openEndDate,
+                    ...(activeNisarLevel ? { nisar_level: activeNisarLevel } : {}),
+                  },
+                  remoteTotal:
+                    typeof res.total === "number" && Number.isFinite(res.total)
+                      ? res.total
+                      : mapped.length,
+                  ...staleRetirementCtx,
+                },
               );
               const isPostActivateCtx = () =>
                 canUpdateActiveView() &&
@@ -6734,6 +6856,21 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             );
             lastTriggerErrorRef.current = errMsg;
             if (isCurrentSearch() && isCurrentResultContext()) {
+              if (!isExplicitDownload) {
+                geodataResultVersionRef.current += 1;
+                lastCompletedGeodataSearchRef.current = null;
+                displayedBatchRef.current = null;
+                setNonBatchScenesActive(false);
+                checkedScenesRef.current.clear();
+                setCheckedSceneIds(new Set());
+                setAllMatchingSelected(false);
+                setExcludedSceneIds(new Set());
+                setSelectedSceneId(null);
+                setScenes([]);
+                setBatchTotalCount(null);
+                setBatchDelivery(null);
+                setRowStates(new Map());
+              }
               setInlineToolResult({ ok: false, message: errMsg });
               setTaskOutcomeNotice({ tone: "danger", text: errMsg });
               setSearchError(errMsg);
@@ -8408,6 +8545,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
       }
       let notice = createTaskOutcomeNotice(taskRef);
+      const companionWarnings: string[] = [];
+      if (taskRef.warning) {
+        companionWarnings.push(taskRef.warning);
+      }
       if (includeGacos === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
         const allKnownScenes = [
@@ -8460,7 +8601,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               companion_setup: true,
             } as TypedError & { companion_setup?: boolean });
           }
-          setTaskWarning(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
+          companionWarnings.push(`主影像下载已创建；GACOS 配套申请未完成：${gacosOutcome.error}`);
         }
       }
       if (includeDem === true) {
@@ -8504,14 +8645,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...notice,
               text: translate("mapWorkbench.desktop.withCompanionDemSuffix", { base: notice.text }),
             };
+          } else if (!demRes.ok && !demRes.prompted && demRes.error && isCurrentRequest()) {
+            companionWarnings.push(`参考 DEM 配套创建未完成：${demRes.error}`);
           }
         }
       }
       if (notice && isCurrentRequest()) {
         setTaskOutcomeNotice(notice);
       }
-      if (taskRef && taskRef.warning && isCurrentRequest()) {
-        setTaskWarning(taskRef.warning);
+      const mergedWarning = mergeCompanionWarnings(companionWarnings);
+      if (mergedWarning && isCurrentRequest()) {
+        setTaskWarning(mergedWarning);
       }
       if (includeGacos === true || includeDem === true) {
         await taskOverviewSource.refreshNow().catch((refreshErr) => {

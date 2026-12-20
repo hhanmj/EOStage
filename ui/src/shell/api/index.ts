@@ -51,6 +51,12 @@ export const retireSourceView = async (
   isFixtureBackend() && fixture
     ? fixture.retireSourceView(id, options)
     : prod.retireSourceView(id, options);
+export const recordSourceViewBatch = async (
+  request: import("../../lib/desktopShellBridge.ts").RecordSourceViewBatchRequest,
+) =>
+  isFixtureBackend() && fixture
+    ? fixture.recordSourceViewBatch(request)
+    : prod.recordSourceViewBatch(request);
 export const searchStart = async (
   p: UnifiedSearchRequest | SearchStartParams,
   options?: { bypassCache?: boolean },

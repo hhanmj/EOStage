@@ -2483,6 +2483,9 @@ impl HttpTransfer {
                 ) {
                     return ExactRangeSendOutcome::Cancelled { request_count };
                 }
+                if crate::asset_resolver::bhoonidhi::pace_bhoonidhi_request(&current, cancelled) {
+                    return ExactRangeSendOutcome::Cancelled { request_count };
+                }
                 let carries_asset_access = same_origin(&initial, &current)
                     || (asset
                         .host_policy()

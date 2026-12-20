@@ -406,6 +406,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_list_sources",
         "application_source_views",
         "application_retire_source_view",
+        "application_record_source_view_batch",
         "application_provider_capabilities",
         "application_effective_capability",
         "application_search_start",

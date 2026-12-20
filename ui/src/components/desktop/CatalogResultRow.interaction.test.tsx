@@ -673,3 +673,36 @@ test("USGS Declassified KeyHole rows distinguish free digitized scenes from Eart
   fireEvent.click(checkboxBtn);
   assert.equal(checkedOrderRow, false);
 });
+
+test("Fix 2: single-click highlights scene without zooming while double-click focuses footprint on map (ignoring interactive controls)", () => {
+  cleanup();
+  const selectedIds: string[] = [];
+  const focusedScenes: SceneRow[] = [];
+  const view = render(
+    <CatalogResultRow
+      scene={scene}
+      family="sar"
+      onSelectScene={(id) => selectedIds.push(id)}
+      onFocusScene={(sc) => focusedScenes.push(sc)}
+      onToggleCheckScene={() => {}}
+    />,
+  );
+  const rowEl = view.container.querySelector(`[data-scene-id="${scene.scene_id}"]`) as HTMLElement;
+  assert.ok(rowEl !== null);
+
+  // Single click selects/highlights only — NEVER triggers map zoom.
+  fireEvent.click(rowEl);
+  assert.deepEqual(selectedIds, [scene.scene_id]);
+  assert.equal(focusedScenes.length, 0);
+
+  // Double-click on the checkbox button must NOT zoom the map.
+  const checkbox = view.container.querySelector("button") as HTMLButtonElement;
+  assert.ok(checkbox !== null);
+  fireEvent.doubleClick(checkbox);
+  assert.equal(focusedScenes.length, 0);
+
+  // Double-click on the row body triggers map zoom/fit to the scene footprint.
+  fireEvent.doubleClick(rowEl);
+  assert.equal(focusedScenes.length, 1);
+  assert.equal(focusedScenes[0].scene_id, scene.scene_id);
+});

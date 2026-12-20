@@ -125,6 +125,16 @@ pub struct StoreSourceView {
     pub updated_at: String,
 }
 
+/// Explicit outcome of `TaskStore::save_source_view_batch`.
+/// `persisted` is `true` only when this call wrote the new batch and advanced
+/// `source_views`; `false` means a CAS, pending, cutoff, or retention guard
+/// declined the write and `view` reflects the retained row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SaveSourceViewBatchOutcome {
+    pub view: StoreSourceView,
+    pub persisted: bool,
+}
+
 fn query_text<'a>(query: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     query.get(key).and_then(Value::as_str)
 }
@@ -804,6 +814,229 @@ impl TaskStore {
             params![resource_id, request_id, at],
         )?;
         Ok(())
+    }
+
+    /// Persist a view-eligible search batch and advance `source_views` for
+    /// `resource_id` in a single transaction, without overwriting the legacy
+    /// `workbench_state` slot. Used by dedicated multi-product searches (such
+    /// as NISAR L-Band `nisar_products` and S-Band `bhoonidhi_sband_products`)
+    /// so switching sources and restarting both restore the latest results.
+    ///
+    /// Enforces non-empty candidates, active-pending protection, optional
+    /// `expected_batch_id` / `cutoff_at` CAS guards, monotonic `(created_at,
+    /// batch_id)` ordering, and a bounded serialized payload cap *before*
+    /// inserting any `search_batches` row (zero side effects on rejection).
+    pub fn save_source_view_batch(
+        &mut self,
+        resource_id: &str,
+        batch: &FrozenSearchBatch,
+        at: &str,
+        expected_batch_id: Option<&str>,
+        cutoff_at: Option<&str>,
+    ) -> Result<SaveSourceViewBatchOutcome, StoreError> {
+        const MAX_SOURCE_VIEW_BATCH_JSON_BYTES: usize = 16 * 1024 * 1024;
+        valid_view_key(resource_id, None)?;
+        batch.validate().map_err(StoreError::invalid)?;
+        if batch.candidates.is_empty() {
+            return Err(StoreError::invalid(
+                "source view batch must contain at least one candidate",
+            ));
+        }
+        if let Some(expected) = expected_batch_id {
+            if !valid_batch_id(expected) {
+                return Err(StoreError::invalid("invalid expected source view batch ID"));
+            }
+        }
+        if let Some(cutoff) = cutoff_at {
+            if crate::history::parse_rfc3339_utc_nanos(cutoff).is_none() {
+                return Err(StoreError::invalid(
+                    "invalid source view batch cutoff timestamp",
+                ));
+            }
+        }
+        if crate::history::parse_rfc3339_utc_nanos(&batch.created_at).is_none()
+            || crate::history::parse_rfc3339_utc_nanos(at).is_none()
+        {
+            return Err(StoreError::invalid("invalid source view batch timestamp"));
+        }
+        let batch_json = serde_json::to_string(batch).map_err(StoreError::Corrupt)?;
+        if batch_json.len() > MAX_SOURCE_VIEW_BATCH_JSON_BYTES {
+            return Err(StoreError::invalid(
+                "source view batch serialized payload exceeds maximum size",
+            ));
+        }
+        let candidate_count = batch.candidates.len() as u64;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        struct CurrentSourceViewRow {
+            batch_id: Option<String>,
+            item_count: i64,
+            searched_at: Option<String>,
+            pending_request_id: Option<String>,
+            last_error_json: Option<String>,
+            updated_at: String,
+        }
+        let current_view = transaction
+            .query_row(
+                "SELECT batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at
+                 FROM source_views WHERE resource_id = ?1",
+                [resource_id],
+                |row| {
+                    Ok(CurrentSourceViewRow {
+                        batch_id: row.get(0)?,
+                        item_count: row.get(1)?,
+                        searched_at: row.get(2)?,
+                        pending_request_id: row.get(3)?,
+                        last_error_json: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(cur) = current_view {
+            let decline_reason = if cur.pending_request_id.is_some() {
+                true
+            } else if let Some(expected) = expected_batch_id {
+                // Never treat a retired/cleared `batch_id = NULL` as matching an
+                // older `expected_batch_id` from before retirement.
+                cur.batch_id.as_deref() != Some(expected)
+            } else {
+                false
+            };
+            // When `searched_at` was cleared by retirement, `updated_at` holds
+            // the retirement watermark so stale saves with an older `cutoff_at`
+            // cannot resurrect the retired view.
+            let watermark_at = cur
+                .searched_at
+                .as_deref()
+                .unwrap_or(cur.updated_at.as_str());
+            let newer_than_cutoff = cutoff_at.is_some_and(|cutoff| {
+                crate::history::parse_rfc3339_utc_nanos(watermark_at)
+                    .zip(crate::history::parse_rfc3339_utc_nanos(cutoff))
+                    .is_some_and(|(watermark_ns, cutoff_ns)| watermark_ns > cutoff_ns)
+            });
+            let not_newer_than_existing =
+                match (cur.batch_id.as_deref(), cur.searched_at.as_deref()) {
+                    (Some(old_batch), Some(old_searched_at)) => !batch_timestamp_is_newer(
+                        &batch.created_at,
+                        &batch.batch_id,
+                        old_searched_at,
+                        old_batch,
+                    ),
+                    (None, None) => crate::history::parse_rfc3339_utc_nanos(&batch.created_at)
+                        .zip(crate::history::parse_rfc3339_utc_nanos(&cur.updated_at))
+                        .is_some_and(|(batch_ns, updated_ns)| batch_ns <= updated_ns),
+                    _ => false,
+                };
+            if decline_reason || newer_than_cutoff || not_newer_than_existing {
+                let last_error = cur
+                    .last_error_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(StoreError::Corrupt)?;
+                return Ok(SaveSourceViewBatchOutcome {
+                    view: StoreSourceView {
+                        resource_id: resource_id.to_owned(),
+                        batch_id: cur.batch_id,
+                        item_count: u64::try_from(cur.item_count).unwrap_or(0),
+                        searched_at: cur.searched_at,
+                        pending_request_id: cur.pending_request_id,
+                        last_error,
+                        updated_at: cur.updated_at,
+                    },
+                    persisted: false,
+                });
+            }
+        }
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM search_batches WHERE batch_id = ?1)",
+            [&batch.batch_id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Err(StoreError::AlreadyExists);
+        }
+        transaction.execute(
+            "INSERT INTO search_batches(batch_id, provider_id, created_at, snapshot_json) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                batch.batch_id,
+                batch.provider_id,
+                batch.created_at,
+                batch_json
+            ],
+        )?;
+        insert_batch_header(&transaction, batch, true)?;
+        crate::batch_candidates::insert_batch_candidates(&transaction, batch)?;
+        ensure_view_row(&transaction, resource_id, at)?;
+        transaction.execute(
+            "UPDATE source_views
+             SET batch_id = ?2,
+                 searched_at = ?3,
+                 item_count = ?4,
+                 last_error_json = NULL,
+                 updated_at = ?5
+             WHERE resource_id = ?1",
+            params![
+                resource_id,
+                batch.batch_id,
+                batch.created_at,
+                i64::try_from(candidate_count)
+                    .map_err(|_| StoreError::invalid("candidate count exceeds SQLite range"))?,
+                at
+            ],
+        )?;
+        crate::cache_maintenance::prune_disposable_search_batches_in_tx(
+            &transaction,
+            Some(&batch.batch_id),
+            None,
+            crate::cache_maintenance::SEARCH_CACHE_DEFAULT_TTL_SECONDS,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_ENTRIES,
+            crate::cache_maintenance::SEARCH_CACHE_MAX_BYTES,
+            false,
+        )?;
+        let (batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = transaction.query_row(
+            "SELECT batch_id, item_count, searched_at, pending_request_id, last_error_json, updated_at
+             FROM source_views WHERE resource_id = ?1",
+            [resource_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
+        transaction.commit()?;
+        let last_error = last_error_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(StoreError::Corrupt)?;
+        Ok(SaveSourceViewBatchOutcome {
+            view: StoreSourceView {
+                resource_id: resource_id.to_owned(),
+                batch_id,
+                item_count: u64::try_from(item_count).unwrap_or(0),
+                searched_at,
+                pending_request_id,
+                last_error,
+                updated_at,
+            },
+            persisted: true,
+        })
     }
 }
 

@@ -22,6 +22,7 @@ import type {
   ResolvedPreviewAsset,
   SarDownloadPolicySettings,
   SearchCancelOutcome,
+  SnapshotItem,
   StoreTaskSourceBatchPage,
   StoreTaskSourceBatchPageRequest,
   TaskConflictFileDeleteResult,
@@ -2179,10 +2180,27 @@ export type RetireSourceViewOptions = {
   cutoffAt?: string | null;
 };
 
+export type RecordSourceViewBatchRequest = {
+  resource_id: string;
+  aoi_name?: string | null;
+  aoi_geojson?: Record<string, unknown> | null;
+  query?: Record<string, unknown>;
+  candidates: SnapshotItem[];
+  remote_total?: number | null;
+  expected_batch_id?: string | null;
+  cutoff_at?: string | null;
+};
+
+export type RecordSourceViewBatchOutcome = {
+  view: SourceView;
+  persisted: boolean;
+};
+
 export type DesktopUnifiedBridge = {
   listSources(): Promise<SourceDescriptor[]>;
   sourceViews(): Promise<SourceView[]>;
   retireSourceView?(resourceId: string, options?: RetireSourceViewOptions): Promise<boolean | void>;
+  recordSourceViewBatch?(request: RecordSourceViewBatchRequest): Promise<RecordSourceViewBatchOutcome | null>;
   searchStart(request: UnifiedSearchRequest, options?: { bypassCache?: boolean }): Promise<SearchProgress>;
   searchProgress(requestId: string): Promise<SearchProgress | null>;
   searchCancel(requestId: string): Promise<boolean>;
