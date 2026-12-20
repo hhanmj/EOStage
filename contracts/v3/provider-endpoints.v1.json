@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "registry_id": "eostage.provider-endpoints.v1",
+  "endpoints": [
+    {
+      "id": "asf-search-api",
+      "provider": "asf",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://api.daac.asf.alaska.edu/services/search/param?maxResults=1&output=json",
+      "expected_status": [200],
+      "expected_content_type_prefix": "application/json",
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/asf/client.rs",
+      "notes": "Keyless ASF metadata search endpoint."
+    },
+    {
+      "id": "nasa-cmr-granules",
+      "provider": "asf-cmr",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://cmr.earthdata.nasa.gov/search/granules.json?page_size=1",
+      "expected_status": [200],
+      "expected_content_type_prefix": "application/json",
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/asf/client.rs",
+      "notes": "NASA Earthdata CMR granule search API."
+    },
+    {
+      "id": "asf-s1-orbits",
+      "provider": "asf-orbits",
+      "tier": "core",
+      "method": "HEAD",
+      "url": "https://s1-orbits.asf.alaska.edu/scene/",
+      "expected_status": [200, 301, 302, 403, 404, 405],
+      "timeout_sec": 15,
+      "source_anchor": "crates/insar-provider/src/orbit_download.rs",
+      "notes": "ASF Sentinel-1 orbit resolver base endpoint (reachability check)."
+    },
+    {
+      "id": "cdse-odata-metadata",
+      "provider": "cdse",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://catalogue.dataspace.copernicus.eu/odata/v1/$metadata",
+      "expected_status": [200],
+      "expected_content_type_prefix": "application/xml",
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/cdse/catalog_client.rs",
+      "notes": "Copernicus Data Space Ecosystem OData service metadata document."
+    },
+    {
+      "id": "mpc-stac-root",
+      "provider": "microsoft.planetary-computer",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://planetarycomputer.microsoft.com/api/stac/v1/",
+      "expected_status": [200],
+      "expected_content_type_prefix": "application/json",
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/catalog/mpc_reviewed.rs",
+      "notes": "Microsoft Planetary Computer STAC v1 landing page."
+    },
+    {
+      "id": "earth-search-stac-root",
+      "provider": "element84.earth-search",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://earth-search.aws.element84.com/v1/",
+      "expected_status": [200],
+      "expected_content_type_prefix": "application/json",
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/catalog/earth_search.rs",
+      "notes": "Element84 Earth Search STAC v1 landing page."
+    },
+    {
+      "id": "usgs-m2m-stable-root",
+      "provider": "usgs-m2m",
+      "tier": "core",
+      "method": "GET",
+      "url": "https://m2m.cr.usgs.gov/api/api/json/stable/",
+      "expected_status": [200, 400, 401, 403, 404, 405],
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/usgs_m2m/endpoint.rs",
+      "notes": "USGS M2M stable API origin (keyless reachability check; auth is required for RPC methods)."
+    },
+    {
+      "id": "bhoonidhi-stac-root",
+      "provider": "isro.bhoonidhi",
+      "tier": "optional",
+      "method": "GET",
+      "url": "https://bhoonidhi-api.nrsc.gov.in/data/",
+      "expected_status": [200, 401, 403],
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/bhoonidhi/mod.rs",
+      "notes": "ISRO NRSC Bhoonidhi STAC root (keyless reachability check)."
+    },
+    {
+      "id": "gdacs-events-api",
+      "provider": "gdacs",
+      "tier": "optional",
+      "method": "GET",
+      "url": "https://www.gdacs.org/gdacsapi/api/events/geteventlist/SEARCH",
+      "expected_status": [200, 204],
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/gdacs.rs",
+      "notes": "EC JRC / UN OCHA GDACS public read-only hazard event list."
+    },
+    {
+      "id": "gacos-web-root",
+      "provider": "gacos",
+      "tier": "optional",
+      "method": "HEAD",
+      "url": "https://www.gacos.net/",
+      "expected_status": [200, 301, 302, 403, 405],
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/gacos_delivery.rs",
+      "notes": "GACOS tropospheric delay portal reachability check."
+    },
+    {
+      "id": "geoboundaries-api-root",
+      "provider": "geoboundaries",
+      "tier": "optional",
+      "method": "GET",
+      "url": "https://www.geoboundaries.org/api/current/",
+      "expected_status": [200, 301, 302, 403, 404],
+      "timeout_sec": 20,
+      "source_anchor": "crates/insar-provider/src/geoboundaries.rs",
+      "notes": "geoBoundaries public API root reachability check."
+    },
+    {
+      "id": "osm-nominatim-status",
+      "provider": "osm-nominatim",
+      "tier": "optional",
+      "method": "GET",
+      "url": "https://nominatim.osm.org/status",
+      "expected_status": [200],
+      "timeout_sec": 15,
+      "source_anchor": "crates/insar-provider/src/boundary.rs",
+      "notes": "OpenStreetMap Nominatim public status endpoint."
+    },
+    {
+      "id": "datav-admin-boundary",
+      "provider": "aliyun-datav",
+      "tier": "optional",
+      "method": "HEAD",
+      "url": "https://geo.datav.aliyun.com/areas_v3/bound/100000_full.json",
+      "expected_status": [200, 403, 405],
+      "timeout_sec": 15,
+      "source_anchor": "crates/insar-provider/src/boundary.rs",
+      "notes": "Aliyun DataV administrative boundary root dataset reachability check."
+    }
+  ]
+}
