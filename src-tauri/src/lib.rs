@@ -1767,6 +1767,7 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
 }
 
 pub fn run() -> tauri::Result<()> {
+    application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
     let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
     let capability_observations = application::native_gis_capability_observations(&native_gis);
     run_desktop_with_application_service(

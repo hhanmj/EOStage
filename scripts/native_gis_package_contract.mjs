@@ -139,10 +139,19 @@ export async function verifyNativeGisRuntime(runtimeRoot, verticalGridRoot = nul
   requireCondition(Array.isArray(grids.value), "NATIVE_GIS_PACKAGE_MANIFEST_INVALID", "vertical grids must be an array");
   const gridFiles = new Map();
   const gridComponents = [];
-  for (const model of ["EGM96", "EGM2008"]) {
+  const isMacOsMinimalBundle = typeof value.runtime_id === "string"
+    && value.runtime_id.toLowerCase().includes("macos-");
+  const requiredModels = isMacOsMinimalBundle ? ["EGM96"] : ["EGM96", "EGM2008"];
+  const optionalModels = isMacOsMinimalBundle ? ["EGM2008"] : [];
+  const presentModels = [];
+  for (const model of [...requiredModels, ...optionalModels]) {
     const matches = grids.value.filter((entry) => entry?.model === model);
+    if (matches.length === 0 && optionalModels.includes(model)) {
+      continue;
+    }
     requireCondition(matches.length === 1 && matches[0].bundled === true && matches[0].production_admitted === true,
       "NATIVE_GIS_PACKAGE_GRID_UNAVAILABLE", `${model} must be bundled and production-admitted`);
+    presentModels.push(model);
     const entry = matches[0];
     requireCondition(safeRelative(entry.filename), "NATIVE_GIS_PACKAGE_PATH_INVALID", "invalid vertical-grid filename");
     const path = entry.filename;
@@ -191,7 +200,7 @@ export async function verifyNativeGisRuntime(runtimeRoot, verticalGridRoot = nul
   ].sort();
   return { ok: true, runtime_id: value.runtime_id, manifest_sha256: manifest.sha256,
     vertical_manifest_sha256: grids.sha256, files_verified: runtimeFiles.size + gridFiles.size,
-    vertical_models: ["EGM96", "EGM2008"],
+    vertical_models: presentModels,
     package_paths: packagePaths, package_directories: [...new Set([value.proj_data_dir, value.gdal_data_dir])].sort(),
     runtime_component: {
       component_id: "native-gis-runtime",

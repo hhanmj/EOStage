@@ -223,9 +223,10 @@ def extract_archive(archive: Path, dest_parent: Path) -> Path:
     before = {p.name for p in dest_parent.iterdir()}
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive, "r") as zf:
+            base = dest_parent.resolve()
             for info in zf.infolist():
                 target = (dest_parent / info.filename).resolve()
-                if not str(target).startswith(str(dest_parent.resolve())):
+                if target != base and not str(target).startswith(str(base) + os.sep):
                     raise RuntimeError(f"Unsafe zip entry in {archive}: {info.filename}")
             zf.extractall(dest_parent)
     else:
@@ -431,10 +432,20 @@ def relocate_and_sign_dylibs(
             if dep != desired:
                 changes.extend(["-change", dep, desired])
 
-        for rpath in list_rpaths(dylib):
+        for rpath in dict.fromkeys(list_rpaths(dylib)):
             changes.extend(["-delete_rpath", rpath])
 
         run_capture(["/usr/bin/install_name_tool", *changes, str(dylib)])
+
+        # Loop-delete any duplicate LC_RPATH entries one pass at a time
+        for _ in range(16):
+            remaining_rpaths = list_rpaths(dylib)
+            if not remaining_rpaths:
+                break
+            dup_changes: list[str] = []
+            for rpath in dict.fromkeys(remaining_rpaths):
+                dup_changes.extend(["-delete_rpath", rpath])
+            run_capture(["/usr/bin/install_name_tool", *dup_changes, str(dylib)])
 
         # Confirm zero LC_RPATH remain
         remaining_rpaths = list_rpaths(dylib)

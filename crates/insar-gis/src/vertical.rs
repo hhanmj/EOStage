@@ -42,13 +42,14 @@ pub struct VerticalGridManifest {
 
 #[derive(Clone, Debug, Default)]
 pub struct VerticalGridRegistry {
-    root: Option<PathBuf>,
-    entries: BTreeMap<String, VerticalGridManifest>,
+    roots: Vec<PathBuf>,
+    entries: BTreeMap<String, (PathBuf, VerticalGridManifest)>,
     verified: Arc<Mutex<BTreeMap<String, VerifiedGridIdentity>>>,
 }
 
 #[derive(Clone, Debug)]
 struct VerifiedGridIdentity {
+    root: PathBuf,
     manifest_sha256: String,
     bytes: u64,
     modified: SystemTime,
@@ -56,47 +57,65 @@ struct VerifiedGridIdentity {
 
 impl VerticalGridRegistry {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, NativeGisError> {
-        let root = root.as_ref().to_path_buf();
-        let manifest_path = root.join("manifest.json");
-        if !manifest_path.is_file() {
-            return Ok(Self::default());
-        }
-        let bytes = fs::read(&manifest_path)
-            .map_err(|_| mismatch("vertical grid manifest cannot be read"))?;
-        let entries: Vec<VerticalGridManifest> = serde_json::from_slice(&bytes)
-            .map_err(|_| mismatch("vertical grid manifest is invalid"))?;
-        let mut registry = Self {
-            root: Some(root),
-            entries: BTreeMap::new(),
-            verified: Arc::new(Mutex::new(BTreeMap::new())),
-        };
-        for entry in entries {
-            validate_entry(&entry)?;
-            if registry
-                .entries
-                .insert(entry.model.to_ascii_uppercase(), entry)
-                .is_some()
-            {
-                return Err(mismatch("vertical grid models must be unique"));
+        Self::load_overlaid(&[root.as_ref()])
+    }
+
+    /// Load vertical grid manifests from multiple roots in priority order
+    /// (earlier roots override later roots on matching model names, while
+    /// non-overlapping models from every root remain available).
+    ///
+    /// This lets an on-demand `runtime/vertical-grids` installation (e.g.
+    /// EGM2008) layer on top of a bundled `runtime/gis/vertical-grids` (e.g.
+    /// EGM96) without shadowing it.
+    pub fn load_overlaid<P: AsRef<Path>>(roots: &[P]) -> Result<Self, NativeGisError> {
+        let mut registry = Self::default();
+        for raw_root in roots {
+            let root = raw_root.as_ref().to_path_buf();
+            let manifest_path = root.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
             }
+            if registry.roots.iter().any(|existing| existing == &root) {
+                continue;
+            }
+            let bytes = fs::read(&manifest_path)
+                .map_err(|_| mismatch("vertical grid manifest cannot be read"))?;
+            let entries: Vec<VerticalGridManifest> = serde_json::from_slice(&bytes)
+                .map_err(|_| mismatch("vertical grid manifest is invalid"))?;
+            let mut seen_in_root = std::collections::BTreeSet::new();
+            for entry in entries {
+                validate_entry(&entry)?;
+                let model_key = entry.model.to_ascii_uppercase();
+                if !seen_in_root.insert(model_key.clone()) {
+                    return Err(mismatch("vertical grid models must be unique"));
+                }
+                // Earlier roots win on model conflicts; later roots fill gaps.
+                registry
+                    .entries
+                    .entry(model_key)
+                    .or_insert_with(|| (root.clone(), entry));
+            }
+            registry.roots.push(root);
         }
         Ok(registry)
     }
 
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = &VerticalGridManifest> {
-        self.entries.values()
+        self.entries.values().map(|(_, entry)| entry)
     }
 
     pub fn readiness(&self, model: &str) -> VerticalGridReadiness {
-        let Some(entry) = self.entries.get(&model.to_ascii_uppercase()) else {
+        let key = model.to_ascii_uppercase();
+        let Some((root, entry)) = self.entries.get(&key) else {
             return VerticalGridReadiness::Missing;
         };
         if !entry.bundled {
             return VerticalGridReadiness::Missing;
         }
-        let Some(root) = self.root.as_ref() else {
-            return VerticalGridReadiness::Missing;
-        };
         let path = root.join(&entry.filename);
         let Ok(metadata) = fs::metadata(&path) else {
             return VerticalGridReadiness::Missing;
@@ -112,9 +131,10 @@ impl VerticalGridRegistry {
                 .ok()
                 .and_then(|verified| {
                     verified
-                        .get(&entry.model.to_ascii_uppercase())
+                        .get(&key)
                         .filter(|identity| {
-                            identity.manifest_sha256.eq_ignore_ascii_case(&entry.sha256)
+                            identity.root == *root
+                                && identity.manifest_sha256.eq_ignore_ascii_case(&entry.sha256)
                                 && identity.bytes == entry.expected_bytes
                                 && identity.modified == modified
                         })
@@ -132,8 +152,9 @@ impl VerticalGridRegistry {
             if let Some(modified) = modified {
                 if let Ok(mut verified) = self.verified.lock() {
                     verified.insert(
-                        entry.model.to_ascii_uppercase(),
+                        key,
                         VerifiedGridIdentity {
+                            root: root.clone(),
                             manifest_sha256: entry.sha256.clone(),
                             bytes: entry.expected_bytes,
                             modified,
@@ -144,14 +165,14 @@ impl VerticalGridRegistry {
             VerticalGridReadiness::Ready
         } else {
             if let Ok(mut verified) = self.verified.lock() {
-                verified.remove(&entry.model.to_ascii_uppercase());
+                verified.remove(&key);
             }
             VerticalGridReadiness::IdentityMismatch
         }
     }
 
     pub fn require(&self, model: &str) -> Result<&VerticalGridManifest, NativeGisError> {
-        let Some(entry) = self.entries.get(&model.to_ascii_uppercase()) else {
+        let Some((_, entry)) = self.entries.get(&model.to_ascii_uppercase()) else {
             return Err(missing(format!("vertical grid {model} is not registered")));
         };
         match self.readiness(model) {
@@ -174,10 +195,11 @@ impl VerticalGridRegistry {
     }
 
     pub fn required_path(&self, model: &str) -> Result<PathBuf, NativeGisError> {
+        let key = model.to_ascii_uppercase();
         let entry = self.require(model)?;
-        let root = self
-            .root
-            .as_ref()
+        let (root, _) = self
+            .entries
+            .get(&key)
             .ok_or_else(|| missing(format!("vertical grid {model} is not bundled")))?;
         Ok(root.join(&entry.filename))
     }
@@ -564,5 +586,106 @@ mod tests {
             .expect("grid verification must not overflow the bounded stack");
         assert_eq!(readiness, VerticalGridReadiness::Ready);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn overlaid_registry_preserves_bundled_egm96_when_egm2008_installed_separately() {
+        let base = std::env::temp_dir().join(format!(
+            "insar-studio-vertical-grid-overlay-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let bundled = base.join("gis/vertical-grids");
+        let user = base.join("vertical-grids");
+        fs::create_dir_all(bundled.join("egm96")).expect("bundled dir");
+        fs::create_dir_all(user.join("egm2008")).expect("user dir");
+
+        let egm96_bytes = b"II\x2a\x00\x08\x00\x00\x00BUNDLED_EGM96";
+        let egm2008_bytes = b"II\x2a\x00\x08\x00\x00\x00USER_EGM2008";
+        fs::write(bundled.join("egm96/us_nga_egm96_15.tif"), egm96_bytes).expect("egm96");
+        fs::write(user.join("egm2008/us_nga_egm08_25.tif"), egm2008_bytes).expect("egm2008");
+
+        let sha = |b: &[u8]| {
+            let mut h = Sha256::new();
+            h.update(b);
+            format!("{:x}", h.finalize())
+        };
+        let entry = |model: &str, rel: &str, b: &[u8]| {
+            json!({
+                "grid_id": format!("{}-global", model.to_ascii_lowercase()),
+                "model": model,
+                "vertical_crs": if model == "EGM96" { "EPSG:5773" } else { "EPSG:3855" },
+                "target_vertical_crs": if model == "EGM96" { "EPSG:5773" } else { "EPSG:3855" },
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": rel,
+                "version": "fixture",
+                "source": "fixture-source",
+                "sha256": sha(b),
+                "expected_bytes": b.len(),
+                "coverage": "world",
+                "resolution": "fixture",
+                "license": "public-domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": [format!("{model}_TO_WGS84_ELLIPSOID")]
+            })
+        };
+
+        fs::write(
+            bundled.join("manifest.json"),
+            serde_json::to_vec(&json!([entry(
+                "EGM96",
+                "egm96/us_nga_egm96_15.tif",
+                egm96_bytes
+            )]))
+            .expect("bundled manifest"),
+        )
+        .expect("write bundled manifest");
+        fs::write(
+            user.join("manifest.json"),
+            serde_json::to_vec(&json!([entry(
+                "EGM2008",
+                "egm2008/us_nga_egm08_25.tif",
+                egm2008_bytes
+            )]))
+            .expect("user manifest"),
+        )
+        .expect("write user manifest");
+
+        let registry =
+            VerticalGridRegistry::load_overlaid(&[&user, &bundled]).expect("overlaid registry");
+        assert_eq!(registry.roots().len(), 2);
+        assert_eq!(
+            registry.required_path("EGM96").expect("egm96 path"),
+            bundled.join("egm96/us_nga_egm96_15.tif")
+        );
+        assert_eq!(
+            registry.required_path("EGM2008").expect("egm2008 path"),
+            user.join("egm2008/us_nga_egm08_25.tif")
+        );
+
+        // Priority test: higher-priority override in user root replaces EGM96 without breaking EGM2008.
+        let override_egm96 = b"II\x2a\x00\x08\x00\x00\x00OVERRIDE_EGM96";
+        fs::create_dir_all(user.join("egm96")).expect("user egm96 dir");
+        fs::write(user.join("egm96/us_nga_egm96_15.tif"), override_egm96).expect("override");
+        fs::write(
+            user.join("manifest.json"),
+            serde_json::to_vec(&json!([
+                entry("EGM2008", "egm2008/us_nga_egm08_25.tif", egm2008_bytes),
+                entry("EGM96", "egm96/us_nga_egm96_15.tif", override_egm96)
+            ]))
+            .expect("user manifest override"),
+        )
+        .expect("write user manifest override");
+        let overridden =
+            VerticalGridRegistry::load_overlaid(&[&user, &bundled]).expect("overridden registry");
+        assert_eq!(
+            overridden.required_path("EGM96").expect("override path"),
+            user.join("egm96/us_nga_egm96_15.tif")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

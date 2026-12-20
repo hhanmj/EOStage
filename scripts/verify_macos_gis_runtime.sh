@@ -186,15 +186,15 @@ PY
 pass "Check 1: Core files, ${#DYLIBS[@]} canonical dylibs, EGM96 grid, manifest closure, zero symlinks/forbidden files"
 
 # ---------------------------------------------------------------------------
-# Check 2: lipo -archs contains arm64
+# Check 2: lipo -archs is strictly pure arm64 (reject fat/x86_64 binaries)
 # ---------------------------------------------------------------------------
 for dylib in "${DYLIBS[@]}"; do
   archs="$(/usr/bin/lipo -archs "$dylib")"
-  if [[ " ${archs} " != *" arm64 "* ]]; then
-    fail "Check 2: $(basename "$dylib") missing arm64 architecture (found: ${archs})"
+  if [[ "$archs" != "arm64" ]]; then
+    fail "Check 2: $(basename "$dylib") must be pure arm64 (found: '${archs}')"
   fi
 done
-pass "Check 2: All ${#DYLIBS[@]} dylibs contain arm64 architecture"
+pass "Check 2: All ${#DYLIBS[@]} dylibs are pure arm64"
 
 # ---------------------------------------------------------------------------
 # Check 3: otool -L whitelist (only /usr/lib/*, /System/Library/*, @loader_path/*)

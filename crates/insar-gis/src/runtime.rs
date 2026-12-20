@@ -18,6 +18,7 @@ pub const SUPPORTED_GIS_DRIVERS: &[&str] = &["GTiff", "ENVI"];
 /// cross-platform manifest compatibility).
 pub const REQUIRED_EXTENDED_GIS_DRIVERS: &[&str] = &[
     "GTiff",
+    "COG",
     "ENVI",
     "VRT",
     "MEM",
@@ -350,7 +351,76 @@ fn load_proj_only_library(proj_path: &Path) -> Result<LoadedGisLibraries, Librar
     })
 }
 
-type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), Arc<LoadedGisLibraries>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    primary: u64,
+    secondary: u64,
+}
+
+impl FileIdentity {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                primary: meta.dev(),
+                secondary: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            Some(Self {
+                primary: meta.len(),
+                secondary: modified_ns,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheMatchState {
+    Match,
+    HotSwappedNeedsRestart,
+}
+
+fn evaluate_loaded_library_cache_state(
+    cached_manifest_sha: &str,
+    requested_manifest_sha: &str,
+    cached_ids: (Option<FileIdentity>, Option<FileIdentity>),
+    current_ids: (Option<FileIdentity>, Option<FileIdentity>),
+) -> CacheMatchState {
+    if !cached_manifest_sha.is_empty()
+        && !requested_manifest_sha.is_empty()
+        && !cached_manifest_sha.eq_ignore_ascii_case(requested_manifest_sha)
+    {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    if cached_ids.0.is_some() && current_ids.0.is_some() && cached_ids.0 != current_ids.0 {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    if cached_ids.1.is_some() && current_ids.1.is_some() && cached_ids.1 != current_ids.1 {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    CacheMatchState::Match
+}
+
+const HOT_SWAP_RESTART_MESSAGE: &str =
+    "NATIVE_GIS_RESTART_REQUIRED: 检测到新版本 Native GIS 引擎已安装，当前进程仍驻留旧版动态库，请重启 EOStage 以完成切换";
+
+struct CachedGisLibraryEntry {
+    libraries: Arc<LoadedGisLibraries>,
+    manifest_sha256: String,
+    file_identities: (Option<FileIdentity>, Option<FileIdentity>),
+}
+
+type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), CachedGisLibraryEntry>;
 
 static LOADED_GIS_LIBRARIES: OnceLock<Mutex<LoadedGisLibraryCache>> = OnceLock::new();
 static GDAL_REGISTERED_HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -373,18 +443,38 @@ impl NativeGisRuntime {
             Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
             fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
         );
+        let current_ids = (
+            FileIdentity::from_path(&gdal_path),
+            FileIdentity::from_path(&proj_path),
+        );
         let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
-            Arc::clone(existing)
+            if evaluate_loaded_library_cache_state(
+                &existing.manifest_sha256,
+                identity.manifest_sha256(),
+                existing.file_identities,
+                current_ids,
+            ) == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(unavailable(HOT_SWAP_RESTART_MESSAGE));
+            }
+            Arc::clone(&existing.libraries)
         } else {
             let loaded = Arc::new(
                 load_gdal_and_proj_libraries(&gdal_path, &proj_path)
                     .map_err(LibraryLoadFailure::into_native_error)?,
             );
-            guard.insert(canonical_key, Arc::clone(&loaded));
+            guard.insert(
+                canonical_key,
+                CachedGisLibraryEntry {
+                    libraries: Arc::clone(&loaded),
+                    manifest_sha256: identity.manifest_sha256().to_owned(),
+                    file_identities: current_ids,
+                },
+            );
             loaded
         };
         drop(guard);
@@ -407,18 +497,35 @@ impl NativeGisRuntime {
             None,
             fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
         );
+        let current_ids = (None, FileIdentity::from_path(&proj_path));
         let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
-            Arc::clone(existing)
+            if evaluate_loaded_library_cache_state(
+                &existing.manifest_sha256,
+                identity.manifest_sha256(),
+                existing.file_identities,
+                current_ids,
+            ) == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(unavailable(HOT_SWAP_RESTART_MESSAGE));
+            }
+            Arc::clone(&existing.libraries)
         } else {
             let loaded = Arc::new(
                 load_proj_only_library(&proj_path)
                     .map_err(LibraryLoadFailure::into_native_error)?,
             );
-            guard.insert(canonical_key, Arc::clone(&loaded));
+            guard.insert(
+                canonical_key,
+                CachedGisLibraryEntry {
+                    libraries: Arc::clone(&loaded),
+                    manifest_sha256: identity.manifest_sha256().to_owned(),
+                    file_identities: current_ids,
+                },
+            );
             loaded
         };
         drop(guard);
@@ -767,7 +874,31 @@ unsafe fn load_library_with_product_search_path(path: &Path) -> Result<Library, 
 }
 
 fn sanitized_loader_failure(label: &str, error: &libloading::Error) -> String {
-    let raw = error.to_string();
+    classify_loader_failure(label, &error.to_string())
+}
+
+fn classify_loader_failure(label: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("quarantine") || lower.contains("com.apple.quarantine") {
+        return format!(
+            "{label} 动态库被 macOS 隔离属性拦截（quarantine），请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+        );
+    }
+    if lower.contains("code signature")
+        || lower.contains("team id")
+        || lower.contains("library validation")
+        || lower.contains("mapping process and mapped file")
+    {
+        return format!(
+            "{label} 动态库签名或 Team ID 校验未通过（macOS Library Validation），请确认宿主与 Native GIS 引擎签名来源一致或重新安装"
+        );
+    }
+    if lower.contains("built for macos") {
+        return format!(
+            "{label} 动态库要求的 macOS 系统版本高于当前系统，请升级至 macOS 12.0 及以上或重新安装适配版本"
+        );
+    }
+
     // Search after common OS loader missing-dependency markers first so we
     // surface the missing dependency basename (e.g. libsimdjson.36.dylib)
     // rather than the top-level library being opened, and never emit full
@@ -820,11 +951,20 @@ pub fn probe_runtime_libraries(
         Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
         fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
     );
+    let current_ids = (
+        FileIdentity::from_path(&gdal_path),
+        FileIdentity::from_path(&proj_path),
+    );
     if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
         let guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.contains_key(&canonical_key) {
+        if let Some(existing) = guard.get(&canonical_key) {
+            if evaluate_loaded_library_cache_state("", "", existing.file_identities, current_ids)
+                == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(HOT_SWAP_RESTART_MESSAGE.to_owned());
+            }
             return Ok(());
         }
     }
@@ -937,11 +1077,17 @@ pub fn probe_runtime_proj_library(
         None,
         fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
     );
+    let current_ids = (None, FileIdentity::from_path(&proj_path));
     if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
         let guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.contains_key(&canonical_key) {
+        if let Some(existing) = guard.get(&canonical_key) {
+            if evaluate_loaded_library_cache_state("", "", existing.file_identities, current_ids)
+                == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(HOT_SWAP_RESTART_MESSAGE.to_owned());
+            }
             return Ok(());
         }
     }
@@ -1912,6 +2058,7 @@ mod tests {
     fn required_extended_gis_drivers_covers_all_eostage_drivers() {
         for expected in [
             "GTiff",
+            "COG",
             "ENVI",
             "VRT",
             "MEM",
@@ -1928,6 +2075,70 @@ mod tests {
                 "missing required extended driver: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn sanitized_loader_failure_classifies_macos_dyld_reasons_without_leaking_paths() {
+        let sig = super::classify_loader_failure(
+            "GDAL",
+            "dlopen(/Users/alice/secret/libgdal.dylib, 0x0001): code signature in (/Users/alice/secret/libgdal.dylib) not valid for use in process: mapping process and mapped file (non-platform) have different Team IDs",
+        );
+        assert!(sig.contains("Team ID") || sig.contains("签名"));
+        assert!(!sig.contains("/Users/alice"));
+
+        let quar = super::classify_loader_failure(
+            "GDAL",
+            "dlopen(/Users/alice/libgdal.dylib): blocked by com.apple.quarantine",
+        );
+        assert!(quar.contains("quarantine") || quar.contains("隔离"));
+        assert!(!quar.contains("/Users/alice"));
+
+        let osver = super::classify_loader_failure(
+            "PROJ",
+            "dlopen(/Users/alice/libproj.dylib): tried: '/Users/alice/libproj.dylib' (mach-o file, but is built for macOS 14.0)",
+        );
+        assert!(osver.contains("macOS 12.0"));
+        assert!(!osver.contains("/Users/alice"));
+
+        let missing = super::classify_loader_failure(
+            "GDAL",
+            "Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.36.dylib",
+        );
+        assert!(missing.contains("libsimdjson.36.dylib"));
+        assert!(!missing.contains("/opt/homebrew"));
+    }
+
+    #[test]
+    fn loaded_library_cache_state_detects_hot_swap_by_manifest_sha_or_file_identity() {
+        let id_a = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 100,
+        });
+        let id_b = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 200,
+        });
+        let id_p = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 300,
+        });
+
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "aaa", (id_a, id_p), (id_a, id_p)),
+            super::CacheMatchState::Match
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "bbb", (id_a, id_p), (id_a, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "aaa", (id_a, id_p), (id_b, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("", "", (id_a, id_p), (id_b, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
     }
 
     #[test]

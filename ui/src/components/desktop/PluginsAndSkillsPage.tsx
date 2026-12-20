@@ -5501,6 +5501,14 @@ export function RuntimeToolsSettingsSection({
       });
       return;
     }
+    const sha256 = localSha256Input.trim();
+    if (compId === "native-gis-runtime" && !/^[0-9a-fA-F]{64}$/.test(sha256)) {
+      setRuntimeBanner({
+        type: "error",
+        text: t("shell.pluginsPage.localSha256Required"),
+      });
+      return;
+    }
     setInstallingComponentId(compId);
     setRuntimeBanner(null);
     const lwId = startLongWork({
@@ -5512,7 +5520,7 @@ export function RuntimeToolsSettingsSection({
       const res = await installRuntimeComponent({
         component_id: compId,
         source: src,
-        expected_sha256: localSha256Input.trim() || undefined,
+        expected_sha256: sha256 || undefined,
       });
       setLocalInstallOpenId(null);
       setLocalSourceInput("");
@@ -6075,11 +6083,14 @@ export function RuntimeToolsSettingsSection({
                         <input
                           type="text"
                           value={localSha256Input}
+                          required={comp.id === "native-gis-runtime"}
                           onChange={(e) =>
                             setLocalSha256Input(e.target.value)
                           }
                           placeholder={t(
-                            "shell.pluginsPage.expectedSha256Placeholder",
+                            comp.id === "native-gis-runtime"
+                              ? "shell.pluginsPage.expectedSha256RequiredPlaceholder"
+                              : "shell.pluginsPage.expectedSha256Placeholder",
                           )}
                           data-testid={`local-install-sha256-input-${comp.id}`}
                           className="h-8 rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 font-mono text-xs text-sp-text focus:border-sp-text-secondary focus:outline-none"
