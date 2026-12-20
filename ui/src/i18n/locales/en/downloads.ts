@@ -104,6 +104,7 @@ export const downloads: Messages["downloads"] = {
     fixtureFolderHint: "Demo mode does not access the local file system",
     openFolder: "Open folder",
     cancel: "Cancel",
+    cancelling: "Cancelling…",
     pause: "Pause",
     resume: "Resume",
     open: "Open",

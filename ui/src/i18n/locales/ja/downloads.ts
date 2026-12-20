@@ -101,6 +101,7 @@ export const downloads: Messages["downloads"] = {
     fixtureFolderHint: "デモモードではローカルファイルシステムにアクセスしません",
     openFolder: "フォルダーを開く",
     cancel: "キャンセル",
+    cancelling: "キャンセル中…",
     pause: "一時停止",
     resume: "再開",
     open: "開く",

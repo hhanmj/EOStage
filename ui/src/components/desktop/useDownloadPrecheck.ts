@@ -134,21 +134,38 @@ export function useDownloadPrecheck({
   ]);
 
   const resolveDownloadIdsAfterDuplicatePolicy = useCallback(
-    async (candidateIds: string[], targetDir: string): Promise<{ itemIds: string[]; skipIds: string[] }> => {
-      if (duplicatePolicy !== "skip") {
+    async (
+      candidateIds: string[],
+      targetDir: string,
+      snapshot?: {
+        duplicatePolicy?: "skip" | "overwrite";
+        precheckResult?: ExistingDownloadPrecheckResult | null;
+        lastCheckedTargetDir?: string;
+        batchId?: string | null;
+        allMatching?: boolean;
+      },
+    ): Promise<{ itemIds: string[]; skipIds: string[] }> => {
+      const effectivePolicy = snapshot?.duplicatePolicy ?? duplicatePolicy;
+      if (effectivePolicy !== "skip") {
         return { itemIds: candidateIds, skipIds: [] };
       }
+      const effectivePrecheck =
+        snapshot && "precheckResult" in snapshot ? snapshot.precheckResult ?? null : precheckResult;
+      const effectiveLastDir = snapshot?.lastCheckedTargetDir ?? lastCheckedTargetDirRef.current;
+      const effectiveBatchId =
+        snapshot && "batchId" in snapshot ? snapshot.batchId ?? null : activeConfirmBatchId;
+      const effectiveAllMatching = snapshot?.allMatching ?? activeConfirmAllMatching;
       const trimmedTarget = targetDir.trim();
       const needsFreshScan =
         Boolean(trimmedTarget) &&
-        (trimmedTarget !== lastCheckedTargetDirRef.current || !precheckResult) &&
-        (candidateIds.length > 0 || Boolean(activeConfirmBatchId) || activeConfirmAllMatching) &&
+        (trimmedTarget !== effectiveLastDir || !effectivePrecheck) &&
+        (candidateIds.length > 0 || Boolean(effectiveBatchId) || effectiveAllMatching) &&
         !isFixtureMode;
       // Only verified intact files (`complete_existing` / `existing_scenes`) may be skipped.
       // `corrupted_or_incomplete` files are never in `matchedIds` and are always re-downloaded.
       let matchedIds = new Set<string>(
-        trimmedTarget === lastCheckedTargetDirRef.current && precheckResult
-          ? (precheckResult.complete_existing ?? precheckResult.existing_scenes ?? []).map(
+        trimmedTarget === effectiveLastDir && effectivePrecheck
+          ? (effectivePrecheck.complete_existing ?? effectivePrecheck.existing_scenes ?? []).map(
               (m) => m.scene_id,
             )
           : [],
@@ -157,9 +174,9 @@ export function useDownloadPrecheck({
         try {
           const recheckItems = buildCheckItems(candidateIds);
           const fresh = await checkExisting(recheckItems, trimmedTarget, {
-            searchBatchId: activeConfirmBatchId,
+            searchBatchId: effectiveBatchId,
             selectedIds: candidateIds,
-            allMatching: activeConfirmAllMatching,
+            allMatching: effectiveAllMatching,
           });
           matchedIds = new Set(
             (fresh.complete_existing.length > 0 ? fresh.complete_existing : fresh.existing_scenes).map(
@@ -174,7 +191,7 @@ export function useDownloadPrecheck({
       if (matchedIds.size === 0) {
         return { itemIds: candidateIds, skipIds: [] };
       }
-      const skipIds = activeConfirmAllMatching
+      const skipIds = effectiveAllMatching
         ? Array.from(matchedIds)
         : candidateIds.filter((id) => matchedIds.has(id));
       const remaining = candidateIds.filter((id) => !matchedIds.has(id));
@@ -191,6 +208,8 @@ export function useDownloadPrecheck({
     ],
   );
 
+  const getLastCheckedTargetDir = useCallback(() => lastCheckedTargetDirRef.current, []);
+
   return {
     precheckResult,
     precheckLoading,
@@ -199,6 +218,7 @@ export function useDownloadPrecheck({
     setDuplicatePolicy,
     targetOutputDir,
     setTargetOutputDir,
+    getLastCheckedTargetDir,
     resolveDownloadIdsAfterDuplicatePolicy,
   };
 }

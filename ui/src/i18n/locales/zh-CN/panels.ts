@@ -537,6 +537,8 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     companionButtonTextSingle: "配套：{name}",
     companionButtonTextMultiple: "配套：{count} 项",
     jumpToGacos: "前往 GACOS 批量申请",
+    noCompanionSelected: "未选择配套项（仅下载主影像）",
+    autoAttachNotice: "下载主影像时自动同步附带",
   },
   toolsPanel: {
     dataTab: "数据",
