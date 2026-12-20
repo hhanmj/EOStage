@@ -363,3 +363,31 @@ test("AoiDrawStateMachine guards self-intersections, zero-area rings, and rolls 
   assert.equal(m.hasActiveTransient(), false);
   assert.deepEqual(m.snapshot().activePolygon, original);
 });
+
+test("AoiDrawStateMachine deduplicates trailing click coordinate on dblclick finishPolygon", () => {
+  const m = new AoiDrawStateMachine();
+  m.setMode("draw_poly");
+  m.click([114, 30]);
+  m.click([115, 30]);
+  m.click([115, 31]);
+  // Browser emits click for the final vertex and then dblclick with the exact same coordinate.
+  m.click([114, 31]);
+  const ring = m.finishPolygon([114, 31]);
+  assert.ok(ring !== null);
+  assert.equal(ring!.length, 5);
+  assert.deepEqual(ring, [
+    [114, 30],
+    [115, 30],
+    [115, 31],
+    [114, 31],
+    [114, 30],
+  ]);
+
+  // Also works when double-clicking on the starting vertex after >=3 vertices.
+  m.click([114, 30]);
+  m.click([115, 30]);
+  m.click([115, 31]);
+  const closedOnStart = m.finishPolygon([114, 30]);
+  assert.ok(closedOnStart !== null);
+  assert.equal(closedOnStart!.length, 4);
+});

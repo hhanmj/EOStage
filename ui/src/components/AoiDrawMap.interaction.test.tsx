@@ -174,11 +174,12 @@ test("AoiDrawMap mounts MapLibre (no Leaflet), toggles 2D/3D projection in place
   assert.equal(fake.state.maps, 1);
   assert.equal(fake.state.projections.at(-1)?.type, "mercator");
 
-  // Draw a polygon and confirm geodesic area badge appears and callback fires.
+  // Draw a polygon using real browser click + same-coordinate dblclick sequence and confirm callback fires.
   act(() => {
     fake.getMap().emit("click", { point: { x: 114, y: 30 }, originalEvent: { detail: 1 } });
     fake.getMap().emit("click", { point: { x: 115, y: 30 }, originalEvent: { detail: 1 } });
     fake.getMap().emit("click", { point: { x: 115, y: 31 }, originalEvent: { detail: 1 } });
+    fake.getMap().emit("click", { point: { x: 114, y: 31 }, originalEvent: { detail: 1 } });
     fake.getMap().emit("dblclick", { point: { x: 114, y: 31 }, preventDefault() {} });
   });
   await waitFor(() => assert.ok(drawnRing !== null));

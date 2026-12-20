@@ -827,8 +827,8 @@ pub fn decode_png_rgba(bytes: &[u8]) -> Result<DecodedTile, &'static str> {
                     return Err("invalid PNG PLTE");
                 }
                 palette.clear();
-                for chunk in data.chunks_exact(3) {
-                    palette.push([chunk[0], chunk[1], chunk[2]]);
+                for chunk in data.as_chunks::<3>().0 {
+                    palette.push(*chunk);
                 }
             }
             b"tRNS" => {
@@ -1224,7 +1224,21 @@ where
         },
     );
 
-    if let Some((rgba, has_alpha)) = warped {
+    if decode_failed {
+        // Never silently return unrectified, corrupt, or partially missing tiles as HTTP 200.
+        ProtocolTileResponse::error(
+            StatusCode::BAD_GATEWAY,
+            "failed to decode GCJ-02 source tile",
+            "decode-error",
+        )
+    } else if fetch_failed {
+        // Never cache a partially missing tile as HTTP 200 when any required source tile fails.
+        ProtocolTileResponse::error(
+            StatusCode::BAD_GATEWAY,
+            "failed to fetch GCJ-02 source tiles",
+            "upstream-error",
+        )
+    } else if let Some((rgba, has_alpha)) = warped {
         match insar_gis::encode_rgba_png_bytes(
             GCJ02_OUTPUT_TILE_SIZE,
             GCJ02_OUTPUT_TILE_SIZE,
@@ -1244,19 +1258,6 @@ where
                 "encode-error",
             ),
         }
-    } else if decode_failed {
-        // Never silently return unrectified or corrupt bytes as HTTP 200.
-        ProtocolTileResponse::error(
-            StatusCode::BAD_GATEWAY,
-            "failed to decode GCJ-02 source tile",
-            "decode-error",
-        )
-    } else if fetch_failed {
-        ProtocolTileResponse::error(
-            StatusCode::BAD_GATEWAY,
-            "failed to fetch GCJ-02 source tiles",
-            "upstream-error",
-        )
     } else {
         ProtocolTileResponse::error(
             StatusCode::NOT_FOUND,
@@ -1541,7 +1542,7 @@ mod tests {
         let uri = format!("gcj02://localhost/gaodeMap/{z}/{target_tx}/{target_ty}");
         let resp = resolve_gcj02_tile_request("GET", &uri, &cache, None, |coord| {
             let mut rgba = vec![0u8; 256 * 256 * 4];
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[10, 20, 30, 255]);
             }
             if coord.x == marker_tx && coord.y == marker_ty {
@@ -1855,7 +1856,7 @@ mod tests {
         let uri = format!("gcj02://localhost/gaodeSatellite/{z}/{target_tx}/{target_ty}");
         let resp = resolve_gcj02_tile_request("GET", &uri, &cache, None, |coord| {
             let mut rgb = vec![0u8; 256 * 256 * 3];
-            for px in rgb.chunks_exact_mut(3) {
+            for px in rgb.as_chunks_mut::<3>().0 {
                 px.copy_from_slice(&[12, 24, 36]);
             }
             if coord.x == marker_tx && coord.y == marker_ty {
@@ -1927,7 +1928,77 @@ mod tests {
             });
             assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
             assert_eq!(resp.gcj02_status, "decode-error");
+            assert_eq!(resp.cache_control, "no-store");
         }
+    }
+
+    #[test]
+    fn zoom_gte_9_partial_source_failure_returns_uncacheable_502_and_recovers_on_retry() {
+        // Choose a tile inside China (Hefei) whose 4x4 subgrid requires >= 2 source tiles.
+        let z = 14u32;
+        let (wgs_tx_f, wgs_ty_f) = lonlat_to_tile_xy(z, 117.227239, 31.820586);
+        let target_tx = wgs_tx_f.floor() as u32;
+        let target_ty = wgs_ty_f.floor() as u32;
+        let covered = covered_gcj02_source_tiles(z, target_tx, target_ty);
+        assert!(
+            covered.len() >= 2,
+            "expected multi-tile coverage, got {}",
+            covered.len()
+        );
+        let failing_tile = covered[covered.len() - 1];
+        let uri = format!("gcj02://localhost/gaodeMap/{z}/{target_tx}/{target_ty}");
+        let solid_png = make_solid_png(256, 256, [10, 20, 30, 255]);
+        let cache = Gcj02TileCache::default_bounded();
+        let failed_attempts = Cell::new(0usize);
+
+        // First request: 1 of the required source tiles fails to fetch.
+        let first = resolve_gcj02_tile_request("GET", &uri, &cache, None, |coord| {
+            if (coord.x, coord.y) == failing_tile {
+                failed_attempts.set(failed_attempts.get() + 1);
+                return Err("transient upstream error");
+            }
+            Ok(make_raw_png(solid_png.clone()))
+        });
+        assert_eq!(first.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(first.gcj02_status, "upstream-error");
+        assert_eq!(first.cache_control, "no-store");
+        assert_eq!(failed_attempts.get(), 1);
+        assert!(
+            cache
+                .get_raw(
+                    &TileCoord::new(Gcj02Source::GaodeMap, z, failing_tile.0, failing_tile.1)
+                        .unwrap()
+                )
+                .is_none(),
+            "failed source tile must not be cached"
+        );
+
+        // Second request: transient failure clears -> recovers to HTTP 200 resampled-4x4.
+        let second = resolve_gcj02_tile_request("GET", &uri, &cache, None, |coord| {
+            if (coord.x, coord.y) == failing_tile {
+                failed_attempts.set(failed_attempts.get() + 1);
+            }
+            Ok(make_raw_png(solid_png.clone()))
+        });
+        assert_eq!(second.status, StatusCode::OK);
+        assert_eq!(second.gcj02_status, "resampled-4x4");
+        assert_eq!(failed_attempts.get(), 2);
+
+        // Partial decode failure across 2+ required tiles must also return uncacheable 502.
+        let decode_cache = Gcj02TileCache::default_bounded();
+        let partial_decode =
+            resolve_gcj02_tile_request("GET", &uri, &decode_cache, None, |coord| {
+                if (coord.x, coord.y) == failing_tile {
+                    return Ok(RawTile {
+                        bytes: Arc::new(b"corrupt-tile".to_vec()),
+                        content_type: "image/png".to_owned(),
+                    });
+                }
+                Ok(make_raw_png(solid_png.clone()))
+            });
+        assert_eq!(partial_decode.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(partial_decode.gcj02_status, "decode-error");
+        assert_eq!(partial_decode.cache_control, "no-store");
     }
 
     #[test]

@@ -425,7 +425,21 @@ export class AoiDrawStateMachine {
   }
 
   finishPolygon(extra?: [number, number]): [number, number][] | null {
-    const raw = extra ? [...this.polyVertices, extra] : this.polyVertices;
+    const raw = this.polyVertices.slice();
+    if (extra) {
+      const lon = canonicalLeafletLongitude(extra[0]);
+      if (lon !== null && Number.isFinite(extra[1]) && extra[1] >= -90 && extra[1] <= 90) {
+        const pt: [number, number] = [lon, extra[1]];
+        const last = raw[raw.length - 1];
+        const first = raw[0];
+        if ((!last || !sameCoord(last, pt)) && (!first || !sameCoord(first, pt))) {
+          raw.push(pt);
+        }
+      }
+    }
+    while (raw.length >= 2 && sameCoord(raw[raw.length - 1]!, raw[raw.length - 2]!)) {
+      raw.pop();
+    }
     this.polyVertices = [];
     this.hover = null;
     if (raw.length < 3) return null;
