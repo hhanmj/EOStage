@@ -2649,6 +2649,7 @@ fn run_desktop_with_application_service(
             commands::application_append_task_from_source_batch,
             commands::application_create_task_from_historical_source_batch,
             commands::application_create_burst_asset_task,
+            commands::application_plan_s1_burst_safe,
             commands::application_append_burst_asset_task,
             commands::application_create_historical_burst_asset_task,
             commands::application_task_action,

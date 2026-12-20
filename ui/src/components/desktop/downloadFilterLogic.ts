@@ -2975,7 +2975,42 @@ export function nisarSubsetPlanSummary(
   return summarizeNisarSubset(task, loadedEnvelopeOrMeta);
 }
 
-export type TaskStitchMode = "l2_mosaic" | "rslc_concat";
+export type TaskStitchMode = "l2_mosaic" | "rslc_concat" | "s1_burst_safe";
+
+export interface TaskS1SafeDeliverable {
+  path: string;
+  group_key: string;
+  burst_count: number;
+  subswaths: string[];
+  polarizations: string[];
+}
+
+export function extractS1SafeDeliverables(
+  items: readonly { item?: { metadata?: Record<string, unknown> | null } | null; metadata?: Record<string, unknown> | null }[],
+): TaskS1SafeDeliverable[] {
+  const seen = new Set<string>();
+  const out: TaskS1SafeDeliverable[] = [];
+  for (const entry of items) {
+    const meta = (entry.item?.metadata ?? entry.metadata) as Record<string, unknown> | null | undefined;
+    const raw = meta?.s1_safe_deliverables;
+    if (!Array.isArray(raw)) continue;
+    for (const candidate of raw) {
+      if (!candidate || typeof candidate !== "object") continue;
+      const rec = candidate as Record<string, unknown>;
+      const path = typeof rec.path === "string" ? rec.path.trim() : "";
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      out.push({
+        path,
+        group_key: typeof rec.group_key === "string" ? rec.group_key : "",
+        burst_count: typeof rec.burst_count === "number" && Number.isFinite(rec.burst_count) ? rec.burst_count : 0,
+        subswaths: Array.isArray(rec.subswaths) ? rec.subswaths.filter((v): v is string => typeof v === "string") : [],
+        polarizations: Array.isArray(rec.polarizations) ? rec.polarizations.filter((v): v is string => typeof v === "string") : [],
+      });
+    }
+  }
+  return out;
+}
 
 export interface TaskStitchMeta {
   mode: TaskStitchMode;
@@ -3087,13 +3122,22 @@ function isFallbackStatusValue(val: unknown): boolean {
 function isCompletedMultiframeStatusValue(val: unknown): boolean {
   if (typeof val !== "string") return false;
   const s = val.trim().toLowerCase();
-  return s === "rslc_concat_completed" || s === "l2_mosaic_completed" || s === "completed";
+  return (
+    s === "rslc_concat_completed" ||
+    s === "l2_mosaic_completed" ||
+    s === "s1_burst_safe_completed" ||
+    s === "completed"
+  );
 }
 
 function isExplicitCompletedMultiframeCodeValue(val: unknown): boolean {
   if (typeof val !== "string") return false;
   const s = val.trim().toLowerCase();
-  return s === "rslc_concat_completed" || s === "l2_mosaic_completed";
+  return (
+    s === "rslc_concat_completed" ||
+    s === "l2_mosaic_completed" ||
+    s === "s1_burst_safe_completed"
+  );
 }
 
 const ALLOWLISTED_MULTIFRAME_CODES: ReadonlySet<string> = new Set([
@@ -3146,6 +3190,15 @@ const ALLOWLISTED_MULTIFRAME_CODES: ReadonlySet<string> = new Set([
   "NISAR_L2_MOSAIC_INCOMPLETE_GROUP",
   "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED",
   "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED",
+  "S1_BURST_SAFE_MISSING_PAIR",
+  "S1_BURST_SAFE_GAP",
+  "S1_BURST_SAFE_OUTPUT_EXISTS",
+  "S1_BURST_SAFE_XML_INVALID",
+  "S1_BURST_SAFE_TIFF_INVALID",
+  "S1_BURST_SAFE_VERIFY_FAILED",
+  "S1_BURST_SAFE_IO",
+  "S1_BURST_SAFE_ESD_SINGLE_BURST",
+  "S1_BURST_SAFE_ASSEMBLY_FAILED",
 ]);
 
 export function extractAllowlistedMultiframeCode(raw: unknown): string | null {
@@ -3228,6 +3281,20 @@ export function resolveMultiframeFallbackReason(code: string | null): string {
     case "NISAR_RSLC_CONCAT_STORE_UPDATE_FAILED":
     case "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED":
       return t("downloads.detail.stitchFallbackCodeStoreUpdate");
+    case "S1_BURST_SAFE_MISSING_PAIR":
+      return t("downloads.detail.s1SafeFallbackMissingPair");
+    case "S1_BURST_SAFE_GAP":
+      return t("downloads.detail.s1SafeFallbackGap");
+    case "S1_BURST_SAFE_OUTPUT_EXISTS":
+      return t("downloads.detail.s1SafeFallbackOutputExists");
+    case "S1_BURST_SAFE_ESD_SINGLE_BURST":
+      return t("downloads.detail.s1SafeFallbackEsdSingleBurst");
+    case "S1_BURST_SAFE_XML_INVALID":
+    case "S1_BURST_SAFE_TIFF_INVALID":
+    case "S1_BURST_SAFE_VERIFY_FAILED":
+    case "S1_BURST_SAFE_IO":
+    case "S1_BURST_SAFE_ASSEMBLY_FAILED":
+      return t("downloads.detail.s1SafeFallbackAssemblyFailed");
     default:
       return t("downloads.detail.stitchFallbackReasonGeneric");
   }
@@ -3253,6 +3320,7 @@ function readModeFromRecord(record: Record<string, unknown> | null | undefined):
         : null;
   if (rawMode) {
     const lm = rawMode.trim().toLowerCase();
+    if (lm === "s1_burst_safe" || lm.includes("s1_burst")) return "s1_burst_safe";
     if (lm.includes("rslc") || lm.includes("concat")) return "rslc_concat";
     if (lm.includes("mosaic") || lm.includes("l2")) return "l2_mosaic";
   }
@@ -3263,6 +3331,7 @@ function readModeFromRecord(record: Record<string, unknown> | null | undefined):
     return "rslc_concat";
   }
   if (readBoolFlag(record, "mosaic_adjacent_frames")) return "l2_mosaic";
+  if (readBoolFlag(record, "s1_reconstruct_safe")) return "s1_burst_safe";
   return null;
 }
 
@@ -3364,11 +3433,13 @@ function absorbMultiframeRecordIntoMap(
     const codeStr =
       typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
     const inferredCompletedMode: TaskStitchMode =
-      codeStr === "l2_mosaic_completed"
-        ? "l2_mosaic"
-        : codeStr === "rslc_concat_completed"
-          ? "rslc_concat"
-          : (recMode ?? "rslc_concat");
+      codeStr === "s1_burst_safe_completed"
+        ? "s1_burst_safe"
+        : codeStr === "l2_mosaic_completed"
+          ? "l2_mosaic"
+          : codeStr === "rslc_concat_completed"
+            ? "rslc_concat"
+            : (recMode ?? "rslc_concat");
     byGroup.set(gKey, {
       status: "completed",
       mode: inferredCompletedMode,
@@ -3553,17 +3624,24 @@ export function taskMultiframeSynthesisSummary(
 
     const isFallbackMsg =
       evType === "nisar_multiframe_fallback" ||
+      evType === "s1_burst_safe_fallback" ||
       /fallback_separate/i.test(codeText) ||
       /fallback_separate/i.test(msgText);
     const isCompletedMsg =
       !isFallbackMsg &&
       (evType === "nisar_multiframe_completed" ||
+        evType === "s1_burst_safe_completed" ||
         isExplicitCompletedMultiframeCodeValue(codeText) ||
-        msgText.includes("跨帧合成已完成"));
+        msgText.includes("跨帧合成已完成") ||
+        msgText.includes(".SAFE 重构已完成"));
 
     if (isFallbackMsg) {
       const m: TaskStitchMode =
-        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText) ? "l2_mosaic" : null) ??
+        (evType === "s1_burst_safe_fallback" || /s1_burst_safe/i.test(codeText)
+          ? "s1_burst_safe"
+          : /mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
+            ? "l2_mosaic"
+            : null) ??
         readModeFromRecord(payloadRec) ??
         readModeFromRecord(dataRec) ??
         prevMode ??
@@ -3584,11 +3662,13 @@ export function taskMultiframeSynthesisSummary(
       });
     } else if (isCompletedMsg) {
       const m: TaskStitchMode =
-        (/mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
-          ? "l2_mosaic"
-          : /rslc|concat/i.test(codeText) || /rslc|concat/i.test(msgText)
-            ? "rslc_concat"
-            : null) ??
+        (evType === "s1_burst_safe_completed" || /s1_burst_safe/i.test(codeText)
+          ? "s1_burst_safe"
+          : /mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
+            ? "l2_mosaic"
+            : /rslc|concat/i.test(codeText) || /rslc|concat/i.test(msgText)
+              ? "rslc_concat"
+              : null) ??
         readModeFromRecord(payloadRec) ??
         readModeFromRecord(dataRec) ??
         prevMode ??
@@ -3723,6 +3803,8 @@ export function taskStitchMeta(
     mode = "rslc_concat";
   } else if (readBoolFlag(frozen, "mosaic_adjacent_frames")) {
     mode = "l2_mosaic";
+  } else if (readBoolFlag(frozen, "s1_reconstruct_safe")) {
+    mode = "s1_burst_safe";
   }
 
   const candidateTexts: string[] = [];
@@ -3755,6 +3837,13 @@ export function taskStitchMeta(
           readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames"))
       ) {
         mode = "l2_mosaic";
+      }
+      if (
+        !mode &&
+        (readBoolFlag(meta, "s1_reconstruct_safe") ||
+          readEnvelopeBoolFlag(meta, "s1_reconstruct_safe"))
+      ) {
+        mode = "s1_burst_safe";
       }
       if (typeof meta.eostage_mosaic_frame_span === "string" && meta.eostage_mosaic_frame_span.trim()) {
         explicitFrameSpan = explicitFrameSpan ?? meta.eostage_mosaic_frame_span.trim();

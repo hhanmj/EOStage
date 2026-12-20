@@ -54,8 +54,14 @@ pub use optical_derived::{
     OpticalDerivedTaskCreatedResult,
 };
 mod retry_fallback;
+pub mod s1_burst_safe_plan;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+
+pub use s1_burst_safe_plan::{
+    plan_s1_burst_safe, S1BurstSafeEsdWarning, S1BurstSafePlanBurstInput, S1BurstSafePlanReport,
+    S1BurstSafePlanRequest, S1BurstSafeSbasIncompleteDate, S1BurstSafeSbasTrackSummary,
+};
 
 static NETWORK_SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NETWORK_SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 =
@@ -845,6 +851,10 @@ pub struct BurstCreateAssetTaskRequest {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub reconstruct_safe: bool,
+    #[serde(default)]
+    pub enforce_esd_min_bursts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -10149,6 +10159,11 @@ impl ApplicationService {
                 reason: "Burst asset task input is invalid".to_owned(),
             });
         }
+        if request.reconstruct_safe && request.asset_policy != BurstAssetPolicy::All {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "Reconstructing standard ESA .SAFE requires paired GeoTIFF + XML assets (BurstAssetPolicy::All)".to_owned(),
+            });
+        }
 
         self.with_business_runtime(|runtime| {
             {
@@ -10191,7 +10206,18 @@ impl ApplicationService {
                     .iter()
                     .map(|item| item.item_id.clone())
                     .collect::<Vec<_>>();
-                let task_items = freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                let mut task_items =
+                    freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                if request.reconstruct_safe {
+                    for item in &mut task_items {
+                        item.metadata
+                            .insert("s1_reconstruct_safe".to_owned(), Value::Bool(true));
+                        if request.enforce_esd_min_bursts {
+                            item.metadata
+                                .insert("s1_enforce_esd_min_bursts".to_owned(), Value::Bool(true));
+                        }
+                    }
+                }
                 let task_item_ids = task_items
                     .iter()
                     .map(|item| item.item_id.clone())
@@ -10225,6 +10251,12 @@ impl ApplicationService {
                 .wake();
             Self::snapshot_from_runtime(runtime)
         })
+    }
+
+    /// Read-only preflight topology, ESD guardrail, and multi-date SBAS
+    /// planner for Sentinel-1 `SLC-BURST` -> `.SAFE` reconstruction.
+    pub fn plan_s1_burst_safe(&self, request: &S1BurstSafePlanRequest) -> S1BurstSafePlanReport {
+        s1_burst_safe_plan::plan_s1_burst_safe(request)
     }
 
     /// Expand new parent Burst products using the policy already frozen into an

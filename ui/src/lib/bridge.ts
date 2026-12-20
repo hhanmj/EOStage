@@ -35,6 +35,8 @@ import {
   type DesktopAppendTaskFromSourceBatchRequest,
   type DesktopBurstAppendAssetTaskRequest,
   type DesktopBurstCreateAssetTaskRequest,
+  type DesktopS1BurstSafePlanReport,
+  type DesktopS1BurstSafePlanRequest,
   type DesktopBurstCreateHistoricalAssetTaskRequest,
   type DesktopCreateTaskFromHistoricalSourceBatchRequest,
   type DesktopTaskSourceBatchPageRequest,
@@ -2894,6 +2896,25 @@ export async function createApplicationBurstAssetTask(
   return downloadStatus
     ? { ok: true as const, task_id: request.task_id, download_status: downloadStatus }
     : m1LegacyCommandError(applicationProjectionError());
+}
+
+export async function planApplicationS1BurstSafe(
+  request: DesktopS1BurstSafePlanRequest,
+): Promise<DesktopS1BurstSafePlanReport> {
+  try {
+    const bridge = getDesktopShellBridge().application;
+    if (typeof bridge.planS1BurstSafe === "function") {
+      const result = await bridge.planS1BurstSafe(request);
+      if (result && !("ok" in result && result.ok === false)) {
+        return result as DesktopS1BurstSafePlanReport;
+      }
+    }
+  } catch {
+    // Browser preview and standalone test harnesses without a registered desktop shell bridge
+    // fall back to the deterministic local planner.
+  }
+  const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
+  return computeLocalS1BurstSafePlan(request);
 }
 
 export async function appendApplicationBurstAssetTask(

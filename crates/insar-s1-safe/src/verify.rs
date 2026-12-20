@@ -7,9 +7,12 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use crate::error::S1SafeError;
-use crate::manifest::{crc16_ccitt_false, validate_posix_relative_href, MAX_MISSION_DATA_TAKE_ID};
+use crate::manifest::{
+    crc16_ccitt_false, validate_posix_relative_href, xfdu_version_for_polarization_class,
+    MAX_MISSION_DATA_TAKE_ID,
+};
 use crate::tiff_io::TiffReader;
-use crate::types::UtcTimestamp;
+use crate::types::{Polarization, PolarizationClass, UtcTimestamp};
 use crate::xml_reconstruct::{encode_lower_hex, parse_xml_file, parse_xml_str, XmlElement};
 
 /// Summary returned after an independent fail-closed `.SAFE` directory verification succeeds.
@@ -55,8 +58,9 @@ pub fn verify_safe_directory_with_expected_name(
         )));
     }
 
-    // 1. Validate `.SAFE` directory name hex missionDataTakeId & CRC-16/CCITT-FALSE suffix.
-    let (dir_datatake_id, expected_crc) = parse_safe_dir_name_fields(expected_safe_dir_name)?;
+    // 1. Validate `.SAFE` directory name polarization class, hex missionDataTakeId & CRC-16/CCITT-FALSE suffix.
+    let (dir_pol_class, dir_datatake_id, expected_crc) =
+        parse_safe_dir_name_fields(expected_safe_dir_name)?;
     let manifest_path = safe_dir.join("manifest.safe");
     let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| {
         S1SafeError::verify_failed(format!(
@@ -82,6 +86,46 @@ pub fn verify_safe_directory_with_expected_name(
         return Err(S1SafeError::verify_failed(
             "manifest.safe <xfdu:XFDU> missing xmlns:gx='http://www.google.com/kml/ext/2.2'",
         ));
+    }
+
+    // Verify <xfdu:XFDU version="..."> matches the product's PolarizationClass (iwsp vs iwdp)
+    // and that manifest <transmitterReceiverPolarisation> entries agree with the directory class.
+    let manifest_pols: BTreeSet<Polarization> = manifest_xml
+        .find_descendant("standAloneProductInformation")
+        .map(|gpi| {
+            gpi.children_named("transmitterReceiverPolarisation")
+                .map(|el| Polarization::parse(&el.text_content()))
+                .collect::<Result<BTreeSet<_>, _>>()
+        })
+        .transpose()
+        .map_err(|e| {
+            S1SafeError::verify_failed(format!(
+                "manifest.safe invalid <transmitterReceiverPolarisation>: {e}"
+            ))
+        })?
+        .unwrap_or_default();
+    if manifest_pols.is_empty() {
+        return Err(S1SafeError::verify_failed(
+            "manifest.safe missing <s1sarl1:transmitterReceiverPolarisation>",
+        ));
+    }
+    let manifest_pol_class =
+        PolarizationClass::from_polarizations(manifest_pols.iter()).map_err(|e| {
+            S1SafeError::verify_failed(format!(
+                "manifest.safe polarizations do not form a valid PolarizationClass: {e}"
+            ))
+        })?;
+    if manifest_pol_class != dir_pol_class {
+        return Err(S1SafeError::verify_failed(format!(
+            "polarization class mismatch: .SAFE directory declares {dir_pol_class}, manifest.safe polarizations decode to {manifest_pol_class}"
+        )));
+    }
+    let expected_xfdu_version = xfdu_version_for_polarization_class(manifest_pol_class);
+    if manifest_xml.attr("version") != Some(expected_xfdu_version) {
+        return Err(S1SafeError::verify_failed(format!(
+            "manifest.safe <xfdu:XFDU version={:?}> mismatches PolarizationClass {manifest_pol_class} (expected '{expected_xfdu_version}')",
+            manifest_xml.attr("version")
+        )));
     }
 
     // Cross-check decimal <s1sarl1:missionDataTakeID> against .SAFE directory 6-hex field.
@@ -553,10 +597,23 @@ pub fn verify_safe_directory_with_expected_name(
     })
 }
 
-fn parse_safe_dir_name_fields(name: &str) -> Result<(u32, u16), S1SafeError> {
+fn parse_safe_dir_name_fields(name: &str) -> Result<(PolarizationClass, u32, u16), S1SafeError> {
     let stem = name.strip_suffix(".SAFE").ok_or_else(|| {
         S1SafeError::verify_failed(format!("SAFE directory '{name}' must end with '.SAFE'"))
     })?;
+    let pol_class = if stem.contains("_IW_SLC__1SSV_") {
+        PolarizationClass::SsV
+    } else if stem.contains("_IW_SLC__1SSH_") {
+        PolarizationClass::SsH
+    } else if stem.contains("_IW_SLC__1SDV_") {
+        PolarizationClass::SdV
+    } else if stem.contains("_IW_SLC__1SDH_") {
+        PolarizationClass::SdH
+    } else {
+        return Err(S1SafeError::verify_failed(format!(
+            "SAFE directory '{name}' missing valid IW SLC polarization class (1SSV/1SSH/1SDV/1SDH)"
+        )));
+    };
     let (prefix, crc_hex) = stem.rsplit_once('_').ok_or_else(|| {
         S1SafeError::verify_failed(format!(
             "SAFE directory '{name}' missing '_XXXX.SAFE' suffix"
@@ -592,7 +649,7 @@ fn parse_safe_dir_name_fields(name: &str) -> Result<(u32, u16), S1SafeError> {
             "SAFE directory '{name}' missionDataTakeId '{dt_hex}' is not valid hex"
         ))
     })?;
-    Ok((datatake, crc))
+    Ok((pol_class, datatake, crc))
 }
 
 fn parse_stream_stem_fields(stem: &str) -> Result<(u32, u16), S1SafeError> {

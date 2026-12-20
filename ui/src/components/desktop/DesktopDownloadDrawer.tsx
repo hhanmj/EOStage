@@ -140,6 +140,7 @@ import {
   taskScienceParamSummary,
   extractAllowlistedMultiframeCode,
   taskMultiframeSynthesisSummary,
+  extractS1SafeDeliverables,
   taskStitchMeta,
   type DownloadStatusFilter,
   type TaskEventLike,
@@ -2052,6 +2053,7 @@ export function TaskDetailView({
   const [techOpen, setTechOpen] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [pathCopyState, setPathCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const [copiedSafePath, setCopiedSafePath] = useState<string | null>(null);
   const [taskPage, setTaskPage] = useState<
     Extract<Awaited<ReturnType<typeof loadApplicationTaskPage>>, { ok: true }>["page"] | null
   >(null);
@@ -2480,10 +2482,16 @@ export function TaskDetailView({
       ? null
       : taskStitchMeta(task, allPageHierarchyItems, detailEventLikes);
   const detailStitchModeLabel = detailStitchMeta
-    ? detailStitchMeta.mode === "rslc_concat"
-      ? t("downloads.detail.stitchRslcConcatMode")
-      : t("downloads.detail.stitchL2MosaicMode")
+    ? detailStitchMeta.mode === "s1_burst_safe"
+      ? t("downloads.detail.stitchS1BurstSafeMode")
+      : detailStitchMeta.mode === "rslc_concat"
+        ? t("downloads.detail.stitchRslcConcatMode")
+        : t("downloads.detail.stitchL2MosaicMode")
     : null;
+  const s1SafeDeliverables = useMemo(
+    () => extractS1SafeDeliverables(pageItems),
+    [pageItems],
+  );
   const detailStitchFrameSummary = detailStitchMeta
     ? (() => {
         const parts: string[] = [];
@@ -3054,6 +3062,83 @@ export function TaskDetailView({
                 {formatTaskTimestamp(task.updated_at) ?? task.updated_at}
               </span>
             )}
+          </div>
+        )}
+
+        {s1SafeDeliverables.length > 0 && (
+          <div
+            data-testid="detail-s1-safe-deliverables"
+            className="pt-2 border-t border-sp-divider space-y-2"
+          >
+            <div className="text-xs font-semibold text-sp-text">
+              {t("downloads.detail.s1SafeSectionTitle", { count: s1SafeDeliverables.length })}
+            </div>
+            <div className="space-y-2">
+              {s1SafeDeliverables.map((deliverable) => {
+                const dirName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                const isCopied = copiedSafePath === deliverable.path;
+                return (
+                  <div
+                    key={deliverable.path}
+                    data-testid="detail-s1-safe-deliverable-row"
+                    className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="font-mono text-sp-text truncate" title={deliverable.path}>
+                        {dirName}
+                      </div>
+                      <div className="text-xs text-sp-text-muted truncate">
+                        {t("downloads.detail.s1SafeBurstSummary", {
+                          bursts: deliverable.burst_count,
+                          subswaths: deliverable.subswaths.join("/") || "IW",
+                          polarizations: deliverable.polarizations.join("/") || "VV",
+                        })}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="detail-s1-safe-copy-path"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(deliverable.path).then(() => {
+                            setCopiedSafePath(deliverable.path);
+                            window.setTimeout(() => {
+                              setCopiedSafePath((cur) => (cur === deliverable.path ? null : cur));
+                            }, 2000);
+                          }).catch(() => {});
+                        }}
+                        aria-label={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
+                        title={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
+                        className="flex h-6 px-2 items-center gap-1 rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}</span>
+                      </button>
+                      {onOpenFolder && (
+                        <button
+                          type="button"
+                          data-testid="detail-s1-safe-reveal-folder"
+                          onClick={() => {
+                            void (async () => {
+                              if (isTauriDesktopHost()) {
+                                const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                if (res.ok) return;
+                              }
+                              await handleOpenFolderClick();
+                            })();
+                          }}
+                          aria-label={t("downloads.detail.locateFile")}
+                          title={deliverable.path}
+                          className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
 

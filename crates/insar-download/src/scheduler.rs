@@ -2484,6 +2484,17 @@ fn coordinate(
                         &report,
                         scans.scan_pending(&report.task_id),
                     );
+                    if store
+                        .load_scheduler_control_runtime(&report.task_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rt| rt.status == TaskLifecycleStatus::Completed)
+                    {
+                        let _ = crate::s1_burst_safe::maybe_synthesize_completed_burst_task(
+                            &mut store,
+                            &report.task_id,
+                        );
+                    }
                 }
                 true
             }
@@ -2878,6 +2889,12 @@ fn coordinate(
                         };
                         tail_retries.remove_if_terminal(&store, &result);
                         if let Some(updated_runtime) = updated_runtime {
+                            if updated_runtime.status == TaskLifecycleStatus::Completed {
+                                let _ = crate::s1_burst_safe::maybe_synthesize_completed_burst_task(
+                                    &mut store,
+                                    &result.task_id,
+                                );
+                            }
                             if let Some(updated_task) = stored_task_for_updated_runtime(
                                 &store,
                                 cached_snapshot,

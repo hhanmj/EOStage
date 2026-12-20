@@ -1509,6 +1509,10 @@ impl TaskStore {
             &self.connection,
             &request.task_id,
         )?;
+        let s1_safe_deliverables = crate::s1_safe_deliverables::load_task_s1_safe_deliverables(
+            &self.connection,
+            &request.task_id,
+        )?;
         let total_count = u64::try_from(task.runtime.selected_item_ids.len())
             .map_err(|_| StoreError::invalid("task item count exceeds platform range"))?;
         let offset = request
@@ -1570,6 +1574,13 @@ impl TaskStore {
                         serde_json::to_value(deliverables).expect("DEM deliverables serialize"),
                     );
                 }
+            }
+            if !s1_safe_deliverables.is_empty() {
+                displayed_item.metadata.insert(
+                    "s1_safe_deliverables".to_owned(),
+                    serde_json::to_value(&s1_safe_deliverables)
+                        .expect("S1 SAFE deliverables serialize"),
+                );
             }
             let page_item = StoreTaskPageItem {
                 ordinal: u64::try_from(ordinal)

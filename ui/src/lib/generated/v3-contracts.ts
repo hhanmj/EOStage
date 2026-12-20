@@ -433,7 +433,7 @@ export type TaskCardSummaryDemDeliverables = {
   has_geotiff: boolean;
 };
 
-export type TaskCardSummaryStitchMode = "l2_mosaic" | "rslc_concat";
+export type TaskCardSummaryStitchMode = "l2_mosaic" | "rslc_concat" | "s1_burst_safe";
 
 export type TaskCardSummaryStitchStatus = "planned" | "stitched" | "fallback_separate" | "mixed";
 

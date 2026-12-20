@@ -11,7 +11,7 @@ import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
 import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
-import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
+import { planApplicationS1BurstSafe, preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
 import {
   landsatContentSelectionLabel,
   landsatHasSurfaceTemperature,
@@ -26,7 +26,7 @@ import type {
   ExistingDownloadPrecheckResult,
 } from "@/shell/api/types";
 import { truncateMiddle } from "@/shell/api/rowProjection";
-import type { DesktopLandsatAssetDetail } from "@/lib/desktopShellBridge";
+import type { DesktopLandsatAssetDetail, DesktopS1BurstSafePlanReport } from "@/lib/desktopShellBridge";
 import {
   SENTINEL2_L1C_BANDS,
   SENTINEL2_REFLECTANCE_BANDS,
@@ -329,6 +329,43 @@ export function DownloadDestinationConfirmation({
   const [cancelPending, setCancelPending] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [manifestOpen, setManifestOpen] = useState(false);
+  const [s1SafePlan, setS1SafePlan] = useState<DesktopS1BurstSafePlanReport | null>(null);
+  const isBurstAcquisition = state.status !== "idle" && state.draft.acquisition.kind === "burst";
+  const reconstructSafe =
+    state.status !== "idle" &&
+    state.draft.acquisition.kind === "burst" &&
+    state.draft.acquisition.frozenParameters.reconstruct_safe === true;
+
+  useEffect(() => {
+    if (!isBurstAcquisition || !reconstructSafe) {
+      setS1SafePlan(null);
+      return;
+    }
+    let cancelled = false;
+    const selectedInputs =
+      effSelectedScenes && effSelectedScenes.length > 0
+        ? effSelectedScenes.map((scene) => ({
+            burst_id: scene.scene_id,
+            acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+            subswath: null,
+            polarization: scene.polarization ?? null,
+            relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+            platform: null,
+            pass_direction: scene.orbit_direction ?? null,
+          }))
+        : state.draft.selectedProductIds.map((id) => ({ burst_id: id }));
+    void planApplicationS1BurstSafe({ selected_bursts: selectedInputs })
+      .then((report) => {
+        if (!cancelled) setS1SafePlan(report);
+      })
+      .catch(() => {
+        if (!cancelled) setS1SafePlan(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isBurstAcquisition, reconstructSafe, effSelectedScenes, state]);
+
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
   const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
 
@@ -1121,6 +1158,117 @@ export function DownloadDestinationConfirmation({
             <p className="text-xs text-muted-foreground">
               {t("panels.downloadDestination.companionGacosNote")}
             </p>
+          </div>
+        )}
+
+        {isBurstAcquisition && (
+          <div
+            data-testid="confirm-s1-safe-section"
+            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
+          >
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
+                data-testid="confirm-checkbox-s1-reconstruct-safe"
+                checked={reconstructSafe}
+                disabled={busy}
+                onChange={(event) => {
+                  dispatch({ type: "s1_reconstruct_safe_changed", enabled: event.target.checked });
+                }}
+              />
+              <span className="font-medium text-sp-text">
+                {t("panels.downloadDestination.s1SafeReconstructLabel")}
+              </span>
+            </label>
+            {reconstructSafe && (
+              <div className="ml-6 space-y-2 border-l border-sp-line pl-3 text-xs">
+                <div
+                  data-testid="confirm-s1-safe-paired-lock"
+                  className="text-sp-text-secondary font-medium"
+                >
+                  {t("panels.downloadDestination.s1SafePairedPolicyLocked")}
+                </div>
+                {s1SafePlan && s1SafePlan.predicted_safe_count > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-plan-summary"
+                    className="text-sp-text-secondary"
+                  >
+                    {t("panels.downloadDestination.s1SafePlanSummary", {
+                      safeCount: s1SafePlan.predicted_safe_count,
+                      burstCount: s1SafePlan.selected_burst_count,
+                      subswaths: s1SafePlan.subswaths.join("/") || "IW",
+                      polarizations: s1SafePlan.polarizations.join("/") || "VV",
+                    })}
+                  </div>
+                )}
+                {s1SafePlan && s1SafePlan.esd_warnings.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-esd-warning"
+                    className="rounded-sp-sm border border-sp-warning-border bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text space-y-1"
+                  >
+                    <div className="font-semibold">
+                      {t("panels.downloadDestination.s1SafeEsdWarningTitle")}
+                    </div>
+                    {s1SafePlan.esd_warnings.map((warn) => (
+                      <div key={`${warn.group_key}:${warn.subswath}:${warn.polarization}`} className="space-y-0.5">
+                        <div>
+                          {t("panels.downloadDestination.s1SafeEsdWarningItem", {
+                            date: warn.acquisition_date,
+                            subswath: warn.subswath,
+                            pol: warn.polarization,
+                            count: warn.burst_count,
+                          })}
+                        </div>
+                        {warn.suggested_neighbor_burst_ids.length > 0 && (
+                          <div className="font-mono text-[11px] opacity-90">
+                            {t("panels.downloadDestination.s1SafeEsdNeighbors", {
+                              ids: warn.suggested_neighbor_burst_ids.join(", "),
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {s1SafePlan && s1SafePlan.sbas_tracks.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-sbas-summary"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface-muted px-2.5 py-2 text-sp-text-secondary space-y-1"
+                  >
+                    <div className="font-semibold text-sp-text">
+                      {t("panels.downloadDestination.s1SafeSbasTitle")}
+                    </div>
+                    {s1SafePlan.sbas_tracks.map((track) => (
+                      <div key={`${track.track_number}:${track.subswath}:${track.polarization}`} className="space-y-0.5">
+                        <div>
+                          {t("panels.downloadDestination.s1SafeSbasTrackSummary", {
+                            subswath: track.subswath,
+                            pol: track.polarization,
+                            bursts: track.recommended_common_burst_ids.join(", ") || "—",
+                            complete: track.complete_date_count,
+                            total: track.total_dates,
+                          })}
+                        </div>
+                        {track.incomplete_dates.length > 0 && (
+                          <div className="text-sp-warning-text">
+                            {t("panels.downloadDestination.s1SafeSbasIncompleteDates", {
+                              details: track.incomplete_dates
+                                .map((d) => `${d.acquisition_date} (-${d.missing_relative_burst_ids.join(",")})`)
+                                .join("; "),
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <p
+                  data-testid="confirm-s1-safe-sarscape-tip"
+                  className="text-sp-text-muted leading-relaxed"
+                >
+                  {t("panels.downloadDestination.s1SafeSarscapeTip")}
+                </p>
+              </div>
+            )}
           </div>
         )}
 

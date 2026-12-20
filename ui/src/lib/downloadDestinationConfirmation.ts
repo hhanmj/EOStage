@@ -92,6 +92,7 @@ export type ConfirmedDownloadTaskDraft = Readonly<{
   concurrency: number;
   includePreciseOrbit?: boolean;
   includeGacos?: boolean;
+  reconstructSafe?: boolean;
 }>;
 
 export type DownloadAcquisitionDraftInput = {
@@ -139,6 +140,7 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "output_root_changed"; outputRoot: string }>
   | Readonly<{ type: "companion_orbit_changed"; enabled: boolean }>
   | Readonly<{ type: "companion_gacos_changed"; enabled: boolean }>
+  | Readonly<{ type: "s1_reconstruct_safe_changed"; enabled: boolean }>
   | Readonly<{ type: "landsat_delivery_changed"; deliveryForm: LandsatDeliveryForm }>
   | Readonly<{ type: "landsat_content_changed"; selection: LandsatContentSelection }>
   | Readonly<{ type: "landsat_asset_toggled"; assetKey: string }>
@@ -327,6 +329,10 @@ function confirmedDraft(
   const requestGacos = typeof draft.acquisition.frozenParameters?.request_gacos === "boolean"
     ? draft.acquisition.frozenParameters.request_gacos
     : undefined;
+  const reconstructSafe = draft.acquisition.kind === "burst"
+    && draft.acquisition.frozenParameters?.reconstruct_safe === true
+    ? true
+    : undefined;
   return cloneAndFreeze({
     sourceBatchId: draft.sourceBatchId,
     sourceBatchRevision: draft.sourceBatchRevision,
@@ -342,6 +348,7 @@ function confirmedDraft(
     concurrency: draft.concurrency,
     ...(downloadOrbit !== undefined ? { includePreciseOrbit: downloadOrbit } : {}),
     ...(requestGacos !== undefined ? { includeGacos: requestGacos } : {}),
+    ...(reconstructSafe !== undefined ? { reconstructSafe } : {}),
   });
 }
 
@@ -504,6 +511,24 @@ export function downloadDestinationConfirmationReducer(
         acquisition: {
           ...state.draft.acquisition,
           frozenParameters: { ...state.draft.acquisition.frozenParameters, request_gacos: event.enabled },
+        },
+      },
+      confirmedDraft: null,
+    });
+  }
+  if (event.type === "s1_reconstruct_safe_changed" && state.status === "reviewing"
+    && state.draft.acquisition.kind === "burst") {
+    return cloneAndFreeze({
+      ...state,
+      draft: {
+        ...state.draft,
+        acquisition: {
+          ...state.draft.acquisition,
+          frozenParameters: {
+            ...state.draft.acquisition.frozenParameters,
+            reconstruct_safe: event.enabled,
+            ...(event.enabled ? { asset_policy: "all" } : {}),
+          },
         },
       },
       confirmedDraft: null,

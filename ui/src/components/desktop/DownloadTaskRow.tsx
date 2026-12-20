@@ -1187,9 +1187,11 @@ export function DownloadTaskRow({
           !synthesisSummary.hasAnyFallback)
       : !isTerminalStitchTask);
   const stitchTooltip = stitchMeta
-    ? stitchMeta.mode === "rslc_concat"
-      ? t("downloads.row.stitchRslcConcatTooltip")
-      : t("downloads.row.stitchL2MosaicTooltip")
+    ? stitchMeta.mode === "s1_burst_safe"
+      ? t("downloads.row.stitchS1BurstSafeTooltip")
+      : stitchMeta.mode === "rslc_concat"
+        ? t("downloads.row.stitchRslcConcatTooltip")
+        : t("downloads.row.stitchL2MosaicTooltip")
     : "";
   const subsetPlanSummary = taskScienceParamSummary(task, {
     items: currentNisarItems,

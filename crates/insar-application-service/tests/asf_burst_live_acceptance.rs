@@ -878,6 +878,8 @@ fn run_live_chain(
             layout: DownloadLayout::Direct,
             concurrency: 1,
             created_at: "2026-08-26T12:01:00Z".to_owned(),
+            reconstruct_safe: false,
+            enforce_esd_min_bursts: false,
         })
         .map_err(application_stop_code)?;
 

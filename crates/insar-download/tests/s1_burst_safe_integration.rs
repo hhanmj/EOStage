@@ -1,0 +1,520 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use insar_core::{
+    DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SearchWorkbenchState,
+    SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
+    StoreTaskPageRequest, StoreUpdateTaskRequest, TaskCardSummaryStitchMode,
+    TaskCardSummaryStitchStatus, TaskLifecycleStatus, TaskStateCommandKind,
+};
+use insar_download::s1_burst_safe::maybe_synthesize_completed_burst_task;
+use insar_s1_safe::{
+    verify_safe_directory, MeasurementTiffSpec, MeasurementTiffWriter, Platform, Polarization,
+    Subswath, UtcTimestamp,
+};
+use insar_store::TaskStore;
+use serde_json::{json, Map, Value};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "insar_download_s1_safe_{label}_{}_{seq}",
+        std::process::id()
+    ));
+    if dir.exists() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn write_cint16_tiff(path: &Path, width: u32, height: u32, seed: i16) {
+    let spec = MeasurementTiffSpec::new(width, height);
+    let file = File::create(path).expect("create burst tiff");
+    let mut writer = MeasurementTiffWriter::new(file, &spec).expect("init tiff writer");
+    for r in 0..height {
+        let mut row = Vec::with_capacity((width as usize) * 4);
+        for c in 0..width {
+            let re = seed.wrapping_add((r as i16) * 5 + (c as i16) * 3 + 7);
+            let im = seed.wrapping_sub((r as i16) * 3 - (c as i16) * 2 - 5);
+            row.extend_from_slice(&re.to_le_bytes());
+            row.extend_from_slice(&im.to_le_bytes());
+        }
+        writer.write_row(&row).expect("write tiff row");
+    }
+    let _ = writer.finish().expect("finish tiff");
+}
+
+fn build_asf_burst_xml(
+    platform: Platform,
+    sw: Subswath,
+    pol: Polarization,
+    burst_specs: &[(u32, &str, f64)],
+    lines_per_burst: u32,
+    samples_per_burst: u32,
+) -> String {
+    let az_interval = 0.002_055_556f64;
+    let slant_range_time = 0.005_331_467f64;
+    let range_sampling_rate = 6.434_523_812_571_429e+07f64;
+    let first_az = UtcTimestamp::parse(burst_specs[0].1).unwrap();
+    let last_az = UtcTimestamp::parse(burst_specs.last().unwrap().1).unwrap();
+    let stop_ts = last_az
+        .add_seconds(f64::from(lines_per_burst - 1) * az_interval)
+        .unwrap();
+    let start_iso = first_az.format_iso_micros();
+    let stop_iso = stop_ts.format_iso_micros();
+
+    let mut orbit_xml = String::new();
+    for off in [-55.0, 0.0, 55.0] {
+        let t = first_az.add_seconds(off).unwrap().format_iso_micros();
+        orbit_xml.push_str(&format!(
+            "<orbit><time>{t}</time><frame>Earth Fixed</frame><position><x>1000.0</x><y>2000.0</y><z>3000.0</z></position><velocity><x>1.0</x><y>2.0</y><z>3.0</z></velocity></orbit>"
+        ));
+    }
+    let mut att_xml = String::new();
+    for off in [-40.0, 0.0, 40.0] {
+        let t = first_az.add_seconds(off).unwrap().format_iso_micros();
+        att_xml.push_str(&format!(
+            "<attitude><time>{t}</time><frame>Earth Fixed</frame><q0>0.5</q0><q1>0.5</q1><q2>0.5</q2><q3>0.5</q3></attitude>"
+        ));
+    }
+    let mut fm_xml = String::new();
+    let mut dc_xml = String::new();
+    let mut ap_xml = String::new();
+    for off in [-4.0, 0.0, 4.0] {
+        let t = first_az.add_seconds(off).unwrap().format_iso_micros();
+        fm_xml.push_str(&format!(
+            "<azimuthFmRate><azimuthTime>{t}</azimuthTime><t0>{slant_range_time:.10e}</t0><azimuthFmRatePolynomial count=\"3\">-2000.0 10.0 -0.1</azimuthFmRatePolynomial></azimuthFmRate>"
+        ));
+        dc_xml.push_str(&format!(
+            "<dcEstimate><azimuthTime>{t}</azimuthTime><t0>{slant_range_time:.10e}</t0><geometryDcPolynomial count=\"3\">0.0 0.0 0.0</geometryDcPolynomial></dcEstimate>"
+        ));
+        ap_xml.push_str(&format!(
+            "<antennaPattern><swath>{sw}</swath><azimuthTime>{t}</azimuthTime><slantRangeTime count=\"2\">{slant_range_time:.10e} 0.006</slantRangeTime><elevationAngle count=\"2\">30.0 35.0</elevationAngle><elevationPattern count=\"2\">1.0 1.0</elevationPattern></antennaPattern>"
+        ));
+    }
+
+    let mut bursts_xml = String::new();
+    for (bi, &(rel_id, az_s, anx)) in burst_specs.iter().enumerate() {
+        let mut fvs = Vec::with_capacity(lines_per_burst as usize);
+        let mut lvs = Vec::with_capacity(lines_per_burst as usize);
+        for r in 0..lines_per_burst {
+            if r == 0 || r + 1 == lines_per_burst {
+                fvs.push("-1".to_string());
+                lvs.push("-1".to_string());
+            } else {
+                fvs.push("1".to_string());
+                lvs.push((samples_per_burst - 2).to_string());
+            }
+        }
+        let byte_off = (bi as u64) * u64::from(lines_per_burst) * u64::from(samples_per_burst) * 4;
+        bursts_xml.push_str(&format!(
+            "<burst>\
+             <azimuthTime>{az_s}</azimuthTime>\
+             <azimuthAnxTime>{anx:.12e}</azimuthAnxTime>\
+             <sensingTime>{az_s}</sensingTime>\
+             <byteOffset>{byte_off}</byteOffset>\
+             <firstValidSample count=\"{lines_per_burst}\">{}</firstValidSample>\
+             <lastValidSample count=\"{lines_per_burst}\">{}</lastValidSample>\
+             <burstId absolute=\"{}\">{rel_id}</burstId>\
+             </burst>",
+            fvs.join(" "),
+            lvs.join(" "),
+            100_000_000u64 + u64::from(rel_id),
+        ));
+    }
+
+    let num_bursts = burst_specs.len();
+    let total_lines = (num_bursts as u32) * lines_per_burst;
+    let mut geo_xml = String::new();
+    for edge in 0..=num_bursts {
+        let line = (edge as u32) * lines_per_burst;
+        let lat = 35.0 + (edge as f64) * 0.15;
+        for &px in &[0u32, samples_per_burst - 1] {
+            let lon = 120.0 + if px == 0 { 0.0 } else { 0.7 };
+            geo_xml.push_str(&format!(
+                "<geolocationGridPoint>\
+                 <azimuthTime>{start_iso}</azimuthTime>\
+                 <slantRangeTime>{slant_range_time:.10e}</slantRangeTime>\
+                 <line>{line}</line><pixel>{px}</pixel>\
+                 <latitude>{lat:.6}</latitude><longitude>{lon:.6}</longitude>\
+                 <height>12.5</height><incidenceAngle>34.0</incidenceAngle><elevationAngle>30.0</elevationAngle>\
+                 </geolocationGridPoint>"
+            ));
+        }
+    }
+    let mut cal_vecs = String::new();
+    let mut nv = String::new();
+    for edge in 0..=num_bursts {
+        let line = (edge as u32) * lines_per_burst;
+        let px_last = samples_per_burst - 1;
+        cal_vecs.push_str(&format!(
+            "<calibrationVector><azimuthTime>{start_iso}</azimuthTime><line>{line}</line>\
+             <pixel count=\"2\">0 {px_last}</pixel>\
+             <sigmaNought count=\"2\">1.0 1.1</sigmaNought><betaNought count=\"2\">1.0 1.1</betaNought>\
+             <gamma count=\"2\">1.0 1.1</gamma><dn count=\"2\">1.0 1.1</dn></calibrationVector>"
+        ));
+        nv.push_str(&format!(
+            "<noiseVector><azimuthTime>{start_iso}</azimuthTime><line>{line}</line>\
+             <pixel count=\"2\">0 {px_last}</pixel><noiseLut count=\"2\">1.5e+02 1.6e+02</noiseLut></noiseVector>"
+        ));
+    }
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <burst><metadata>\
+         <product>\
+           <adsHeader>\
+             <missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation>\
+             <mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+             <absoluteOrbitNumber>50000</absoluteOrbitNumber><missionDataTakeId>123456</missionDataTakeId><imageNumber>001</imageNumber>\
+           </adsHeader>\
+           <generalAnnotation>\
+             <productInformation>\
+               <pass>Ascending</pass><timelinessCategory>Fast-24h</timelinessCategory>\
+               <platformHeading>-12.500000</platformHeading><projection>Slant Range</projection>\
+               <rangeSamplingRate>{range_sampling_rate:.10e}</rangeSamplingRate>\
+               <radarFrequency>5.405000454334350e+09</radarFrequency>\
+               <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>\
+             </productInformation>\
+             <orbitList count=\"3\">{orbit_xml}</orbitList>\
+             <attitudeList count=\"3\">{att_xml}</attitudeList>\
+             <azimuthFmRateList count=\"3\">{fm_xml}</azimuthFmRateList>\
+           </generalAnnotation>\
+           <imageAnnotation><imageInformation>\
+             <productFirstLineUtcTime>{start_iso}</productFirstLineUtcTime>\
+             <productLastLineUtcTime>{stop_iso}</productLastLineUtcTime>\
+             <ascendingNodeTime>2025-05-01T00:00:00.000000</ascendingNodeTime>\
+             <anchorTime>{start_iso}</anchorTime>\
+             <productComposition>Slice</productComposition><sliceNumber>1</sliceNumber>\
+             <sliceList count=\"0\"/><sliceProductFlag>true</sliceProductFlag>\
+             <slantRangeTime>{slant_range_time:.10e}</slantRangeTime>\
+             <pixelValue>Complex</pixelValue><outputPixels>16 bit Signed Integer</outputPixels>\
+             <rangePixelSpacing>2.329562e+00</rangePixelSpacing><azimuthPixelSpacing>1.395125e+01</azimuthPixelSpacing>\
+             <azimuthTimeInterval>{az_interval:.12e}</azimuthTimeInterval>\
+             <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>\
+             <numberOfSamples>{samples_per_burst}</numberOfSamples><numberOfLines>{total_lines}</numberOfLines>\
+             <imageStatistics><outputDataMean><re>0.0</re><im>0.0</im></outputDataMean><outputDataStdDev><re>0.0</re><im>0.0</im></outputDataStdDev></imageStatistics>\
+           </imageInformation></imageAnnotation>\
+           <dopplerCentroid><dcEstimateList count=\"3\">{dc_xml}</dcEstimateList></dopplerCentroid>\
+           <antennaPattern><antennaPatternList count=\"3\">{ap_xml}</antennaPatternList></antennaPattern>\
+           <swathTiming><linesPerBurst>{lines_per_burst}</linesPerBurst><samplesPerBurst>{samples_per_burst}</samplesPerBurst><burstList count=\"{num_bursts}\">{bursts_xml}</burstList></swathTiming>\
+           <geolocationGrid><geolocationGridPointList count=\"{}\">{geo_xml}</geolocationGridPointList></geolocationGrid>\
+         </product>\
+         <calibration>\
+           <adsHeader><missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation><mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime><absoluteOrbitNumber>50000</absoluteOrbitNumber><missionDataTakeId>123456</missionDataTakeId><imageNumber>001</imageNumber></adsHeader>\
+           <calibrationInformation><absoluteCalibrationConstant>1.0</absoluteCalibrationConstant></calibrationInformation>\
+           <calibrationVectorList count=\"{}\">{cal_vecs}</calibrationVectorList>\
+         </calibration>\
+         <noise>\
+           <adsHeader><missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation><mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime><absoluteOrbitNumber>50000</absoluteOrbitNumber><missionDataTakeId>123456</missionDataTakeId><imageNumber>001</imageNumber></adsHeader>\
+           <noiseVectorList count=\"{}\">{nv}</noiseVectorList>\
+         </noise>\
+         </metadata></burst>",
+        (num_bursts + 1) * 2,
+        num_bursts + 1,
+        num_bursts + 1,
+    )
+}
+
+fn setup_completed_burst_task(
+    store: &mut TaskStore,
+    task_id: &str,
+    output_root: &Path,
+    burst_files: &[(String, PathBuf, PathBuf)],
+) {
+    let mut candidates = Vec::new();
+    let mut item_ids = Vec::new();
+    for (burst_id, tiff_path, xml_path) in burst_files {
+        for (suffix, path) in [("primary", tiff_path), ("metadata", xml_path)] {
+            let item_id = format!("{burst_id}::{suffix}");
+            item_ids.push(item_id.clone());
+            let mut metadata = Map::new();
+            metadata.insert("dataset".to_owned(), json!("SLC-BURST"));
+            metadata.insert("source_item_id".to_owned(), json!(burst_id));
+            metadata.insert("s1_reconstruct_safe".to_owned(), json!(true));
+            metadata.insert(
+                "destination_path".to_owned(),
+                json!(path.to_string_lossy().into_owned()),
+            );
+            candidates.push(SnapshotItem {
+                item_id,
+                provider_id: "asf.catalog".to_owned(),
+                display_name: path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("asset")
+                    .to_owned(),
+                acquisition_datetime: Some("2025-05-01T10:09:31Z".to_owned()),
+                footprint_geojson: None,
+                metadata,
+                payload: Map::new(),
+                asset_access: None,
+                execution_policy: None,
+            });
+        }
+    }
+
+    let mut query = Map::new();
+    query.insert("dataset".to_owned(), json!("SLC-BURST"));
+    query.insert("s1_reconstruct_safe".to_owned(), json!(true));
+
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: format!("batch-{task_id}"),
+        provider_id: "asf.catalog".to_owned(),
+        created_at: "2026-12-20T00:00:00Z".to_owned(),
+        aoi_name: "Test AOI".to_owned(),
+        aoi_geojson: None,
+        query,
+        search_stats: None,
+        candidates: candidates.clone(),
+    };
+    let workbench = SearchWorkbenchState {
+        batch_id: batch.batch_id.clone(),
+        checked_item_ids: item_ids.clone(),
+        page_index: 0,
+        page_size: 20,
+        revision: 0,
+    };
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            activate_workbench: true,
+            batch: batch.clone(),
+            workbench,
+        })
+        .expect("save search batch");
+
+    let create_req = StoreCreateTaskRequest {
+        task_id: task_id.to_owned(),
+        batch_id: batch.batch_id.clone(),
+        selected_item_ids: item_ids.clone(),
+        checked_item_ids: item_ids.clone(),
+        page_index: 0,
+        page_size: 20,
+        output_root: output_root.to_path_buf(),
+        layout: DownloadLayout::Direct,
+        concurrency: 2,
+        created_at: "2026-12-20T00:00:01Z".to_owned(),
+    };
+    store.create_task(&create_req).expect("create burst task");
+
+    for (idx, (burst_id, tiff_path, xml_path)) in burst_files.iter().enumerate() {
+        for (sub_idx, (suffix, path)) in [("primary", tiff_path), ("metadata", xml_path)]
+            .into_iter()
+            .enumerate()
+        {
+            let item_id = format!("{burst_id}::{suffix}");
+            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(1);
+            let seq = (idx * 2 + sub_idx) as u64;
+            store
+                .save_download_result(
+                    &DownloadItemResult {
+                        task_id: task_id.to_owned(),
+                        item_id: item_id.clone(),
+                        outcome: DownloadOutcome::Completed,
+                        destination: path.clone(),
+                        bytes_written: size,
+                        finished_at: "2026-12-20T00:00:05Z".to_owned(),
+                        attempt_count: 1,
+                        failure: None,
+                    },
+                    seq,
+                )
+                .expect("save download result");
+            let runtime = store.load_task(task_id).unwrap().unwrap().runtime;
+            store
+                .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                    task_id: task_id.to_owned(),
+                    expected_revision: runtime.revision,
+                    command: StoreTaskCommand {
+                        kind: TaskStateCommandKind::MarkCompleted,
+                        item_ids: vec![item_id.clone()],
+                    },
+                    event_id: format!("complete-{item_id}"),
+                    occurred_at: "2026-12-20T00:00:05Z".to_owned(),
+                })
+                .expect("mark item completed");
+        }
+    }
+
+    let task = store.load_task(task_id).unwrap().unwrap();
+    assert_eq!(task.runtime.status, TaskLifecycleStatus::Completed);
+}
+
+#[test]
+fn completed_burst_task_synthesizes_verified_safe_and_persists_card_summary() {
+    let dir = make_temp_dir("success");
+    let db_path = dir.join("store.sqlite");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b2_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135523u32, "2025-05-01T10:09:30.758273", 102.758273f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b2_tiff = output_root.join(format!("{b2_id}.tiff"));
+    let b2_xml = output_root.join(format!("{b2_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b2_tiff, 16, 8, 20);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-ok",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff.clone(), b1_xml.clone()),
+            (b2_id.clone(), b2_tiff.clone(), b2_xml.clone()),
+        ],
+    );
+
+    let outcome = maybe_synthesize_completed_burst_task(&mut store, "task-s1-safe-ok")
+        .expect("synthesis call should succeed")
+        .expect("synthesis should run");
+    assert_eq!(outcome.deliverables.len(), 1);
+    assert!(outcome.fallback_groups.is_empty());
+
+    let safe_dir = PathBuf::from(&outcome.deliverables[0].path);
+    assert!(
+        safe_dir.is_dir(),
+        "reconstructed .SAFE directory must exist"
+    );
+    verify_safe_directory(&safe_dir).expect("independent SAFE verifier must pass");
+
+    // Raw bursts remain intact!
+    assert!(b1_tiff.exists() && b1_xml.exists() && b2_tiff.exists() && b2_xml.exists());
+
+    // Cold reopen: card_summary persists S1BurstSafe + Stitched, and task page projects s1_safe_deliverables.
+    drop(store);
+    let reopened = TaskStore::open(&db_path).expect("reopen store");
+    let restore = reopened.core_restore(true).expect("core restore");
+    let summary = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-ok")
+        .and_then(|t| t.card_summary.as_ref())
+        .expect("materialized card_summary must exist");
+    let stitch = summary
+        .stitch_outcome
+        .as_ref()
+        .expect("stitch_outcome must exist");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+    assert!(stitch.has_canonical_output);
+
+    let task_rev = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-ok")
+        .map(|t| t.revision)
+        .expect("task summary must exist");
+    let page = reopened
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: "task-s1-safe-ok".to_owned(),
+            expected_revision: task_rev,
+            page_index: 0,
+            page_size: 10,
+        })
+        .expect("load task page");
+    let projected = page.items[0]
+        .item
+        .metadata
+        .get("s1_safe_deliverables")
+        .and_then(Value::as_array)
+        .expect("s1_safe_deliverables projected onto task page");
+    assert_eq!(projected.len(), 1);
+    assert_eq!(
+        projected[0].get("path").and_then(Value::as_str),
+        Some(outcome.deliverables[0].path.as_str())
+    );
+}
+
+#[test]
+fn burst_gap_falls_back_cleanly_and_preserves_raw_burst_pairs() {
+    let dir = make_temp_dir("gap_fallback");
+    let db_path = dir.join("store.sqlite");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b3_id = "S1A_135525_IW1_20250501T100937_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135525u32, "2025-05-01T10:09:37.000000", 109.0f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b3_tiff = output_root.join(format!("{b3_id}.tiff"));
+    let b3_xml = output_root.join(format!("{b3_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b3_tiff, 16, 8, 30);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b3_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-gap",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff.clone(), b1_xml.clone()),
+            (b3_id.clone(), b3_tiff.clone(), b3_xml.clone()),
+        ],
+    );
+
+    let outcome = maybe_synthesize_completed_burst_task(&mut store, "task-s1-safe-gap")
+        .expect("fallback synthesis call should succeed")
+        .expect("synthesis should run");
+    assert!(outcome.deliverables.is_empty());
+    assert_eq!(outcome.fallback_groups.len(), 1);
+    assert_eq!(outcome.fallback_groups[0].1, "S1_BURST_SAFE_GAP");
+
+    // No .SAFE directory created; raw bursts preserved intact!
+    let safe_dirs: Vec<_> = fs::read_dir(&output_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("SAFE"))
+        .collect();
+    assert!(safe_dirs.is_empty(), "no partial .SAFE dir should remain");
+    assert!(b1_tiff.exists() && b1_xml.exists() && b3_tiff.exists() && b3_xml.exists());
+
+    // card_summary reflects FallbackSeparate cleanly.
+    let restore = store.core_restore(true).expect("core restore");
+    let stitch = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-gap")
+        .and_then(|t| t.card_summary.as_ref())
+        .and_then(|cs| cs.stitch_outcome.as_ref())
+        .expect("stitch_outcome must exist");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::FallbackSeparate);
+}

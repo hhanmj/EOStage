@@ -4829,6 +4829,13 @@ impl ApplicationServiceState {
         self.service.create_burst_asset_task(request)
     }
 
+    pub fn plan_s1_burst_safe(
+        &self,
+        request: &insar_application_service::S1BurstSafePlanRequest,
+    ) -> insar_application_service::S1BurstSafePlanReport {
+        self.service.plan_s1_burst_safe(request)
+    }
+
     pub fn append_burst_asset_task(
         &self,
         request: &BurstAppendAssetTaskRequest,

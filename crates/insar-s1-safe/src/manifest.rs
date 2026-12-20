@@ -309,6 +309,19 @@ pub fn validate_posix_relative_href(href: &str) -> Result<(), S1SafeError> {
     Ok(())
 }
 
+/// Returns the ESA PSD `<xfdu:XFDU version="...">` profile matching the product's polarization class:
+/// `.../iwsp` for single-polarization (`1SSV`/`1SSH`) and `.../iwdp` for dual-polarization (`1SDV`/`1SDH`).
+pub fn xfdu_version_for_polarization_class(class: PolarizationClass) -> &'static str {
+    match class {
+        PolarizationClass::SsV | PolarizationClass::SsH => {
+            "esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwsp"
+        }
+        PolarizationClass::SdV | PolarizationClass::SdH => {
+            "esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwdp"
+        }
+    }
+}
+
 /// Builds complete ESA PSD `manifest.safe` bytes (UTF-8, LF `\n`) with zero dangling references.
 pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeError> {
     if spec.emitted_subswaths.is_empty()
@@ -349,7 +362,7 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
     let mut xfdu = XmlElement::new("xfdu:XFDU");
     xfdu.set_attr(
         "version",
-        "esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwdp",
+        xfdu_version_for_polarization_class(spec.polarization_class),
     );
     xfdu.set_attr("xmlns:xfdu", "urn:ccsds:schema:xfdu:1");
     xfdu.set_attr("xmlns:safe", "http://www.esa.int/safe/sentinel-1.0");

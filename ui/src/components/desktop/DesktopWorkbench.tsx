@@ -8217,6 +8217,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId,
     opticalDelivery,
     reacquireRequested,
+    reconstructSafe,
     preparationId,
     managedByConfirmation,
   }: {
@@ -8246,6 +8247,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
+    reconstructSafe?: boolean;
     preparationId?: string;
     managedByConfirmation?: boolean;
   }) => {
@@ -8388,6 +8390,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         overrideResourceId: currentResourceId,
         opticalDelivery,
         reacquireRequested,
+        reconstructSafe,
         preparationId: prepId,
       };
       setPendingDownloadPreparations((prev) => {
@@ -8595,6 +8598,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               layout,
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
               ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
+              ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
@@ -8602,6 +8606,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           layout,
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
           ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
+          ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -15394,6 +15399,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   overrideResourceId: agentConfirmBatchMatch?.resourceId,
                   opticalDelivery,
                   reacquireRequested: precheckSnapshot.duplicatePolicy === "overwrite",
+                  reconstructSafe: confirmed.reconstructSafe === true,
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });

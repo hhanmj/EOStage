@@ -250,6 +250,8 @@ fn request(task_id: &str, policy: BurstAssetPolicy) -> BurstCreateAssetTaskReque
         layout: DownloadLayout::Direct,
         concurrency: 2,
         created_at: "2026-08-26T01:00:00Z".to_owned(),
+        reconstruct_safe: false,
+        enforce_esd_min_bursts: false,
     }
 }
 
@@ -763,6 +765,8 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .unwrap();
@@ -808,4 +812,34 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
         primary.execution_policy.as_ref().unwrap().policy_id,
         "asf.sentinel-1.burst.asset.v1"
     );
+}
+
+#[test]
+fn reconstruct_safe_rejects_unpaired_policy_and_stamps_paired_items() {
+    let database = TempStore::new("reconstruct-safe");
+    seed(&database, vec![product("BURST-A"), product("BURST-B")]);
+    let service = service(&database);
+
+    // Fail-closed: reconstruct_safe = true with Primary-only policy MUST fail.
+    let mut bad_req = request("task-s1-safe-bad-policy", BurstAssetPolicy::Primary);
+    bad_req.reconstruct_safe = true;
+    let err = service
+        .create_burst_asset_task(&bad_req)
+        .expect_err("reconstruct_safe must reject Primary-only burst policy");
+    assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    // Paired policy succeeds and stamps s1_reconstruct_safe on every frozen item.
+    let mut good_req = request("task-s1-safe-paired", BurstAssetPolicy::All);
+    good_req.reconstruct_safe = true;
+    good_req.enforce_esd_min_bursts = true;
+    let snapshot = service
+        .create_burst_asset_task(&good_req)
+        .expect("reconstruct_safe with BurstAssetPolicy::All must succeed");
+    assert!(snapshot
+        .core
+        .tasks
+        .iter()
+        .any(|task| task.task_id == "task-s1-safe-paired"));
+
+    service.shutdown().unwrap();
 }

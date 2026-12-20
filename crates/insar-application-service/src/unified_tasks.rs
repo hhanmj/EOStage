@@ -129,6 +129,27 @@ pub struct UnifiedCreateTaskOptions {
     /// of silently skipping the verified files.
     #[serde(default)]
     pub reacquire_requested: bool,
+    /// Sentinel-1 `SLC-BURST` opt-in ESA `.SAFE` post-download synthesis.
+    #[serde(default)]
+    pub reconstruct_safe: bool,
+    /// Optional strict ESD `>= 2` burst-per-subswath enforcement.
+    #[serde(default)]
+    pub enforce_esd_min_bursts: bool,
+}
+
+fn stamp_s1_reconstruct_safe_metadata(items: &mut [SnapshotItem], enforce_esd_min_bursts: bool) {
+    for item in items {
+        item.metadata.insert(
+            "s1_reconstruct_safe".to_owned(),
+            serde_json::Value::Bool(true),
+        );
+        if enforce_esd_min_bursts {
+            item.metadata.insert(
+                "s1_enforce_esd_min_bursts".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        }
+    }
 }
 
 /// The seam W1 fills: `create_task` installs
@@ -2551,10 +2572,15 @@ impl ApplicationService {
         // scene/burst product; the verified workers download per-asset items,
         // so expand the selection through their reviewed asset authorities
         // before creating the task.
-        let burst_items =
+        let mut burst_items =
             crate::expand_unified_burst_selection(&selected_products.iter().collect::<Vec<_>>())
                 .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
+        if options.reconstruct_safe {
+            if let Some(items) = burst_items.as_mut() {
+                stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+            }
+        }
         // Apply a pending route change first: applied later, it would retire
         // the session the preflight or manifest fetch is about to establish.
         self.apply_pending_network_policy();
@@ -2900,11 +2926,16 @@ impl ApplicationService {
                 .iter()
                 .map(|item| item.item_id.clone())
                 .collect();
-            let burst_items = crate::expand_unified_burst_selection(
+            let mut burst_items = crate::expand_unified_burst_selection(
                 &evaluation.skipped_active_items.iter().collect::<Vec<_>>(),
             )
             .map_err(task_error)?;
             let contains_burst = burst_items.is_some();
+            if options.reconstruct_safe {
+                if let Some(items) = burst_items.as_mut() {
+                    stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+                }
+            }
             self.apply_pending_network_policy();
             let explicit_items = match burst_items {
                 Some(items) => Some(items),
@@ -2997,11 +3028,16 @@ impl ApplicationService {
             .iter()
             .map(|item| item.item_id.clone())
             .collect();
-        let burst_items = crate::expand_unified_burst_selection(
+        let mut burst_items = crate::expand_unified_burst_selection(
             &evaluation.admissible_items.iter().collect::<Vec<_>>(),
         )
         .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
+        if options.reconstruct_safe {
+            if let Some(items) = burst_items.as_mut() {
+                stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
+            }
+        }
         self.apply_pending_network_policy();
         let explicit_items = match burst_items {
             Some(items) => Some(items),
@@ -4293,6 +4329,8 @@ mod all_match_tests {
                     expected_membership_digest: preview.membership_digest.clone(),
                     options: UnifiedCreateTaskOptions {
                         reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -4432,6 +4470,8 @@ mod all_match_tests {
                     expected_membership_digest: "stale-digest".to_owned(),
                     options: UnifiedCreateTaskOptions {
                         reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -4541,6 +4581,8 @@ mod all_match_tests {
                     expected_membership_digest: preview.membership_digest,
                     options: UnifiedCreateTaskOptions {
                         reacquire_requested: false,
+                        reconstruct_safe: false,
+                        enforce_esd_min_bursts: false,
                         output_root: root.join("downloads"),
                         layout: DownloadLayout::Direct,
                         concurrency: 2,
@@ -4731,6 +4773,8 @@ mod all_match_tests {
                 item_ids.clone(),
                 UnifiedCreateTaskOptions {
                     reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
                     output_root: output_root.clone(),
                     layout: DownloadLayout::Direct,
                     concurrency: 2,
@@ -4783,6 +4827,8 @@ mod all_match_tests {
         let app = test_service(&root.join("tasks.sqlite3"));
         let opts = |output_root: PathBuf, concurrency: u64| UnifiedCreateTaskOptions {
             reacquire_requested: false,
+            reconstruct_safe: false,
+            enforce_esd_min_bursts: false,
             output_root,
             layout: DownloadLayout::Direct,
             concurrency,
@@ -4963,6 +5009,8 @@ mod all_match_tests {
                 vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS + 1],
                 UnifiedCreateTaskOptions {
                     reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
                     output_root: root.clone(),
                     layout: DownloadLayout::Direct,
                     concurrency: 2,
@@ -5050,6 +5098,8 @@ mod all_match_tests {
                 item_ids,
                 UnifiedCreateTaskOptions {
                     reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
                     output_root,
                     layout: DownloadLayout::Direct,
                     concurrency: 2,

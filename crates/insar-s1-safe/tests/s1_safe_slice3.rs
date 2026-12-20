@@ -1161,6 +1161,26 @@ fn fail_closed_verifier_detects_all_tamper_scenarios() {
         assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
     }
 
+    // Tamper 11: XFDU version profile mismatch (single-pol 1SSV tampered from iwsp to iwdp)
+    {
+        let dir = copy_safe("t11_xfdu_profile_mismatch");
+        let mpath = dir.join("manifest.safe");
+        let orig = fs::read_to_string(&mpath).unwrap();
+        assert!(
+            orig.contains("esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwsp"),
+            "single-pol manifest must emit iwsp profile"
+        );
+        let mutated = orig.replacen(
+            "esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwsp",
+            "esa/safe/sentinel-1.0/sentinel-1/sar/level-1/slc/standard/iwdp",
+            1,
+        );
+        fs::write(&mpath, mutated).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject iwsp/iwdp profile mismatch");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
     let _ = fs::remove_dir_all(&work);
 }
 
