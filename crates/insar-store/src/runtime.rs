@@ -674,6 +674,7 @@ impl TaskStore {
             &request_json,
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -883,6 +884,7 @@ impl TaskStore {
             ],
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -1518,8 +1520,22 @@ impl TaskStore {
                 error_json,
             ],
         )?;
+        if matches!(
+            next.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        ) {
+            crate::card_summary::refresh_task_card_summary_in_connection(
+                &transaction,
+                &next.task_id,
+                None,
+                None,
+            )?;
+        }
         forget_pending_cancelled_finish(&transaction, &result.task_id, &result.item_id)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&next.task_id);
         Ok(SchedulerCancelledFinish::Settled(Some(next)))
     }
 
@@ -2929,7 +2945,14 @@ impl TaskStore {
             }
             applied.push(item.item_id.clone());
         }
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &batch.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&batch.task_id);
         Ok(applied)
     }
 }

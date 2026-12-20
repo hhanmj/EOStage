@@ -68,18 +68,25 @@ struct ValueListBuilder {
 
 impl ValueListBuilder {
     fn push(&mut self, raw: &str) {
+        let _ = self.push_and_note(raw);
+    }
+
+    fn push_and_note(&mut self, raw: &str) -> bool {
         let trimmed = raw.trim();
         if trimmed.is_empty() || contains_cloud_cover_token(trimmed) {
-            return;
+            return false;
         }
         let bounded = truncate_unicode_and_utf16(trimmed, MAX_VALUE_CHARS);
-        if bounded.is_empty() || !self.seen.insert(bounded.clone()) {
-            return;
+        if bounded.is_empty() {
+            return false;
         }
-        self.total_unique_count = self.total_unique_count.saturating_add(1);
-        if self.values.len() < MAX_INLINE_VALUES {
-            self.values.push(bounded);
+        if self.seen.insert(bounded.clone()) {
+            self.total_unique_count = self.total_unique_count.saturating_add(1);
+            if self.values.len() < MAX_INLINE_VALUES {
+                self.values.push(bounded);
+            }
         }
+        true
     }
 
     fn extend<I, S>(&mut self, items: I)
@@ -514,18 +521,40 @@ fn is_other_sar_task(
 }
 
 fn is_bare_burst_asset_filename(raw: &str) -> bool {
-    let upper = raw.trim().to_ascii_uppercase();
-    upper.starts_with("S1_")
-        && (upper.ends_with(".TIFF")
-            || upper.ends_with(".TIF")
-            || upper.ends_with(".XML")
-            || upper.ends_with(".BIN")
-            || upper.ends_with(".ZIP"))
+    let trimmed = raw.trim();
+    let Some((stem, ext)) = trimmed.rsplit_once('.') else {
+        return false;
+    };
+    let ext_ok = ext.eq_ignore_ascii_case("tiff")
+        || ext.eq_ignore_ascii_case("tif")
+        || ext.eq_ignore_ascii_case("xml");
+    ext_ok
+        && (1..=16).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn is_numeric_only(raw: &str) -> bool {
     let trimmed = raw.trim();
-    !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let mut parts = trimmed.split('_');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => {
+            !a.is_empty()
+                && !b.is_empty()
+                && !c.is_empty()
+                && a.bytes().all(|ch| ch.is_ascii_digit())
+                && b.bytes().all(|ch| ch.is_ascii_digit())
+                && c.bytes().all(|ch| ch.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 fn burst_folder_from_destination(dest: Option<&str>) -> Option<String> {
@@ -533,10 +562,17 @@ fn burst_folder_from_destination(dest: Option<&str>) -> Option<String> {
     if dest.is_empty() {
         return None;
     }
-    for segment in dest.split(['/', '\\']).rev() {
-        let seg = segment.trim();
+    let parts: Vec<&str> = dest
+        .split(['/', '\\'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    for seg in parts[..parts.len() - 1].iter().rev() {
         if seg.to_ascii_uppercase().ends_with("-BURST") && !is_bare_burst_asset_filename(seg) {
-            return Some(seg.to_owned());
+            return Some((*seg).to_owned());
         }
     }
     None
@@ -1300,21 +1336,23 @@ fn has_full_optical_product_filename(raw: &str) -> bool {
         || upper.starts_with("EMIT_L2A_")
 }
 
-fn extract_band_keys(raw: Option<&Value>, out: &mut ValueListBuilder) {
+fn extract_band_keys(raw: Option<&Value>, out: &mut ValueListBuilder) -> bool {
     let Some(value) = raw else {
-        return;
+        return false;
     };
+    let mut noted = false;
     if let Some(arr) = value.as_array() {
         for entry in arr {
             if let Some(s) = entry.as_str() {
-                out.push(s);
+                noted |= out.push_and_note(s);
             }
         }
     } else if let Some(s) = value.as_str() {
         for part in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '/')) {
-            out.push(part);
+            noted |= out.push_and_note(part);
         }
     }
+    noted
 }
 
 fn dem_resolution_for(key_upper: &str) -> Option<&'static str> {
@@ -1624,6 +1662,11 @@ fn compute_stitch_outcome(
         .get("concat_adjacent_rslc_frames")
         .and_then(Value::as_bool)
         == Some(true)
+        || ctx
+            .query
+            .get("nisar_rslc_concat_adjacent_frames")
+            .and_then(Value::as_bool)
+            == Some(true)
     {
         mode = Some(TaskCardSummaryStitchMode::RslcConcat);
     } else if ctx
@@ -1653,7 +1696,12 @@ fn compute_stitch_outcome(
                     .get("concat_adjacent_rslc_frames")
                     .and_then(Value::as_bool)
                     == Some(true)
+                    || meta
+                        .get("nisar_rslc_concat_adjacent_frames")
+                        .and_then(Value::as_bool)
+                        == Some(true)
                     || read_envelope_bool(meta, "concat_adjacent_rslc_frames")
+                    || read_envelope_bool(meta, "nisar_rslc_concat_adjacent_frames")
                 {
                     mode = Some(TaskCardSummaryStitchMode::RslcConcat);
                 } else if meta.get("mosaic_adjacent_frames").and_then(Value::as_bool) == Some(true)
@@ -1843,7 +1891,9 @@ fn compute_stitch_outcome(
         TaskCardSummaryStitchStatus::Mixed
     } else if has_any_fallback {
         TaskCardSummaryStitchStatus::FallbackSeparate
-    } else if has_any_completed {
+    } else if has_any_completed
+        || (ctx.status == Some(&TaskLifecycleStatus::Completed) && has_canonical_output)
+    {
         TaskCardSummaryStitchStatus::Stitched
     } else {
         TaskCardSummaryStitchStatus::Planned
@@ -1936,12 +1986,43 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
         ctx.operation,
         &selected_items,
     );
-    let is_nisar_subset = ctx.task_type == Some("nisar_subset")
-        || selected_items.iter().any(|item| {
-            let meta = item_metadata(item);
-            meta.and_then(|m| json_str(m.get("delivery_kind"))) == Some("remote_derived_subset_v2")
-                || meta.is_some_and(|m| m.get("nisar_subset_prepared_intent_v2_envelope").is_some())
-        });
+    let ds_lower = ctx.dataset_id.unwrap_or("").trim().to_ascii_lowercase();
+    let sp_lower = source_provider_id.trim().to_ascii_lowercase();
+    let prov_lower = ctx.provider_id.trim().to_ascii_lowercase();
+    let has_non_empty_array = |meta: &Map<String, Value>, key: &str| {
+        meta.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    };
+    let is_nisar_subset = ctx.task_type != Some("nisar_complete")
+        && (matches!(
+            ctx.task_type,
+            Some("nisar_subset" | "remote_derived_subset_v2")
+        ) || ds_lower.contains("nisar_hdf5_subset")
+            || sp_lower.contains("nisar_hdf5_subset")
+            || prov_lower.contains("nisar_hdf5_subset")
+            || ds_lower.contains("nisar_subset")
+            || sp_lower.contains("nisar_subset")
+            || prov_lower.contains("nisar_subset")
+            || selected_items.iter().any(|item| {
+                let Some(meta) = item_metadata(item) else {
+                    return false;
+                };
+                meta.get("delivery_kind").and_then(Value::as_str)
+                    == Some("remote_derived_subset_v2")
+                    || meta
+                        .get("nisar_subset_prepared_intent_v2_envelope")
+                        .is_some()
+                    || meta.get("subset_execution_mode").and_then(Value::as_str)
+                        == Some("http_range")
+                    || meta
+                        .get("nisar_subset_transfer_mode")
+                        .and_then(Value::as_str)
+                        == Some("remote_range")
+                    || has_non_empty_array(meta, "subset_frequencies")
+                    || has_non_empty_array(meta, "subset_polarizations")
+                    || has_non_empty_array(meta, "subset_datasets")
+            }));
 
     let mut nisar_bands_b = ValueListBuilder::default();
     let mut nisar_types_b = ValueListBuilder::default();
@@ -2511,26 +2592,27 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
                     opt_is_band_delivery = true;
                 }
 
-                let mut item_bands_b = ValueListBuilder::default();
-                extract_band_keys(
+                let mut item_had_bands = false;
+                item_had_bands |= extract_band_keys(
                     meta.and_then(|m| m.get("delivery_asset_key")),
-                    &mut item_bands_b,
+                    &mut opt_band_b,
                 );
-                extract_band_keys(s2_spec.and_then(|s| s.get("band_key")), &mut item_bands_b);
-                extract_band_keys(payload.and_then(|p| p.get("band_key")), &mut item_bands_b);
-                extract_band_keys(
-                    meta.and_then(|m| m.get("selected_bands")),
-                    &mut item_bands_b,
-                );
-                extract_band_keys(meta.and_then(|m| m.get("bands")), &mut item_bands_b);
-                extract_band_keys(meta.and_then(|m| m.get("band_keys")), &mut item_bands_b);
-                extract_band_keys(
+                item_had_bands |=
+                    extract_band_keys(s2_spec.and_then(|s| s.get("band_key")), &mut opt_band_b);
+                item_had_bands |=
+                    extract_band_keys(payload.and_then(|p| p.get("band_key")), &mut opt_band_b);
+                item_had_bands |=
+                    extract_band_keys(meta.and_then(|m| m.get("selected_bands")), &mut opt_band_b);
+                item_had_bands |=
+                    extract_band_keys(meta.and_then(|m| m.get("bands")), &mut opt_band_b);
+                item_had_bands |=
+                    extract_band_keys(meta.and_then(|m| m.get("band_keys")), &mut opt_band_b);
+                item_had_bands |= extract_band_keys(
                     meta.and_then(|m| m.get("delivery_band_keys")),
-                    &mut item_bands_b,
+                    &mut opt_band_b,
                 );
-                extract_band_keys(meta.and_then(|m| m.get("asset_keys")), &mut item_bands_b);
-                let item_had_bands = item_bands_b.total_unique_count > 0;
-                opt_band_b.extend(item_bands_b.values);
+                item_had_bands |=
+                    extract_band_keys(meta.and_then(|m| m.get("asset_keys")), &mut opt_band_b);
 
                 let meta_platform = meta
                     .and_then(|m| {
@@ -3215,5 +3297,181 @@ mod tests {
             }
         }
         assert!(serialize_card_summary_json(&summary).is_ok());
+    }
+
+    #[test]
+    fn nisar_hdf5_subset_and_rslc_concat_adjacent_frames_without_v2_envelope() {
+        let mut meta = Map::new();
+        meta.insert("dataset".to_owned(), json!("nisar_hdf5_subset"));
+        meta.insert("logical_dataset".to_owned(), json!("nisar_hdf5_subset"));
+        meta.insert("band".to_owned(), json!("L-Band"));
+        meta.insert("processing_level".to_owned(), json!("RSLC"));
+        meta.insert("subset_execution_mode".to_owned(), json!("http_range"));
+        meta.insert(
+            "nisar_subset_transfer_mode".to_owned(),
+            json!("remote_range"),
+        );
+        meta.insert("subset_frequencies".to_owned(), json!(["A"]));
+        meta.insert(
+            "subset_datasets".to_owned(),
+            json!([
+                "/science/LSAR/RSLC/swaths/frequencyA/HH",
+                "/science/LSAR/RSLC/swaths/frequencyA/HV"
+            ]),
+        );
+        meta.insert("nisar_rslc_concat_adjacent_frames".to_owned(), json!(true));
+        let item1 = SnapshotItem {
+            item_id: "nisar-ext-1".to_owned(),
+            provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_001_042_A_001_2005_DHDH_A".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: meta.clone(),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let item2 = SnapshotItem {
+            item_id: "nisar-ext-2".to_owned(),
+            provider_id: "open_geodata.nisar_hdf5_subset".to_owned(),
+            display_name: "NISAR_L1_PR_RSLC_001_042_A_002_2005_DHDH_A".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: meta,
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        let ids = vec!["nisar-ext-1".to_owned(), "nisar-ext-2".to_owned()];
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-ext-sub",
+            batch_id: "b-ext-sub",
+            provider_id: "open_geodata.nisar_hdf5_subset",
+            dataset_id: Some("nisar_hdf5_subset"),
+            task_type: None,
+            status: Some(&TaskLifecycleStatus::Queued),
+            selected_item_ids: &ids,
+            selected_products: &[item1, item2],
+            query: &Map::new(),
+            operation: None,
+            destinations_by_item: &HashMap::new(),
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+        assert!(summary.is_nisar_subset);
+        let sub = summary.nisar_subset.as_ref().unwrap();
+        assert_eq!(sub.frequencies.as_ref().unwrap().values, vec!["A"]);
+        let pol_or_layers = sub
+            .polarizations
+            .as_ref()
+            .map(|p| p.values.clone())
+            .unwrap_or_default();
+        assert_eq!(pol_or_layers, vec!["HH+HV"]);
+        assert_eq!(
+            summary.stitch_outcome.as_ref().unwrap().mode,
+            TaskCardSummaryStitchMode::RslcConcat
+        );
+    }
+
+    #[test]
+    fn completed_stitch_task_with_canonical_output_and_no_events_normalizes_to_stitched() {
+        let mut meta = Map::new();
+        meta.insert("dataset".to_owned(), json!("NISAR"));
+        meta.insert("mosaic_adjacent_frames".to_owned(), json!(true));
+        let item1 = sample_item(
+            "n1",
+            "NISAR_L2_PR_GCOV_001_042_A_001_2005_DHDH_A",
+            meta.clone(),
+        );
+        let item2 = sample_item("n2", "NISAR_L2_PR_GCOV_001_042_A_002_2005_DHDH_A", meta);
+        let ids = vec!["n1".to_owned(), "n2".to_owned()];
+        let mut dests = HashMap::new();
+        dests.insert(
+            "n1".to_owned(),
+            "/tmp/NISAR_L2_PR_GCOV_001_042_A_F001-002_2005_DHDH_A_MOSAIC.h5".to_owned(),
+        );
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-canon-no-ev",
+            batch_id: "b-canon",
+            provider_id: "asf.nisar",
+            dataset_id: Some("NISAR"),
+            task_type: Some("nisar_complete"),
+            status: Some(&TaskLifecycleStatus::Completed),
+            selected_item_ids: &ids,
+            selected_products: &[item1, item2],
+            query: &Map::new(),
+            operation: None,
+            destinations_by_item: &dests,
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+        let stitch = summary.stitch_outcome.as_ref().unwrap();
+        assert!(stitch.has_canonical_output);
+        assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+    }
+
+    #[test]
+    fn format_readable_scene_id_matches_scene_progress_rules() {
+        let mut numeric_meta = Map::new();
+        numeric_meta.insert(
+            "provider_product_id".to_owned(),
+            json!("S1A_IW_SLC__1SDV_20261001T000000"),
+        );
+        let numeric_item = sample_item("item-num", "149832_2_1", numeric_meta);
+        assert_eq!(
+            format_readable_scene_id(&numeric_item, None).as_deref(),
+            Some("S1A_IW_SLC__1SDV_20261001T000000")
+        );
+
+        let mut bare_burst_meta = Map::new();
+        bare_burst_meta.insert("dataset".to_owned(), json!("SLC-BURST"));
+        let bare_item = sample_item("canonical-burst-item-id", "3.tiff", bare_burst_meta.clone());
+        assert_eq!(
+            format_readable_scene_id(&bare_item, Some("/tmp/scene-3.tiff")).as_deref(),
+            Some("canonical-burst-item-id")
+        );
+
+        let full_burst_item = sample_item(
+            "fallback-id",
+            "S1_136231_IW2_20261001T000000_VV_ABCD-BURST.tiff",
+            bare_burst_meta,
+        );
+        assert_eq!(
+            format_readable_scene_id(&full_burst_item, None).as_deref(),
+            Some("S1_136231_IW2_20261001T000000_VV_ABCD-BURST.tiff")
+        );
+    }
+
+    #[test]
+    fn optical_single_item_with_fourteen_bands_preserves_exact_total_unique_count() {
+        let mut meta = Map::new();
+        meta.insert("platform".to_owned(), json!("HLS.S30"));
+        meta.insert(
+            "selected_bands".to_owned(),
+            json!([
+                "B01", "B02", "B03", "B04", "B05", "B06", "B07", "B08", "B8A", "B09", "B10", "B11",
+                "B12", "Fmask"
+            ]),
+        );
+        let item = sample_item("hls-1", "HLS.S30.T50TMK.2026001T000000.v2.0", meta);
+        let ids = vec!["hls-1".to_owned()];
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-hls-14",
+            batch_id: "b-bands-hls",
+            provider_id: "lpdaac.hls",
+            dataset_id: Some("HLS"),
+            task_type: None,
+            status: Some(&TaskLifecycleStatus::Queued),
+            selected_item_ids: &ids,
+            selected_products: &[item],
+            query: &Map::new(),
+            operation: None,
+            destinations_by_item: &HashMap::new(),
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+        let bands = summary.optical_bands.as_ref().unwrap();
+        assert_eq!(bands.values.len(), 12);
+        assert_eq!(bands.total_unique_count, 14);
     }
 }

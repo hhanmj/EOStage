@@ -385,3 +385,94 @@ test("DownloadTaskRow with card_summary executes 0 taskPage and 0 taskEvents cal
   await flushMicrotasks();
   assert.ok(spy.getTaskPageCalls() >= 1, "expanding card loads scene page 0");
 });
+
+test("DownloadTaskRow shows stitch badge for completed card_summary with has_canonical_output even without events, hides when fallback_separate, and renders nisar_hdf5_subset with 0 IPC", async () => {
+  const spy = makeBridgeSpy();
+  const canonicalNoEventTask: ApplicationTask = {
+    task_id: "t-canonical-planned-status",
+    revision: 4,
+    category: "scene_download",
+    name: "NISAR HDF5 Subset",
+    provider: "OpenGeodata",
+    source_provider_id: "open_geodata.nisar_hdf5_subset",
+    dataset: "nisar_hdf5_subset",
+    task_type: "nisar_subset",
+    status: "completed",
+    done_bytes: 2048,
+    total_bytes: 2048,
+    items_count: 2,
+    completed_items_count: 2,
+    failed_items_count: 0,
+    card_summary: emptyCardSummary({
+      is_nisar_subset: true,
+      nisar_bands: vlist(["L-Band"]),
+      nisar_bands_complete: true,
+      nisar_product_types: vlist(["GCOV"]),
+      nisar_product_types_complete: true,
+      nisar_subset: {
+        frequencies: vlist(["A"]),
+        polarizations: vlist([]),
+        layers: vlist(["HHHH", "HVHV"]),
+      },
+      stitch_outcome: {
+        mode: "l2_mosaic",
+        status: "planned",
+        has_canonical_output: true,
+        constituent_frames: ["001", "002"],
+        frame_span: "F001-002",
+        frame_count: 2,
+        scene_count: 2,
+      },
+    }),
+  };
+  const fallbackTask: ApplicationTask = {
+    ...canonicalNoEventTask,
+    task_id: "t-canonical-fallback-status",
+    card_summary: emptyCardSummary({
+      is_nisar_subset: true,
+      nisar_subset: {
+        frequencies: vlist(["A"]),
+        polarizations: vlist([]),
+        layers: vlist(["HHHH"]),
+      },
+      stitch_outcome: {
+        mode: "l2_mosaic",
+        status: "fallback_separate",
+        has_canonical_output: true,
+        constituent_frames: ["001", "002"],
+        frame_span: "F001-002",
+        frame_count: 2,
+        scene_count: 2,
+      },
+    }),
+  };
+
+  const view = render(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(
+        "div",
+        null,
+        React.createElement(DownloadTaskRow, { task: canonicalNoEventTask, onAction: () => {} }),
+        React.createElement(DownloadTaskRow, { task: fallbackTask, onAction: () => {} }),
+      ),
+    ),
+  );
+  await flushMicrotasks();
+
+  assert.strictEqual(spy.getTaskPageCalls(), 0);
+  assert.strictEqual(spy.getTaskEventsCalls(), 0);
+  assert.ok(view.container.textContent?.includes("HHHH"));
+  const canonicalRow = view.container.querySelector('[data-task-id="t-canonical-planned-status"]');
+  const fallbackRow = view.container.querySelector('[data-task-id="t-canonical-fallback-status"]');
+  assert.ok(
+    canonicalRow?.querySelector('[data-testid="stitch-badge"]'),
+    "has_canonical_output must light up stitch badge without events unless fallback_separate",
+  );
+  assert.strictEqual(
+    fallbackRow?.querySelector('[data-testid="stitch-badge"]'),
+    null,
+    "fallback_separate must never light up stitch badge even when has_canonical_output is true",
+  );
+});

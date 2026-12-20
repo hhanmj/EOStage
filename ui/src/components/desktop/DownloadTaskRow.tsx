@@ -1182,7 +1182,8 @@ export function DownloadTaskRow({
         (hasMaterializedSummary &&
           (csStitch?.status === "stitched" || csStitch?.status === "mixed")) ||
         (hasCanonicalStitchedOutput &&
-          persistedLookupResolved &&
+          (persistedLookupResolved ||
+            (hasMaterializedSummary && csStitch?.status !== "fallback_separate")) &&
           !synthesisSummary.hasAnyFallback)
       : !isTerminalStitchTask);
   const stitchTooltip = stitchMeta

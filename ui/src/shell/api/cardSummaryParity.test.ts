@@ -215,6 +215,57 @@ const CASES: ParityCase[] = [
     },
   },
   {
+    name: "NISAR HDF5 Subset external http_range without v2 envelope",
+    legacyTask: {
+      dataset: "nisar_hdf5_subset",
+      source_provider_id: "open_geodata.nisar_hdf5_subset",
+      items: [
+        {
+          display_name: "NISAR_L1_PR_RSLC_001_042_A_001_2005_DHDH_A",
+          metadata: {
+            dataset: "nisar_hdf5_subset",
+            band: "L-Band",
+            processing_level: "RSLC",
+            subset_execution_mode: "http_range",
+            nisar_subset_transfer_mode: "remote_range",
+            subset_frequencies: ["A"],
+            subset_datasets: [
+              "/science/LSAR/RSLC/swaths/frequencyA/HH",
+              "/science/LSAR/RSLC/swaths/frequencyA/HV",
+            ],
+            nisar_rslc_concat_adjacent_frames: true,
+          },
+        },
+      ],
+    },
+    materializedTask: {
+      dataset: "nisar_hdf5_subset",
+      source_provider_id: "open_geodata.nisar_hdf5_subset",
+      task_type: "nisar_subset",
+      card_summary: emptyCardSummary({
+        is_nisar_subset: true,
+        nisar_bands: vlist(["L-Band"]),
+        nisar_bands_complete: true,
+        nisar_product_types: vlist(["RSLC"]),
+        nisar_product_types_complete: true,
+        nisar_subset: {
+          frequencies: vlist(["A"]),
+          polarizations: vlist(["HH+HV"]),
+          layers: vlist([]),
+        },
+        stitch_outcome: {
+          mode: "rslc_concat",
+          status: "planned",
+          has_canonical_output: false,
+          constituent_frames: [],
+          frame_span: null,
+          frame_count: null,
+          scene_count: null,
+        },
+      }),
+    },
+  },
+  {
     name: "Optical Sentinel-2 & Landsat (no cloud cover)",
     legacyTask: {
       dataset: "SENTINEL-2",

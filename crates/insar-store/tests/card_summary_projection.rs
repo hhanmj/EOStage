@@ -1146,3 +1146,310 @@ fn supplementary_plane_unicode_130_chars_serializes_within_bounds() {
     assert!(name.chars().count() <= 256);
     assert!(name.encode_utf16().count() <= 256);
 }
+
+#[test]
+fn nisar_hdf5_subset_external_task_round_trips_subset_params_across_restore_and_history() {
+    let db = TempDatabase::new("nisar-hdf5-subset-e2e");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    let item1 = make_item(
+        "nh-1",
+        "open_geodata.nisar_hdf5_subset",
+        "NISAR_L1_PR_RSLC_001_042_A_001_2005_DHDH_A",
+        map(json!({
+            "dataset": "nisar_hdf5_subset",
+            "logical_dataset": "nisar_hdf5_subset",
+            "band": "L-Band",
+            "processing_level": "RSLC",
+            "subset_execution_mode": "http_range",
+            "nisar_subset_transfer_mode": "remote_range",
+            "subset_frequencies": ["A"],
+            "subset_datasets": ["HHHH", "HVHV"],
+            "nisar_rslc_concat_adjacent_frames": true
+        })),
+        Map::new(),
+    );
+    seed_batch_and_create_task(
+        &mut store,
+        SeedTaskSpec {
+            task_id: "nisar-ext-1",
+            batch_id: "b-nh",
+            provider_id: "open_geodata.nisar_hdf5_subset",
+            query: map(json!({ "dataset": "nisar_hdf5_subset" })),
+            candidates: vec![item1],
+            layout: DownloadLayout::Direct,
+            created_at: "2026-10-01T00:00:00Z",
+        },
+    );
+
+    let restored = store.core_restore(true).unwrap();
+    assert_eq!(restored.tasks.len(), 1);
+    let task = &restored.tasks[0];
+    assert_eq!(task.task_type.as_deref(), Some("nisar_subset"));
+    let cs = task.card_summary.as_ref().unwrap();
+    assert!(cs.is_nisar_subset);
+    assert_eq!(
+        cs.nisar_subset
+            .as_ref()
+            .unwrap()
+            .frequencies
+            .as_ref()
+            .unwrap()
+            .values,
+        vec!["A"]
+    );
+    assert_eq!(
+        cs.stitch_outcome.as_ref().unwrap().mode,
+        insar_core::TaskCardSummaryStitchMode::RslcConcat
+    );
+
+    store
+        .update_scheduler_runtime(&StoreUpdateTaskRequest {
+            task_id: "nisar-ext-1".to_owned(),
+            expected_revision: 0,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::MarkCompleted,
+                item_ids: vec!["nh-1".to_owned()],
+            },
+            event_id: "ev-nh".to_owned(),
+            occurred_at: "2026-10-01T00:01:00Z".to_owned(),
+        })
+        .unwrap();
+    store
+        .archive_task(&StoreArchiveTaskRequest {
+            task_id: "nisar-ext-1".to_owned(),
+            expected_revision: 1,
+            archived_at: "2026-10-01T00:02:00Z".to_owned(),
+        })
+        .unwrap();
+
+    let hist = store
+        .load_task_history_page(&StoreTaskHistoryPageRequest {
+            page_size: 20,
+            after_archived_at_epoch_ms: None,
+            after_task_id: None,
+        })
+        .unwrap();
+    assert_eq!(
+        hist.items[0].task.task_type.as_deref(),
+        Some("nisar_subset")
+    );
+    assert!(
+        hist.items[0]
+            .task
+            .card_summary
+            .as_ref()
+            .unwrap()
+            .is_nisar_subset
+    );
+
+    // Also prove SQL fallback when card_summary_json was cleared
+    drop(store);
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE task_history_summary SET card_summary_json = NULL WHERE task_id = 'nisar-ext-1';",
+        )
+        .unwrap();
+    }
+    let store2 = TaskStore::open(db.path()).unwrap();
+    let hist2 = store2
+        .load_task_history_page(&StoreTaskHistoryPageRequest {
+            page_size: 20,
+            after_archived_at_epoch_ms: None,
+            after_task_id: None,
+        })
+        .unwrap();
+    assert_eq!(
+        hist2.items[0].task.task_type.as_deref(),
+        Some("nisar_subset")
+    );
+}
+
+#[test]
+fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill_batches() {
+    let db = TempDatabase::new("append-reuse-batch");
+    let mut store = TaskStore::open(db.path()).unwrap();
+
+    let s1_a = make_item(
+        "i-a",
+        "asf.sentinel1",
+        "S1A_IW_SLC__1SDV_20261001T000000",
+        map(json!({ "beam_mode": "IW", "polarization": "VV+VH" })),
+        Map::new(),
+    );
+    let s1_b = make_item(
+        "i-b",
+        "asf.sentinel1",
+        "S1A_IW_SLC__1SDV_20261001T000100",
+        map(json!({ "beam_mode": "EW", "polarization": "HH" })),
+        Map::new(),
+    );
+    let batch = FrozenSearchBatch {
+        schema_version: 1,
+        batch_id: "b-app".to_owned(),
+        provider_id: "asf.sentinel1".to_owned(),
+        created_at: "2026-10-01T00:00:00Z".to_owned(),
+        aoi_name: "Test AOI".to_owned(),
+        aoi_geojson: None,
+        query: map(json!({ "dataset": "SENTINEL-1" })),
+        search_stats: None,
+        candidates: vec![s1_a, s1_b],
+    };
+    store
+        .save_search_batch(&StoreSearchBatchRequest {
+            activate_workbench: true,
+            batch,
+            workbench: SearchWorkbenchState {
+                batch_id: "b-app".to_owned(),
+                checked_item_ids: vec!["i-a".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                revision: 0,
+            },
+        })
+        .unwrap();
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "t-app".to_owned(),
+            batch_id: "b-app".to_owned(),
+            selected_item_ids: vec!["i-a".to_owned()],
+            checked_item_ids: vec!["i-a".to_owned()],
+            page_index: 0,
+            page_size: 25,
+            output_root: PathBuf::from("/tmp/out"),
+            layout: DownloadLayout::Sentinel1Slc,
+            concurrency: 2,
+            created_at: "2026-10-01T00:00:00Z".to_owned(),
+        })
+        .unwrap();
+
+    // Append second item so task has non-empty task_membership_additions
+    store
+        .append_task_items(&insar_core::StoreAppendTaskRequest {
+            task_id: "t-app".to_owned(),
+            expected_revision: 0,
+            item_ids: vec!["i-b".to_owned()],
+            event_id: "append-t-app".to_owned(),
+            occurred_at: "2026-10-01T00:00:10Z".to_owned(),
+        })
+        .unwrap();
+
+    let p0 = store.snapshot_parse_count();
+    let r1 = store.core_restore(true).unwrap();
+    assert_eq!(store.snapshot_parse_count(), p0 + 1);
+    let r1_task = r1.tasks.iter().find(|t| t.task_id == "t-app").unwrap();
+    assert_eq!(
+        r1_task
+            .card_summary
+            .as_ref()
+            .unwrap()
+            .sar_modes
+            .as_ref()
+            .unwrap()
+            .values,
+        vec!["IW", "EW"]
+    );
+    let r2 = store.core_restore(true).unwrap();
+    assert_eq!(
+        store.snapshot_parse_count(),
+        p0 + 1,
+        "appended task must hit cache with 0 snapshot_json reparses"
+    );
+    assert_eq!(r2.tasks[0].task_id, "t-app");
+
+    // 100% local reuse completes task and refreshes card_summary_json + invalidates cache
+    let reused = store
+        .apply_local_reuse_batch(&insar_store::StoreLocalReuseBatch {
+            task_id: "t-app".to_owned(),
+            event_id: "reuse-t-app".to_owned(),
+            occurred_at: "2026-10-01T00:00:20Z".to_owned(),
+            items: vec![
+                insar_store::StoreLocalReuseBatchItem {
+                    item_id: "i-a".to_owned(),
+                    destination: PathBuf::from("/tmp/out/a.zip"),
+                    size_bytes: 100,
+                    grade: "service_checksum".to_owned(),
+                    landed: None,
+                },
+                insar_store::StoreLocalReuseBatchItem {
+                    item_id: "i-b".to_owned(),
+                    destination: PathBuf::from("/tmp/out/b.zip"),
+                    size_bytes: 200,
+                    grade: "service_checksum".to_owned(),
+                    landed: None,
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(reused.len(), 2);
+    let after_reuse = store.core_restore(true).unwrap();
+    assert_eq!(
+        after_reuse.tasks[0].status,
+        insar_core::TaskLifecycleStatus::Completed
+    );
+    assert!(after_reuse.tasks[0].card_summary.is_some());
+
+    // Cold backfill cap (32 rows per core_restore) + atomic dual-table update
+    for idx in 0..36 {
+        let tid = format!("t-cold-{idx:02}");
+        let bid = format!("b-cold-{idx:02}");
+        let item = make_item(
+            &format!("c-item-{idx:02}"),
+            "asf.sentinel1",
+            &format!("S1A_IW_SLC__1SDV_20261001T0000{idx:02}"),
+            map(json!({ "beam_mode": "IW" })),
+            Map::new(),
+        );
+        seed_batch_and_create_task(
+            &mut store,
+            SeedTaskSpec {
+                task_id: &tid,
+                batch_id: &bid,
+                provider_id: "asf.sentinel1",
+                query: map(json!({ "dataset": "SENTINEL-1" })),
+                candidates: vec![item],
+                layout: DownloadLayout::Sentinel1Slc,
+                created_at: "2026-10-01T00:00:00Z",
+            },
+        );
+    }
+    drop(store);
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE task_snapshots SET card_summary_json = NULL WHERE task_id LIKE 't-cold-%';",
+        )
+        .unwrap();
+    }
+    let store_cold = TaskStore::open(db.path()).unwrap();
+    let res1 = store_cold.core_restore(true).unwrap();
+    assert!(res1.tasks.iter().all(|t| t.card_summary.is_some()));
+    let conn = Connection::open(db.path()).unwrap();
+    let populated_1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_snapshots WHERE task_id LIKE 't-cold-%' AND card_summary_json IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        populated_1, 32,
+        "single cold core_restore persists at most 32 rows"
+    );
+
+    let parse_before_2nd = store_cold.snapshot_parse_count();
+    let _res2 = store_cold.core_restore(true).unwrap();
+    assert_eq!(
+        store_cold.snapshot_parse_count(),
+        parse_before_2nd,
+        "2nd core_restore persists remaining rows from cached summaries with 0 snapshot parses"
+    );
+    let populated_2: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_snapshots WHERE task_id LIKE 't-cold-%' AND card_summary_json IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(populated_2, 36);
+}
