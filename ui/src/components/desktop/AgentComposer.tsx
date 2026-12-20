@@ -91,6 +91,20 @@ const COMPOSER_MENTION_DATASETS = [
   { id: "GEBCO-2026", descKey: "agent.composer.mentionDescGebco" },
 ] as const;
 
+function formatGisAttachmentDisplayName(name: string, maxLen = 30): string {
+  const trimmed = name.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  const dot = trimmed.lastIndexOf(".");
+  if (dot > 0 && dot < trimmed.length - 1 && trimmed.length - dot <= 10) {
+    const ext = trimmed.slice(dot);
+    const keepStart = Math.max(6, maxLen - ext.length - 1);
+    return `${trimmed.slice(0, keepStart)}…${ext}`;
+  }
+  const keepStart = Math.max(6, Math.floor((maxLen - 1) / 2));
+  const keepEnd = Math.max(4, maxLen - keepStart - 1);
+  return `${trimmed.slice(0, keepStart)}…${trimmed.slice(trimmed.length - keepEnd)}`;
+}
+
 export interface AgentComposerProps {
   compact?: boolean;
   eyebrow?: React.ReactNode;
@@ -135,6 +149,8 @@ export interface AgentComposerProps {
   sessionHasImages?: boolean;
   onAddAttachments?: (files: File[]) => void | Promise<void>;
   onRemoveAttachment?: (id: string) => void;
+  onLoadGisAttachmentToMap?: (att: ComposerAttachment) => void | Promise<void>;
+  nativeDragOver?: boolean;
   attachmentError?: string | null;
   hasWorkbenchHandoff?: boolean;
   manualWorkbenchHandoff?: {
@@ -214,6 +230,8 @@ export function AgentComposer({
   sessionHasImages = false,
   onAddAttachments,
   onRemoveAttachment,
+  onLoadGisAttachmentToMap,
+  nativeDragOver = false,
   attachmentError: controlledAttachmentError = null,
   hasWorkbenchHandoff = false,
   manualWorkbenchHandoff = null,
@@ -240,6 +258,7 @@ export function AgentComposer({
   const [pickerCloseNonce, setPickerCloseNonce] = useState(0);
   const [triedSubmitWithoutModel, setTriedSubmitWithoutModel] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [loadingGisAttachmentId, setLoadingGisAttachmentId] = useState<string | null>(null);
   const [localAttachments, setLocalAttachments] = useState<ComposerAttachment[]>([]);
   const [localAttachmentError, setLocalAttachmentError] = useState<string | null>(null);
   const effectiveAttachments = controlledAttachments ?? localAttachments;
@@ -854,9 +873,19 @@ export function AgentComposer({
           data-testid="eo-input-shell-inner"
           className={cn(
             "eo-concentric-inner relative rounded-[13px] border border-[#e4e4e7] bg-white px-3.5 pt-3 pb-2.5 transition-colors dark:border-[#323238] dark:bg-[#1e1e22]",
-            isDragOver && "ring-1 ring-sp-accent border-sp-accent bg-sp-surface-muted/40"
+            (isDragOver || nativeDragOver) && "ring-1 ring-sp-accent border-sp-accent bg-sp-surface-muted/40"
           )}
         >
+          {nativeDragOver && (
+            <div
+              data-testid="composer-native-gis-drop-hint"
+              className="mb-1.5 flex items-center gap-1.5 rounded-[8px] border border-dashed border-sp-accent bg-sp-accent/10 px-2.5 py-1.5 text-xs font-medium text-sp-accent"
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              <span className="min-w-0 truncate">{t("agent.composer.gisRefNativeDropHint")}</span>
+            </div>
+          )}
+
           {effectiveAttachments.length > 0 && (
             <div
               data-testid="composer-attachments-strip"
@@ -905,6 +934,65 @@ export function AgentComposer({
                       <X className="h-2.5 w-2.5" />
                     </button>
                   </div>
+                ) : att.localPath && att.gisKind ? (
+                  <div
+                    key={att.id}
+                    data-testid={`composer-attachment-item-${att.id}`}
+                    data-attachment-kind="gis-ref"
+                    data-gis-kind={att.gisKind}
+                    title={att.localPath}
+                    className="inline-flex max-w-[min(100%,520px)] items-center gap-1.5 rounded-[8px] border border-sp-line bg-sp-surface-muted px-2.5 py-1.5 text-xs text-sp-text"
+                  >
+                    <span className="shrink-0 rounded bg-sp-accent/12 px-1.5 py-0.5 text-xs font-semibold text-sp-accent">
+                      {att.gisKind === "raster"
+                        ? t("agent.composer.gisRefRasterBadge")
+                        : t("agent.composer.gisRefVectorBadge")}
+                    </span>
+                    <span className="shrink-0 max-w-[260px] truncate font-medium" title={att.name}>
+                      {formatGisAttachmentDisplayName(att.name)}
+                    </span>
+                    {att.sizeBytes > 0 && (
+                      <span className="shrink-0 text-xs text-sp-text-muted tabular-nums">
+                        {formatAttachmentSize(att.sizeBytes)}
+                      </span>
+                    )}
+                    {att.gisSummary && (
+                      <span
+                        className="hidden sm:inline min-w-0 max-w-[160px] truncate text-xs text-sp-text-secondary"
+                        title={att.gisSummary}
+                      >
+                        {att.gisSummary}
+                      </span>
+                    )}
+                    {onLoadGisAttachmentToMap && (
+                      <button
+                        type="button"
+                        data-testid={`composer-attachment-load-map-${att.id}`}
+                        disabled={loadingGisAttachmentId === att.id}
+                        aria-label={t("agent.composer.gisRefLoadToMapAria", { name: att.name })}
+                        title={att.mapPreviewReason || t("agent.composer.gisRefLoadToMap")}
+                        onClick={() => {
+                          setLoadingGisAttachmentId(att.id);
+                          void Promise.resolve(onLoadGisAttachmentToMap(att)).finally(() => {
+                            setLoadingGisAttachmentId((prev) => (prev === att.id ? null : prev));
+                          });
+                        }}
+                        className="ml-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-sp-line bg-sp-surface px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary hover:border-sp-accent hover:text-sp-accent disabled:opacity-50 cursor-pointer"
+                      >
+                        <MapPin className="h-3 w-3 shrink-0" />
+                        <span>{t("agent.composer.gisRefLoadToMap")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid={`composer-attachment-remove-${att.id}`}
+                      aria-label={t("agent.composer.removeAttachmentAria", { name: att.name })}
+                      onClick={() => handleRemoveAttachmentItem(att.id)}
+                      className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-sp-text-muted hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
                 ) : (
                   <div
                     key={att.id}
@@ -941,7 +1029,7 @@ export function AgentComposer({
               className="mb-1.5 flex items-center gap-1.5 px-1 text-xs text-sp-text-secondary"
             >
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-sp-status-warning" />
-              <span className="min-w-0 truncate">{effectiveAttachmentError}</span>
+              <span className="min-w-0 truncate" title={effectiveAttachmentError}>{effectiveAttachmentError}</span>
             </div>
           )}
           {(selectedSkills.length > 0 || inlineEntityTokens.length > 0) && (

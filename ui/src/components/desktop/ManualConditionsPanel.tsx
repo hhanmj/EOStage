@@ -1948,9 +1948,11 @@ export function ManualConditionsPanel({
 
   // Native window drops must work even when the map pane is hidden. Map-level
   // targets keep higher priority so dropping on the map follows its own flow.
+  const panelContainerRef = useRef<HTMLElement | null>(null);
   useNativeVectorDropTarget({
     enabled: true,
     priority: 5,
+    containerRef: panelContainerRef,
     onHoverChange: () => {},
     onPathsDropped: (paths) => { void importDroppedPaths(paths); },
   });
@@ -2327,6 +2329,7 @@ export function ManualConditionsPanel({
 
   return (
     <section
+      ref={panelContainerRef}
       aria-label={t("mapWorkbench.conditions.search")}
       data-column="search"
       data-collapsed="false"

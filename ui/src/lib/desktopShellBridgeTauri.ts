@@ -59,6 +59,8 @@ import type {
   DesktopAdminBoundarySearchRequest,
   DesktopAoiImportRequest,
   DesktopAoiNormalizeRequest,
+  DesktopInspectLocalGisFileRequest,
+  DesktopLocalGisInspectResult,
   DesktopAppendDownloadTaskRequest,
   DesktopArchiveDownloadTaskRequest,
   DesktopArchiveDownloadTaskResult,
@@ -3365,6 +3367,7 @@ export function createTauriDesktopShellBridge(
     command:
       | "application_aoi_import"
       | "application_aoi_normalize"
+      | "application_inspect_local_gis_file"
       | "application_admin_boundary_search"
       | "application_admin_boundary_resolve"
       | "application_admin_options"
@@ -4564,6 +4567,10 @@ export function createTauriDesktopShellBridge(
         nativeJson("application_aoi_import", { request }),
       aoiNormalize: (request: DesktopAoiNormalizeRequest) =>
         nativeJson("application_aoi_normalize", { request }),
+      inspectLocalGisFile: (request: DesktopInspectLocalGisFileRequest) =>
+        nativeJson("application_inspect_local_gis_file", {
+          request,
+        }) as Promise<DesktopLocalGisInspectResult>,
       adminBoundarySearch: (request: DesktopAdminBoundarySearchRequest) =>
         nativeJson("application_admin_boundary_search", { request }),
       adminBoundaryResolve: (request: DesktopAdminBoundaryResolveRequest) =>

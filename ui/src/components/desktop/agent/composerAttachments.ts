@@ -25,6 +25,12 @@ export interface ComposerAttachment {
   previewUrl?: string;
   dataBase64?: string;
   textContent?: string;
+  /** UI-only fields for lightweight local GIS file path references (never emitted on wire). */
+  localPath?: string;
+  gisKind?: "raster" | "vector";
+  gisSummary?: string;
+  canMapPreview?: boolean;
+  mapPreviewReason?: string;
 }
 
 export const MAX_COMPOSER_ATTACHMENTS = 6;
@@ -179,6 +185,9 @@ export function formatAttachmentSize(bytes: number): string {
 }
 
 export function attachmentContentSignature(att: ComposerAttachment): string {
+  if (att.localPath) {
+    return `local-gis::${att.localPath}`;
+  }
   if (att.dataBase64) {
     return `b64::${att.mimeType}::${att.dataBase64}`;
   }
@@ -401,6 +410,25 @@ export function fromWireAttachments(
         dataBase64: dataUrl,
       });
     } else {
+      let gisExtra: Partial<ComposerAttachment> = {};
+      if (mimeType === "application/vnd.eostage.gis-ref+json" && typeof raw.text_content === "string") {
+        try {
+          const parsed = JSON.parse(raw.text_content) as Record<string, unknown>;
+          if (
+            parsed.path_truncated !== true &&
+            typeof parsed.path === "string" &&
+            (parsed.kind === "raster" || parsed.kind === "vector")
+          ) {
+            gisExtra = {
+              localPath: parsed.path,
+              gisKind: parsed.kind,
+              ...(typeof parsed.summary === "string" ? { gisSummary: parsed.summary } : {}),
+            };
+          }
+        } catch {
+          // ignore malformed historical ref JSON
+        }
+      }
       out.push({
         id: `att-revert-${Date.now().toString(36)}-${i}`,
         kind,
@@ -408,6 +436,7 @@ export function fromWireAttachments(
         mimeType,
         sizeBytes,
         ...(typeof raw.text_content === "string" ? { textContent: raw.text_content } : {}),
+        ...gisExtra,
       });
     }
   }

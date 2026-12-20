@@ -333,7 +333,9 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
   let selections = 0;
   const view = render(<Harness globe={globe} onSelection={() => { selections += 1; }} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  globe.state.map._camera = { projectedCamera: {
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+  globe.state.map._camera = { projectedCamera: {
     projection: "globe", globeness: 1,
     verticalPerspective: {
       projection: "vertical-perspective", cameraPosition: [0, 0, 2],
@@ -420,7 +422,9 @@ test("3D keeps toolbar zoom working and unified bottom-right attribution without
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  const zoomIn = view.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+  const zoomIn = view.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
   const zoomOut = view.getByTestId("map-tool-btn-zoom-out") as HTMLButtonElement;
   assert.equal(zoomIn.disabled, false);
   assert.equal(zoomOut.disabled, false);
@@ -563,7 +567,9 @@ test("3D polygon Enter finishes and Escape cancels while restoring map interacti
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   act(() => {
     for (const point of [{ x: 110, y: 30 }, { x: 118, y: 30 }, { x: 118, y: 32 }]) {
@@ -780,7 +786,9 @@ test("3D right-click opens the shared coordinate menu and ignores outer space", 
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+  globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
   let prevented = false;
   act(() => globe.handlers.get("contextmenu")?.({
     point: { x: 116.7589, y: 31.5062 },
@@ -1313,6 +1321,7 @@ test("3D globe disables bearingSnap north-reset and applies independent slower z
   const view = render(<Harness globe={globe} chrome="panel" declutter />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
 
   assert.equal(globe.state.options[0].bearingSnap, GLOBE_MAP_BEARING_SNAP_DEG);
   assert.equal(globe.state.options[0].bearingSnap, 0);
@@ -1364,6 +1373,7 @@ test("3D fitBounds preserves user bearing on AOI refit and Zoom-to-Layer", async
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
 
   act(() => {
     globe.state.map.jumpTo({ bearing: 33, pitch: 45 });
@@ -1402,6 +1412,7 @@ test("2D/3D toggle keeps 2D zoom behavior unchanged while syncing 3D zoom across
   // Switch to 3D mode on Map Workbench
   fireEvent.click(viewMain.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globeMain.state.map, "Map Workbench 3D globe must mount"));
+  await waitFor(() => assert.ok(globeMain.state.fits.length > 0, "initial globe fitBounds must settle"));
   assert.equal(globeMain.state.options[0].bearingSnap, 0);
   assert.deepEqual(globeMain.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
   const initial3dZoom = globeMain.state.zoom;
@@ -1455,6 +1466,7 @@ test("2D/3D toggle keeps 2D zoom behavior unchanged while syncing 3D zoom across
   const agentScope = within(viewAgent.container);
   fireEvent.click(agentScope.getByTestId("btn-toggle-map-mode"));
   await waitFor(() => assert.ok(globeAgent.state.map, "Agent Map 3D globe must mount"));
+  await waitFor(() => assert.ok(globeAgent.state.fits.length > 0, "initial globe fitBounds must settle"));
   assert.equal(globeAgent.state.options[0].bearingSnap, 0);
   assert.deepEqual(globeAgent.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
   assert.deepEqual(globeAgent.state.trackpadZoomRates, [GLOBE_ZOOM_CONFIG.trackpadZoomRate]);
@@ -1489,6 +1501,7 @@ test("3D zoom buttons respect prefers-reduced-motion by setting duration to 0", 
     const view = render(<Harness globe={globe} chrome="panel" declutter />);
     fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
     await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+    await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
     const startZoom = globe.state.zoom;
     fireEvent.click(view.getByTestId("map-tool-btn-zoom-in"));
     assert.equal(globe.state.zoom, startZoom + GLOBE_ZOOM_CONFIG.buttonStep);
