@@ -72,6 +72,10 @@ impl FreeSpaceProbe for FakeVolume {
             total_bytes: TOTAL,
         })
     }
+
+    fn freshness_ttl(&self) -> Duration {
+        Duration::from_secs(1)
+    }
 }
 
 /// Writes `file_bytes` in `chunk` steps (counted, not stored), reporting
@@ -518,6 +522,10 @@ impl FreeSpaceProbe for SlowVolume {
             free_bytes: 10 * GIB,
             total_bytes: TOTAL,
         })
+    }
+
+    fn freshness_ttl(&self) -> Duration {
+        Duration::from_secs(1)
     }
 }
 

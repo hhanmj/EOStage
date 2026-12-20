@@ -1369,12 +1369,31 @@ impl ApplicationService {
         action: UnifiedTaskItemAction,
     ) -> Result<TaskRef, TypedError> {
         let probe = default_free_space_probe();
-        self.task_item_action_with_free_space_probe(
+        self.task_item_action_with_bounded_free_space_probe(
             task_id,
             revision,
             item_id,
             action,
-            probe.as_ref(),
+            probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+        )
+    }
+
+    pub fn task_item_action_with_bounded_free_space_probe(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Bounded { probe, timeout },
         )
     }
 
@@ -1385,6 +1404,23 @@ impl ApplicationService {
         item_id: String,
         action: UnifiedTaskItemAction,
         probe: &dyn FreeSpaceProbe,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Direct(probe),
+        )
+    }
+
+    fn task_item_action_inner(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: ResumeProbeMode<'_>,
     ) -> Result<TaskRef, TypedError> {
         if task_id.trim().is_empty() || item_id.trim().is_empty() {
             return Err(invalid("任务或场景标识无效"));
@@ -1459,7 +1495,7 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
+                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
                         .map_err(task_error)?;
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
@@ -1477,7 +1513,7 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
+                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
                         .map_err(task_error)?;
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
@@ -1529,7 +1565,7 @@ impl ApplicationService {
                 }
                 res
             } else {
-                self.update_download_task_with_free_space_probe(&request, probe)
+                self.apply_download_task_update_with_resume_probe(&request, probe.clone())
                     .map(|_| ())
             };
 
@@ -2335,6 +2371,7 @@ impl ApplicationService {
     /// An unknown task or an unmeasurable drive is left to the resume itself.
     /// Used by every resume entry: `update_download_task` (legacy command,
     /// unified action, Agent) and the NISAR subset resume and start commands.
+    #[cfg(test)]
     pub(crate) fn refuse_resume_on_low_disk(
         &self,
         task_id: &str,

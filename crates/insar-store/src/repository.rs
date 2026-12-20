@@ -2443,22 +2443,30 @@ impl TaskStore {
              ORDER BY s.created_at, s.task_id";
         let mut statement = self.connection.prepare(sql)?;
         let raw_rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, Option<i64>>(12)?,
-                row.get::<_, Option<i64>>(13)?,
-            ))
+            let task_id_opt = row.get::<_, String>(0).ok();
+            let extracted = (|| -> rusqlite::Result<_> {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                ))
+            })();
+            match extracted {
+                Ok(values) => Ok(Ok(values)),
+                Err(err) if is_per_row_sqlite_error(&err) => Ok(Err(task_id_opt)),
+                Err(err) => Err(err),
+            }
         })?;
         let mut tasks = Vec::new();
         for raw_row in raw_rows {
@@ -2477,7 +2485,16 @@ impl TaskStore {
                 checked_item_ids,
                 page_index,
                 page_size,
-            ) = raw_row?;
+            ) = match raw_row? {
+                Ok(values) => values,
+                Err(task_id_opt) => {
+                    log_invalid_scheduler_row(
+                        task_id_opt.as_deref().unwrap_or("<row-decode>"),
+                        "V3_STORE_ROW_CONVERSION_ERROR",
+                    );
+                    continue;
+                }
+            };
             let decoded = (|| -> Result<Option<StoredTask>, StoreError> {
                 let snapshot = decode_v2_only_snapshot(&snapshot_json)?;
                 let runtime: TaskRuntimeSnapshot =
@@ -2517,6 +2534,9 @@ impl TaskStore {
             match decoded {
                 Ok(Some(task)) => tasks.push(task),
                 Ok(None) => {}
+                Err(error @ (StoreError::Database(_) | StoreError::Filesystem(_))) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     // Isolate one malformed/corrupt row so healthy sibling tasks
                     // keep scheduling instead of stranding the entire queue.
@@ -2529,6 +2549,13 @@ impl TaskStore {
 
     pub fn load_scheduler_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
         load_scheduler_task_connection(&self.connection, task_id)
+    }
+
+    /// Loads a compact task header (candidates + runtime) for any task status
+    /// including terminal and archived rows, without reading
+    /// `search_batches.snapshot_json`.
+    pub fn load_compact_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
+        load_compact_task_connection(&self.connection, task_id)
     }
 }
 
@@ -3128,6 +3155,45 @@ fn upsert_workbench_state(
     Ok(())
 }
 
+fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::InvalidColumnType(_, _, _)
+            | rusqlite::Error::FromSqlConversionFailure(_, _, _)
+            | rusqlite::Error::IntegralValueOutOfRange(_, _)
+            | rusqlite::Error::Utf8Error(_, _)
+            | rusqlite::Error::NulError(_)
+    )
+}
+
+fn sanitize_log_token(raw: &str) -> String {
+    const MAX_LEN: usize = 48;
+    let is_safe = !raw.is_empty()
+        && raw.len() <= MAX_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if is_safe {
+        return raw.to_owned();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix: String = raw
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .take(16)
+        .map(char::from)
+        .collect();
+    if prefix.is_empty() {
+        format!("redacted-{hash:016x}")
+    } else {
+        format!("{prefix}#{hash:016x}")
+    }
+}
+
 fn log_invalid_scheduler_row(task_id: &str, code: &str) {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -3135,15 +3201,17 @@ fn log_invalid_scheduler_row(task_id: &str, code: &str) {
     static LAST_LOGGED: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
     const INTERVAL: Duration = Duration::from_secs(60);
     let now = Instant::now();
+    let safe_id = sanitize_log_token(task_id);
+    let safe_code = sanitize_log_token(code);
     let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
-    let key = (task_id.to_owned(), code.to_owned());
+    let key = (safe_id.clone(), safe_code.clone());
     let should_log = guard
         .get(&key)
         .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
     if should_log {
         guard.insert(key, now);
-        eprintln!("scheduler skipped invalid task row: task_id={task_id} code={code}");
+        eprintln!("scheduler skipped invalid task row: task_id={safe_id} code={safe_code}");
     }
 }
 
@@ -5359,5 +5427,26 @@ mod streaming_batch_blob_tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_log_token_strips_control_chars_and_bounds_length() {
+        assert_eq!(
+            super::sanitize_log_token("task_123-abc.4"),
+            "task_123-abc.4"
+        );
+        let dirty = "bad\nid\x1b[31m\t\r";
+        let sanitized = super::sanitize_log_token(dirty);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\t'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(sanitized.starts_with("badid31m#"), "got {sanitized}");
+        assert!(sanitized.len() <= 33);
+
+        let long = "a".repeat(200);
+        let long_sanitized = super::sanitize_log_token(&long);
+        assert!(long_sanitized.len() <= 33);
+        assert!(long_sanitized.contains('#'));
     }
 }

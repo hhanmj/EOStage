@@ -12757,26 +12757,6 @@ impl ApplicationService {
         self.with_business_runtime(Self::snapshot_from_runtime)
     }
 
-    pub(crate) fn update_download_task_with_free_space_probe(
-        &self,
-        request: &StoreUpdateTaskRequest,
-        probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
-    ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
-        let _ = self.apply_download_task_update_with_free_space_probe(request, probe)?;
-        self.with_business_runtime(Self::snapshot_from_runtime)
-    }
-
-    pub(crate) fn apply_download_task_update_with_free_space_probe(
-        &self,
-        request: &StoreUpdateTaskRequest,
-        probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
-    ) -> Result<Option<(u64, TaskLifecycleStatus)>, ApplicationServiceError> {
-        self.apply_download_task_update_with_resume_probe(
-            request,
-            unified_tasks::ResumeProbeMode::Direct(probe),
-        )
-    }
-
     pub(crate) fn apply_download_task_update_with_resume_probe(
         &self,
         request: &StoreUpdateTaskRequest,

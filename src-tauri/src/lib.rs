@@ -2339,7 +2339,7 @@ fn run_desktop_with_application_service(
                     }
                     let _ = window.hide();
                     let app_handle = window.app_handle().clone();
-                    let _ = std::thread::Builder::new()
+                    let spawn_result = std::thread::Builder::new()
                         .name("eostage-shutdown".to_owned())
                         .spawn(move || {
                             #[cfg(target_os = "macos")]
@@ -2353,10 +2353,31 @@ fn run_desktop_with_application_service(
                             if let Some(worker) = app_handle
                                 .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
                             {
-                                let _ = worker.shutdown();
+                                let _ = worker
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(2));
                             }
                             app_handle.exit(0);
                         });
+                    if spawn_result.is_err() {
+                        // Never leave an invisible zombie process if thread spawn fails
+                        // after `prevent_close()` and `window.hide()`.
+                        let fallback_handle = window.app_handle().clone();
+                        #[cfg(target_os = "macos")]
+                        macos_cdp_bridge::shutdown();
+                        if let Some(state) =
+                            fallback_handle.try_state::<application::ApplicationServiceState>()
+                        {
+                            let _ = state
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        if let Some(worker) = fallback_handle
+                            .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                        {
+                            let _ = worker
+                                .shutdown_with_timeout(std::time::Duration::from_millis(500));
+                        }
+                        fallback_handle.exit(0);
+                    }
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
                     let scale_factor = window.scale_factor().unwrap_or(1.0);

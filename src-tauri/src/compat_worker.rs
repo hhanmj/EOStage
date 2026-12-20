@@ -322,17 +322,37 @@ impl CompatWorkerState {
     }
 
     pub fn shutdown(&self) -> Result<(), crate::ShellError> {
+        let _ = self.shutdown_with_timeout(self.shutdown_timeout)?;
+        Ok(())
+    }
+
+    /// Bounded shutdown that never blocks indefinitely on a wedged compat
+    /// worker lock, child exit, or stdout reader thread.
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<bool, crate::ShellError> {
         if self.shutdown_started.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(true);
         }
-        let mut manager = self
-            .manager
-            .lock()
-            .map_err(|_| worker_error("COMPAT_WORKER_STATE_POISONED"))?;
+        let deadline = Instant::now() + timeout;
+        let mut manager = loop {
+            match self.manager.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Ok(false);
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(10)),
+                    );
+                }
+            }
+        };
         manager.shutdown_state = ShutdownState::Shutdown;
         manager.pending.clear();
-        self.terminate_session(&mut manager, false);
-        Ok(())
+        Ok(self.terminate_session_until(&mut manager, false, deadline))
     }
 
     fn start_process(&self, manager: &mut WorkerManager) -> Result<(), crate::ShellError> {
@@ -502,19 +522,51 @@ impl CompatWorkerState {
     }
 
     fn terminate_session(&self, manager: &mut WorkerManager, unexpected: bool) {
+        let deadline = Instant::now() + self.shutdown_timeout;
+        let _ = self.terminate_session_until(manager, unexpected, deadline);
+    }
+
+    fn terminate_session_until(
+        &self,
+        manager: &mut WorkerManager,
+        unexpected: bool,
+        deadline: Instant,
+    ) -> bool {
+        let mut clean = true;
         manager.pending.clear();
         manager.stdin.take();
         manager.responses.take();
         if let Some(mut child) = manager.child.take() {
-            reap_child(&mut child, self.shutdown_timeout);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !reap_child(&mut child, remaining) {
+                clean = false;
+            }
         }
         if let Some(reader) = manager.stdout_reader.take() {
+            while !reader.is_finished() {
+                let now = Instant::now();
+                if now >= deadline {
+                    // Detach past deadline so shutdown never wedges on a stuck pipe reader.
+                    drop(reader);
+                    manager.verified_component_identity = None;
+                    if unexpected && manager.shutdown_state == ShutdownState::Running {
+                        manager.restart_pending = true;
+                    }
+                    return false;
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
             let _ = reader.join();
         }
         manager.verified_component_identity = None;
         if unexpected && manager.shutdown_state == ShutdownState::Running {
             manager.restart_pending = true;
         }
+        clean
     }
 }
 
@@ -842,16 +894,27 @@ fn compat_worker_command(component_path: &std::path::Path) -> Command {
     command
 }
 
-fn reap_child(child: &mut Child, timeout: Duration) {
+fn reap_child(child: &mut Child, timeout: Duration) -> bool {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if started.elapsed() < timeout => thread::sleep(FRAME_POLL_INTERVAL),
+            Ok(Some(_)) => return true,
+            Ok(None) if started.elapsed() < timeout => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                thread::sleep(remaining.min(FRAME_POLL_INTERVAL));
+            }
             Ok(None) | Err(_) => {
                 let _ = child.kill();
-                let _ = child.wait();
-                return;
+                let kill_deadline = Instant::now() + Duration::from_millis(250);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return true,
+                        Ok(None) if Instant::now() < kill_deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(None) | Err(_) => return false,
+                    }
+                }
             }
         }
     }
@@ -1232,5 +1295,58 @@ mod tests {
                 String::from_utf8_lossy(&stdout)
             );
         }
+    }
+
+    #[test]
+    fn shutdown_with_timeout_returns_false_when_manager_lock_is_wedged() {
+        let state = Arc::new(CompatWorkerState::ui_smoke());
+        let locked = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let holder_state = Arc::clone(&state);
+        let holder_locked = Arc::clone(&locked);
+        let holder_release = Arc::clone(&release);
+        let holder = thread::spawn(move || {
+            let _guard = holder_state.manager.lock().unwrap();
+            {
+                let (m, cv) = &*holder_locked;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*holder_release;
+            let mut done = m.lock().unwrap();
+            while !*done {
+                done = cv.wait(done).unwrap();
+            }
+        });
+
+        {
+            let (m, cv) = &*locked;
+            let mut is_locked = m.lock().unwrap();
+            while !*is_locked {
+                is_locked = cv.wait(is_locked).unwrap();
+            }
+        }
+
+        let start = Instant::now();
+        let clean = state
+            .shutdown_with_timeout(Duration::from_millis(80))
+            .expect("bounded shutdown must not error on lock contention");
+        assert!(
+            !clean,
+            "expected timeout (false) while manager lock is held"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "bounded shutdown took too long: {:?}",
+            start.elapsed()
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        holder.join().unwrap();
     }
 }

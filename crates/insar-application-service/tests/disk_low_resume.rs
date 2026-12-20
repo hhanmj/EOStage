@@ -344,3 +344,73 @@ fn resume_keeps_the_recorded_file_threshold_and_measures_once() {
     );
     service.shutdown().unwrap();
 }
+
+#[test]
+fn hung_probe_does_not_block_item_resume() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("hung-item-resume");
+    let revision = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "item-resume-task", &fixture.output_root());
+        pause(&mut store, "item-resume-task", None)
+    };
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service
+        .startup()
+        .expect("warm up service before timing item resume");
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let probe = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+
+    let start = Instant::now();
+    let resumed = service
+        .task_item_action_with_bounded_free_space_probe(
+            "item-resume-task".to_owned(),
+            Some(revision),
+            "item-resume-task-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            probe.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("hung item resume probe must fail open");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "item resume hung waiting on free-space probe ({elapsed:?})"
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_ne!(resumed.status, TaskLifecycleStatus::Paused);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}

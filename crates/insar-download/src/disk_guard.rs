@@ -31,6 +31,14 @@ pub struct VolumeSpace {
 /// volume is never refused: the write itself still reports a real failure.
 pub trait FreeSpaceProbe: Send + Sync {
     fn volume_space(&self, path: &Path) -> Option<VolumeSpace>;
+
+    /// How long a completed measurement stays fresh before being re-probed.
+    /// Real system probes default to a longer window (`10s`) so a slow store
+    /// scan never re-expires measurements every pass; fast in-process test
+    /// probes can override this to stay reactive.
+    fn freshness_ttl(&self) -> Duration {
+        CoordinatorDiskGuard::FRESH_FOR
+    }
 }
 
 /// The operating system's view (`GetDiskFreeSpaceExW` / `statvfs`) of the
@@ -101,6 +109,10 @@ pub mod test_support {
                     total_bytes: TEST_VOLUME_TOTAL_BYTES,
                 }),
             }
+        }
+
+        fn freshness_ttl(&self) -> std::time::Duration {
+            std::time::Duration::from_secs(1)
         }
     }
 }
@@ -233,6 +245,60 @@ impl SingleFlightFreeSpaceRunner {
         })
     }
 
+    /// Ensures at most one probe thread is running for `path`'s volume key and
+    /// returns the slot + target generation without waiting for completion.
+    fn start_or_join_probe(
+        &self,
+        probe: Arc<dyn FreeSpaceProbe>,
+        path: &Path,
+    ) -> Option<(Arc<InFlightVolumeProbe>, u64)> {
+        let key = volume_probe_key(path);
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
+            Arc::clone(
+                slots
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(InFlightVolumeProbe::default())),
+            )
+        };
+        let mut state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
+        let generation = if state.running {
+            state.generation
+        } else {
+            state.running = true;
+            state.generation = state.generation.wrapping_add(1);
+            let generation = state.generation;
+            let worker_slot = Arc::clone(&slot);
+            let worker_path = path.to_path_buf();
+            let spawned = thread::Builder::new()
+                .name("insar-disk-probe".to_owned())
+                .spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        probe.volume_space(&worker_path)
+                    }))
+                    .ok()
+                    .flatten();
+                    let mut state = worker_slot
+                        .state
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    if state.generation == generation {
+                        state.last = Some(result);
+                        state.running = false;
+                        worker_slot.done.notify_all();
+                    }
+                });
+            if spawned.is_err() {
+                state.last = Some(None);
+                state.running = false;
+                return None;
+            }
+            generation
+        };
+        drop(state);
+        Some((slot, generation))
+    }
+
     pub fn measure(
         &self,
         probe: Arc<dyn FreeSpaceProbe>,
@@ -243,52 +309,9 @@ impl SingleFlightFreeSpaceRunner {
         if stopping.load(Ordering::Acquire) {
             return BoundedProbeOutcome::Stopped;
         }
-        let key = volume_probe_key(path);
-        let slot = {
-            let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
-            Arc::clone(
-                slots
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(InFlightVolumeProbe::default())),
-            )
+        let Some((slot, target_generation)) = self.start_or_join_probe(probe, path) else {
+            return BoundedProbeOutcome::Completed(None);
         };
-        let target_generation = {
-            let mut state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
-            if state.running {
-                state.generation
-            } else {
-                state.running = true;
-                state.generation = state.generation.wrapping_add(1);
-                let generation = state.generation;
-                let worker_slot = Arc::clone(&slot);
-                let worker_path = path.to_path_buf();
-                let spawned = thread::Builder::new()
-                    .name("insar-disk-probe".to_owned())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            probe.volume_space(&worker_path)
-                        }))
-                        .ok()
-                        .flatten();
-                        let mut state = worker_slot
-                            .state
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner());
-                        if state.generation == generation {
-                            state.last = Some(result);
-                            state.running = false;
-                            worker_slot.done.notify_all();
-                        }
-                    });
-                if spawned.is_err() {
-                    state.last = Some(None);
-                    state.running = false;
-                    return BoundedProbeOutcome::Completed(None);
-                }
-                generation
-            }
-        };
-
         let deadline = Instant::now() + timeout;
         let mut state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
         loop {
@@ -469,7 +492,9 @@ pub(crate) struct CoordinatorDiskGuard {
 }
 
 impl CoordinatorDiskGuard {
-    pub(crate) const FRESH_FOR: Duration = Duration::from_secs(1);
+    /// Production measurement freshness window: long enough that a slow store
+    /// scan (>1s) never re-expires a fresh probe reading on every pass.
+    pub(crate) const FRESH_FOR: Duration = Duration::from_secs(10);
     /// When a probe times out against a wedged/slow network volume, fail open
     /// to `Allow` for this window instead of re-blocking every second.
     pub(crate) const TIMEOUT_BACKOFF_FOR: Duration = Duration::from_secs(30);
@@ -512,48 +537,85 @@ impl CoordinatorDiskGuard {
         self.refresh_wanted_until(&AtomicBool::new(false))
     }
 
-    /// Bounded, single-flight refresh outside the Store lock. Exits promptly
-    /// if `stopping` turns true while waiting on a slow/wedged volume.
+    /// Bounded, single-flight refresh outside the Store lock. Launches all
+    /// requested volume probes concurrently under one shared deadline so a slow
+    /// volume never serializes probes for healthy sibling volumes, and exits
+    /// promptly if `stopping` turns true.
     pub(crate) fn refresh_wanted_until(&mut self, stopping: &AtomicBool) -> bool {
         if self.wanted.is_empty() {
             return false;
         }
+        let deadline = Instant::now() + self.probe_timeout;
+        let fresh_ttl = self.probe.freshness_ttl();
         let mut updated = false;
+        let mut pending: Vec<(PathBuf, PathBuf, Arc<InFlightVolumeProbe>, u64)> = Vec::new();
         for root in std::mem::take(&mut self.wanted) {
             if stopping.load(Ordering::Acquire) {
-                break;
+                return updated;
             }
             let key = volume_probe_key(&root);
             if self.runner.is_running(&key) {
                 // Previous probe thread for this volume is still wedged: never
                 // spawn another thread and never block the coordinator again.
-                self.measured.insert(
-                    root.clone(),
-                    (Instant::now(), Self::TIMEOUT_BACKOFF_FOR, None),
-                );
+                self.measured
+                    .insert(root, (Instant::now(), Self::TIMEOUT_BACKOFF_FOR, None));
                 self.note_timeout(&key);
                 updated = true;
                 continue;
             }
             match self
                 .runner
-                .measure(Arc::clone(&self.probe), &root, self.probe_timeout, stopping)
+                .start_or_join_probe(Arc::clone(&self.probe), &root)
             {
-                BoundedProbeOutcome::Completed(space) => {
+                Some((slot, generation)) => pending.push((root, key, slot, generation)),
+                None => {
                     self.measured
-                        .insert(root, (Instant::now(), Self::FRESH_FOR, space));
+                        .insert(root, (Instant::now(), fresh_ttl, None));
                     updated = true;
                 }
-                BoundedProbeOutcome::TimedOut => {
+            }
+        }
+        while !pending.is_empty() {
+            let mut still_running = Vec::with_capacity(pending.len());
+            for (root, key, slot, target_generation) in pending {
+                let completed = {
+                    let state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
+                    if !state.running && state.generation >= target_generation {
+                        Some(state.last.flatten())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(space) = completed {
+                    self.measured
+                        .insert(root, (Instant::now(), fresh_ttl, space));
+                    updated = true;
+                } else {
+                    still_running.push((root, key, slot, target_generation));
+                }
+            }
+            pending = still_running;
+            if pending.is_empty() {
+                break;
+            }
+            if stopping.load(Ordering::Acquire) {
+                return updated;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                for (root, key, _, _) in pending {
                     self.measured
                         .insert(root, (Instant::now(), Self::TIMEOUT_BACKOFF_FOR, None));
                     self.note_timeout(&key);
                     updated = true;
                 }
-                BoundedProbeOutcome::Stopped => {
-                    return updated;
-                }
+                break;
             }
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(15)),
+            );
         }
         updated
     }
@@ -824,5 +886,91 @@ mod tests {
             *lock.lock().unwrap() = true;
             cvar.notify_all();
         }
+    }
+
+    #[test]
+    fn refresh_wanted_probes_multiple_volumes_concurrently_under_one_deadline() {
+        struct DelayedProbe {
+            delay: Duration,
+            calls: AtomicUsize,
+        }
+        impl FreeSpaceProbe for DelayedProbe {
+            fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(self.delay);
+                Some(VolumeSpace {
+                    free_bytes: 10 << 30,
+                    total_bytes: 20 << 30,
+                })
+            }
+        }
+
+        let probe = Arc::new(DelayedProbe {
+            delay: Duration::from_millis(200),
+            calls: AtomicUsize::new(0),
+        });
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+            probe.clone(),
+            Arc::new(|_| {}),
+            Duration::from_millis(600),
+        );
+        let roots = [
+            Path::new("/tmp/eostage-concurrent-vol-a"),
+            Path::new("/tmp/eostage-concurrent-vol-b"),
+            Path::new("/tmp/eostage-concurrent-vol-c"),
+        ];
+        for root in roots {
+            assert!(matches!(
+                guard.cached_verdict("t1", root, Instant::now()),
+                CachedDiskVerdict::Pending
+            ));
+        }
+
+        let start = Instant::now();
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+        let elapsed = start.elapsed();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
+        assert!(
+            elapsed < Duration::from_millis(480),
+            "expected concurrent probes (<480ms), took {elapsed:?}"
+        );
+        for root in roots {
+            assert!(matches!(
+                guard.cached_verdict("t1", root, Instant::now()),
+                CachedDiskVerdict::Allow
+            ));
+        }
+    }
+
+    #[test]
+    fn fresh_reading_survives_slow_store_scan_over_one_second() {
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 10 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+            probe.clone(),
+            Arc::new(|_| {}),
+            Duration::from_millis(200),
+        );
+        let root = Path::new("/tmp/eostage-slow-scan-ttl");
+        assert!(matches!(
+            guard.cached_verdict("t1", root, Instant::now()),
+            CachedDiskVerdict::Pending
+        ));
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+        // Simulate a >1s store scan between refresh and cached_verdict.
+        let after_slow_scan = Instant::now() + Duration::from_millis(1200);
+        assert!(matches!(
+            guard.cached_verdict("t1", root, after_slow_scan),
+            CachedDiskVerdict::Allow
+        ));
+        assert!(!guard.has_wanted());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
     }
 }
