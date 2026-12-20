@@ -1,0 +1,283 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { Map as MapLibreMap } from "maplibre-gl";
+import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
+import type { Bbox } from "@/lib/bridge";
+import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import {
+  buildGlobeMapStyle,
+  GLOBE_PLACE_LABEL_LAYER_IDS,
+  GLOBE_SKY,
+  TERRAIN_ATTRIBUTION,
+  TERRAIN_SOURCE_ID,
+  TERRAIN_TILE_URL,
+  type MapLibreProjectionType,
+} from "@/lib/spatial/globeProtocol";
+import {
+  configureGlobeZoomHandlers,
+  GLOBE_MAP_BEARING_SNAP_DEG,
+  GLOBE_ZOOM_CONFIG,
+} from "@/lib/spatial/globeCamera";
+import {
+  applyProjectionGuardrails,
+  computeSceneFocusCamera,
+} from "@/lib/spatial/maplibreGuardrails";
+import {
+  loadMapLibreRuntime,
+  MAP_DRAG_PAN_OPTIONS,
+  type MapLibreRuntime,
+} from "@/lib/spatial/maplibreRuntime";
+
+export interface SharedMapLibreViewProps {
+  basemapKey: string;
+  tiandituToken?: string;
+  projection?: MapLibreProjectionType;
+  placeLabelMode?: PlaceLabelMode;
+  terrainEnabled?: boolean;
+  allowGcj02Protocol?: boolean;
+  initialBbox?: Bbox | null;
+  minHeight?: number;
+  className?: string;
+  resizeSuspended?: boolean;
+  loadRuntime?: () => Promise<MapLibreRuntime>;
+  onMapReady?: (map: MapLibreMap) => void;
+  onStyleReady?: (map: MapLibreMap, styleVersion: number) => void;
+  onMapDispose?: () => void;
+  onError?: () => void;
+  testId?: string;
+}
+
+/**
+ * Shared single-instance MapLibre GL JS 2D/3D engine.
+ * Supports seamless `mercator` <-> `globe` switching via `map.setProjection`
+ * without recreating the WebGL context, preserving EOStage's zoom feel,
+ * zero north-snapping (`bearingSnap: 0`), and all three production guardrails.
+ */
+export function SharedMapLibreView({
+  basemapKey,
+  tiandituToken = "",
+  projection = "mercator",
+  placeLabelMode = "off",
+  terrainEnabled = false,
+  allowGcj02Protocol = false,
+  initialBbox = null,
+  minHeight,
+  className = "h-full w-full",
+  resizeSuspended = false,
+  loadRuntime = loadMapLibreRuntime,
+  onMapReady,
+  onStyleReady,
+  onMapDispose,
+  onError,
+  testId,
+}: SharedMapLibreViewProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const appliedStyleRef = useRef("");
+  const styleReadyRef = useRef(false);
+  const projectionRef = useRef<MapLibreProjectionType>(projection);
+  const terrainRef = useRef(terrainEnabled);
+  const placeLabelModeRef = useRef<PlaceLabelMode>(placeLabelMode);
+  const basemapKeyRef = useRef(basemapKey);
+  const onMapReadyRef = useRef(onMapReady);
+  const onStyleReadyRef = useRef(onStyleReady);
+  const onMapDisposeRef = useRef(onMapDispose);
+  const onErrorRef = useRef(onError);
+  const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
+  const [styleVersion, setStyleVersion] = useState(0);
+
+  projectionRef.current = projection;
+  terrainRef.current = terrainEnabled;
+  placeLabelModeRef.current = placeLabelMode;
+  basemapKeyRef.current = basemapKey;
+  onMapReadyRef.current = onMapReady;
+  onStyleReadyRef.current = onStyleReady;
+  onMapDisposeRef.current = onMapDispose;
+  onErrorRef.current = onError;
+
+  const ensureTerrainSource = useCallback((map: MapLibreMap) => {
+    try {
+      if (!map.getSource(TERRAIN_SOURCE_ID)) {
+        map.addSource(TERRAIN_SOURCE_ID, {
+          type: "raster-dem",
+          tiles: [TERRAIN_TILE_URL],
+          tileSize: 256,
+          maxzoom: 12,
+          encoding: "terrarium",
+          attribution: TERRAIN_ATTRIBUTION,
+        });
+      }
+    } catch {
+      // Blocked or malformed DEM must never break the map canvas.
+    }
+  }, []);
+
+  const syncGuardrails = useCallback(
+    (map: MapLibreMap, switchProjection: boolean) => {
+      try {
+        const reducedMotion = Boolean(
+          typeof window !== "undefined"
+          && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+        );
+        if (terrainRef.current && projectionRef.current === "globe") {
+          ensureTerrainSource(map);
+        }
+        applyProjectionGuardrails(map, {
+          projection: projectionRef.current,
+          terrainRequested: terrainRef.current,
+          terrainSourceId: TERRAIN_SOURCE_ID,
+          hillshadeLayerId: "globe-hillshade",
+          switchProjection,
+          reducedMotion,
+        });
+        if (projectionRef.current === "globe" && typeof map.setSky === "function") {
+          map.setSky(GLOBE_SKY);
+        }
+      } catch {
+        // Projection/terrain transitions must fail softly inside degraded WebGL environments.
+      }
+    },
+    [ensureTerrainSource],
+  );
+
+  useEffect(() => {
+    let disposed = false;
+    void loadRuntime()
+      .then((runtime) => {
+        if (disposed || !containerRef.current) return;
+        try {
+          const initialCenter: [number, number] = initialBbox
+            ? [(initialBbox.west + initialBbox.east) / 2, (initialBbox.south + initialBbox.north) / 2]
+            : [110.37, 31.03];
+          const map = new runtime.Map({
+            container: containerRef.current,
+            style: buildGlobeMapStyle({
+              basemapKey,
+              tiandituToken,
+              placeLabelMode: placeLabelModeRef.current,
+              projection: projectionRef.current,
+              allowGcj02Protocol,
+            }),
+            center: initialCenter,
+            zoom: 6,
+            minZoom: GLOBE_ZOOM_CONFIG.minZoom,
+            maxZoom: 21,
+            maxPitch: 75,
+            bearingSnap: GLOBE_MAP_BEARING_SNAP_DEG,
+            dragRotate: false,
+            pitchWithRotate: true,
+            touchPitch: true,
+            dragPan: MAP_DRAG_PAN_OPTIONS,
+            attributionControl: false,
+            refreshExpiredTiles: false,
+            trackResize: false,
+            canvasContextAttributes: { antialias: true },
+          });
+          configureGlobeZoomHandlers(map);
+          mapRef.current = map;
+          appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}`;
+          setMapApi(map);
+
+          if (initialBbox) {
+            const cmd = computeSceneFocusCamera({
+              bbox: initialBbox,
+              currentBearing: map.getBearing(),
+              width: containerRef.current.clientWidth || 640,
+              maxZoom: 12,
+              padding: 28,
+              reducedMotion: true,
+            });
+            if (cmd?.kind === "flyTo") {
+              map.jumpTo({ center: cmd.center, zoom: cmd.zoom, bearing: cmd.bearing });
+            } else if (cmd?.kind === "fitBounds") {
+              map.fitBounds(cmd.bounds, {
+                padding: cmd.padding,
+                maxZoom: cmd.maxZoom,
+                bearing: cmd.bearing,
+                duration: 0,
+              });
+            }
+          }
+
+          map.on("style.load", () => {
+            if (disposed) return;
+            styleReadyRef.current = true;
+            syncGuardrails(map, true);
+            setStyleVersion((v) => v + 1);
+          });
+
+          map.on("zoomend", () => {
+            if (disposed || !styleReadyRef.current) return;
+            syncGuardrails(map, false);
+          });
+
+          onMapReadyRef.current?.(map);
+        } catch {
+          if (!disposed) onErrorRef.current?.();
+        }
+      })
+      .catch(() => {
+        if (!disposed) onErrorRef.current?.();
+      });
+
+    return () => {
+      disposed = true;
+      onMapDisposeRef.current?.();
+      mapRef.current?.remove();
+      mapRef.current = null;
+      styleReadyRef.current = false;
+    };
+    // Single-instance map lifecycle: style, projection, and terrain update in place below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const signature = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}`;
+    if (!mapApi || appliedStyleRef.current === signature) return;
+    appliedStyleRef.current = signature;
+    styleReadyRef.current = false;
+    mapApi.setStyle(
+      buildGlobeMapStyle({
+        basemapKey,
+        tiandituToken,
+        placeLabelMode: placeLabelModeRef.current,
+        projection: projectionRef.current,
+        allowGcj02Protocol,
+      }),
+    );
+  }, [mapApi, basemapKey, tiandituToken, allowGcj02Protocol]);
+
+  useEffect(() => {
+    if (!mapApi || !styleReadyRef.current) return;
+    syncGuardrails(mapApi, true);
+  }, [mapApi, projection, terrainEnabled, syncGuardrails]);
+
+  useEffect(() => {
+    if (!mapApi || !styleVersion || !styleReadyRef.current) return;
+    const effectiveMode: PlaceLabelMode = basemapKeyRef.current === "googleHybrid" ? "off" : placeLabelMode;
+    const entries: Array<[string, Exclude<PlaceLabelMode, "off">]> = [
+      [GLOBE_PLACE_LABEL_LAYER_IDS.image, "image"],
+      [GLOBE_PLACE_LABEL_LAYER_IDS.vector, "vector"],
+      [GLOBE_PLACE_LABEL_LAYER_IDS.terrain, "terrain"],
+    ];
+    for (const [layerId, mode] of entries) {
+      if (!mapApi.getLayer(layerId)) continue;
+      mapApi.setLayoutProperty(layerId, "visibility", effectiveMode === mode ? "visible" : "none");
+    }
+    onStyleReadyRef.current?.(mapApi, styleVersion);
+  }, [mapApi, styleVersion, placeLabelMode, basemapKey]);
+
+  const resize = useCallback(() => {
+    mapApi?.resize();
+  }, [mapApi]);
+  useDeferredMapResize(mapApi, resize, resizeSuspended);
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid={testId}
+      data-map-projection={projection}
+      className={className}
+      style={minHeight ? { minHeight } : undefined}
+    />
+  );
+}

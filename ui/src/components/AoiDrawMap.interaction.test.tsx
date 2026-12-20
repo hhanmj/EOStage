@@ -1,0 +1,229 @@
+import "../test-utils/setup-dom";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { act, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "../test-utils/render-harness";
+import { AoiDrawMap } from "./AoiDrawMap";
+import type { MapLibreRuntime } from "../lib/spatial/maplibreRuntime";
+import type { Bbox } from "../lib/bridge";
+
+test.afterEach(() => cleanup());
+
+function createFakeMapLibreRuntime() {
+  const handlers = new Map<string, Set<(...args: any[]) => void>>();
+  const sources = new Map<string, any>();
+  const layers = new Map<string, any>();
+  const state = {
+    maps: 0,
+    removed: 0,
+    zoom: 10,
+    pitch: 0,
+    bearing: 0,
+    projections: [] as any[],
+    terrains: [] as any[],
+    fits: [] as any[],
+    flies: [] as any[],
+    styles: [] as any[],
+    dragPan: true,
+    doubleClickZoom: true,
+    queryResult: [] as any[],
+    camera: null as any,
+    canvas: { style: { cursor: "" } },
+    container: null as HTMLElement | null,
+  };
+
+  class FakeMap {
+    _camera: any = null;
+    constructor(options: any) {
+      state.maps += 1;
+      state.container = options.container ?? null;
+      state.styles.push(options.style);
+      state.zoom = options.zoom ?? 6;
+      state.pitch = options.pitch ?? 0;
+      state.bearing = options.bearing ?? 0;
+      sources.clear();
+      layers.clear();
+      for (const l of options.style?.layers ?? []) layers.set(l.id, l);
+      queueMicrotask(() => {
+        for (const cb of handlers.get("style.load") ?? []) cb();
+      });
+    }
+    on(event: string, cb: (...args: any[]) => void) {
+      const set = handlers.get(event) ?? new Set();
+      set.add(cb);
+      handlers.set(event, set);
+      return this;
+    }
+    off(event: string, cb: (...args: any[]) => void) {
+      handlers.get(event)?.delete(cb);
+      return this;
+    }
+    emit(event: string, payload?: any) {
+      this._camera = state.camera;
+      for (const cb of handlers.get(event) ?? []) cb(payload);
+    }
+    setStyle(style: any) {
+      state.styles.push(style);
+      sources.clear();
+      layers.clear();
+      for (const l of style?.layers ?? []) layers.set(l.id, l);
+      queueMicrotask(() => {
+        for (const cb of handlers.get("style.load") ?? []) cb();
+      });
+    }
+    setProjection(p: any) { state.projections.push(p); }
+    setTerrain(t: any) { state.terrains.push(t); }
+    setSky() {}
+    setLayoutProperty() {}
+    setPaintProperty() {}
+    getSource(id: string) { return sources.get(id); }
+    addSource(id: string, src: any) {
+      sources.set(id, {
+        ...src,
+        setData(this: any, data: any) { this.data = data; },
+        updateImage(this: any, update: any) { this.image = update.image; },
+      });
+    }
+    removeSource(id: string) { sources.delete(id); }
+    getLayer(id: string) { return layers.get(id); }
+    addLayer(layer: any) { layers.set(layer.id, layer); }
+    removeLayer(id: string) { layers.delete(id); }
+    moveLayer() {}
+    fitBounds(bounds: any, opts: any) { state.fits.push({ bounds, opts }); }
+    flyTo(opts: any) { state.flies.push(opts); }
+    jumpTo() {}
+    easeTo(opts: any) { state.pitch = opts.pitch ?? state.pitch; }
+    zoomIn() { state.zoom += 1; }
+    zoomOut() { state.zoom -= 1; }
+    getZoom() { return state.zoom; }
+    getPitch() { return state.pitch; }
+    getBearing() { return state.bearing; }
+    getCanvas() { return state.canvas; }
+    getContainer() { return state.container; }
+    resize() {}
+    project(coord: [number, number]) { return { x: coord[0] * 10, y: coord[1] * 10 }; }
+    unproject(pt: [number, number]) { return { lng: pt[0], lat: pt[1] }; }
+    queryRenderedFeatures() { return state.queryResult; }
+    scrollZoom = { setWheelZoomRate() {}, setZoomRate() {} };
+    touchZoomRotate = { setZoomRate() {} };
+    dragPan = {
+      isEnabled: () => state.dragPan,
+      enable: () => { state.dragPan = true; },
+      disable: () => { state.dragPan = false; },
+    };
+    doubleClickZoom = {
+      isEnabled: () => state.doubleClickZoom,
+      enable: () => { state.doubleClickZoom = true; },
+      disable: () => { state.doubleClickZoom = false; },
+    };
+    remove() { state.removed += 1; }
+  }
+
+  let liveMap: FakeMap | null = null;
+  const runtime: MapLibreRuntime = {
+    Map: class extends FakeMap {
+      constructor(opts: any) {
+        super(opts);
+        liveMap = this;
+      }
+    } as any,
+  };
+
+  return {
+    runtime,
+    state,
+    sources,
+    layers,
+    getMap: () => liveMap!,
+  };
+}
+
+test("AoiDrawMap mounts MapLibre (no Leaflet), toggles 2D/3D projection in place, and draws/edits polygons", async () => {
+  const fake = createFakeMapLibreRuntime();
+  let drawnRect: Bbox | null = null;
+  let drawnRing: [number, number][] | null = null;
+
+  const view = render(
+    <AoiDrawMap
+      bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+      mode="polygon"
+      drawActive
+      providerKey="gaodeMap"
+      onRectDraw={(b) => { drawnRect = b; }}
+      onPolygonDraw={(r) => { drawnRing = r; }}
+      loadRuntime={async () => fake.runtime}
+    />,
+  );
+
+  await waitFor(() => assert.equal(fake.state.maps, 1));
+  await waitFor(() => assert.equal(fake.sources.has("aoi"), true));
+  assert.equal(view.container.querySelector(".leaflet-container"), null);
+  assert.equal(view.getByTestId("aoi-draw-map").getAttribute("data-map-engine"), "maplibre");
+  assert.ok((fake.state.styles[0].sources.basemap.tiles[0] as string).includes("gcj02"));
+
+  // Single-instance projection toggle: mercator <-> globe without creating a second map.
+  const toggleBtn = view.getByTestId("aoi-draw-map-projection-toggle");
+  assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+  fireEvent.click(toggleBtn);
+  await waitFor(() => assert.equal(toggleBtn.getAttribute("aria-pressed"), "true"));
+  assert.equal(fake.state.maps, 1);
+  assert.equal(fake.state.projections.at(-1)?.type, "globe");
+  fireEvent.click(toggleBtn);
+  await waitFor(() => assert.equal(toggleBtn.getAttribute("aria-pressed"), "false"));
+  assert.equal(fake.state.maps, 1);
+  assert.equal(fake.state.projections.at(-1)?.type, "mercator");
+
+  // Draw a polygon and confirm geodesic area badge appears and callback fires.
+  act(() => {
+    fake.getMap().emit("click", { point: { x: 114, y: 30 }, originalEvent: { detail: 1 } });
+    fake.getMap().emit("click", { point: { x: 115, y: 30 }, originalEvent: { detail: 1 } });
+    fake.getMap().emit("click", { point: { x: 115, y: 31 }, originalEvent: { detail: 1 } });
+    fake.getMap().emit("dblclick", { point: { x: 114, y: 31 }, preventDefault() {} });
+  });
+  await waitFor(() => assert.ok(drawnRing !== null));
+  assert.equal(drawnRing!.length, 5);
+  assert.ok(view.getByTestId("aoi-draw-map-area-readout").textContent?.includes("km²"));
+
+  // Switch to edit_vertex mode and drag vertex 0.
+  fireEvent.click(view.getByTestId("aoi-draw-map-edit-vertex-btn"));
+  await waitFor(() => assert.equal(view.getByTestId("aoi-draw-map-edit-vertex-btn").getAttribute("aria-pressed"), "true"));
+  fake.state.queryResult = [{ properties: { kind: "vertex", index: 0 } }];
+  act(() => {
+    fake.getMap().emit("mousedown", { point: { x: 113.5, y: 30.2 }, preventDefault() {} });
+    fake.getMap().emit("mouseup", { point: { x: 113.5, y: 30.2 } });
+  });
+  assert.ok(drawnRing!.some(([lon]) => Math.abs(lon - 113.5) < 1e-6));
+
+  // Verify off-globe click guard ignores outer-space clicks.
+  fake.state.camera = {
+    projectedCamera: {
+      projection: "globe",
+      globeness: 1,
+      verticalPerspective: {
+        projection: "vertical-perspective",
+        cameraPosition: [0, 0, 2],
+        inverseModelViewProjectionMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+        width: 100,
+        height: 100,
+      },
+    },
+  };
+  fireEvent.click(toggleBtn);
+  fireEvent.click(view.getByTestId("aoi-draw-map-edit-vertex-btn"));
+  await waitFor(() => assert.equal(fake.state.projections.at(-1)?.type, "globe"));
+  const beforeVertices = (fake.sources.get("aoi").data.features as any[]).filter((f) => f.properties?.kind === "vertex").length;
+  act(() => {
+    fake.getMap().emit("click", { point: { x: 200, y: 50 }, originalEvent: { detail: 1 } });
+  });
+  const afterVertices = (fake.sources.get("aoi").data.features as any[]).filter((f) => f.properties?.kind === "vertex").length;
+  assert.equal(afterVertices, beforeVertices);
+
+  // Attribution popover shows MapLibre.
+  fireEvent.click(view.getByTestId("aoi-draw-map-attribution-btn"));
+  assert.ok(view.getByTestId("aoi-draw-map-attribution-popover").textContent?.includes("MapLibre"));
+  assert.equal(drawnRect, null);
+
+  view.unmount();
+  assert.equal(fake.state.removed, 1);
+});
