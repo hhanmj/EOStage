@@ -895,6 +895,7 @@ fn compat_worker_command(component_path: &std::path::Path) -> Command {
 }
 
 fn reap_child(mut child: Child, timeout: Duration) -> bool {
+    drain_unreaped_children();
     let deadline = Instant::now() + timeout;
     // Reserve part of the caller's deadline for SIGKILL + reaping so we never
     // wait out the entire budget before killing, and never overrun `deadline`.
@@ -915,6 +916,7 @@ fn reap_child(mut child: Child, timeout: Duration) -> bool {
                 );
             }
             Err(_) => {
+                let _ = child.kill();
                 spawn_background_reaper(child);
                 return false;
             }
@@ -937,6 +939,7 @@ fn reap_child(mut child: Child, timeout: Duration) -> bool {
                 );
             }
             Err(_) => {
+                let _ = child.kill();
                 spawn_background_reaper(child);
                 return false;
             }
@@ -944,15 +947,68 @@ fn reap_child(mut child: Child, timeout: Duration) -> bool {
     }
 }
 
-fn spawn_background_reaper(mut child: Child) {
-    // Hand off the already-killed Child so Unix never leaks a zombie while the
-    // caller returns strictly within its bounded deadline.
-    let _ = thread::Builder::new()
-        .name("eostage-child-reap".to_owned())
-        .spawn(move || {
+fn unreaped_children_queue() -> &'static Mutex<Vec<Child>> {
+    static QUEUE: std::sync::OnceLock<Mutex<Vec<Child>>> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn drain_unreaped_children() {
+    let mut queue = unreaped_children_queue()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let mut still_alive = Vec::new();
+    for mut child in queue.drain(..) {
+        match child.try_wait() {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                if matches!(child.try_wait(), Ok(None)) {
+                    still_alive.push(child);
+                }
+            }
+        }
+    }
+    *queue = still_alive;
+}
+
+fn spawn_background_reaper(child: Child) {
+    spawn_background_reaper_with(child, |task| {
+        thread::Builder::new()
+            .name("eostage-child-reap".to_owned())
+            .spawn(task)
+            .map(|_| ())
+    });
+}
+
+fn spawn_background_reaper_with(
+    mut child: Child,
+    spawn_fn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    // Always signal kill before queuing/handing off so a live process is never abandoned.
+    let _ = child.kill();
+    {
+        let mut queue = unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        queue.push(child);
+    }
+    let spawned = spawn_fn(Box::new(|| {
+        let pending: Vec<Child> = {
+            let mut queue = unreaped_children_queue()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            queue.drain(..).collect()
+        };
+        for mut child in pending {
             let _ = child.kill();
             let _ = child.wait();
-        });
+        }
+    }));
+    if spawned.is_err() {
+        // Keep unexited killed children in the global fallback queue so later
+        // reap_child / drain_unreaped_children calls reap them without leaking.
+        drain_unreaped_children();
+    }
 }
 
 #[cfg(test)]
@@ -1406,8 +1462,43 @@ mod tests {
             "reap_child must kill and synchronously reap within its deadline ({elapsed:?})"
         );
         assert!(
-            elapsed < Duration::from_millis(200),
-            "reap_child exceeded strict deadline budget: {elapsed:?}"
+            elapsed <= Duration::from_millis(120),
+            "reap_child exceeded strict 120ms deadline budget: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn reaper_spawn_failure_retains_and_drains_child_from_fallback_queue() {
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn sleeping child");
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .expect("spawn sleeping child");
+
+        super::spawn_background_reaper_with(child, |_| {
+            Err(std::io::Error::other("simulated reaper spawn failure"))
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            super::drain_unreaped_children();
+            let remaining = super::unreaped_children_queue()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .len();
+            if remaining == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_deadline,
+                "fallback queue still holds {remaining} unreaped child(ren)"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
