@@ -357,7 +357,7 @@ pub use scheduler::{
     DemTaskLimits, DownloadScheduler, DownloadWork, DownloadWorker, LocalScanPhase,
     LocalScanVerdict, NisarExecutionPlanFreezeAuthority, NisarExecutionPlanFreezeError,
     NisarExecutionPlanReadyV2, NisarSourceSizeFreezeError, NisarSourceSizeReadyV2,
-    OrbitRecheckClock, SharedTaskStore, SystemOrbitRecheckClock, WorkerControl,
+    OrbitRecheckClock, SchedulerStopToken, SharedTaskStore, SystemOrbitRecheckClock, WorkerControl,
 };
 pub use segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,

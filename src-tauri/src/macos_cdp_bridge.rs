@@ -177,14 +177,46 @@ pub fn pop_next_request() -> String {
 pub fn deliver_reply(_payload: &str) {}
 
 pub fn shutdown() {
-    if let Ok(mut guard) = chrome_child_slot().lock() {
+    shutdown_with_timeout(Duration::from_millis(500));
+}
+
+pub fn shutdown_with_timeout(timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    let guard = loop {
+        match chrome_child_slot().try_lock() {
+            Ok(guard) => break Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break None;
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+        }
+    };
+    if let Some(mut guard) = guard {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(
+                        deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_millis(10)),
+                    ),
+                }
+            }
         }
     }
     let pat = cdp_pkill_pattern(ACTIVE_CDP_PORT.load(Ordering::SeqCst));
-    let _ = Command::new("pkill").args(["-9", "-f", &pat]).status();
+    // Spawn non-blocking so a stalled pkill cannot wedge bounded shutdown.
+    let _ = Command::new("pkill").args(["-9", "-f", &pat]).spawn();
 }
 
 fn parse_cdp_port_from(raw: Option<&str>) -> Option<u16> {

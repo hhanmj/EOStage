@@ -1503,6 +1503,28 @@ impl TaskStore {
         Ok(SchedulerCancelledFinish::Settled(Some(next)))
     }
 
+    /// Lightweight scalar query returning the highest sequence among explicit
+    /// user retry/cancel events for `task_id`, without calling
+    /// `task_is_actionable` or deserializing `task_events.payload_json`.
+    pub fn latest_user_retry_event_sequence(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        let sequence: Option<i64> = self.connection.query_row(
+            "SELECT MAX(sequence) FROM task_events \
+             WHERE task_id = ?1 \
+               AND event_type IN ('retry_task', 'retry_items', 'cancel_task', 'cancel_items')",
+            [task_id],
+            |row| row.get(0),
+        )?;
+        sequence
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::invalid("negative task event sequence"))
+            })
+            .transpose()
+    }
+
     pub fn list_task_events(&self, task_id: &str) -> Result<Vec<StoredTaskEvent>, StoreError> {
         if !crate::core_restore::task_is_actionable(&self.connection, task_id)? {
             return Err(StoreError::NotFound);

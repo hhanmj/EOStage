@@ -31,15 +31,16 @@ use crate::{
     finalize_part, inspect_resolved_destination, plan_download_target, plan_sar_catalog_target,
     resolve_earthdata_burst_credential, resolve_earthdata_credential, route_frozen_execution,
     run_shadow_then_legacy, AdmittedTransferBackend, BhoonidhiSession,
-    BhoonidhiSessionTokenProvider, BurstAuthEndpoints, CdseNetworkFoundation, CdseOAuthSession,
-    DestinationLeaseController, DestinationLeaseError, DestinationLeaseGuard, DownloadFileError,
-    DownloadWork, DownloadWorker, EarthdataCredentialSource, ExpectedChecksum, FilePreparation,
-    HttpTransfer, LegacyTransferIntent, NisarExecutionPlanFreezeAuthority, NisarSourceSizeReadyV2,
-    ResolvedAsset, ResolvedPartContext, ResolverExecutionRuntime, ResolverShadowInput,
-    ResolverShadowObserver, ResolverShadowRuntime, ShadowAssetClass, ShadowAuthKind,
-    ShadowDestinationPolicy, TaskTransferActivityRegistry, TransferAdmissionController,
-    TransferAuth, TransferBackend, TransferBackendSelector, TransferIntentFingerprint,
-    TransferOptions, TransferRequest, TransferUpdate, WorkerControl, NISAR_SUBSET_V2_DELIVERY_KIND,
+    BhoonidhiSessionTokenProvider, BurstAuthEndpoints, BurstSessionError, CdseNetworkFoundation,
+    CdseOAuthSession, DestinationLeaseController, DestinationLeaseError, DestinationLeaseGuard,
+    DownloadFileError, DownloadWork, DownloadWorker, EarthdataCredentialSource, ExpectedChecksum,
+    FilePreparation, HttpTransfer, LegacyTransferIntent, NisarExecutionPlanFreezeAuthority,
+    NisarSourceSizeReadyV2, ResolvedAsset, ResolvedPartContext, ResolverExecutionRuntime,
+    ResolverShadowInput, ResolverShadowObserver, ResolverShadowRuntime, ShadowAssetClass,
+    ShadowAuthKind, ShadowDestinationPolicy, TaskTransferActivityRegistry,
+    TransferAdmissionController, TransferAuth, TransferBackend, TransferBackendSelector,
+    TransferIntentFingerprint, TransferOptions, TransferRequest, TransferUpdate, WorkerControl,
+    NISAR_SUBSET_V2_DELIVERY_KIND,
 };
 #[cfg(test)]
 use crate::{NisarSubsetMetadataBootstrapV2, NisarSubsetPlanningCompleteV2};
@@ -841,6 +842,13 @@ mod planned_bytes_tests {
 #[cfg(test)]
 type NisarSubsetV2ScienceRetryBackoff = Arc<dyn Fn(u32, Option<u16>) -> Duration + Send + Sync>;
 
+#[derive(Default)]
+struct BurstSessionState {
+    ready: bool,
+    establishing: bool,
+    epoch: u64,
+}
+
 pub struct ProductionDownloadWorker {
     asf: std::sync::RwLock<AsfHttpClient>,
     orbit: std::sync::RwLock<OrbitHttpClient>,
@@ -855,7 +863,8 @@ pub struct ProductionDownloadWorker {
     /// clients and keep the configured/system network route.
     mpc_transfer: Arc<HttpTransfer>,
     transfer_options: TransferOptions,
-    burst_session_ready: Mutex<bool>,
+    burst_session_state: Mutex<BurstSessionState>,
+    burst_session_cv: std::sync::Condvar,
     shadow: Option<Arc<ResolverShadowRuntime>>,
     resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
     pending_resolver_policies: Mutex<Option<insar_core::ChannelProxyPolicies>>,
@@ -1087,7 +1096,8 @@ impl ProductionDownloadWorker {
             usgs_transfer: None,
             mpc_transfer,
             transfer_options: options,
-            burst_session_ready: Mutex::new(false),
+            burst_session_state: Mutex::new(BurstSessionState::default()),
+            burst_session_cv: std::sync::Condvar::new(),
             shadow: None,
             resolver_runtime: std::sync::RwLock::new(resolver_runtime),
             pending_resolver_policies: Mutex::new(None),
@@ -4580,6 +4590,91 @@ impl ProductionDownloadWorker {
         }
     }
 
+    fn ensure_burst_session(
+        &self,
+        credential: &TransferAuth,
+        control: &WorkerControl,
+    ) -> Result<(), BurstSessionError> {
+        const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+        let epoch = {
+            let mut state = self
+                .burst_session_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            loop {
+                if state.ready {
+                    return Ok(());
+                }
+                if control.is_cancelled() || control.is_paused() {
+                    return Err(BurstSessionError::Remote);
+                }
+                if !state.establishing {
+                    state.establishing = true;
+                    break state.epoch;
+                }
+                state = self
+                    .burst_session_cv
+                    .wait_timeout(state, WAIT_SLICE)
+                    .unwrap_or_else(|err| err.into_inner())
+                    .0;
+            }
+        };
+        struct ResetEstablishing<'a> {
+            state: &'a Mutex<BurstSessionState>,
+            cv: &'a std::sync::Condvar,
+            done: bool,
+        }
+        impl Drop for ResetEstablishing<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+                    state.establishing = false;
+                    self.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = ResetEstablishing {
+            state: &self.burst_session_state,
+            cv: &self.burst_session_cv,
+            done: false,
+        };
+        let established = self.transfer.establish_burst_session_cancellable(
+            credential,
+            &BurstAuthEndpoints::official(),
+            &|| control.is_cancelled() || control.is_paused(),
+        );
+        let mut state = self
+            .burst_session_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.establishing = false;
+        guard.done = true;
+        match established {
+            Ok(()) if state.epoch == epoch => {
+                state.ready = true;
+                self.burst_session_cv.notify_all();
+                Ok(())
+            }
+            Ok(()) => {
+                self.burst_session_cv.notify_all();
+                Err(BurstSessionError::Remote)
+            }
+            Err(error) => {
+                self.burst_session_cv.notify_all();
+                Err(error)
+            }
+        }
+    }
+
+    fn invalidate_burst_session(&self) {
+        let mut state = self
+            .burst_session_state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        state.ready = false;
+        state.epoch = state.epoch.wrapping_add(1);
+    }
+
     fn resolve_standard_earthdata_auth(
         &self,
     ) -> Result<(TransferAuth, ShadowAuthKind), crate::EarthdataCredentialError> {
@@ -4676,32 +4771,14 @@ impl ProductionDownloadWorker {
                         );
                     }
                 };
-                let mut ready = match self.burst_session_ready.lock() {
-                    Ok(value) => value,
-                    Err(_) => {
-                        return failure_result(
-                            &work,
-                            destination,
-                            "DL005",
-                            "Burst 下载会话状态不可用，请重启应用后重试。",
-                            true,
-                        );
-                    }
-                };
-                if !*ready {
-                    if let Err(error) = self
-                        .transfer
-                        .establish_burst_session(&credential, &BurstAuthEndpoints::official())
-                    {
-                        return failure_result(
-                            &work,
-                            destination,
-                            error.code(),
-                            error.reason_zh(),
-                            error.code() == "DL005",
-                        );
-                    }
-                    *ready = true;
+                if let Err(error) = self.ensure_burst_session(&credential, &control) {
+                    return failure_result(
+                        &work,
+                        destination,
+                        error.code(),
+                        error.reason_zh(),
+                        error.code() == "DL005",
+                    );
                 }
                 (TransferAuth::None, ShadowAuthKind::EarthdataSessionCookie)
             }
@@ -4754,9 +4831,7 @@ impl ProductionDownloadWorker {
                 .as_ref()
                 .is_some_and(|failure| failure.code == "DL004")
         {
-            if let Ok(mut ready) = self.burst_session_ready.lock() {
-                *ready = false;
-            }
+            self.invalidate_burst_session();
             result.failure = Some(DownloadFailure {
                 code: "ASF_BURST_COOKIE_REQUIRED".to_string(),
                 reason_zh: "Burst 下载会话 Cookie 已失效或被拒绝，请检查账号密码或 .netrc 后重试。"

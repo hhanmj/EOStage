@@ -2086,7 +2086,13 @@ impl ApplicationService {
         }
         self.ensure_task_session_for_admission(task_id)?;
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.refuse_resume_on_low_disk(task_id, probe.as_ref())?;
+        self.refuse_resume_on_low_disk_mode(
+            task_id,
+            crate::unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
 
         self.with_business_runtime(|runtime| {
             {
@@ -2203,7 +2209,13 @@ impl ApplicationService {
         }
         self.ensure_task_session_for_admission(task_id)?;
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.refuse_resume_on_low_disk(task_id, probe.as_ref())?;
+        self.refuse_resume_on_low_disk_mode(
+            task_id,
+            crate::unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
 
         self.with_business_runtime(|runtime| {
             {

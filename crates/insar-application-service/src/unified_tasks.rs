@@ -15,7 +15,8 @@ use insar_core::{
     TypedError,
 };
 use insar_download::disk_guard::{
-    default_free_space_probe, disk_low_resume_reason, FreeSpaceProbe,
+    default_free_space_probe, disk_low_resume_reason, disk_low_resume_reason_bounded,
+    FreeSpaceProbe, DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
 };
 use insar_store::{
     CompletedDownloadDestination, StoreBatchSelection, StoreLocalReuseDisposition,
@@ -1055,6 +1056,15 @@ fn classify_existing_file(
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum ResumeProbeMode<'a> {
+    Direct(&'a dyn FreeSpaceProbe),
+    Bounded {
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    },
+}
+
 impl ApplicationService {
     /// Only the new task overview performs automatic archival, over the legacy
     /// terminal archiver's set. The legacy core_restore(false) and history-page
@@ -1069,15 +1079,19 @@ impl ApplicationService {
         let mut store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        let failures = store
-            .core_restore(false)?
-            .tasks
-            .into_iter()
+        let initial_tasks = store.core_restore(false)?.tasks;
+        let failures = initial_tasks
+            .iter()
             .filter(|task| auto_archive_candidate(&task.status, task.task_type.as_deref()))
-            .map(|task| (task.task_id, task.revision))
+            .map(|task| (task.task_id.clone(), task.revision))
             .collect::<Vec<_>>();
+        let had_failures = !failures.is_empty();
         archive_failed_candidates(failures, |request| store.archive_task(request).map(|_| ()))?;
-        let queue = store.core_restore(false)?.tasks;
+        let queue = if had_failures {
+            store.core_restore(false)?.tasks
+        } else {
+            initial_tasks
+        };
         let history_page = store.load_task_history_page(&StoreTaskHistoryPageRequest {
             page_size: insar_store::DEFAULT_TASK_HISTORY_PAGE_SIZE,
             after_archived_at_epoch_ms: None,
@@ -1129,7 +1143,32 @@ impl ApplicationService {
         action: UnifiedTaskAction,
     ) -> Result<TaskRef, TypedError> {
         let probe = default_free_space_probe();
-        self.task_action_with_free_space_probe(task_id, revision, action, probe.as_ref())
+        self.task_action_with_bounded_free_space_probe(
+            task_id,
+            revision,
+            action,
+            probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+        )
+    }
+
+    /// Production `task_action` path: runs the resume free-space check via a
+    /// single-flight bounded probe so a wedged SMB/network drive fails open
+    /// instead of hanging the `Resume` IPC call indefinitely.
+    pub fn task_action_with_bounded_free_space_probe(
+        &self,
+        task_id: String,
+        revision: u64,
+        action: UnifiedTaskAction,
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_action_inner(
+            task_id,
+            revision,
+            action,
+            ResumeProbeMode::Bounded { probe, timeout },
+        )
     }
 
     /// `task_action` with a substituted free-space probe (tests). A resume
@@ -1140,6 +1179,16 @@ impl ApplicationService {
         revision: u64,
         action: UnifiedTaskAction,
         probe: &dyn FreeSpaceProbe,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_action_inner(task_id, revision, action, ResumeProbeMode::Direct(probe))
+    }
+
+    fn task_action_inner(
+        &self,
+        task_id: String,
+        revision: u64,
+        action: UnifiedTaskAction,
+        probe: ResumeProbeMode<'_>,
     ) -> Result<TaskRef, TypedError> {
         let task = match action {
             UnifiedTaskAction::Archive => {
@@ -1194,7 +1243,8 @@ impl ApplicationService {
                         occurred_at: chrono::Utc::now()
                             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     };
-                    match self.apply_download_task_update_with_free_space_probe(&request, probe) {
+                    match self.apply_download_task_update_with_resume_probe(&request, probe.clone())
+                    {
                         Ok(state) => {
                             completed_state = Some(state);
                             break;
@@ -1208,7 +1258,7 @@ impl ApplicationService {
                             let record = store
                                 .lock()
                                 .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                                .load_task_record(&task_id)
+                                .load_compact_task(&task_id)
                                 .map_err(|error| task_error(error.into()))?;
                             let Some(record) = record else {
                                 last_err = Some(err);
@@ -1319,12 +1369,31 @@ impl ApplicationService {
         action: UnifiedTaskItemAction,
     ) -> Result<TaskRef, TypedError> {
         let probe = default_free_space_probe();
-        self.task_item_action_with_free_space_probe(
+        self.task_item_action_with_bounded_free_space_probe(
             task_id,
             revision,
             item_id,
             action,
-            probe.as_ref(),
+            probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+        )
+    }
+
+    pub fn task_item_action_with_bounded_free_space_probe(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: std::sync::Arc<dyn FreeSpaceProbe>,
+        timeout: std::time::Duration,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Bounded { probe, timeout },
         )
     }
 
@@ -1335,6 +1404,23 @@ impl ApplicationService {
         item_id: String,
         action: UnifiedTaskItemAction,
         probe: &dyn FreeSpaceProbe,
+    ) -> Result<TaskRef, TypedError> {
+        self.task_item_action_inner(
+            task_id,
+            revision,
+            item_id,
+            action,
+            ResumeProbeMode::Direct(probe),
+        )
+    }
+
+    fn task_item_action_inner(
+        &self,
+        task_id: String,
+        revision: Option<u64>,
+        item_id: String,
+        action: UnifiedTaskItemAction,
+        probe: ResumeProbeMode<'_>,
     ) -> Result<TaskRef, TypedError> {
         if task_id.trim().is_empty() || item_id.trim().is_empty() {
             return Err(invalid("任务或场景标识无效"));
@@ -1349,7 +1435,7 @@ impl ApplicationService {
                     .lock()
                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
                 let record = store
-                    .load_task_record(&task_id)
+                    .load_compact_task(&task_id)
                     .map_err(|error| task_error(error.into()))?
                     .ok_or_else(|| TypedError {
                         code: "V3_STORE_NOT_FOUND".to_owned(),
@@ -1409,8 +1495,10 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
-                        .map_err(task_error)?;
+                    if runtime.task_paused {
+                        self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
+                            .map_err(task_error)?;
+                    }
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
                 }
@@ -1427,7 +1515,7 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    self.refuse_resume_on_low_disk(&task_id, probe)
+                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
                         .map_err(task_error)?;
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
@@ -1466,30 +1554,38 @@ impl ApplicationService {
                     store.resume_paused_task_items(&request)?;
                     Ok(())
                 })
-                .map(|_| ())
+                .map(|_| None)
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
                 let res = self
                     .mutate_business_store(|store| {
                         store.retry_archived_task_items(&request)?;
                         Ok(())
                     })
-                    .map(|_| ());
+                    .map(|_| None);
                 if res.is_ok() {
                     self.maybe_rearm_nisar_rslc_concat(&task_id);
                 }
                 res
             } else {
-                self.update_download_task_with_free_space_probe(&request, probe)
-                    .map(|_| ())
+                self.apply_download_task_update_with_resume_probe(&request, probe.clone())
             };
 
             match outcome {
-                Ok(()) => {
+                Ok(Some((updated_revision, updated_status))) => {
+                    return Ok(TaskRef {
+                        task_id,
+                        revision: updated_revision,
+                        status: updated_status,
+                        created: false,
+                        warning: None,
+                    });
+                }
+                Ok(None) => {
                     let store = self.store_handle().map_err(task_error)?;
                     let updated = store
                         .lock()
                         .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-                        .load_task_record(&task_id)
+                        .load_compact_task(&task_id)
                         .map_err(|error| task_error(error.into()))?
                         .ok_or_else(|| invalid("任务状态暂不可用"))?;
                     return Ok(TaskRef {
@@ -2250,7 +2346,7 @@ impl ApplicationService {
         let task = store
             .lock()
             .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
-            .load_task_record(task_id)
+            .load_compact_task(task_id)
             .map_err(|error| task_error(error.into()))?;
         let Some(task) = task else {
             return Ok(());
@@ -2285,28 +2381,37 @@ impl ApplicationService {
     /// An unknown task or an unmeasurable drive is left to the resume itself.
     /// Used by every resume entry: `update_download_task` (legacy command,
     /// unified action, Agent) and the NISAR subset resume and start commands.
+    #[cfg(test)]
     pub(crate) fn refuse_resume_on_low_disk(
         &self,
         task_id: &str,
         probe: &dyn FreeSpaceProbe,
     ) -> Result<(), ApplicationServiceError> {
-        match self.disk_low_resume_reason(task_id, probe)? {
+        self.refuse_resume_on_low_disk_mode(task_id, ResumeProbeMode::Direct(probe))
+    }
+
+    pub(crate) fn refuse_resume_on_low_disk_mode(
+        &self,
+        task_id: &str,
+        probe: ResumeProbeMode<'_>,
+    ) -> Result<(), ApplicationServiceError> {
+        match self.disk_low_resume_reason_mode(task_id, probe)? {
             Some(reason) => Err(ApplicationServiceError::DiskLow { reason }),
             None => Ok(()),
         }
     }
 
-    fn disk_low_resume_reason(
+    fn disk_low_resume_reason_mode(
         &self,
         task_id: &str,
-        probe: &dyn FreeSpaceProbe,
+        probe: ResumeProbeMode<'_>,
     ) -> Result<Option<TaskPauseReason>, ApplicationServiceError> {
         let (output_root, recorded) = {
             let store = self.store_handle()?;
             let store = store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-            let Some(task) = store.load_task_record(task_id)? else {
+            let Some(task) = store.load_compact_task(task_id)? else {
                 return Ok(None);
             };
             let output_root = task.snapshot.output_root;
@@ -2315,12 +2420,21 @@ impl ApplicationService {
                 .remove(task_id);
             (output_root, recorded)
         };
-        Ok(disk_low_resume_reason(
-            probe,
-            &DiskLowPolicy::default(),
-            &output_root,
-            recorded.as_ref(),
-        ))
+        Ok(match probe {
+            ResumeProbeMode::Direct(probe) => disk_low_resume_reason(
+                probe,
+                &DiskLowPolicy::default(),
+                &output_root,
+                recorded.as_ref(),
+            ),
+            ResumeProbeMode::Bounded { probe, timeout } => disk_low_resume_reason_bounded(
+                probe,
+                &DiskLowPolicy::default(),
+                &output_root,
+                recorded.as_ref(),
+                timeout,
+            ),
+        })
     }
 
     /// Admit an exact frozen selection without reading the mutable Workbench

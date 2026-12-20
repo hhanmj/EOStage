@@ -2429,7 +2429,9 @@ impl TaskStore {
     }
 
     fn load_compact_tasks(&self) -> Result<Vec<StoredTask>, StoreError> {
-        let sql = "SELECT s.task_id, s.snapshot_json, r.state_json, \
+        let sql =
+            "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
+                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json, \
                     v.checked_item_ids_json, v.page_index, v.page_size \
              FROM task_snapshots s \
              JOIN task_runtime r ON r.task_id = s.task_id \
@@ -2440,44 +2442,120 @@ impl TaskStore {
                AND r.status IN ('queued', 'running', 'paused') \
              ORDER BY s.created_at, s.task_id";
         let mut statement = self.connection.prepare(sql)?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
+        let raw_rows = statement.query_map([], |row| {
+            let task_id_opt = row.get::<_, String>(0).ok();
+            let extracted = (|| -> rusqlite::Result<_> {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
+                ))
+            })();
+            match extracted {
+                Ok(values) => Ok(Ok(values)),
+                Err(err) if is_per_row_sqlite_error(&err) => Ok(Err(task_id_opt)),
+                Err(err) => Err(err),
+            }
         })?;
-        rows.map(|row| {
-            let (task_id, snapshot, runtime, checked_item_ids, page_index, page_size) = row?;
-            if !crate::core_restore::task_is_actionable(&self.connection, &task_id)? {
-                return Ok(None);
+        let mut tasks = Vec::new();
+        for raw_row in raw_rows {
+            let (
+                task_id,
+                batch_id,
+                provider_id,
+                created_at,
+                output_root,
+                layout,
+                snapshot_json,
+                runtime_status,
+                runtime_revision,
+                runtime_updated_at,
+                runtime_json,
+                checked_item_ids,
+                page_index,
+                page_size,
+            ) = match raw_row? {
+                Ok(values) => values,
+                Err(task_id_opt) => {
+                    log_invalid_scheduler_row(
+                        task_id_opt.as_deref().unwrap_or("<row-decode>"),
+                        "V3_STORE_ROW_CONVERSION_ERROR",
+                    );
+                    continue;
+                }
+            };
+            let decoded = (|| -> Result<Option<StoredTask>, StoreError> {
+                let snapshot = decode_v2_only_snapshot(&snapshot_json)?;
+                let runtime: TaskRuntimeSnapshot =
+                    serde_json::from_str(&runtime_json).map_err(StoreError::Corrupt)?;
+                let envelope = crate::core_restore::SchedulerTaskRowEnvelope {
+                    task_id: &task_id,
+                    batch_id: &batch_id,
+                    provider_id: &provider_id,
+                    created_at: &created_at,
+                    output_root: std::path::Path::new(&output_root),
+                    layout: &layout,
+                    runtime_status: &runtime_status,
+                    runtime_revision,
+                    runtime_updated_at: &runtime_updated_at,
+                };
+                if !crate::core_restore::decoded_task_is_actionable(envelope, &snapshot, &runtime) {
+                    return Ok(None);
+                }
+                let additions = load_task_membership_additions(&self.connection, &task_id)?;
+                let snapshot = hydrate_task_snapshot_for_runtime(snapshot, &additions, &runtime)?;
+                // External background downloads are owned by their detached
+                // spawn_blocking job, not the ordinary scheduler. Claiming them
+                // here would race finalization/cancellation and advance the task
+                // revision underneath the external job.
+                if snapshot.candidates.iter().any(|item| {
+                    item.metadata
+                        .get("external_background_download")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                }) {
+                    return Ok(None);
+                }
+                let task = StoredTask { snapshot, runtime };
+                let task = crate::source_index::apply_task_item_rebinds(&self.connection, task)?;
+                apply_task_view(task, checked_item_ids, page_index, page_size).map(Some)
+            })();
+            match decoded {
+                Ok(Some(task)) => tasks.push(task),
+                Ok(None) => {}
+                Err(error @ (StoreError::Database(_) | StoreError::Filesystem(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // Isolate one malformed/corrupt row so healthy sibling tasks
+                    // keep scheduling instead of stranding the entire queue.
+                    log_invalid_scheduler_row(&task_id, error.code());
+                }
             }
-            let additions = load_task_membership_additions(&self.connection, &task_id)?;
-            let task = decode_scheduler_task(&snapshot, &runtime, &additions)?;
-            // External background downloads are owned by their detached
-            // spawn_blocking job, not the ordinary scheduler. Claiming them
-            // here would race finalization/cancellation and advance the task
-            // revision underneath the external job.
-            if task.snapshot.candidates.iter().any(|item| {
-                item.metadata
-                    .get("external_background_download")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            }) {
-                return Ok(None);
-            }
-            let task = crate::source_index::apply_task_item_rebinds(&self.connection, task)?;
-            apply_task_view(task, checked_item_ids, page_index, page_size).map(Some)
-        })
-        .filter_map(|row| row.transpose())
-        .collect()
+        }
+        Ok(tasks)
     }
 
     pub fn load_scheduler_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
         load_scheduler_task_connection(&self.connection, task_id)
+    }
+
+    /// Loads a compact task header (candidates + runtime) for any task status
+    /// including terminal and archived rows, without reading
+    /// `search_batches.snapshot_json`.
+    pub fn load_compact_task(&self, task_id: &str) -> Result<Option<StoredTask>, StoreError> {
+        load_compact_task_connection(&self.connection, task_id)
     }
 }
 
@@ -3077,6 +3155,66 @@ fn upsert_workbench_state(
     Ok(())
 }
 
+pub(crate) fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::InvalidColumnType(_, _, _)
+            | rusqlite::Error::FromSqlConversionFailure(_, _, _)
+            | rusqlite::Error::IntegralValueOutOfRange(_, _)
+            | rusqlite::Error::Utf8Error(_, _)
+            | rusqlite::Error::NulError(_)
+    )
+}
+
+fn sanitize_log_token(raw: &str) -> String {
+    const MAX_LEN: usize = 48;
+    let is_safe = !raw.is_empty()
+        && raw.len() <= MAX_LEN
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if is_safe {
+        return raw.to_owned();
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in raw.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix: String = raw
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .take(16)
+        .map(char::from)
+        .collect();
+    if prefix.is_empty() {
+        format!("redacted-{hash:016x}")
+    } else {
+        format!("{prefix}#{hash:016x}")
+    }
+}
+
+pub(crate) fn log_invalid_scheduler_row(task_id: &str, code: &str) {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST_LOGGED: OnceLock<Mutex<HashMap<(String, String), Instant>>> = OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let now = Instant::now();
+    let safe_id = sanitize_log_token(task_id);
+    let safe_code = sanitize_log_token(code);
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let key = (safe_id.clone(), safe_code.clone());
+    let should_log = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
+    if should_log {
+        guard.insert(key, now);
+        eprintln!("scheduler skipped invalid task row: task_id={safe_id} code={safe_code}");
+    }
+}
+
 pub(crate) fn load_task_connection(
     connection: &Connection,
     task_id: &str,
@@ -3120,28 +3258,82 @@ pub(crate) fn load_compact_task_connection(
 ) -> Result<Option<StoredTask>, StoreError> {
     let row = connection
         .query_row(
-            "SELECT s.snapshot_json, r.state_json, \
+            "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
+                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json, \
                     v.checked_item_ids_json, v.page_index, v.page_size \
              FROM task_snapshots s \
              JOIN task_runtime r ON r.task_id = s.task_id \
              LEFT JOIN task_view_state v ON v.task_id = s.task_id \
-             WHERE s.task_id = ?1",
+             LEFT JOIN task_tombstones d ON d.task_id = s.task_id \
+             WHERE s.task_id = ?1 AND d.task_id IS NULL",
             [task_id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, Option<i64>>(13)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(snapshot, runtime, checked_item_ids, page_index, page_size)| {
+        |(
+            row_task_id,
+            batch_id,
+            provider_id,
+            created_at,
+            output_root,
+            layout,
+            snapshot_json,
+            runtime_status,
+            runtime_revision,
+            runtime_updated_at,
+            runtime_json,
+            checked_item_ids,
+            page_index,
+            page_size,
+        )| {
+            let parsed_snapshot = decode_v2_only_snapshot(&snapshot_json)?;
+            let runtime: TaskRuntimeSnapshot =
+                serde_json::from_str(&runtime_json).map_err(StoreError::Corrupt)?;
+            let parsed_layout = crate::core_restore::parse_download_layout(&layout)
+                .ok_or_else(|| StoreError::invalid("task snapshot row layout is invalid"))?;
+            crate::snapshot_codec::validate_task_snapshot_row_envelope(
+                crate::snapshot_codec::TaskSnapshotRowEnvelope {
+                    task_id: &row_task_id,
+                    batch_id: &batch_id,
+                    provider_id: &provider_id,
+                    created_at: &created_at,
+                    output_root: std::path::Path::new(&output_root),
+                    layout: &parsed_layout,
+                },
+                &parsed_snapshot,
+            )?;
+            runtime.validate().map_err(StoreError::invalid)?;
+            let runtime_envelope_matches = runtime.task_id == row_task_id
+                && runtime_status == crate::core_restore::lifecycle_status_name(&runtime.status)
+                && u64::try_from(runtime_revision).ok() == Some(runtime.revision)
+                && runtime_updated_at == runtime.updated_at;
+            if !runtime_envelope_matches {
+                return Err(StoreError::invalid(
+                    "task runtime row envelope disagrees with state_json",
+                ));
+            }
             let additions = load_task_membership_additions(connection, task_id)?;
-            let task = decode_scheduler_task(&snapshot, &runtime, &additions)?;
+            let snapshot =
+                hydrate_task_snapshot_for_runtime(parsed_snapshot, &additions, &runtime)?;
+            let task = StoredTask { snapshot, runtime };
             let task = crate::source_index::apply_task_item_rebinds(connection, task)?;
             apply_task_view(task, checked_item_ids, page_index, page_size)
         },
@@ -3496,7 +3688,15 @@ pub(crate) fn load_task_membership_additions(
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.map(|row| {
-        let (item_id, item_json) = row?;
+        let (item_id, item_json) = match row {
+            Ok(values) => values,
+            Err(err) if is_per_row_sqlite_error(&err) => {
+                return Err(StoreError::invalid(
+                    "task membership addition row conversion failed",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
         decode_task_membership_addition(&item_id, &item_json)
     })
     .collect()
@@ -5289,5 +5489,26 @@ mod streaming_batch_blob_tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_log_token_strips_control_chars_and_bounds_length() {
+        assert_eq!(
+            super::sanitize_log_token("task_123-abc.4"),
+            "task_123-abc.4"
+        );
+        let dirty = "bad\nid\x1b[31m\t\r";
+        let sanitized = super::sanitize_log_token(dirty);
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\r'));
+        assert!(!sanitized.contains('\t'));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(sanitized.starts_with("badid31m#"), "got {sanitized}");
+        assert!(sanitized.len() <= 33);
+
+        let long = "a".repeat(200);
+        let long_sanitized = super::sanitize_log_token(&long);
+        assert!(long_sanitized.len() <= 33);
+        assert!(long_sanitized.contains('#'));
     }
 }

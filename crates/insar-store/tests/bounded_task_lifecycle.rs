@@ -1099,3 +1099,379 @@ fn task_page_preserves_submission_order_across_pages_when_early_items_complete()
     assert_eq!(page1.items[0].ordinal, 100);
     assert_eq!(page1.items[67].ordinal, 167);
 }
+
+#[test]
+fn load_scheduler_tasks_isolates_corrupt_task_row_and_keeps_valid_siblings() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    for task_id in ["good-sibling-1", "corrupt-task", "good-sibling-2"] {
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: batch_id.clone(),
+                selected_item_ids: vec!["ITEM-A".to_owned()],
+                checked_item_ids: vec!["ITEM-A".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.join(task_id),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-08-17T00:01:00Z".to_owned(),
+            })
+            .expect("create task");
+    }
+    drop(store);
+
+    // Corrupt one task row directly in SQLite (simulating post-crash malformed JSON).
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "UPDATE task_runtime SET state_json = '{not-valid-json' WHERE task_id = 'corrupt-task'",
+        [],
+    )
+    .expect("corrupt runtime json");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_scheduler_tasks()
+        .expect("corrupt sibling must not abort loading valid tasks");
+    let ids: Vec<&str> = loaded.iter().map(|t| t.runtime.task_id.as_str()).collect();
+    assert!(ids.contains(&"good-sibling-1"), "got {ids:?}");
+    assert!(ids.contains(&"good-sibling-2"), "got {ids:?}");
+    assert!(!ids.contains(&"corrupt-task"), "got {ids:?}");
+    assert_eq!(
+        store
+            .latest_user_retry_event_sequence("good-sibling-1")
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn load_scheduler_tasks_isolates_row_conversion_errors_and_propagates_db_faults() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    for task_id in ["conv-good-1", "conv-bad-row", "conv-good-2"] {
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: batch_id.clone(),
+                selected_item_ids: vec!["ITEM-A".to_owned()],
+                checked_item_ids: vec!["ITEM-A".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.join(task_id),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-08-17T00:02:00Z".to_owned(),
+            })
+            .expect("create task");
+    }
+    drop(store);
+
+    // Inject wrong-shape JSON into the mutable STRICT TEXT column
+    // `task_runtime.state_json` so the query still returns siblings while
+    // isolating only the malformed row.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "UPDATE task_runtime SET state_json = '[]' WHERE task_id = 'conv-bad-row'",
+        [],
+    )
+    .expect("inject wrong-shape runtime state_json");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_scheduler_tasks()
+        .expect("corrupt row must isolate only the bad row");
+    let ids: Vec<&str> = loaded.iter().map(|t| t.runtime.task_id.as_str()).collect();
+    assert!(ids.contains(&"conv-good-1"), "got {ids:?}");
+    assert!(ids.contains(&"conv-good-2"), "got {ids:?}");
+    assert!(!ids.contains(&"conv-bad-row"), "got {ids:?}");
+    drop(store);
+
+    // Genuine SQLite database fault on membership lookup MUST propagate.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TABLE task_membership_additions", [])
+        .expect("drop membership table");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let err = store
+        .load_scheduler_tasks()
+        .expect_err("genuine database fault must propagate");
+    assert_eq!(err.code(), "V3_STORE_DATABASE_ERROR");
+}
+
+#[test]
+fn load_compact_task_reads_archived_and_terminal_tasks_without_batch_snapshot() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "terminal-task".to_owned(),
+            batch_id: batch_id.clone(),
+            selected_item_ids: vec!["ITEM-A".to_owned()],
+            checked_item_ids: vec!["ITEM-A".to_owned()],
+            page_index: 0,
+            page_size: 25,
+            output_root: root.join("terminal-task"),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-08-17T00:03:00Z".to_owned(),
+        })
+        .expect("create terminal task");
+    let rev = store
+        .load_task("terminal-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "terminal-task".to_owned(),
+            expected_revision: rev,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelTask,
+                item_ids: vec![],
+            },
+            event_id: "cancel-terminal".to_owned(),
+            occurred_at: "2026-08-17T00:03:01Z".to_owned(),
+        })
+        .expect("cancel terminal task");
+    drop(store);
+
+    // Mark task archived AND corrupt search_batches.snapshot_json on this
+    // throwaway test DB (dropping only the immutability trigger on the raw
+    // test handle) to prove load_compact_task never touches the batch snapshot.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TRIGGER search_batches_are_frozen", [])
+        .expect("drop freeze trigger in throwaway test db");
+    conn.execute(
+        "UPDATE search_batches SET snapshot_json = '{corrupt' WHERE batch_id = ?1",
+        [&batch_id],
+    )
+    .expect("corrupt batch snapshot");
+    conn.execute(
+        "INSERT INTO task_history (task_id, archived_at, layout, record_json) \
+         VALUES ('terminal-task', '2026-08-17T00:03:02Z', 'direct', '{}')",
+        [],
+    )
+    .expect("archive terminal task");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    assert!(
+        store
+            .load_scheduler_task("terminal-task")
+            .expect("scheduler lookup ok")
+            .is_none(),
+        "load_scheduler_task excludes terminal/archived rows"
+    );
+    assert!(
+        store.load_task("terminal-task").is_err(),
+        "full load_task reads search_batches.snapshot_json and fails when corrupted"
+    );
+    let compact = store
+        .load_compact_task("terminal-task")
+        .expect("load_compact_task must not read search_batches.snapshot_json")
+        .expect("terminal/archived task still returned for account checks");
+    assert_eq!(compact.snapshot.candidates.len(), 1);
+    assert_eq!(compact.snapshot.candidates[0].item_id, "ITEM-A");
+}
+
+#[test]
+fn load_scheduler_tasks_isolates_non_json_row_conversion_error_in_membership_additions() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    for task_id in ["nonjson-good-1", "nonjson-bad-row", "nonjson-good-2"] {
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: batch_id.clone(),
+                selected_item_ids: vec!["ITEM-A".to_owned()],
+                checked_item_ids: vec!["ITEM-A".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.join(task_id),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-08-17T00:04:00Z".to_owned(),
+            })
+            .expect("create task");
+    }
+    drop(store);
+
+    // Replace `task_membership_additions` with a non-STRICT table on this
+    // throwaway test DB so we can inject a real non-JSON SQLite column type
+    // mismatch (BLOB in TEXT `item_id`), exercising `is_per_row_sqlite_error`
+    // in `load_task_membership_additions` directly.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TABLE task_membership_additions", [])
+        .expect("drop strict membership table in throwaway test db");
+    conn.execute(
+        "CREATE TABLE task_membership_additions (
+            task_id TEXT,
+            item_id,
+            added_revision INTEGER,
+            position INTEGER,
+            added_at TEXT,
+            item_json TEXT
+        )",
+        [],
+    )
+    .expect("create non-strict membership table in throwaway test db");
+    conn.execute(
+        "INSERT INTO task_membership_additions (task_id, item_id, added_revision, position, added_at, item_json) \
+         VALUES ('nonjson-bad-row', X'FF', 1, 0, '2026-08-17T00:04:01Z', '{}')",
+        [],
+    )
+    .expect("inject real non-json BLOB conversion error");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_scheduler_tasks()
+        .expect("non-json per-row InvalidColumnType must isolate only the bad task");
+    let ids: Vec<&str> = loaded.iter().map(|t| t.runtime.task_id.as_str()).collect();
+    assert!(ids.contains(&"nonjson-good-1"), "got {ids:?}");
+    assert!(ids.contains(&"nonjson-good-2"), "got {ids:?}");
+    assert!(!ids.contains(&"nonjson-bad-row"), "got {ids:?}");
+}
+
+#[test]
+fn load_compact_task_returns_none_for_tombstoned_deleted_history_task() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    store
+        .create_task(&StoreCreateTaskRequest {
+            task_id: "deleted-history-task".to_owned(),
+            batch_id,
+            selected_item_ids: vec!["ITEM-A".to_owned()],
+            checked_item_ids: vec!["ITEM-A".to_owned()],
+            page_index: 0,
+            page_size: 25,
+            output_root: root.join("deleted-history-task"),
+            layout: DownloadLayout::Direct,
+            concurrency: 1,
+            created_at: "2026-08-17T00:05:00Z".to_owned(),
+        })
+        .expect("create task");
+    let rev = store
+        .load_task("deleted-history-task")
+        .unwrap()
+        .unwrap()
+        .runtime
+        .revision;
+    store
+        .update_task(&StoreUpdateTaskRequest {
+            task_id: "deleted-history-task".to_owned(),
+            expected_revision: rev,
+            command: StoreTaskCommand {
+                kind: TaskStateCommandKind::CancelTask,
+                item_ids: vec![],
+            },
+            event_id: "cancel-deleted".to_owned(),
+            occurred_at: "2026-08-17T00:05:01Z".to_owned(),
+        })
+        .expect("cancel task");
+    drop(store);
+
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "INSERT INTO task_tombstones (task_id, deleted_at, identity_json) \
+         VALUES ('deleted-history-task', '2026-08-17T00:05:02Z', '{}')",
+        [],
+    )
+    .expect("insert tombstone");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    assert!(
+        store
+            .load_compact_task("deleted-history-task")
+            .expect("compact lookup on tombstoned task succeeds")
+            .is_none(),
+        "load_compact_task must never resurrect tombstoned deleted history tasks"
+    );
+}
+
+#[test]
+fn apply_task_item_rebinds_skips_invalid_orbit_json_and_propagates_db_fault() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let task_id = "bounded-task";
+    drop(store);
+
+    // 1. Malformed orbit event JSON is skipped cleanly without failing the task load.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "INSERT INTO task_events (event_id, task_id, sequence, occurred_at, event_type, item_id, payload_json, error_json) \
+         VALUES ('orbit-resorb-bad', ?1, 999, '2026-08-17T00:06:00Z', 'orbit_resorb', NULL, '{bad-orbit-json', NULL)",
+        [task_id],
+    )
+    .expect("insert malformed orbit event");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_compact_task(task_id)
+        .expect("invalid orbit event JSON must be skipped, not fail load")
+        .expect("task still loaded");
+    assert_eq!(loaded.runtime.task_id, task_id);
+
+    // 2. Genuine SQLite schema fault on task_events (not missing_table) MUST propagate.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TABLE task_events", [])
+        .expect("drop task_events in throwaway test db");
+    conn.execute("CREATE TABLE task_events (wrong_col TEXT)", [])
+        .expect("create malformed task_events schema");
+    drop(conn);
+
+    let err = store
+        .load_compact_task(task_id)
+        .expect_err("genuine task_events DB error must propagate");
+    assert_eq!(err.code(), "V3_STORE_DATABASE_ERROR");
+}

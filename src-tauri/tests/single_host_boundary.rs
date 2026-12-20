@@ -838,8 +838,10 @@ fn window_shutdown_is_registered_once_on_the_single_managed_state() {
         .nth(1)
         .and_then(|section| section.split(".plugin").next())
         .expect("single close hook section");
-    assert_eq!(close_hook.matches("state.shutdown()").count(), 1);
-    assert_eq!(close_hook.matches("worker.shutdown()").count(), 1);
+    assert_eq!(close_hook.matches(".shutdown_with_timeout(").count(), 4);
+    assert!(close_hook.contains("if spawn_result.is_err()"));
+    assert!(!close_hook.contains("worker.shutdown()"));
+    assert!(close_hook.contains("fallback_handle.exit(0)"));
     assert_eq!(library.matches(".manage(state)").count(), 1);
     assert_eq!(library.matches(".manage(compat_worker)").count(), 1);
     assert_eq!(library.matches(".manage(ui_smoke_state)").count(), 1);

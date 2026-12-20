@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ use insar_store::{
 
 use crate::disk_guard::{
     default_free_space_probe, stderr_disk_probe_log, CachedDiskVerdict, CoordinatorDiskGuard,
-    DiskProbeLogSink, FreeSpaceProbe,
+    DiskProbeLogSink, FreeSpaceProbe, DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
 };
 use crate::transfer_engine_prefs::{
     active_transfer_engine_prefs, active_transfer_engine_prefs_override, SmartConcurrencyInputs,
@@ -439,10 +439,10 @@ impl TailRetryBookkeeping {
     /// which reverts to pending instead). A user `RetryTask`/`RetryItems`
     /// always starts from clean tail-retry state: its items left the
     /// terminal set first, so their entries are gone before the retry.
-    fn reconcile(&mut self, store: &TaskStore) {
-        let Ok(tasks) = store.load_scheduler_tasks() else {
+    fn reconcile(&mut self, store: &TaskStore, tasks: &[StoredTask]) {
+        if self.entries.is_empty() {
             return;
-        };
+        }
         let live: HashMap<&str, &TaskRuntimeSnapshot> = tasks
             .iter()
             .map(|task| (task.runtime.task_id.as_str(), &task.runtime))
@@ -1839,10 +1839,38 @@ struct LiveNetworkPolicy {
     generation: u64,
 }
 
+/// Lightweight handle that lets `ApplicationService::shutdown_with_timeout`
+/// signal the scheduler coordinator to stop even while `ApplicationService`'s
+/// outer `runtime` mutex is held by a slow call.
+#[derive(Clone)]
+pub struct SchedulerStopToken {
+    stopping: Arc<AtomicBool>,
+    fast_drop: Arc<AtomicBool>,
+    sender: Sender<Message>,
+}
+
+impl SchedulerStopToken {
+    pub fn signal_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+    }
+
+    /// Marks the scheduler for fast bounded teardown (`100ms`) inside `Drop`
+    /// after an interactive shutdown timeout has already expired, and signals
+    /// stop. Normal drops without this flag wait up to `2s` so healthy
+    /// coordinators finish cleanly and release SQLite handles.
+    pub fn signal_fast_drop(&self) {
+        self.fast_drop.store(true, Ordering::SeqCst);
+        self.signal_stop();
+    }
+}
+
 pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
     coordinator_stopping: Arc<AtomicBool>,
+    coordinator_fast_drop: Arc<AtomicBool>,
+    coordinator_done: Arc<(Mutex<bool>, Condvar)>,
     dem_limits: Arc<AtomicU64>,
     worker: Arc<dyn DownloadWorker>,
     network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
@@ -1968,6 +1996,7 @@ impl DownloadScheduler {
             diagnostics,
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -1994,6 +2023,30 @@ impl DownloadScheduler {
         )
     }
 
+    /// Start with a substituted free-space probe and custom soft timeout for
+    /// bounded single-flight probe tests.
+    pub fn start_with_store_free_space_probe_and_timeout(
+        store: SharedTaskStore,
+        worker: Arc<dyn DownloadWorker>,
+        poll_interval: Duration,
+        probe: Arc<dyn FreeSpaceProbe>,
+        probe_timeout: Duration,
+    ) -> Self {
+        Self::start_internal(
+            store,
+            worker,
+            poll_interval,
+            Arc::new(StderrTransferCheckpointDiagnosticSink),
+            DemTaskLimits::default(),
+            probe,
+            probe_timeout,
+            stderr_disk_probe_log(),
+            #[cfg(test)]
+            None,
+            Arc::new(SystemOrbitRecheckClock),
+        )
+    }
+
     /// `start_with_store_and_free_space_probe` with a substituted sink for the
     /// one-per-task "volume cannot be measured" diagnostic line.
     pub fn start_with_store_free_space_probe_and_log(
@@ -2010,6 +2063,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             log,
             #[cfg(test)]
             None,
@@ -2031,6 +2085,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             limits,
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -2055,6 +2110,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -2147,6 +2203,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             Some(Arc::clone(&gate)),
             Arc::new(SystemOrbitRecheckClock),
@@ -2162,6 +2219,7 @@ impl DownloadScheduler {
         diagnostics: Arc<dyn TransferCheckpointDiagnosticSink>,
         limits: DemTaskLimits,
         disk_probe: Arc<dyn FreeSpaceProbe>,
+        disk_probe_timeout: Duration,
         disk_log: DiskProbeLogSink,
         #[cfg(test)] freeze_handler_gate: Option<Arc<NisarPlanFreezeHandlerGate>>,
         orbit_clock: Arc<dyn OrbitRecheckClock>,
@@ -2171,6 +2229,9 @@ impl DownloadScheduler {
         let scheduler_worker = Arc::clone(&worker);
         let coordinator_stopping = Arc::new(AtomicBool::new(false));
         let worker_coordinator_stopping = Arc::clone(&coordinator_stopping);
+        let coordinator_fast_drop = Arc::new(AtomicBool::new(false));
+        let coordinator_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_coordinator_done = Arc::clone(&coordinator_done);
         let dem_limits = Arc::new(AtomicU64::new(limits.packed()));
         let coordinator_dem_limits = Arc::clone(&dem_limits);
         let network_policy = Arc::new(RwLock::new(None));
@@ -2178,6 +2239,15 @@ impl DownloadScheduler {
         let coordinator = thread::Builder::new()
             .name("insar-download-coordinator".to_string())
             .spawn(move || {
+                struct CoordinatorDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for CoordinatorDoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_guard = CoordinatorDoneGuard(worker_coordinator_done);
                 coordinate(
                     store,
                     worker,
@@ -2190,6 +2260,7 @@ impl DownloadScheduler {
                         stopping: worker_coordinator_stopping,
                         dem_limits: coordinator_dem_limits,
                         disk_probe,
+                        disk_probe_timeout,
                         disk_log,
                         network_policy: coordinator_network_policy,
                         #[cfg(test)]
@@ -2202,9 +2273,19 @@ impl DownloadScheduler {
             sender,
             coordinator: Some(coordinator),
             coordinator_stopping,
+            coordinator_fast_drop,
+            coordinator_done,
             dem_limits,
             worker: scheduler_worker,
             network_policy,
+        }
+    }
+
+    pub fn stop_token(&self) -> SchedulerStopToken {
+        SchedulerStopToken {
+            stopping: Arc::clone(&self.coordinator_stopping),
+            fast_drop: Arc::clone(&self.coordinator_fast_drop),
+            sender: self.sender.clone(),
         }
     }
 
@@ -2216,6 +2297,13 @@ impl DownloadScheduler {
         self.stop();
     }
 
+    /// Signals shutdown and waits up to `timeout` for the coordinator and its
+    /// workers to exit cleanly. Returns `true` if joined within `timeout`, or
+    /// `false` if wedged SMB/network threads were detached after the deadline.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
+        self.stop_with_timeout(timeout)
+    }
+
     fn stop(&mut self) {
         self.coordinator_stopping.store(true, Ordering::SeqCst);
         let _ = self.sender.send(Message::Shutdown);
@@ -2223,11 +2311,53 @@ impl DownloadScheduler {
             let _ = coordinator.join();
         }
     }
+
+    fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.coordinator_stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+        let Some(coordinator) = self.coordinator.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.coordinator_done;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(done);
+                drop(coordinator);
+                eprintln!(
+                    "download coordinator shutdown timed out after {}ms; detaching",
+                    timeout.as_millis()
+                );
+                return false;
+            }
+            done = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(done);
+        let _ = coordinator.join();
+        true
+    }
 }
+
+const DEFAULT_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const FAST_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl Drop for DownloadScheduler {
     fn drop(&mut self) {
-        self.stop();
+        // Never block indefinitely inside Drop. After an interactive shutdown
+        // timeout has already expired (`signal_fast_drop`), bail out within
+        // 100ms so UI-thread teardown never stalls. Normal drops wait up to 2s
+        // so healthy coordinators exit cleanly and release SQLite handles.
+        let timeout = if self.coordinator_fast_drop.load(Ordering::Acquire) {
+            FAST_DROP_SHUTDOWN_TIMEOUT
+        } else {
+            DEFAULT_DROP_SHUTDOWN_TIMEOUT
+        };
+        let _ = self.stop_with_timeout(timeout);
     }
 }
 
@@ -2235,6 +2365,7 @@ struct CoordinatorControl {
     stopping: Arc<AtomicBool>,
     dem_limits: Arc<AtomicU64>,
     disk_probe: Arc<dyn FreeSpaceProbe>,
+    disk_probe_timeout: Duration,
     disk_log: DiskProbeLogSink,
     network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
     #[cfg(test)]
@@ -2272,10 +2403,12 @@ fn coordinate(
     let mut pending_cancelled: HashMap<(String, String), PendingCancelledFinish> = HashMap::new();
     restore_pending_cancelled_finishes(&store, &mut pending_cancelled, &mut finish_backoff);
     let mut orbit_gate = OrbitRecheckGate::default();
-    let mut disk = CoordinatorDiskGuard::new(
+    let mut disk = CoordinatorDiskGuard::new_with_timeout(
         Arc::clone(&control.disk_probe),
         Arc::clone(&control.disk_log),
+        control.disk_probe_timeout,
     );
+    let mut last_remaining: HashMap<(String, String), Option<u64>> = HashMap::new();
     let mut last_network_check = Instant::now();
     let mut observed_network_generation = control
         .network_policy
@@ -2290,9 +2423,7 @@ fn coordinate(
         // §3.4: the nearest future orbit recheck folds into the existing
         // receive-timeout computation so a due check wakes the coordinator
         // without touching the poll interval constant.
-        let orbit_wake = orbit_gate
-            .next_due(orbit_clock.now_utc_seconds())
-            .map(|due| Duration::from_secs(due - orbit_clock.now_utc_seconds()));
+        let orbit_wake = orbit_wake_duration(&orbit_gate, orbit_clock.now_utc_seconds());
         let timeout = orbit_wake
             .map_or_else(
                 || checkpoints.receive_timeout(Instant::now(), poll_interval),
@@ -2321,8 +2452,17 @@ fn coordinate(
                 return;
             }
             Ok(Message::Progress(progress)) => {
-                // Measured before the Store lock: a slow volume never blocks
-                // Store readers.
+                // Evaluated strictly from cached free space (no blocking probe
+                // on the coordinator thread); stale/missing roots are queued
+                // for the bounded single-flight refresh below.
+                if progress.status == insar_core::DownloadItemStatus::Active {
+                    last_remaining.insert(
+                        (progress.task_id.clone(), progress.item_id.clone()),
+                        progress
+                            .total_bytes
+                            .map(|total| total.saturating_sub(progress.bytes_completed)),
+                    );
+                }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 if let Ok(mut store) = store.lock() {
                     persist_progress(&mut store, &progress);
@@ -2527,6 +2667,7 @@ fn coordinate(
                 false
             }
             Ok(Message::Finished(result)) => {
+                last_remaining.remove(&(result.task_id.clone(), result.item_id.clone()));
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2779,12 +2920,38 @@ fn coordinate(
             Err(RecvTimeoutError::Timeout) => true,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Volumes a scheduling pass asked about are measured here, outside
-        // the Store lock, and that pass is repeated.
-        if disk.refresh_wanted() {
+        // Volumes a scheduling pass or progress sample asked about are measured
+        // here on a bounded single-flight probe thread outside the Store lock,
+        // and that pass is repeated.
+        let disk_refreshed = disk.refresh_wanted_until(&control.stopping);
+        if disk_refreshed {
             run_schedule = true;
         }
         if let Ok(mut store) = store.lock() {
+            if disk_refreshed && !running.is_empty() {
+                let eval_now = Instant::now();
+                let mut low_tasks: Vec<(String, TaskPauseReason)> = Vec::new();
+                for ((task_id, item_id), worker) in &running {
+                    let remaining = last_remaining
+                        .get(&(task_id.clone(), item_id.clone()))
+                        .copied()
+                        .flatten();
+                    if let Some(reason) = disk.evaluate_cached_for_active(
+                        &worker.snapshot.output_root,
+                        remaining,
+                        eval_now,
+                    ) {
+                        low_tasks.push((task_id.clone(), reason));
+                    }
+                }
+                let mut paused_any = false;
+                for (task_id, reason) in low_tasks {
+                    paused_any |= pause_unless_paused(&mut store, &task_id, &reason);
+                }
+                if paused_any {
+                    let _ = reconcile_live_controls(&store, &mut running);
+                }
+            }
             let now = Instant::now();
             if !running.is_empty() {
                 network_watch_active = true;
@@ -3313,20 +3480,10 @@ fn requeue_for_tail_retry(
 /// entirely between two reconcile ticks (a snapshot-only membership check
 /// would never see the intermediate cancelled state).
 fn latest_user_retry_sequence(store: &TaskStore, task_id: &str) -> Option<u64> {
-    let events = match store.list_task_events(task_id) {
-        Ok(events) => events,
-        Err(_) => return None,
-    };
-    events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "retry_task" | "retry_items" | "cancel_task" | "cancel_items"
-            )
-        })
-        .map(|event| event.sequence)
-        .max()
+    store
+        .latest_user_retry_event_sequence(task_id)
+        .ok()
+        .flatten()
 }
 
 /// Item 49 deferral decision for one finished item. Returns the re-enqueued
@@ -3733,8 +3890,12 @@ fn schedule(
     if reconcile_live_controls(store, running).is_err() {
         return;
     }
-    let Ok(stored) = store.load_scheduler_tasks() else {
-        return;
+    let stored = match store.load_scheduler_tasks() {
+        Ok(stored) => stored,
+        Err(error) => {
+            log_scheduler_error("load_scheduler_tasks", None, error.code());
+            return;
+        }
     };
     scans.retain(
         &stored
@@ -3744,7 +3905,7 @@ fn schedule(
     );
     // Item 49: drop tail-retry entries whose task left the schedulable set or
     // whose item settled or was user-held; a user retry starts clean.
-    tail_retries.reconcile(store);
+    tail_retries.reconcile(store, &stored);
     for stored_task in stored {
         schedule_stored_task(
             store,
@@ -4014,8 +4175,12 @@ fn schedule_stored_task(
         event_id: event_id(&runtime.task_id, "activate"),
         occurred_at: timestamp_now(),
     };
-    let Ok(activated) = store.update_scheduler_runtime(&request) else {
-        return;
+    let activated = match store.update_scheduler_runtime(&request) {
+        Ok(activated) => activated,
+        Err(error) => {
+            log_scheduler_error("activate_items", Some(&runtime.task_id), error.code());
+            return;
+        }
     };
     for item_id in claims {
         let key = (task.task_id.clone(), item_id.clone());
@@ -4232,9 +4397,40 @@ fn pause_for_disk_low(
         .is_ok()
 }
 
+fn orbit_wake_duration(orbit_gate: &OrbitRecheckGate, orbit_now: u64) -> Option<Duration> {
+    orbit_gate
+        .next_due(orbit_now)
+        .map(|due| Duration::from_secs(due.saturating_sub(orbit_now)))
+}
+
+fn log_scheduler_error(op: &str, task_id: Option<&str>, code: &str) {
+    static LAST_LOGGED: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let key = match task_id {
+        Some(task_id) => format!("{op}:{task_id}:{code}"),
+        None => format!("{op}:{code}"),
+    };
+    let now = Instant::now();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let should_log = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
+    if should_log {
+        guard.insert(key, now);
+        match task_id {
+            Some(task_id) => {
+                eprintln!("download scheduler {op} failed: task_id={task_id} code={code}")
+            }
+            None => eprintln!("download scheduler {op} failed: code={code}"),
+        }
+    }
+}
+
 /// At the forwarded progress cadence of a writing item, before the Store
-/// lock: the pause reason when the drive is below the floor, counting the
-/// file's unwritten bytes when its size is known.
+/// lock: checks the cached free-space reading (never probing synchronously)
+/// and queues an async single-flight refresh if stale or missing.
 fn disk_reason_while_writing(
     disk: &mut CoordinatorDiskGuard,
     running: &HashMap<(String, String), RunningWorker>,
@@ -4247,7 +4443,12 @@ fn disk_reason_while_writing(
     let remaining = progress
         .total_bytes
         .map(|total| total.saturating_sub(progress.bytes_completed));
-    disk.verdict_while_writing(&progress.task_id, &worker.snapshot.output_root, remaining)
+    disk.cached_verdict_while_writing(
+        &progress.task_id,
+        &worker.snapshot.output_root,
+        remaining,
+        Instant::now(),
+    )
 }
 
 /// Under the Store lock: pause through the user's transition unless the task
@@ -5328,5 +5529,335 @@ mod tests {
         assert_eq!(effective_base_concurrency(true, 0), 0);
         assert_eq!(effective_base_concurrency(false, 4), 4);
         assert_eq!(effective_base_concurrency(false, 2), 2);
+    }
+
+    #[test]
+    fn orbit_wake_duration_saturates_when_clock_advances() {
+        let mut gate = OrbitRecheckGate::default();
+        gate.entries.insert(
+            ("task-1".to_owned(), "item-1".to_owned()),
+            OrbitRecheckEntry {
+                task_id: "task-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                scene_id: "scene-1".to_owned(),
+                acquisition_at: "2026-10-01T00:00:00Z".to_owned(),
+                attempt: 1,
+                next_check_at: 100,
+                waiting: true,
+            },
+        );
+        assert_eq!(orbit_wake_duration(&gate, 95), Some(Duration::from_secs(5)));
+        assert_eq!(orbit_wake_duration(&gate, 100), None);
+        assert_eq!(orbit_wake_duration(&gate, 105), None);
+        assert_eq!(orbit_wake_duration(&gate, u64::MAX), None);
+    }
+
+    #[test]
+    fn tail_retries_reconcile_short_circuits_when_empty_and_uses_scalar_query() {
+        let db = std::env::temp_dir().join(format!(
+            "insar-tail-retry-empty-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = TaskStore::open(&db).expect("open store");
+        let mut book = TailRetryBookkeeping::default();
+        assert!(book.entries.is_empty());
+        // Must return immediately without touching any task rows or task_events.
+        book.reconcile(&store, &[]);
+        assert_eq!(latest_user_retry_sequence(&store, "nonexistent-task"), None);
+        drop(store);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn drop_on_wedged_scheduler_is_bounded_and_stop_token_signals_independently() {
+        struct BlockingWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            cancelled: Arc<AtomicBool>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl DownloadWorker for BlockingWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (m, cv) = &*self.release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    if control.is_cancelled() {
+                        self.cancelled.store(true, Ordering::SeqCst);
+                    }
+                    let (guard, _) = cv.wait_timeout(done, Duration::from_millis(10)).unwrap();
+                    done = guard;
+                }
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-drop-bounded-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker = Arc::new(BlockingWorker {
+            started: Mutex::new(Some(started_tx)),
+            cancelled: Arc::clone(&cancelled),
+            release: Arc::clone(&release),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+
+        let token = scheduler.stop_token();
+        token.signal_stop();
+        let cancel_deadline = Instant::now() + Duration::from_secs(1);
+        while !cancelled.load(Ordering::SeqCst) && Instant::now() < cancel_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "stop_token must cancel worker independently of runtime mutex"
+        );
+
+        // Timed-out shutdown paths mark fast_drop so Drop exits within ~100ms.
+        token.signal_fast_drop();
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "fast Drop on wedged DownloadScheduler must be bounded ({drop_elapsed:?})"
+        );
+
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn normal_drop_waits_past_fast_budget_without_detaching() {
+        struct DelayedCancelWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            exited: Arc<AtomicBool>,
+        }
+        impl DownloadWorker for DelayedCancelWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !control.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Exceed the 100ms fast-drop timeout so normal Drop must use
+                // its bounded 2s budget and wait cleanly instead of detaching.
+                thread::sleep(Duration::from_millis(200));
+                self.exited.store(true, Ordering::SeqCst);
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-normal-drop-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-normal-drop-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker = Arc::new(DelayedCancelWorker {
+            started: Mutex::new(Some(started_tx)),
+            exited: Arc::clone(&exited),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        let done = Arc::clone(&scheduler.coordinator_done);
+
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "normal Drop must wait for worker exit instead of detaching after 100ms ({drop_elapsed:?})"
+        );
+        assert!(
+            *done.0.lock().unwrap(),
+            "normal Drop must wait for coordinator completion ({drop_elapsed:?})"
+        );
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "normal Drop must stay within the 2s bounded budget ({drop_elapsed:?})"
+        );
+        std::fs::remove_file(&db).expect("remove db immediately after clean Drop");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

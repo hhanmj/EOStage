@@ -1127,9 +1127,20 @@ pub fn staging_target_path(staging_dir: &Path, destination: &Path) -> PathBuf {
         .join(format!("{prefix}-{leaf}"))
 }
 
-/// Heuristic slow-volume check identifying network shares, UNC paths, and external mount points.
+/// Heuristic slow-volume check identifying network shares, UNC paths, Windows
+/// mapped remote drives (`DRIVE_REMOTE`), and external mount points.
 pub fn is_slow_target_volume(destination: &Path) -> bool {
     let raw = destination.to_string_lossy();
+    classify_slow_target_volume(&raw, cfg!(target_os = "macos"), || {
+        is_windows_remote_drive(destination)
+    })
+}
+
+pub(crate) fn classify_slow_target_volume(
+    raw: &str,
+    is_macos: bool,
+    is_remote_drive: impl FnOnce() -> bool,
+) -> bool {
     if raw.starts_with("\\\\") || raw.starts_with("//") {
         return true;
     }
@@ -1139,7 +1150,43 @@ pub fn is_slow_target_volume(destination: &Path) -> bool {
         || lower.starts_with("/net/")
         || lower.starts_with("/smb/")
         || lower.starts_with("/cifs/");
-    is_mount_prefix || (cfg!(target_os = "macos") && lower.starts_with("/volumes/"))
+    if is_mount_prefix || (is_macos && lower.starts_with("/volumes/")) {
+        return true;
+    }
+    is_remote_drive()
+}
+
+#[cfg(windows)]
+fn is_windows_remote_drive(destination: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    // WinBase.h DRIVE_REMOTE = 4 (not re-exported by windows-sys 0.61 Storage::FileSystem).
+    const WIN32_DRIVE_REMOTE: u32 = 4;
+
+    let Some(Component::Prefix(prefix)) = destination.components().next() else {
+        return false;
+    };
+    let mut root = prefix.as_os_str().to_owned();
+    let needs_sep = {
+        let text = root.to_string_lossy();
+        !(text.ends_with('\\') || text.ends_with('/'))
+    };
+    if needs_sep {
+        root.push("\\");
+    }
+    let wide = root
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 root path that outlives the call.
+    unsafe { GetDriveTypeW(wide.as_ptr()) == WIN32_DRIVE_REMOTE }
+}
+
+#[cfg(not(windows))]
+fn is_windows_remote_drive(_destination: &Path) -> bool {
+    false
 }
 
 /// Sequentially copies the verified `.part` under `staged_destination` into `final_destination`'s
@@ -1296,5 +1343,37 @@ mod promotion_mapping_tests {
             fs::read(promotion_backup_path_for_qualification_test(&destination)).unwrap(),
             b"previous-valid"
         );
+    }
+
+    #[test]
+    fn classify_slow_target_volume_detects_unc_and_windows_remote_drives() {
+        assert!(classify_slow_target_volume(
+            r"\\server\share\honghe",
+            false,
+            || false
+        ));
+        assert!(classify_slow_target_volume(
+            "//server/share/honghe",
+            false,
+            || false
+        ));
+        assert!(classify_slow_target_volume(
+            r"Z:\Student\Master\HMJ\SBAS\safe_test\honghe",
+            false,
+            || true
+        ));
+        assert!(!classify_slow_target_volume(
+            r"C:\data\honghe",
+            false,
+            || { false }
+        ));
+        assert!(classify_slow_target_volume(
+            "/mnt/nas/honghe",
+            false,
+            || { false }
+        ));
+        let macos_mount = ["", "Volumes", "sample", "data"].join("/");
+        assert!(classify_slow_target_volume(&macos_mount, true, || false));
+        assert!(!classify_slow_target_volume(&macos_mount, false, || false));
     }
 }

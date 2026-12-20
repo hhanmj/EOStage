@@ -344,3 +344,333 @@ fn resume_keeps_the_recorded_file_threshold_and_measures_once() {
     );
     service.shutdown().unwrap();
 }
+
+#[test]
+fn hung_probe_does_not_block_item_resume() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("hung-item-resume");
+    let revision = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "item-resume-task", &fixture.output_root());
+        pause(&mut store, "item-resume-task", None)
+    };
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service
+        .startup()
+        .expect("warm up service before timing item resume");
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let probe = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+
+    let start = Instant::now();
+    let resumed = service
+        .task_item_action_with_bounded_free_space_probe(
+            "item-resume-task".to_owned(),
+            Some(revision),
+            "item-resume-task-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            probe.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("hung item resume probe must fail open");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "item resume hung waiting on free-space probe ({elapsed:?})"
+    );
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_ne!(resumed.status, TaskLifecycleStatus::Paused);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn task_resume_and_item_resume_bypass_corrupt_batch_snapshot_and_negative_cache_hung_probe() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("corrupt-batch-resume");
+    let (revision, rev2) = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "corrupt-batch-task", &fixture.output_root());
+        create_task(&mut store, "corrupt-batch-task-2", &fixture.output_root());
+        (
+            pause(&mut store, "corrupt-batch-task", None),
+            pause(&mut store, "corrupt-batch-task-2", None),
+        )
+    };
+    // Corrupt search_batches.snapshot_json on this throwaway test DB to prove
+    // task_action(Resume) and task_item_action(Resume) never read it.
+    {
+        let conn = rusqlite::Connection::open(fixture.database()).unwrap();
+        conn.execute("DROP TRIGGER search_batches_are_frozen", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE search_batches SET snapshot_json = '{corrupt' WHERE batch_id = 'corrupt-batch-task-batch'",
+            [],
+        )
+        .unwrap();
+    }
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service.startup().expect("warm up service");
+
+    // 1. Top-level task_action(Resume) succeeds despite corrupt search_batches.snapshot_json.
+    let resumed = service
+        .task_action_with_bounded_free_space_probe(
+            "corrupt-batch-task".to_owned(),
+            revision,
+            UnifiedTaskAction::Resume,
+            Arc::new(Volume(10 * GIB)),
+            Duration::from_millis(200),
+        )
+        .expect("task resume must not read search_batches.snapshot_json");
+    assert_ne!(resumed.status, TaskLifecycleStatus::Paused);
+
+    // 2. Pause the single item (leaving task_paused == false) and exercise the
+    // single non-redundant ResumeItems probe path against a hung probe.
+    let paused_item_rev = service
+        .task_item_action(
+            "corrupt-batch-task".to_owned(),
+            Some(resumed.revision),
+            "corrupt-batch-task-item".to_owned(),
+            UnifiedTaskItemAction::Pause,
+        )
+        .expect("pause item")
+        .revision;
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let hung = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+    let first_start = Instant::now();
+    let item_resumed = service
+        .task_item_action_with_bounded_free_space_probe(
+            "corrupt-batch-task".to_owned(),
+            Some(paused_item_rev),
+            "corrupt-batch-task-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("item resume must succeed without search_batches.snapshot_json");
+    let first_elapsed = first_start.elapsed();
+    assert_eq!(
+        hung.calls.load(Ordering::SeqCst),
+        1,
+        "item resume must issue at most one probe"
+    );
+    assert!(
+        first_elapsed < Duration::from_millis(350),
+        "single item resume must not double-pay probe timeout ({first_elapsed:?})"
+    );
+    assert_ne!(item_resumed.status, TaskLifecycleStatus::Paused);
+
+    // 3. Immediately resume a second paused task on the same output volume:
+    // must hit the timeout negative cache (< 60ms) without spawning another probe thread.
+    let second_start = Instant::now();
+    let _ = service
+        .task_item_action_with_bounded_free_space_probe(
+            "corrupt-batch-task-2".to_owned(),
+            Some(rev2),
+            "corrupt-batch-task-2-item".to_owned(),
+            UnifiedTaskItemAction::Resume,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("second item resume must hit timeout negative cache");
+    let second_elapsed = second_start.elapsed();
+    assert_eq!(hung.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        second_elapsed < Duration::from_millis(60),
+        "second resume must hit timeout negative cache immediately ({second_elapsed:?})"
+    );
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn non_paused_and_archived_item_retry_enforce_low_disk_and_bound_hung_probe() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("retry-item-low-disk");
+    let cancel_item = |store: &mut TaskStore, task_id: &str| -> u64 {
+        let rev = store.load_task(task_id).unwrap().unwrap().runtime.revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: rev,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec![format!("{task_id}-item")],
+                },
+                event_id: format!("cancel-{task_id}"),
+                occurred_at: "2026-10-26T00:02:00Z".to_owned(),
+            })
+            .unwrap()
+            .runtime
+            .revision
+    };
+
+    let hung_root = fixture.dir.join("out-hung-retry");
+    let (non_paused_rev, archived_rev, hung_rev) = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "retry-non-paused", &fixture.output_root());
+        let rev1 = cancel_item(&mut store, "retry-non-paused");
+        create_task(&mut store, "retry-archived", &fixture.output_root());
+        let rev2 = cancel_item(&mut store, "retry-archived");
+        create_task(&mut store, "retry-hung", &hung_root);
+        let rev3 = cancel_item(&mut store, "retry-hung");
+        (rev1, rev2, rev3)
+    };
+    {
+        let conn = rusqlite::Connection::open(fixture.database()).unwrap();
+        conn.execute(
+            "INSERT INTO task_history (task_id, archived_at, layout, record_json) \
+             VALUES ('retry-archived', '2026-10-26T00:02:01Z', 'direct', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service.startup().expect("warm up service");
+
+    // 1. Non-paused task single-item Retry MUST refuse on low disk.
+    let err_non_paused = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-non-paused".to_owned(),
+            Some(non_paused_rev),
+            "retry-non-paused-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            Arc::new(Volume(GIB)),
+            Duration::from_millis(200),
+        )
+        .expect_err("non-paused item Retry must refuse on low disk");
+    assert_eq!(err_non_paused.code, "DISK_LOW");
+
+    // 2. Archived task single-item Retry MUST refuse on low disk.
+    let err_archived = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-archived".to_owned(),
+            Some(archived_rev),
+            "retry-archived-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            Arc::new(Volume(GIB)),
+            Duration::from_millis(200),
+        )
+        .expect_err("archived item Retry must refuse on low disk");
+    assert_eq!(err_archived.code, "DISK_LOW");
+
+    // 3. Non-paused item Retry on a hung probe (distinct path) fails open within budget.
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let hung = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+    let start = Instant::now();
+    let retried = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-hung".to_owned(),
+            Some(hung_rev),
+            "retry-hung-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("hung item Retry must fail open within budget");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "hung item Retry exceeded budget ({elapsed:?})"
+    );
+    assert_eq!(hung.calls.load(Ordering::SeqCst), 1);
+    assert_ne!(retried.status, TaskLifecycleStatus::Cancelled);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}
