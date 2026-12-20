@@ -187,9 +187,13 @@ function installSarBridge(overrides?: {
   let currentAoi = defaultAoi;
   let currentGeometry = defaultGeometry;
   let currentAoiName = overrides?.aoiDisplayName ?? "Honghe AOI";
+  let currentKind: "tauri" | "browser_fixture" = "tauri";
 
   registerTestDesktopShellBridge({
     ...base,
+    get kind() {
+      return currentKind;
+    },
     application: {
       ...base.application,
       getRuntimeComponents: async () => ({
@@ -332,6 +336,9 @@ function installSarBridge(overrides?: {
   return {
     demCalls,
     gacosPlanCalls,
+    setBridgeKind(nextKind: "tauri" | "browser_fixture") {
+      currentKind = nextKind;
+    },
     setLiveAoi(nextBbox: typeof defaultAoi, nextGeometry: Record<string, unknown>, nextName: string) {
       currentAoi = nextBbox;
       currentGeometry = nextGeometry;
@@ -741,4 +748,139 @@ test("Round-1 Finding 1: Companion GACOS & DEM inputs stay frozen across mid-fli
     );
   });
   assert.equal(demCalls.length, 0, "DEM must never download the switched live AOI [110, 35, 111, 36]");
+});
+
+test("PR #109 P2-1: Inline-login retry preserves confirmed DEM and frozen companion inputs", async () => {
+  let attempt = 0;
+  const frozenGeom = {
+    type: "Polygon",
+    coordinates: [[[102.5, 23.0], [103.5, 23.0], [103.5, 24.0], [102.5, 24.0], [102.5, 23.0]]],
+  };
+  const { demCalls, gacosPlanCalls, setBridgeKind, setLiveAoi } = installSarBridge({
+    workingAoi: { west: 102.5, south: 23.0, east: 103.5, north: 24.0, crs: "EPSG:4326" },
+    workingGeometry: frozenGeom,
+    aoiDisplayName: "Original Honghe AOI",
+    onCreateTask: async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        // Flip bridge kind to browser_fixture so InplaceLoginCard renders its
+        // simulated inline-login submit button ("立即登录") that invokes onSuccess.
+        setBridgeKind("browser_fixture");
+        throw {
+          code: "LOGIN_REQUIRED",
+          message_zh: "需要登录 Earthdata 账号以继续下载",
+          retryable: true,
+          needs_account: "earthdata",
+          needs_user_confirmation: false,
+        };
+      }
+      return { task_id: "task-login-retry-2", revision: 1, status: "queued", created: true };
+    },
+  });
+
+  const view = await renderWorkbench();
+  fireEvent.click(rowDownload(view, 1));
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByTestId("confirm-checkbox-gacos"));
+  fireEvent.click(within(dialog).getByTestId("confirm-checkbox-dem"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+
+  const loginDialog = await view.findByRole("dialog", { name: "数据中心账户授权" });
+
+  // Mutate live AOI while inline login is pending (same batch/generation)
+  setLiveAoi(
+    { west: 110.0, south: 35.0, east: 111.0, north: 36.0, crs: "EPSG:4326" },
+    {
+      type: "Polygon",
+      coordinates: [[[110.0, 35.0], [111.0, 35.0], [111.0, 36.0], [110.0, 36.0], [110.0, 35.0]]],
+    },
+    "Switched AOI",
+  );
+
+  fireEvent.click(within(loginDialog).getByRole("button", { name: "立即登录" }));
+  // Restore tauri kind so onSuccessInlineLogin routes executeDownloadTask through the test bridge.
+  setBridgeKind("tauri");
+
+  await waitFor(() => assert.equal(attempt, 2), { timeout: 4000 });
+  await waitFor(() => assert.equal(gacosPlanCalls.length, 1), { timeout: 4000 });
+
+  const gacosOpts = gacosPlanCalls[0].options as {
+    selected_scene_ids: string[];
+    aoi_name: string;
+    aoi_geojson: Record<string, unknown>;
+    scenes: Array<{ acquisition_datetime?: string }>;
+  };
+  assert.deepEqual(gacosOpts.selected_scene_ids, ["s1-item-1"]);
+  assert.equal(gacosOpts.aoi_name, "Original Honghe AOI");
+  assert.deepEqual(gacosOpts.aoi_geojson, frozenGeom);
+  assert.equal(gacosOpts.scenes[0]?.acquisition_datetime, "2026-10-31T03:26:01Z");
+
+  // DEM inclusion and its frozen Honghe bbox must also survive inline-login retry
+  await waitFor(() => {
+    assert.ok(
+      view.container.textContent?.includes("伴随 DEM 范围与当前研究区 AOI 不一致"),
+      "expected fail-closed DEM_AOI_BBOX_STALE notice proving DEM and frozen bbox survived inline-login retry",
+    );
+  }, { timeout: 4000 });
+  assert.equal(demCalls.length, 0, "DEM must never download the switched live AOI [110, 35, 111, 36]");
+});
+
+test("PR #109 P2-2: ProgressNotificationHost releases cancel-owned timer pause on settlement", async () => {
+  // Case A: leave card while cancel is pending -> after cancel rejects, timer resumes and auto-dismisses
+  let rejectA!: (err: Error) => void;
+  const viewA = render(
+    <ProgressNotificationHost
+      tasks={[makeQueuedDemTask({ task_id: "dem-cancel-leave" })]}
+      pendingPreparations={[]}
+      autoDismissMs={120}
+      exitAnimationMs={0}
+      onCancelTask={() => new Promise<void>((_, reject) => { rejectA = reject; })}
+    />,
+  );
+  const cardA = viewA.getByTestId("progress-notification-card");
+  fireEvent.mouseEnter(cardA);
+  fireEvent.click(within(cardA).getByRole("button", { name: "取消" }));
+  fireEvent.mouseLeave(cardA);
+
+  await new Promise((r) => setTimeout(r, 320));
+  assert.ok(viewA.queryByTestId("progress-notification-card"), "card must stay visible while cancel is pending");
+
+  rejectA(new Error("cancel failed"));
+  await waitFor(
+    () => assert.equal(viewA.queryByTestId("progress-notification-card"), null),
+    { timeout: 1500 },
+  );
+
+  // Case B: keep pointer on card while cancel is pending -> after cancel rejects, card stays paused until mouseLeave
+  cleanup();
+  let rejectB!: (err: Error) => void;
+  const viewB = render(
+    <ProgressNotificationHost
+      tasks={[makeQueuedDemTask({ task_id: "dem-cancel-hover" })]}
+      pendingPreparations={[]}
+      autoDismissMs={120}
+      exitAnimationMs={0}
+      onCancelTask={() => new Promise<void>((_, reject) => { rejectB = reject; })}
+    />,
+  );
+  const cardB = viewB.getByTestId("progress-notification-card");
+  fireEvent.mouseEnter(cardB);
+  fireEvent.click(within(cardB).getByRole("button", { name: "取消" }));
+
+  rejectB(new Error("cancel failed"));
+  await waitFor(() => {
+    const retryBtn = within(cardB).getByRole("button", { name: "取消" }) as HTMLButtonElement;
+    assert.equal(retryBtn.disabled, false);
+  });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.ok(
+    viewB.queryByTestId("progress-notification-card"),
+    "card must stay paused while pointer genuinely remains on card",
+  );
+
+  fireEvent.mouseLeave(cardB);
+  await waitFor(
+    () => assert.equal(viewB.queryByTestId("progress-notification-card"), null),
+    { timeout: 1500 },
+  );
 });

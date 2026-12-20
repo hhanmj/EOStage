@@ -366,7 +366,7 @@ export function ProgressNotificationHost({
       if (autoDismissedPhases.has(`task:${t.task_id}:${t.status}`)) return false;
       const finishedAt = tracking.completedTaskAt.get(t.task_id);
       if (finishedAt == null) return false;
-      if (pausedCardIds.has(`task:${t.task_id}`)) return true;
+      if (pausedCardIds.has(`task:${t.task_id}`) || cancellingCardIds.has(`task:${t.task_id}`)) return true;
       return nowMs - finishedAt < terminalFallbackTtl(t.status);
     });
     const hasRunningPrep = pendingPreparations.some(
@@ -382,7 +382,7 @@ export function ProgressNotificationHost({
       if (w.status !== "completed" && w.status !== "failed") return false;
       if (autoDismissedPhases.has(`lw:${w.id}:${w.status}`)) return false;
       const finishedAt = w.finishedAtMs ?? w.updatedAtMs;
-      if (pausedCardIds.has(`lw:${w.id}`)) return true;
+      if (pausedCardIds.has(`lw:${w.id}`) || cancellingCardIds.has(`lw:${w.id}`)) return true;
       return nowMs - finishedAt < terminalFallbackTtl(w.status);
     });
     return (
@@ -400,6 +400,7 @@ export function ProgressNotificationHost({
     dismissedPrepIds,
     autoDismissedPhases,
     pausedCardIds,
+    cancellingCardIds,
     nowMs,
     terminalFallbackTtl,
     tracking,
@@ -422,14 +423,14 @@ export function ProgressNotificationHost({
         continue;
       }
       if (item.status === "completed" || item.status === "failed") {
-        if (pausedCardIds.has(`lw:${item.id}`)) continue;
+        if (pausedCardIds.has(`lw:${item.id}`) || cancellingCardIds.has(`lw:${item.id}`)) continue;
         const finishedAt = item.finishedAtMs ?? item.updatedAtMs;
         if (nowMs - finishedAt >= terminalFallbackTtl(item.status)) {
           dismissLongWork(item.id);
         }
       }
     }
-  }, [longWorks, nowMs, pausedCardIds, terminalFallbackTtl]);
+  }, [longWorks, nowMs, pausedCardIds, cancellingCardIds, terminalFallbackTtl]);
 
   const cards = useMemo<ProjectedCard[]>(() => {
     if (suppressAll) return [];
@@ -455,7 +456,9 @@ export function ProgressNotificationHost({
       const justFinished =
         (task.status === "completed" || task.status === "failed") &&
         completedAt != null &&
-        (pausedCardIds.has(cardId) || nowMs - completedAt < terminalFallbackTtl(task.status));
+        (pausedCardIds.has(cardId) ||
+          cancellingCardIds.has(cardId) ||
+          nowMs - completedAt < terminalFallbackTtl(task.status));
       if (!isRunning && !justFinished) continue;
 
       const parsedCreated = task.created_at ? Date.parse(task.created_at) : NaN;
@@ -652,7 +655,11 @@ export function ProgressNotificationHost({
       }
       if (item.status === "completed" || item.status === "failed") {
         const finishedAt = item.finishedAtMs ?? item.updatedAtMs;
-        if (!pausedCardIds.has(cardId) && nowMs - finishedAt >= terminalFallbackTtl(item.status)) {
+        if (
+          !pausedCardIds.has(cardId) &&
+          !cancellingCardIds.has(cardId) &&
+          nowMs - finishedAt >= terminalFallbackTtl(item.status)
+        ) {
           continue;
         }
       }
@@ -720,6 +727,7 @@ export function ProgressNotificationHost({
     dismissedPrepIds,
     autoDismissedPhases,
     pausedCardIds,
+    cancellingCardIds,
     terminalFallbackTtl,
     onDismissTaskNotification,
     onCancelTask,
@@ -728,14 +736,8 @@ export function ProgressNotificationHost({
     onOpenDownloads,
   ]);
 
-  const pauseCardTimer = useCallback(
+  const stopCardAutoTimer = useCallback(
     (cardId: string) => {
-      setPausedCardIds((prev) => {
-        if (prev.has(cardId)) return prev;
-        const copy = new Set(prev);
-        copy.add(cardId);
-        return copy;
-      });
       clearCardExitTimer(cardId);
       setExitingCardIds((prev) => {
         if (!prev.has(cardId)) return prev;
@@ -755,8 +757,20 @@ export function ProgressNotificationHost({
     [clearCardExitTimer]
   );
 
+  const pauseCardTimer = useCallback(
+    (cardId: string) => {
+      setPausedCardIds((prev) => {
+        if (prev.has(cardId)) return prev;
+        const copy = new Set(prev);
+        copy.add(cardId);
+        return copy;
+      });
+      stopCardAutoTimer(cardId);
+    },
+    [stopCardAutoTimer]
+  );
+
   const resumeCardTimer = useCallback((cardId: string) => {
-    if (cancellingCardIdsRef.current.has(cardId)) return;
     setPausedCardIds((prev) => {
       if (!prev.has(cardId)) return prev;
       const copy = new Set(prev);
@@ -769,7 +783,10 @@ export function ProgressNotificationHost({
     (cardId: string, onCancel: () => void | Promise<void>) => {
       if (cancellingCardIdsRef.current.has(cardId)) return;
       cancellingCardIdsRef.current.add(cardId);
-      pauseCardTimer(cardId);
+      // Pause the timer via cancellation ownership without polluting
+      // hover/focus pause state so a leave/blur during cancellation is
+      // reflected cleanly once settlement completes.
+      stopCardAutoTimer(cardId);
       setCancellingCardIds((prev) => {
         if (prev.has(cardId)) return prev;
         const copy = new Set(prev);
@@ -805,7 +822,7 @@ export function ProgressNotificationHost({
           });
         });
     },
-    [pauseCardTimer]
+    [stopCardAutoTimer]
   );
 
   useEffect(() => {
@@ -862,7 +879,7 @@ export function ProgressNotificationHost({
       }
 
       const entry = cardTimersRef.current.get(card.id)!;
-      if (pausedCardIds.has(card.id) || exitingCardIds.has(card.id)) {
+      if (pausedCardIds.has(card.id) || cancellingCardIds.has(card.id) || exitingCardIds.has(card.id)) {
         continue;
       }
       if (entry.timerId === null) {
@@ -874,7 +891,7 @@ export function ProgressNotificationHost({
           if (!current || current.phaseKey !== targetPhase) return;
           current.timerId = null;
           current.startedAtMs = null;
-          if (pausedCardIdsRef.current.has(card.id)) return;
+          if (pausedCardIdsRef.current.has(card.id) || cancellingCardIdsRef.current.has(card.id)) return;
           triggerSmoothExit(card.id, () => {
             setAutoDismissedPhases((prev) => {
               if (prev.has(targetPhase)) return prev;
@@ -891,6 +908,7 @@ export function ProgressNotificationHost({
     cards,
     autoDismissMs,
     pausedCardIds,
+    cancellingCardIds,
     exitingCardIds,
     clearCardExitTimer,
     triggerSmoothExit,

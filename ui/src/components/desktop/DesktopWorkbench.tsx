@@ -1683,10 +1683,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const [searchProgress, setSearchProgress] = useState<SearchProgress | null>(null);
   const [rowStates, setRowStates] = useState<Map<string, RowTaskState>>(new Map());
   const [pendingRetryAction, setPendingRetryAction] = useState<
-    | { batchId: string; revision: number; itemIds: string[]; outputRoot: string;
-        concurrency: number; layout: DownloadAcquisitionDraft["layout"]; scope: "row" | "checked" | "all_matching";
-        excludedItemIds?: string[]; selectionDigest?: string; admissibleCount?: number;
-        generation: number; includePreciseOrbit?: boolean; includeGacos?: boolean }
+    | {
+        batchId: string;
+        revision: number;
+        itemIds: string[];
+        outputRoot: string;
+        concurrency: number;
+        layout: DownloadAcquisitionDraft["layout"];
+        scope: "row" | "checked" | "all_matching";
+        excludedItemIds?: string[];
+        selectionDigest?: string;
+        admissibleCount?: number;
+        generation: number;
+        includePreciseOrbit?: boolean;
+        includeDem?: boolean;
+        demConvertToWgs84Ellipsoid?: boolean;
+        demExportSarscape?: boolean;
+        demExtentMode?: CompanionState["extentMode"];
+        demTargetAoi?: Bbox | null;
+        demScenesSnapshot?: SceneRow[];
+        includeGacos?: boolean;
+        gacosExtentMode?: CompanionState["extentMode"];
+        gacosScenesSnapshot?: SceneRow[];
+        gacosStudyAreaName?: string;
+        gacosStudyAreaGeometry?: Record<string, unknown> | null;
+        gacosStudyAreaBbox?: Bbox | null;
+        overrideResourceId?: string | null;
+        opticalDelivery?: OpticalConfirmationDelivery;
+        reacquireRequested?: boolean;
+      }
     | null
   >(null);
   const [inlineLoginError, setInlineLoginError] = useState<TypedError | null>(() => {
@@ -8688,7 +8713,35 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (generation === sourceSwitchGenerationRef.current && displayedBatchRef.current === batchId
           && current?.batch_id === batchId && current.revision === revision) {
           setDownloadDrawerOpen(false);
-          setPendingRetryAction({ batchId, revision, itemIds: [...itemIds], excludedItemIds: excludedItemIds ? [...excludedItemIds] : undefined, selectionDigest, admissibleCount, outputRoot, concurrency, layout, includePreciseOrbit, includeGacos, scope, generation });
+          setPendingRetryAction({
+            batchId,
+            revision,
+            itemIds: [...itemIds],
+            excludedItemIds: excludedItemIds ? [...excludedItemIds] : undefined,
+            selectionDigest,
+            admissibleCount,
+            outputRoot,
+            concurrency,
+            layout,
+            includePreciseOrbit,
+            includeDem,
+            demConvertToWgs84Ellipsoid: effectiveDemWgs84,
+            demExportSarscape: effectiveDemSarscape,
+            demExtentMode: effectiveDemExtentMode,
+            demTargetAoi: effectiveDemTargetAoi,
+            demScenesSnapshot: effectiveDemScenes,
+            includeGacos,
+            gacosExtentMode: effectiveGacosExtentMode,
+            gacosScenesSnapshot: effectiveGacosScenes,
+            gacosStudyAreaName: effectiveGacosStudyAreaName,
+            gacosStudyAreaGeometry: effectiveGacosStudyAreaGeometry,
+            gacosStudyAreaBbox: effectiveGacosStudyAreaBbox,
+            scope,
+            overrideResourceId: currentResourceId,
+            opticalDelivery,
+            reacquireRequested,
+            generation,
+          });
           const isCompanionTriggered = Boolean(includePreciseOrbit || includeGacos);
           if (isCompanionTriggered) {
             try {
@@ -14220,7 +14273,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 if (retry && retry.generation === sourceSwitchGenerationRef.current
                   && displayedBatchRef.current === retry.batchId
                   && current?.batch_id === retry.batchId && current.revision === retry.revision) {
-                  await executeDownloadTask(retry);
+                  const { generation: _generation, ...retryRequest } = retry;
+                  await executeDownloadTask(retryRequest);
                 }
               }}
               onOpenSettings={(accountId) => {
