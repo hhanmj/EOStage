@@ -658,6 +658,7 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     detectedEnabled: "Detected {count} adjacent group(s) ({summary}) · {filename}",
     detectedDisabled: "Detected {count} adjacent group(s) ({summary}) · Keep separate _SUBSET.h5",
     l1Banner: "Detected same-pass frames ({summary}); subsets will be grouped with multiframe_manifest.json.",
+    ambiguousDuplicateWarning: "Conflicting duplicate frame slot(s) detected ({frames}); auto-selection and stitching skipped. Keep one version and retry.",
   },
   mapAttribution: {
     tianditu: "Tianditu",

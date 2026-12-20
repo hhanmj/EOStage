@@ -1161,3 +1161,60 @@ test("Item 102: non-RSLC L1 adjacent same-pass frames (RIFG) keep pass-grouped b
   assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
   assert.ok(view.getByText(/F073\+F074/) !== null);
 });
+
+test("Item 112: Bhoonidhi S-Band scenes with wrapper/nested canonical IDs activate concat toggle and flag ambiguous duplicates", () => {
+  const s74 =
+    "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+  const s75 =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+  const s75Conflict =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00501_M_F_I_001";
+
+  const wrappedA = makeNisarScene(1);
+  wrappedA.scene_id = "bhoonidhi-item-074";
+  wrappedA.product_id = "opaque-074";
+  wrappedA.native_metadata = { properties: { ID: `bhoonidhi:${s74}` } };
+
+  const wrappedB = makeNisarScene(2);
+  wrappedB.scene_id = "bhoonidhi-item-075";
+  wrappedB.product_id = `isro.nrsc.bhoonidhi/${s75}.h5`;
+  wrappedB.native_metadata = {};
+
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[wrappedA, wrappedB]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(view.getByTestId("nisar-multiframe-rslc-concat-toggle") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-ambiguous-warning") === null);
+  view.unmount();
+
+  // Adding a conflicting duplicate version on frame 75 suppresses concat toggle and shows warning.
+  const wrappedBConflict = makeNisarScene(3);
+  wrappedBConflict.scene_id = "bhoonidhi-item-075-v2";
+  wrappedBConflict.product_id = s75Conflict;
+  wrappedBConflict.native_metadata = {};
+
+  const viewConflict = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[wrappedA, wrappedB, wrappedBConflict]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(viewConflict.queryByTestId("nisar-multiframe-rslc-concat-toggle") === null);
+  assert.ok(viewConflict.getByTestId("nisar-multiframe-ambiguous-warning") !== null);
+  viewConflict.unmount();
+});

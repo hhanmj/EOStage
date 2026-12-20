@@ -3600,9 +3600,35 @@ pub fn execute_nisar_rslc_concat(
         raw_files.push(f);
     }
 
-    // 1. Uniform band & level check across all inputs.
-    let primary_band =
-        detect_science_band(&raw_files[0], &req.band).map_err(NisarRslcConcatError::Io)?;
+    // 1. Strict declared band & unique HDF5 science root check across all inputs.
+    let declared_band_norm = match req.band.trim().to_ascii_uppercase().as_str() {
+        "S" | "S-BAND" | "SSAR" => Some("SSAR"),
+        "L" | "L-BAND" | "LSAR" => Some("LSAR"),
+        "" => None,
+        other => {
+            return Err(NisarRslcConcatError::Io(format!(
+                "NISAR_SCIENCE_ROOT_BAND_INVALID: 无效的波段声明 '{other}'，仅支持 L/LSAR 或 S/SSAR"
+            )));
+        }
+    };
+    let primary_band = match detect_science_band(&raw_files[0], &req.band) {
+        Ok(b) => b,
+        Err(err) if err.starts_with("NISAR_SCIENCE_ROOT_BAND_MISMATCH") => {
+            if let (Some(expected), Ok(actual)) =
+                (declared_band_norm, detect_science_band(&raw_files[0], ""))
+            {
+                return Err(NisarRslcConcatError::MixedBandOrLevel {
+                    expected_band: expected.to_owned(),
+                    expected_level: "RSLC".to_owned(),
+                    actual_band: actual,
+                    actual_level: "RSLC".to_owned(),
+                    path: req.input_paths[0].display().to_string(),
+                });
+            }
+            return Err(NisarRslcConcatError::Io(err));
+        }
+        Err(err) => return Err(NisarRslcConcatError::Io(err)),
+    };
     let primary_level = detect_product_level_in_file(&raw_files[0], &primary_band, "RSLC");
     if primary_level != "RSLC" {
         return Err(NisarRslcConcatError::UnsupportedLevel {
@@ -3610,7 +3636,7 @@ pub fn execute_nisar_rslc_concat(
         });
     }
     for (i, f) in raw_files.iter().enumerate().skip(1) {
-        let band = detect_science_band(f, &primary_band).map_err(NisarRslcConcatError::Io)?;
+        let band = detect_science_band(f, "").map_err(NisarRslcConcatError::Io)?;
         let level = detect_product_level_in_file(f, &band, "RSLC");
         if band != primary_band || level != "RSLC" {
             return Err(NisarRslcConcatError::MixedBandOrLevel {
@@ -3710,6 +3736,10 @@ pub fn execute_nisar_rslc_concat(
                 || rt.track != ct.track
                 || rt.direction != ct.direction
                 || rt.product_level != ct.product_level
+                || rt.bandwidth_or_mode != ct.bandwidth_or_mode
+                || (!rt.polarization_mode.is_empty()
+                    && !ct.polarization_mode.is_empty()
+                    && rt.polarization_mode != ct.polarization_mode)
             {
                 return Err(NisarRslcConcatError::PassMismatch {
                     reason: format!(
@@ -3985,8 +4015,8 @@ pub fn execute_nisar_rslc_concat(
         let mut sr_lists: Vec<Vec<f64>> = Vec::with_capacity(ordered_files.len());
         let mut dr_list: Vec<f64> = Vec::with_capacity(ordered_files.len());
         let mut pol_sets: Vec<BTreeSet<String>> = Vec::with_capacity(ordered_files.len());
-        let mut ref_cf: Option<f64> = None;
-        let mut ref_bw: Option<f64> = None;
+        let mut ref_cf: Option<Option<f64>> = None;
+        let mut ref_bw: Option<Option<f64>> = None;
 
         for (pos, f) in ordered_files.iter().enumerate() {
             let fg_path = format!("/science/{primary_band}/RSLC/swaths/{freq_name}");
@@ -4020,8 +4050,21 @@ pub fn execute_nisar_rslc_concat(
                     reason: e,
                 },
             )?;
-            if let Some(cf) = read_scalar_f64(&fg, "processedCenterFrequency") {
-                if let Some(rcf) = ref_cf {
+            let cf_opt = read_scalar_f64(&fg, "processedCenterFrequency");
+            if let Some(cf) = cf_opt {
+                if !cf.is_finite() || cf <= 0.0 {
+                    return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                        frequency: freq_name.clone(),
+                        reason: format!(
+                            "invalid processedCenterFrequency {cf} in {}",
+                            frames[pos].granule_id
+                        ),
+                    });
+                }
+            }
+            match (ref_cf, cf_opt) {
+                (None, val) => ref_cf = Some(val),
+                (Some(Some(rcf)), Some(cf)) => {
                     if (cf - rcf).abs() / rcf.max(1.0) > FREQ_BW_REL_TOL {
                         return Err(NisarRslcConcatError::IncompatibleRangeGrid {
                             frequency: freq_name.clone(),
@@ -4031,12 +4074,33 @@ pub fn execute_nisar_rslc_concat(
                             ),
                         });
                     }
-                } else {
-                    ref_cf = Some(cf);
+                }
+                (Some(None), None) => {}
+                (Some(expected), actual) => {
+                    return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                        frequency: freq_name.clone(),
+                        reason: format!(
+                            "processedCenterFrequency presence mismatch {:?} vs {:?} in {}",
+                            expected, actual, frames[pos].granule_id
+                        ),
+                    });
                 }
             }
-            if let Some(bw) = read_scalar_f64(&fg, "processedRangeBandwidth") {
-                if let Some(rbw) = ref_bw {
+            let bw_opt = read_scalar_f64(&fg, "processedRangeBandwidth");
+            if let Some(bw) = bw_opt {
+                if !bw.is_finite() || bw <= 0.0 {
+                    return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                        frequency: freq_name.clone(),
+                        reason: format!(
+                            "invalid processedRangeBandwidth {bw} in {}",
+                            frames[pos].granule_id
+                        ),
+                    });
+                }
+            }
+            match (ref_bw, bw_opt) {
+                (None, val) => ref_bw = Some(val),
+                (Some(Some(rbw)), Some(bw)) => {
                     if (bw - rbw).abs() / rbw.max(1.0) > FREQ_BW_REL_TOL {
                         return Err(NisarRslcConcatError::IncompatibleRangeGrid {
                             frequency: freq_name.clone(),
@@ -4046,8 +4110,16 @@ pub fn execute_nisar_rslc_concat(
                             ),
                         });
                     }
-                } else {
-                    ref_bw = Some(bw);
+                }
+                (Some(None), None) => {}
+                (Some(expected), actual) => {
+                    return Err(NisarRslcConcatError::IncompatibleRangeGrid {
+                        frequency: freq_name.clone(),
+                        reason: format!(
+                            "processedRangeBandwidth presence mismatch {:?} vs {:?} in {}",
+                            expected, actual, frames[pos].granule_id
+                        ),
+                    });
                 }
             }
 
@@ -11526,5 +11598,278 @@ mod tests {
         })
         .expect("env-driven RSLC concat failed");
         println!("{}", serde_json::to_string_pretty(&res).unwrap());
+    }
+
+    #[test]
+    fn ssar_compact_pol_rslc_concat_and_strict_negative_guards() {
+        let _lock = lock_hdf5_test();
+        let dir = test_temp_dir("ssar_compact_pol_concat");
+        let out_dir = dir.join("out");
+        let g74 = "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+        let g75 = "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+        let p74 = dir.join(format!("{g74}_SUBSET.h5"));
+        let p75 = dir.join(format!("{g75}_SUBSET.h5"));
+
+        write_synth_rslc(&SynthFrameSpec {
+            path: p74.clone(),
+            band: "SSAR",
+            granule_id: g74,
+            frame_number: 74,
+            track: 77,
+            pass_dir: "Descending",
+            epoch_units: "seconds since 2026-10-05T00:00:00",
+            az_start_s: 0.0,
+            az_len: 16,
+            dt: 0.1,
+            sr_start_m: 800_000.0,
+            sr_len: 12,
+            dr: 4.0,
+            freqs: &["frequencyA"],
+            pols: &["RH", "RV"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [75.0, 20.0, 76.0, 21.0],
+            center_freq_hz: 3.2e9,
+            range_bw_hz: 37.5e6,
+            valid_sample_range: [0, 12],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-10-05T13:14:50.000000000",
+            ident_end_utc: "2026-10-05T13:15:27.000000000",
+        });
+        write_synth_rslc(&SynthFrameSpec {
+            path: p75.clone(),
+            band: "SSAR",
+            granule_id: g75,
+            frame_number: 75,
+            track: 77,
+            pass_dir: "Descending",
+            epoch_units: "seconds since 2026-10-05T00:00:00",
+            az_start_s: 1.0,
+            az_len: 16,
+            dt: 0.1,
+            sr_start_m: 800_000.0,
+            sr_len: 12,
+            dr: 4.0,
+            freqs: &["frequencyA"],
+            pols: &["RH", "RV"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [75.0, 19.0, 76.0, 20.0],
+            center_freq_hz: 3.2e9,
+            range_bw_hz: 37.5e6,
+            valid_sample_range: [0, 12],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-10-05T13:15:23.000000000",
+            ident_end_utc: "2026-10-05T13:15:59.000000000",
+        });
+
+        // 1. Positive: SSAR A-only compact-pol RH/RV along-track concat succeeds.
+        let res = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74.clone(), p75.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![74, 75],
+            source_granule_ids: vec![g74.to_owned(), g75.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir.clone(),
+            output_filename: None,
+        })
+        .expect("SSAR compact-pol RH/RV RSLC concat must succeed");
+        assert!(res.output_filename.contains("_F074-075_"));
+        assert!(res.output_filename.ends_with("_CONCAT_SUBSET.h5"));
+        assert_eq!(res.total_azimuth_lines, 26);
+
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        assert!(out_h5.group("/science/SSAR/RSLC/swaths/frequencyA").is_ok());
+        assert!(out_h5.group("/science/LSAR").is_err());
+        let fa = out_h5
+            .group("/science/SSAR/RSLC/swaths/frequencyA")
+            .unwrap();
+        for pol in ["RH", "RV"] {
+            let ds = fa.dataset(pol).unwrap();
+            assert_eq!(ds.shape(), vec![26, 12]);
+            let (_, bytes, _) = read_dataset_raw_bytes(&ds).unwrap();
+            let mut nonzero = 0usize;
+            for chunk in bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                assert!(v.is_finite(), "non-finite sample in SSAR {pol}");
+                if v != 0.0 {
+                    nonzero += 1;
+                }
+            }
+            assert!(nonzero > 0, "SSAR {pol} must contain nonzero complex data");
+        }
+        // Self-describing synthesis metadata under /science/SSAR/identification
+        let ident = out_h5.group("/science/SSAR/identification").unwrap();
+        assert!(ident.attr("eostageConcatFrameCount").is_ok());
+        assert!(ident.dataset("eostage_concat_identity").is_ok());
+        // Check seam continuity: overlap row 10 in output equals row 10 in frame 74.
+        let (_, out_rh, _) = read_dataset_raw_bytes(&fa.dataset("RH").unwrap()).unwrap();
+        let f74_h5 = H5File::open(&p74).unwrap();
+        let (_, f74_rh, _) = read_dataset_raw_bytes(
+            &f74_h5
+                .dataset("/science/SSAR/RSLC/swaths/frequencyA/RH")
+                .unwrap(),
+        )
+        .unwrap();
+        let row_bytes = 12 * 8;
+        assert_eq!(
+            &out_rh[10 * row_bytes..11 * row_bytes],
+            &f74_rh[10 * row_bytes..11 * row_bytes],
+            "seam row must preserve exact complex samples across SSAR frame boundary"
+        );
+        drop(out_h5);
+        drop(f74_h5);
+
+        // 2. Negative: declared L-Band on SSAR-only files MUST fail (no silent fallback!).
+        let neg_out = dir.join("neg_out");
+        let err_declared = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74.clone(), p75.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![74, 75],
+            source_granule_ids: vec![g74.to_owned(), g75.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_declared,
+                NisarRslcConcatError::MixedBandOrLevel {
+                    ref expected_band,
+                    ref actual_band,
+                    ..
+                } if expected_band == "LSAR" && actual_band == "SSAR"
+            ),
+            "unexpected error: {err_declared:?}"
+        );
+        assert!(!neg_out.exists(), "zero side effects before rejection");
+
+        // 3. Negative: mixed LSAR + SSAR pair MUST fail with MixedBandOrLevel.
+        let l75 = "NISAR_L1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+        let pl75 = dir.join(format!("{l75}_SUBSET.h5"));
+        write_synth_rslc(&SynthFrameSpec {
+            path: pl75.clone(),
+            band: "LSAR",
+            granule_id: l75,
+            frame_number: 75,
+            track: 77,
+            pass_dir: "Descending",
+            epoch_units: "seconds since 2026-10-05T00:00:00",
+            az_start_s: 1.0,
+            az_len: 16,
+            dt: 0.1,
+            sr_start_m: 800_000.0,
+            sr_len: 12,
+            dr: 4.0,
+            freqs: &["frequencyA"],
+            pols: &["RH", "RV"],
+            use_complex32: false,
+            phase_shift_rad: 0.0,
+            noise_amp: 0.0,
+            flip_quats: false,
+            orbit_pos_offset_m: 0.0,
+            geo_sr_jitter_m: 0.0,
+            geo_bbox: [75.0, 19.0, 76.0, 20.0],
+            center_freq_hz: 3.2e9,
+            range_bw_hz: 37.5e6,
+            valid_sample_range: [0, 12],
+            has_exc_flag: 0,
+            ident_start_utc: "2026-10-05T13:15:23.000000000",
+            ident_end_utc: "2026-10-05T13:15:59.000000000",
+        });
+        let err_mixed = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74.clone(), pl75],
+            product_level: "RSLC".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![74, 75],
+            source_granule_ids: vec![g74.to_owned(), l75.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err_mixed,
+                NisarRslcConcatError::MixedBandOrLevel {
+                    ref expected_band,
+                    ref actual_band,
+                    ..
+                } if expected_band == "SSAR" && actual_band == "LSAR"
+            ),
+            "unexpected error: {err_mixed:?}"
+        );
+
+        // 4. Negative: bandwidth token mismatch (3700 vs 2500) MUST fail with PassMismatch.
+        let g75_2500 = "NISAR_S1_PR_RSLC_032_077_D_075_2500_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+        let err_bw_tok = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74.clone(), p75.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![74, 75],
+            source_granule_ids: vec![g74.to_owned(), g75_2500.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_bw_tok, NisarRslcConcatError::PassMismatch { .. }),
+            "expected PassMismatch for bandwidth token mismatch, got {err_bw_tok:?}"
+        );
+
+        // 5. Negative: non-adjacent seam break (F074 + F076) MUST fail with NonContiguousFrames.
+        let err_gap = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74.clone(), p75.clone()],
+            product_level: "RSLC".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![74, 76],
+            source_granule_ids: vec![g74.to_owned(), g75.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_gap, NisarRslcConcatError::NonContiguousFrames { .. }),
+            "expected NonContiguousFrames, got {err_gap:?}"
+        );
+
+        // 6. Negative: optional carrier frequency presence mismatch MUST fail with IncompatibleRangeGrid.
+        let p75_nocf = dir.join("p75_nocf.h5");
+        fs::copy(&p75, &p75_nocf).unwrap();
+        {
+            let f = H5File::open_rw(&p75_nocf).unwrap();
+            let fa = f.group("/science/SSAR/RSLC/swaths/frequencyA").unwrap();
+            fa.unlink("processedCenterFrequency").unwrap();
+        }
+        let err_cf = execute_nisar_rslc_concat(&NisarRslcConcatRequest {
+            input_paths: vec![p74, p75_nocf],
+            product_level: "RSLC".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![74, 75],
+            source_granule_ids: vec![g74.to_owned(), g75.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out,
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_cf, NisarRslcConcatError::IncompatibleRangeGrid { .. }),
+            "expected IncompatibleRangeGrid for missing processedCenterFrequency, got {err_cf:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

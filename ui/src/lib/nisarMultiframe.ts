@@ -44,12 +44,36 @@ export interface NisarAdjacentFrameGroup {
   frameSpanToken: string;
   passDate: string;
   secondaryPassDate: string | null;
+  bandwidthOrMode: string | null;
   polarizationMode: string;
   memberIds: string[];
   canonicalMosaicFilename: string;
   canSeamlessMosaic: boolean;
   canonicalConcatFilename: string;
   canAlongTrackConcat: boolean;
+}
+
+export interface NisarAmbiguousFrameSlot {
+  band: "L" | "S";
+  productLevel: string;
+  cycle: number;
+  secondaryCycle: number | null;
+  track: number;
+  direction: "A" | "D";
+  passDate: string;
+  secondaryPassDate: string | null;
+  bandwidthOrMode: string | null;
+  polarizationMode: string;
+  frame: number;
+  conflictingIds: string[];
+}
+
+export interface NisarSceneIdSource {
+  scene_id?: string | null;
+  product_id?: string | null;
+  file_name?: string | null;
+  native_metadata?: Record<string, unknown> | null;
+  assets?: ReadonlyArray<{ file_name?: string | null; url?: string | null }> | null;
 }
 
 const L1_LEVELS = new Set(["RSLC", "RIFG", "RUNW", "ROFF"]);
@@ -70,8 +94,79 @@ function isCridToken(token: string): boolean {
 
 function stripNisarStem(raw: string): string {
   const base = (raw.split(/[/\\]/).pop() ?? raw).trim();
-  const withoutExt = base.replace(/\.(h5|H5)$/, "");
-  return withoutExt.replace(/(_MOSAIC_SUBSET|_CONCAT_SUBSET|_SUBSET)$/, "");
+  let unwrapped = base;
+  const matchIdx = base.toUpperCase().indexOf("NISAR_");
+  if (matchIdx >= 0) {
+    const boundaryOk = matchIdx === 0 || !/[A-Za-z0-9]/.test(base[matchIdx - 1]);
+    if (boundaryOk) {
+      unwrapped = base.slice(matchIdx);
+    }
+  }
+  const withoutExt = unwrapped.replace(/\.(h5|H5|zip|ZIP)$/, "");
+  return withoutExt.replace(
+    /(_MOSAIC_SUBSET|_CONCAT_SUBSET|_MOSAIC|_CONCAT|_SUBSET)$/,
+    "",
+  );
+}
+
+/**
+ * Normalizes a raw granule ID, file path, or provider-wrapped ID (for example
+ * `bhoonidhi:NISAR_S1_...` or `isro.nrsc.bhoonidhi/NISAR_S1_...`) into the
+ * bare canonical NISAR stem.
+ */
+export function normalizeCanonicalNisarId(raw: string): string {
+  return stripNisarStem(raw);
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+/**
+ * Resolves the canonical NISAR granule ID from a SceneRow-like object before
+ * adjacent-frame detection so Bhoonidhi S-Band items with provider wrapper IDs
+ * or metadata-nested canonical identifiers still surface stitch/concat controls.
+ */
+export function resolveCanonicalNisarGranuleId(
+  scene: NisarSceneIdSource | null | undefined,
+): string {
+  if (!scene) return "";
+  const native = asRecord(scene.native_metadata);
+  const props = asRecord(native?.properties);
+  const candidates: Array<string | null> = [
+    asNonEmptyString(scene.scene_id),
+    asNonEmptyString(scene.product_id),
+    asNonEmptyString(scene.file_name),
+    asNonEmptyString(native?.provider_product_id),
+    asNonEmptyString(native?.granule_id),
+    asNonEmptyString(native?.scene_id),
+    asNonEmptyString(native?.product_id),
+    asNonEmptyString(props?.ID),
+    asNonEmptyString(props?.id),
+    asNonEmptyString(props?.Scene_Identifier),
+    asNonEmptyString(props?.scene_identifier),
+    asNonEmptyString(props?.provider_product_id),
+  ];
+  if (Array.isArray(scene.assets)) {
+    for (const asset of scene.assets) {
+      candidates.push(asNonEmptyString(asset?.file_name));
+      candidates.push(asNonEmptyString(asset?.url));
+    }
+  }
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const normalized = normalizeCanonicalNisarId(cand);
+    if (parseNisarGranuleTokens(normalized)) {
+      return normalized;
+    }
+  }
+  return asNonEmptyString(scene.scene_id) ?? asNonEmptyString(scene.product_id) ?? "";
 }
 
 function productClassFromLevel(level: string): NisarProductClass | null {
@@ -231,24 +326,31 @@ export function canonicalNisarConcatFilename(
   return `${stripNisarStem(leadGranuleId)}_${span}_CONCAT_SUBSET.h5`;
 }
 
-export function groupSamePassAdjacentFrames(
+type FrameSlotState =
+  | { kind: "unique"; id: string; tokens: ParsedNisarGranuleTokens }
+  | { kind: "ambiguous"; conflictingIds: string[] };
+
+interface PassBucketMeta {
+  band: "L" | "S";
+  productLevel: string;
+  cycle: number;
+  secondaryCycle: number | null;
+  track: number;
+  direction: "A" | "D";
+  passDate: string;
+  secondaryPassDate: string | null;
+  bandwidthOrMode: string | null;
+  polarizationMode: string;
+}
+
+function collectPassBuckets(
   granuleIds: readonly string[],
-): NisarAdjacentFrameGroup[] {
+): Map<string, { meta: PassBucketMeta; frames: Map<number, FrameSlotState> }> {
   const buckets = new Map<
     string,
     {
-      meta: {
-        band: "L" | "S";
-        productLevel: string;
-        cycle: number;
-        secondaryCycle: number | null;
-        track: number;
-        direction: "A" | "D";
-        passDate: string;
-        secondaryPassDate: string | null;
-        polarizationMode: string;
-      };
-      frames: Map<number, { id: string; tokens: ParsedNisarGranuleTokens }>;
+      meta: PassBucketMeta;
+      frames: Map<number, FrameSlotState>;
     }
   >();
 
@@ -264,6 +366,7 @@ export function groupSamePassAdjacentFrames(
       tokens.direction,
       tokens.passDate,
       tokens.secondaryPassDate ?? "",
+      tokens.bandwidthOrMode ?? "",
       tokens.polarizationMode,
     ].join("|");
     let bucket = buckets.get(key);
@@ -278,18 +381,58 @@ export function groupSamePassAdjacentFrames(
           direction: tokens.direction,
           passDate: tokens.passDate,
           secondaryPassDate: tokens.secondaryPassDate,
+          bandwidthOrMode: tokens.bandwidthOrMode,
           polarizationMode: tokens.polarizationMode,
         },
         frames: new Map(),
       };
       buckets.set(key, bucket);
     }
-    if (!bucket.frames.has(tokens.frame)) {
-      bucket.frames.set(tokens.frame, { id, tokens });
+    const existing = bucket.frames.get(tokens.frame);
+    if (!existing) {
+      bucket.frames.set(tokens.frame, { kind: "unique", id, tokens });
+    } else if (existing.kind === "unique") {
+      if (existing.tokens.cleanStem.toUpperCase() === tokens.cleanStem.toUpperCase()) {
+        // Exact duplicate reference to the same granule stem; deduplicate idempotently.
+        continue;
+      }
+      const conflicts = Array.from(new Set([existing.id, id])).sort();
+      bucket.frames.set(tokens.frame, { kind: "ambiguous", conflictingIds: conflicts });
+    } else if (!existing.conflictingIds.includes(id)) {
+      existing.conflictingIds = [...existing.conflictingIds, id].sort();
     }
   }
 
+  return buckets;
+}
+
+export function findAmbiguousNisarFrameSlots(
+  granuleIds: readonly string[],
+): NisarAmbiguousFrameSlot[] {
+  const buckets = collectPassBuckets(granuleIds);
+  const ambiguous: NisarAmbiguousFrameSlot[] = [];
+  for (const key of Array.from(buckets.keys()).sort()) {
+    const bucket = buckets.get(key)!;
+    const ordered = Array.from(bucket.frames.entries()).sort((a, b) => a[0] - b[0]);
+    for (const [frame, state] of ordered) {
+      if (state.kind === "ambiguous") {
+        ambiguous.push({
+          ...bucket.meta,
+          frame,
+          conflictingIds: state.conflictingIds,
+        });
+      }
+    }
+  }
+  return ambiguous;
+}
+
+export function groupSamePassAdjacentFramesWithAmbiguities(
+  granuleIds: readonly string[],
+): { groups: NisarAdjacentFrameGroup[]; ambiguousSlots: NisarAmbiguousFrameSlot[] } {
+  const buckets = collectPassBuckets(granuleIds);
   const groups: NisarAdjacentFrameGroup[] = [];
+  const ambiguousSlots: NisarAmbiguousFrameSlot[] = [];
   const sortedKeys = Array.from(buckets.keys()).sort();
   for (const key of sortedKeys) {
     const bucket = buckets.get(key)!;
@@ -307,10 +450,11 @@ export function groupSamePassAdjacentFrames(
       const lead = run[0][1];
       const bandDir = bucket.meta.band === "S" ? "SSAR" : "LSAR";
       const pad = (n: number) => String(n).padStart(3, "0");
+      const bwSuffix = bucket.meta.bandwidthOrMode ? `_BW${bucket.meta.bandwidthOrMode}` : "";
       const groupId =
         bucket.meta.secondaryCycle !== null && bucket.meta.secondaryPassDate
-          ? `${bandDir}_${bucket.meta.productLevel}_C${pad(bucket.meta.cycle)}-${pad(bucket.meta.secondaryCycle)}_T${pad(bucket.meta.track)}_${bucket.meta.direction}_${frameSpanToken}_${bucket.meta.passDate}_${bucket.meta.secondaryPassDate}`
-          : `${bandDir}_${bucket.meta.productLevel}_C${pad(bucket.meta.cycle)}_T${pad(bucket.meta.track)}_${bucket.meta.direction}_${frameSpanToken}_${bucket.meta.passDate}`;
+          ? `${bandDir}_${bucket.meta.productLevel}_C${pad(bucket.meta.cycle)}-${pad(bucket.meta.secondaryCycle)}_T${pad(bucket.meta.track)}_${bucket.meta.direction}_${frameSpanToken}_${bucket.meta.passDate}_${bucket.meta.secondaryPassDate}${bwSuffix}`
+          : `${bandDir}_${bucket.meta.productLevel}_C${pad(bucket.meta.cycle)}_T${pad(bucket.meta.track)}_${bucket.meta.direction}_${frameSpanToken}_${bucket.meta.passDate}${bwSuffix}`;
       groups.push({
         groupId,
         band: bucket.meta.band,
@@ -324,6 +468,7 @@ export function groupSamePassAdjacentFrames(
         frameSpanToken,
         passDate: bucket.meta.passDate,
         secondaryPassDate: bucket.meta.secondaryPassDate,
+        bandwidthOrMode: bucket.meta.bandwidthOrMode,
         polarizationMode: bucket.meta.polarizationMode,
         memberIds,
         canonicalMosaicFilename: canonicalNisarMosaicFilename(lead.id, frames),
@@ -334,14 +479,30 @@ export function groupSamePassAdjacentFrames(
       run = [];
     };
 
-    for (const item of ordered) {
-      if (run.length > 0 && item[0] !== run[run.length - 1][0] + 1) {
+    for (const [frame, state] of ordered) {
+      if (state.kind === "ambiguous") {
+        // Explicitly reject ambiguous duplicate slots and break any adjacent run.
+        flush();
+        ambiguousSlots.push({
+          ...bucket.meta,
+          frame,
+          conflictingIds: state.conflictingIds,
+        });
+        continue;
+      }
+      if (run.length > 0 && frame !== run[run.length - 1][0] + 1) {
         flush();
       }
-      run.push(item);
+      run.push([frame, { id: state.id, tokens: state.tokens }]);
     }
     flush();
   }
 
-  return groups;
+  return { groups, ambiguousSlots };
+}
+
+export function groupSamePassAdjacentFrames(
+  granuleIds: readonly string[],
+): NisarAdjacentFrameGroup[] {
+  return groupSamePassAdjacentFramesWithAmbiguities(granuleIds).groups;
 }

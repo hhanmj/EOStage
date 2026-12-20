@@ -395,11 +395,19 @@ pub fn bhoonidhi_rate_limit_cooldown_remaining_secs() -> Option<u64> {
 
 const BHOONIDHI_MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(121);
 const BHOONIDHI_MIN_REQUEST_PACING: Duration = Duration::from_millis(250);
+pub(crate) const BHOONIDHI_MIN_DISCOVERY_PACING: Duration = Duration::from_millis(2300);
+pub(crate) const BHOONIDHI_RATE_LIMIT_RETRY_BUDGET: Duration = Duration::from_secs(310);
+pub(crate) const BHOONIDHI_CUMULATIVE_WAIT_BUDGET: Duration = Duration::from_secs(600);
 
-/// Gently paces consecutive Bhoonidhi download-host Range requests so rapid
-/// metadata discovery bursts do not trip APISIX HTTP 429 rate limits.
+/// Gently paces consecutive Bhoonidhi download-host Range requests using the
+/// process-wide pacing clock so rapid metadata discovery bursts across tasks
+/// and sessions do not trip APISIX HTTP 429 rate limits.
 /// Returns `true` if cancelled while waiting.
-pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) -> bool {
+pub(crate) fn pace_bhoonidhi_request_with_min(
+    url: &Url,
+    min_interval: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
     if !is_bhoonidhi_download_host(url) {
         return false;
     }
@@ -410,7 +418,7 @@ pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) ->
         let now = Instant::now();
         let delay = match *guard {
             Some(prev) => {
-                let target = prev + BHOONIDHI_MIN_REQUEST_PACING;
+                let target = prev + min_interval;
                 if target > now {
                     target.saturating_duration_since(now)
                 } else {
@@ -426,6 +434,26 @@ pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) ->
         return cancelled();
     }
     crate::transient_retry::wait_unless_stopped(wait_duration, cancelled)
+}
+
+/// Records completion of a Bhoonidhi download-host request on the process-wide
+/// pacing clock so subsequent requests across tasks observe the real gap.
+pub(crate) fn mark_bhoonidhi_request_done(url: &Url) {
+    if !is_bhoonidhi_download_host(url) {
+        return;
+    }
+    let mut guard = last_request_at()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    *guard = Some(guard.map_or(now, |prev| prev.max(now)));
+}
+
+/// Gently paces consecutive Bhoonidhi download-host Range requests so rapid
+/// metadata discovery bursts do not trip APISIX HTTP 429 rate limits.
+/// Returns `true` if cancelled while waiting.
+pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) -> bool {
+    pace_bhoonidhi_request_with_min(url, BHOONIDHI_MIN_REQUEST_PACING, cancelled)
 }
 
 #[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
@@ -2310,6 +2338,19 @@ mod tests {
         record_bhoonidhi_rate_limit_headers(&bhoonidhi_url, 429, &h429);
         assert!(observed.load(std::sync::atomic::Ordering::Acquire) >= 10);
         assert!(bhoonidhi_rate_limit_cooldown_remaining_secs().is_some());
+
+        // Shared pacing clock honors custom minimum discovery pacing and cancellation.
+        mark_bhoonidhi_request_done(&bhoonidhi_url);
+        assert!(pace_bhoonidhi_request_with_min(
+            &bhoonidhi_url,
+            BHOONIDHI_MIN_DISCOVERY_PACING,
+            &|| true,
+        ));
+        assert!(!pace_bhoonidhi_request_with_min(
+            &other_url,
+            BHOONIDHI_MIN_DISCOVERY_PACING,
+            &|| false,
+        ));
 
         // Cleanup global state so subsequent tests remain isolated.
         set_bhoonidhi_rate_limit_cooldown_listener(None);

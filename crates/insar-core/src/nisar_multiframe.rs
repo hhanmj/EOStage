@@ -100,15 +100,43 @@ fn is_crid_token(token: &str) -> bool {
 
 fn strip_nisar_stem(raw: &str) -> &str {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
-    let without_ext = base
+    let unwrapped = if let Some(idx) = base.find("NISAR_") {
+        let boundary_ok = idx == 0 || !base.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            &base[idx..]
+        } else {
+            base
+        }
+    } else if let Some(idx) = base.to_ascii_uppercase().find("NISAR_") {
+        let boundary_ok = idx == 0 || !base.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            &base[idx..]
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    let without_ext = unwrapped
         .strip_suffix(".h5")
-        .or_else(|| base.strip_suffix(".H5"))
-        .unwrap_or(base);
+        .or_else(|| unwrapped.strip_suffix(".H5"))
+        .or_else(|| unwrapped.strip_suffix(".zip"))
+        .or_else(|| unwrapped.strip_suffix(".ZIP"))
+        .unwrap_or(unwrapped);
     without_ext
         .strip_suffix("_MOSAIC_SUBSET")
         .or_else(|| without_ext.strip_suffix("_CONCAT_SUBSET"))
+        .or_else(|| without_ext.strip_suffix("_MOSAIC"))
+        .or_else(|| without_ext.strip_suffix("_CONCAT"))
         .or_else(|| without_ext.strip_suffix("_SUBSET"))
         .unwrap_or(without_ext)
+}
+
+/// Normalizes a raw granule identifier, filename, path, or provider-wrapped ID
+/// (e.g. `bhoonidhi:NISAR_S1_...`, `isro.nrsc.bhoonidhi/NISAR_S1_...`) to its
+/// bare canonical NISAR granule stem.
+pub fn normalize_canonical_nisar_id(raw: &str) -> String {
+    strip_nisar_stem(raw).to_owned()
 }
 
 /// Parses an official NISAR L-Band (ASF) or S-Band (Bhoonidhi) granule ID or filename.
@@ -339,6 +367,7 @@ pub struct NisarAdjacentFrameGroup {
     pub frame_span_token: String,
     pub pass_date: String,
     pub secondary_pass_date: Option<String>,
+    pub bandwidth_or_mode: Option<String>,
     pub polarization_mode: String,
     /// Member granule IDs ordered strictly by ascending frame number.
     pub member_ids: Vec<String>,
@@ -352,6 +381,42 @@ pub struct NisarAdjacentFrameGroup {
     pub can_along_track_concat: bool,
 }
 
+/// Describes an ambiguous duplicate frame slot where multiple distinct granules
+/// share the same `(band, product_level, cycle, secondary_cycle, track, direction,
+/// pass_date, secondary_pass_date, bandwidth_or_mode, polarization_mode, frame)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NisarAmbiguousFrameSlot {
+    pub band: String,
+    pub product_level: String,
+    pub cycle: u32,
+    pub secondary_cycle: Option<u32>,
+    pub track: u32,
+    pub direction: char,
+    pub pass_date: String,
+    pub secondary_pass_date: Option<String>,
+    pub bandwidth_or_mode: Option<String>,
+    pub polarization_mode: String,
+    pub frame: u32,
+    pub conflicting_ids: Vec<String>,
+}
+
+/// Error returned by [`group_same_pass_adjacent_frames_checked`] when ambiguous
+/// duplicate granules collide on the same frame slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NisarMultiframeGroupError {
+    pub code: String,
+    pub message: String,
+    pub ambiguous_slots: Vec<NisarAmbiguousFrameSlot>,
+}
+
+impl std::fmt::Display for NisarMultiframeGroupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for NisarMultiframeGroupError {}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PassGroupKey {
     band: String,
@@ -362,20 +427,19 @@ struct PassGroupKey {
     direction: char,
     pass_date: String,
     secondary_pass_date: Option<String>,
+    bandwidth_or_mode: Option<String>,
     polarization_mode: String,
 }
 
-/// Detects and returns contiguous same-pass adjacent-frame groups containing >= 2 frames.
-///
-/// Scenes are grouped by `(band, product_level, cycle, secondary_cycle, track, direction,
-/// pass_date, secondary_pass_date, polarization_mode)` and then split into maximal
-/// consecutive runs where `frame[i + 1] == frame[i] + 1`.
-///
-/// Singletons and non-NISAR IDs are excluded. Duplicate entries for the same frame number
-/// within a pass keep the first occurrence deterministically so frame chains stay exact.
-pub fn group_same_pass_adjacent_frames(granule_ids: &[String]) -> Vec<NisarAdjacentFrameGroup> {
-    let mut buckets: BTreeMap<PassGroupKey, BTreeMap<u32, (String, NisarGranuleTokens)>> =
-        BTreeMap::new();
+enum FrameSlotState {
+    Unique(String, Box<NisarGranuleTokens>),
+    Ambiguous(Vec<String>),
+}
+
+fn collect_pass_buckets(
+    granule_ids: &[String],
+) -> BTreeMap<PassGroupKey, BTreeMap<u32, FrameSlotState>> {
+    let mut buckets: BTreeMap<PassGroupKey, BTreeMap<u32, FrameSlotState>> = BTreeMap::new();
 
     for id in granule_ids {
         let Some(tokens) = parse_nisar_granule_tokens(id) else {
@@ -390,36 +454,149 @@ pub fn group_same_pass_adjacent_frames(granule_ids: &[String]) -> Vec<NisarAdjac
             direction: tokens.direction,
             pass_date: tokens.pass_date.clone(),
             secondary_pass_date: tokens.secondary_pass_date.clone(),
+            bandwidth_or_mode: tokens.bandwidth_or_mode.clone(),
             polarization_mode: tokens.polarization_mode.clone(),
         };
-        buckets
-            .entry(key)
-            .or_default()
-            .entry(tokens.frame)
-            .or_insert_with(|| (id.clone(), tokens));
-    }
-
-    let mut groups = Vec::new();
-    for (key, frame_map) in buckets {
-        let ordered: Vec<(u32, String, NisarGranuleTokens)> = frame_map
-            .into_iter()
-            .map(|(f, (id, tok))| (f, id, tok))
-            .collect();
-
-        let mut run: Vec<(u32, String, NisarGranuleTokens)> = Vec::new();
-        for item in ordered {
-            if let Some(prev) = run.last() {
-                if item.0 != prev.0.saturating_add(1) {
-                    push_group_if_multi(&key, &run, &mut groups);
-                    run.clear();
+        let frame_map = buckets.entry(key).or_default();
+        match frame_map.get_mut(&tokens.frame) {
+            None => {
+                frame_map.insert(
+                    tokens.frame,
+                    FrameSlotState::Unique(id.clone(), Box::new(tokens)),
+                );
+            }
+            Some(FrameSlotState::Unique(existing_id, existing_tokens)) => {
+                if existing_tokens
+                    .clean_stem
+                    .eq_ignore_ascii_case(&tokens.clean_stem)
+                {
+                    // Exact duplicate reference to the same granule; keep idempotently.
+                    continue;
+                }
+                let mut conflicts = vec![existing_id.clone(), id.clone()];
+                conflicts.sort();
+                conflicts.dedup();
+                frame_map.insert(tokens.frame, FrameSlotState::Ambiguous(conflicts));
+            }
+            Some(FrameSlotState::Ambiguous(conflicts)) => {
+                if !conflicts.contains(id) {
+                    conflicts.push(id.clone());
+                    conflicts.sort();
                 }
             }
-            run.push(item);
+        }
+    }
+
+    buckets
+}
+
+/// Returns all ambiguous duplicate frame slots where multiple distinct granules
+/// collide on the same pass/bandwidth/polarization/frame identity.
+pub fn find_ambiguous_nisar_frame_slots(granule_ids: &[String]) -> Vec<NisarAmbiguousFrameSlot> {
+    let buckets = collect_pass_buckets(granule_ids);
+    let mut ambiguous = Vec::new();
+    for (key, frame_map) in buckets {
+        for (frame, state) in frame_map {
+            if let FrameSlotState::Ambiguous(conflicting_ids) = state {
+                ambiguous.push(NisarAmbiguousFrameSlot {
+                    band: key.band.clone(),
+                    product_level: key.product_level.clone(),
+                    cycle: key.cycle,
+                    secondary_cycle: key.secondary_cycle,
+                    track: key.track,
+                    direction: key.direction,
+                    pass_date: key.pass_date.clone(),
+                    secondary_pass_date: key.secondary_pass_date.clone(),
+                    bandwidth_or_mode: key.bandwidth_or_mode.clone(),
+                    polarization_mode: key.polarization_mode.clone(),
+                    frame,
+                    conflicting_ids,
+                });
+            }
+        }
+    }
+    ambiguous
+}
+
+/// Strictly groups contiguous same-pass adjacent-frame runs, returning an error
+/// if any frame slot has multiple distinct conflicting granules.
+pub fn group_same_pass_adjacent_frames_checked(
+    granule_ids: &[String],
+) -> Result<Vec<NisarAdjacentFrameGroup>, NisarMultiframeGroupError> {
+    let (groups, ambiguous) = group_with_ambiguities(granule_ids);
+    if !ambiguous.is_empty() {
+        let slots = ambiguous
+            .iter()
+            .map(|a| format!("T{:03}_{}_F{:03}", a.track, a.direction, a.frame))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(NisarMultiframeGroupError {
+            code: "NISAR_MULTIFRAME_AMBIGUOUS_DUPLICATE_FRAME".to_owned(),
+            message: format!("检测到同一过境帧号存在多个冲突景 ({slots})，已拒绝自动选择与拼接"),
+            ambiguous_slots: ambiguous,
+        });
+    }
+    Ok(groups)
+}
+
+/// Detects and returns contiguous same-pass adjacent-frame groups containing >= 2 frames.
+///
+/// Scenes are grouped by `(band, product_level, cycle, secondary_cycle, track, direction,
+/// pass_date, secondary_pass_date, bandwidth_or_mode, polarization_mode)` and then split
+/// into maximal consecutive runs where `frame[i + 1] == frame[i] + 1`.
+///
+/// Singletons and non-NISAR IDs are excluded. Exact duplicate references to the same
+/// granule stem are deduplicated idempotently; conflicting distinct granules sharing the
+/// same frame slot mark that slot ambiguous, exclude it, and split any adjacent run so
+/// no caller silently picks an arbitrary duplicate.
+pub fn group_same_pass_adjacent_frames(granule_ids: &[String]) -> Vec<NisarAdjacentFrameGroup> {
+    group_with_ambiguities(granule_ids).0
+}
+
+fn group_with_ambiguities(
+    granule_ids: &[String],
+) -> (Vec<NisarAdjacentFrameGroup>, Vec<NisarAmbiguousFrameSlot>) {
+    let buckets = collect_pass_buckets(granule_ids);
+    let mut groups = Vec::new();
+    let mut ambiguous = Vec::new();
+    for (key, frame_map) in buckets {
+        let mut run: Vec<(u32, String, NisarGranuleTokens)> = Vec::new();
+        for (frame, state) in frame_map {
+            match state {
+                FrameSlotState::Unique(id, tok) => {
+                    if let Some(prev) = run.last() {
+                        if frame != prev.0.saturating_add(1) {
+                            push_group_if_multi(&key, &run, &mut groups);
+                            run.clear();
+                        }
+                    }
+                    run.push((frame, id, *tok));
+                }
+                FrameSlotState::Ambiguous(conflicting_ids) => {
+                    // Reject the ambiguous slot explicitly and break any contiguous chain.
+                    push_group_if_multi(&key, &run, &mut groups);
+                    run.clear();
+                    ambiguous.push(NisarAmbiguousFrameSlot {
+                        band: key.band.clone(),
+                        product_level: key.product_level.clone(),
+                        cycle: key.cycle,
+                        secondary_cycle: key.secondary_cycle,
+                        track: key.track,
+                        direction: key.direction,
+                        pass_date: key.pass_date.clone(),
+                        secondary_pass_date: key.secondary_pass_date.clone(),
+                        bandwidth_or_mode: key.bandwidth_or_mode.clone(),
+                        polarization_mode: key.polarization_mode.clone(),
+                        frame,
+                        conflicting_ids,
+                    });
+                }
+            }
         }
         push_group_if_multi(&key, &run, &mut groups);
     }
 
-    groups
+    (groups, ambiguous)
 }
 
 fn push_group_if_multi(
@@ -435,13 +612,18 @@ fn push_group_if_multi(
     let member_ids: Vec<String> = run.iter().map(|(_, id, _)| id.clone()).collect();
     let lead = &run[0];
     let band_dir = if key.band == "S" { "SSAR" } else { "LSAR" };
+    let bw_suffix = key
+        .bandwidth_or_mode
+        .as_deref()
+        .map(|bw| format!("_BW{bw}"))
+        .unwrap_or_default();
     let group_id = match (&key.secondary_cycle, &key.secondary_pass_date) {
         (Some(sc), Some(sd)) => format!(
-            "{band_dir}_{}_C{:03}-{sc:03}_T{:03}_{}_{frame_span_token}_{}_{sd}",
+            "{band_dir}_{}_C{:03}-{sc:03}_T{:03}_{}_{frame_span_token}_{}_{sd}{bw_suffix}",
             key.product_level, key.cycle, key.track, key.direction, key.pass_date
         ),
         _ => format!(
-            "{band_dir}_{}_C{:03}_T{:03}_{}_{frame_span_token}_{}",
+            "{band_dir}_{}_C{:03}_T{:03}_{}_{frame_span_token}_{}{bw_suffix}",
             key.product_level, key.cycle, key.track, key.direction, key.pass_date
         ),
     };
@@ -466,6 +648,7 @@ fn push_group_if_multi(
         frame_span_token,
         pass_date: key.pass_date.clone(),
         secondary_pass_date: key.secondary_pass_date.clone(),
+        bandwidth_or_mode: key.bandwidth_or_mode.clone(),
         polarization_mode: key.polarization_mode.clone(),
         member_ids,
         canonical_mosaic_stem,
@@ -843,5 +1026,108 @@ mod tests {
         ]);
         assert_eq!(tie_id.ordered_indices, vec![1, 0]);
         assert_eq!(tie_id.selection_reason, "tie_granule_id");
+    }
+
+    #[test]
+    fn normalizes_provider_wrapped_sband_granule_ids() {
+        let bare = "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+        assert_eq!(
+            normalize_canonical_nisar_id(&format!("bhoonidhi:{bare}")),
+            bare
+        );
+        assert_eq!(
+            normalize_canonical_nisar_id(&format!("isro.nrsc.bhoonidhi/{bare}.h5")),
+            bare
+        );
+        assert_eq!(
+            normalize_canonical_nisar_id(&format!("/data/tmp/{bare}_SUBSET.h5")),
+            bare
+        );
+        assert_eq!(normalize_canonical_nisar_id(&format!("{bare}.zip")), bare);
+    }
+
+    #[test]
+    fn splits_bandwidth_transitions_and_rejects_mismatched_bandwidth_pairs() {
+        // Real live Bhoonidhi S-Band bandwidth transition observed on cycle 032 track 077 D.
+        let f74_3700 = "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+        let f75_3700 = "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131529_P00500_M_P_I_001";
+        let f75_2500 = "NISAR_S1_PR_RSLC_032_077_D_075_2500_CRNA_A_20261005T131530_20261005T131600_P00500_M_P_I_001";
+        let f76_2500 = "NISAR_S1_PR_RSLC_032_077_D_076_2500_CRNA_A_20261005T131557_20261005T131626_P00500_M_F_I_001";
+
+        // Mismatched bandwidth adjacent pair MUST NOT group.
+        assert!(
+            group_same_pass_adjacent_frames(&[f74_3700.to_owned(), f75_2500.to_owned(),])
+                .is_empty()
+        );
+
+        // Full transition separates cleanly into two bandwidth-coherent groups.
+        let groups = group_same_pass_adjacent_frames_checked(&[
+            f74_3700.to_owned(),
+            f75_2500.to_owned(),
+            f75_3700.to_owned(),
+            f76_2500.to_owned(),
+        ])
+        .expect("different bandwidths are disjoint groups, not ambiguous duplicates");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].bandwidth_or_mode.as_deref(), Some("2500"));
+        assert_eq!(groups[0].frames, vec![75, 76]);
+        assert!(groups[0].can_along_track_concat);
+        assert_eq!(groups[1].bandwidth_or_mode.as_deref(), Some("3700"));
+        assert_eq!(groups[1].frames, vec![74, 75]);
+        assert_ne!(groups[0].group_id, groups[1].group_id);
+    }
+
+    #[test]
+    fn rejects_ambiguous_duplicate_frames_and_breaks_adjacent_chain() {
+        let f74 = "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+        let f75_a = "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+        let f75_b = "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00501_M_F_I_001";
+        let f76 = "NISAR_S1_PR_RSLC_032_077_D_076_3700_CRNA_A_20261005T131557_20261005T131633_P00500_M_F_I_001";
+
+        // Exact duplicate reference deduplicates cleanly.
+        let deduped = group_same_pass_adjacent_frames_checked(&[
+            f74.to_owned(),
+            f75_a.to_owned(),
+            format!("{f75_a}.h5"),
+        ])
+        .expect("identical canonical stems deduplicate");
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].frames, vec![74, 75]);
+
+        // Conflicting distinct versions on frame 75 MUST be rejected and break chain [74, 75, 76].
+        let groups = group_same_pass_adjacent_frames(&[
+            f74.to_owned(),
+            f75_a.to_owned(),
+            f75_b.to_owned(),
+            f76.to_owned(),
+        ]);
+        assert!(groups.is_empty());
+
+        let err = group_same_pass_adjacent_frames_checked(&[
+            f74.to_owned(),
+            f75_a.to_owned(),
+            f75_b.to_owned(),
+            f76.to_owned(),
+        ])
+        .unwrap_err();
+        assert_eq!(err.code, "NISAR_MULTIFRAME_AMBIGUOUS_DUPLICATE_FRAME");
+        assert_eq!(err.ambiguous_slots.len(), 1);
+        assert_eq!(err.ambiguous_slots[0].frame, 75);
+        assert_eq!(err.ambiguous_slots[0].conflicting_ids.len(), 2);
+    }
+
+    #[test]
+    fn parses_live_bhoonidhi_s2_compact_pol_gunw_pairs() {
+        let g70 = "NISAR_S2_PR_GUNW_037_092_D_070_038_2500_CR_20261205T141053_20261205T141130_20261217T141054_20261217T141131_P00500_M_F_I_001";
+        let g71 = "NISAR_S2_PR_GUNW_037_092_D_071_038_2500_CR_20261205T141127_20261205T141204_20261217T141128_20261217T141205_P00500_M_F_I_001";
+        let groups = group_same_pass_adjacent_frames_checked(&[g71.to_owned(), g70.to_owned()])
+            .expect("live S2 GUNW CR pair");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].band, "S");
+        assert_eq!(groups[0].polarization_mode, "CR");
+        assert_eq!(groups[0].bandwidth_or_mode.as_deref(), Some("2500"));
+        assert_eq!(groups[0].secondary_cycle, Some(38));
+        assert!(groups[0].can_seamless_mosaic);
+        assert!(groups[0].canonical_mosaic_filename.contains("_F070-071_"));
     }
 }
