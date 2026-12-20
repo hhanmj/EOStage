@@ -1077,6 +1077,7 @@ export function DesktopDownloadDrawer({
           ) : selectedTaskDetail ? (
             /* 任务详情二级视图（同一信息只在这一处详细展示） */
             <TaskDetailView
+              key={selectedTaskDetail.task_id}
               task={allTasks.find((task) => task.task_id === selectedTaskDetail.task_id)!}
               parentTask={(() => {
                 const detailTask = allTasks.find((task) => task.task_id === selectedTaskDetail.task_id);
@@ -2050,6 +2051,12 @@ export function TaskDetailView({
     Extract<Awaited<ReturnType<typeof loadApplicationTaskPage>>, { ok: true }>["page"] | null
   >(null);
   const [pageLoading, setPageLoading] = useState(false);
+  const [pageRefreshError, setPageRefreshError] = useState<{
+    taskId: string;
+    revision: number;
+    message: string;
+  } | null>(null);
+  const [pageRetryVersion, setPageRetryVersion] = useState(0);
   const [events, setEvents] = useState<TaskEventProjection[]>([]);
   const [synthesisEvents, setSynthesisEvents] = useState<TaskEventProjection[]>([]);
   const liveSynthSeqRef = useRef(1_000_000_000);
@@ -2122,6 +2129,15 @@ export function TaskDetailView({
     setCsvExportFeedback(null);
   }, [task.task_id]);
 
+  const isCurrentPageError =
+    pageRefreshError?.taskId === task.task_id && pageRefreshError.revision === task.revision;
+  const retryDetailPage = () => {
+    setPageRefreshError(null);
+    if (!taskPage || taskPage.task_id !== task.task_id || taskPage.revision !== task.revision) {
+      setPageLoading(true);
+    }
+    setPageRetryVersion((current) => current + 1);
+  };
   const prevDetailTaskIdRef = useRef<string | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -2132,6 +2148,7 @@ export function TaskDetailView({
     setCsvExporting(false);
     if (!isSameTask) {
       setTaskPage(null);
+      setPageRefreshError(null);
       setEvents([]);
       setSynthesisEvents([]);
       setGacosStatus(null);
@@ -2148,12 +2165,38 @@ export function TaskDetailView({
             page_index: 0,
             page_size: MAX_UI_TASK_PAGE_SIZE,
           });
-          if (!cancelled && pageRes.ok && pageRes.page.task_id === task.task_id) {
+          if (cancelled) return;
+          if (!pageRes.ok) {
+            setPageRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message:
+                typeof pageRes.error === "string" && pageRes.error.trim().length > 0
+                  ? pageRes.error.trim()
+                  : resolveTaskActionErrorText(pageRes.error, t("downloads.detail.refreshFailed")),
+            });
+          } else if (
+            pageRes.page.task_id !== task.task_id ||
+            pageRes.page.revision !== task.revision
+          ) {
+            setPageRefreshError({
+              taskId: task.task_id,
+              revision: task.revision,
+              message: t("downloads.detail.refreshFailed"),
+            });
+          } else {
+            setPageRefreshError(null);
             setTaskPage(pageRes.page);
           }
         }
       } catch {
-        // Bridge unavailable or rejected; keep fallback from task summary.
+        if (!cancelled) {
+          setPageRefreshError({
+            taskId: task.task_id,
+            revision: task.revision,
+            message: t("downloads.detail.refreshFailed"),
+          });
+        }
       } finally {
         if (!cancelled) setPageLoading(false);
       }
@@ -2202,7 +2245,7 @@ export function TaskDetailView({
       setPathsCopying(false);
       setCsvExporting(false);
     };
-  }, [task.task_id, task.revision, detailKind]);
+  }, [task.task_id, task.revision, detailKind, pageRetryVersion, t]);
 
   useEffect(() => {
     setLiveSynthesisEvents([]);
@@ -2262,9 +2305,36 @@ export function TaskDetailView({
     }
   };
 
-  const pageItems = taskPage?.items ?? [];
-  const totalItemCount = taskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
-  const isPageTruncated = Boolean(taskPage && taskPage.total_count > pageItems.length);
+  const hasStalePageAfterError = Boolean(
+    taskPage &&
+      isCurrentPageError &&
+      (taskPage.task_id !== task.task_id || taskPage.revision !== task.revision),
+  );
+  const effectiveTaskPage =
+    taskPage && taskPage.task_id === task.task_id && !hasStalePageAfterError
+      ? taskPage
+      : null;
+  const pageItems = effectiveTaskPage?.items ?? [];
+  const totalItemCount = effectiveTaskPage?.total_count ?? task.items_count ?? task.scene_items?.length ?? task.scene_ids?.length ?? pageItems.length;
+  const isPageTruncated = Boolean(effectiveTaskPage && effectiveTaskPage.total_count > pageItems.length);
+  const detailRefreshErrorBanner = isCurrentPageError && pageRefreshError ? (
+    <div
+      role="alert"
+      data-testid="detail-page-refresh-error"
+      className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-danger-bg px-3 py-2 text-xs text-sp-danger-text"
+    >
+      <span className="truncate">{pageRefreshError.message}</span>
+      <button
+        type="button"
+        data-testid="detail-page-retry-btn"
+        onClick={retryDetailPage}
+        className="shrink-0 inline-flex items-center gap-1 rounded-sp-sm px-2 py-1 font-semibold text-sp-accent-strong hover:bg-sp-surface cursor-pointer"
+      >
+        <RefreshCw aria-hidden className="h-3 w-3" />
+        <span>{t("downloads.row.retryRefresh")}</span>
+      </button>
+    </div>
+  ) : null;
 
   const itemCounts = useMemo(() => {
     if (isGacos) {
@@ -3266,6 +3336,7 @@ export function TaskDetailView({
               </span>
             </div>
           )}
+          {detailRefreshErrorBanner}
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
@@ -3318,7 +3389,7 @@ export function TaskDetailView({
                 );
               })}
             </div>
-          ) : (task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0) ? (
+          ) : !isCurrentPageError && ((task.scene_items && task.scene_items.length > 0) || (task.scene_ids && task.scene_ids.length > 0)) ? (
             <div className="space-y-2 max-h-72 overflow-y-auto">
               {(task.scene_items && task.scene_items.length > 0
                 ? task.scene_items.map((item) => ({
@@ -3384,6 +3455,7 @@ export function TaskDetailView({
               <span className="font-semibold text-sp-text">{displayTitle}</span>
             </div>
           )}
+          {detailRefreshErrorBanner}
           {pageLoading && pageItems.length === 0 ? (
             <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
           ) : pageItems.length > 0 ? (
@@ -3679,6 +3751,7 @@ export function TaskDetailView({
                 </div>
               )
             )}
+            {detailRefreshErrorBanner}
             {pageLoading && pageItems.length === 0 ? (
               <div className="text-xs text-sp-text-muted">{t("downloads.detail.loadingDetails")}</div>
             ) : pageItems.length > 0 ? (
@@ -3801,7 +3874,7 @@ export function TaskDetailView({
               ) : (
                 <div className="text-xs text-sp-text-muted">{t("downloads.detail.noMatchingItems")}</div>
               )
-            ) : task.scene_items && task.scene_items.length > 0 ? (
+            ) : !isCurrentPageError && task.scene_items && task.scene_items.length > 0 ? (
               <div className="space-y-2 max-h-72 overflow-y-auto">
                 {task.scene_items.map((item) => (
                   <div
@@ -3819,7 +3892,7 @@ export function TaskDetailView({
                   </div>
                 ))}
               </div>
-            ) : task.scene_ids && task.scene_ids.length > 0 ? (
+            ) : !isCurrentPageError && task.scene_ids && task.scene_ids.length > 0 ? (
               <div className="max-h-48 overflow-y-auto space-y-1 rounded-sp-sm bg-sp-canvas p-2 font-mono text-xs text-sp-text-secondary">
                 {task.scene_ids.map((id, idx) => {
                   const readableId = formatReadableSceneId(id) || id;

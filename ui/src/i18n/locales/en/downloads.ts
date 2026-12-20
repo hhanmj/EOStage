@@ -212,6 +212,7 @@ export const downloads: Messages["downloads"] = {
     statusAll: "All",
     statusCompleted: "Completed",
     statusFailed: "Failed",
+    refreshFailed: "Failed to refresh task details",
   },
   domain: {
     sarImagery: "SAR Imagery",
@@ -233,6 +234,8 @@ export const downloads: Messages["downloads"] = {
     orbitResorbFailed: "Could not submit temporary RESORB fetch",
     orbitUpgradeFailed: "Could not submit precise-orbit upgrade",
     emptyOrbitDetails: "No precise-orbit details",
+    sceneRefreshFailed: "Failed to refresh scene details",
+    retryRefresh: "Retry",
     collapseScenesAndCompanions: "Collapse scene and companion data",
     collapseScenes: "Collapse scene progress",
     expandScenesAndCompanions: "Expand scene and companion data",

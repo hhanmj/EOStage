@@ -1891,3 +1891,85 @@ test("PR #106 P1: NISAR L-Band download_url survives source_views round-trip whi
     "https://datapool.asf.alaska.edu/NISAR_L1_PR_RSLC/test.h5?version=1",
   );
 });
+
+test("groupBurstCompanionItems disambiguates duplicate readable burst IDs without merging distinct bursts", () => {
+  const dupId = "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_DUP-BURST";
+
+  // Two distinct .tiff + .xml pairs sharing the same readable burst ID: must stay 2 separate groups with unique keys.
+  const twoPairs = groupBurstCompanionItems([
+    {
+      item_id: "pairA-tiff",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.tiff"],
+      destination: "/out/slotA/3.tiff",
+      status: "completed",
+      done_bytes: 100,
+      total_bytes: 100,
+    },
+    {
+      item_id: "pairA-xml",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.xml"],
+      destination: "/out/slotA/3.xml",
+      status: "completed",
+      done_bytes: 10,
+      total_bytes: 10,
+    },
+    {
+      item_id: "pairB-tiff",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.tiff"],
+      destination: "/out/slotB/3.tiff",
+      status: "running",
+      done_bytes: 40,
+      total_bytes: 100,
+    },
+    {
+      item_id: "pairB-xml",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.xml"],
+      destination: "/out/slotB/3.xml",
+      status: "queued",
+      done_bytes: 0,
+      total_bytes: 10,
+    },
+  ]);
+  assert.equal(twoPairs.length, 2);
+  assert.deepEqual(twoPairs[0]!.member_item_ids, ["pairA-tiff", "pairA-xml"]);
+  assert.deepEqual(twoPairs[1]!.member_item_ids, ["pairB-tiff", "pairB-xml"]);
+  assert.notEqual(twoPairs[0]!.burst_group_key, twoPairs[1]!.burst_group_key);
+
+  // Two distinct standalone .tiff bursts sharing the same readable ID (no destinations yet) must NOT merge.
+  const twoTiffs = groupBurstCompanionItems([
+    {
+      item_id: "solo-1-tiff",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.tiff"],
+      status: "completed",
+      done_bytes: 100,
+      total_bytes: 100,
+    },
+    {
+      item_id: "solo-2-tiff",
+      scene_id: dupId,
+      burst_group_key: dupId,
+      is_burst_asset: true,
+      asset_basenames: ["3.tiff"],
+      status: "queued",
+      done_bytes: 0,
+      total_bytes: 100,
+    },
+  ]);
+  assert.equal(twoTiffs.length, 2);
+  assert.notEqual(twoTiffs[0]!.burst_group_key, twoTiffs[1]!.burst_group_key);
+});

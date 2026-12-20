@@ -207,6 +207,7 @@ export const downloads = {
     statusAll: "全部",
     statusCompleted: "已完成",
     statusFailed: "失败",
+    refreshFailed: "任务明细刷新失败",
   },
   domain: {
     sarImagery: "雷达影像",
@@ -228,6 +229,8 @@ export const downloads = {
     orbitResorbFailed: "临时 RESORB 获取未能提交",
     orbitUpgradeFailed: "精轨升级请求未能提交",
     emptyOrbitDetails: "暂无精密轨道明细",
+    sceneRefreshFailed: "分景明细刷新失败",
+    retryRefresh: "重试",
     collapseScenesAndCompanions: "收起分景与配套数据",
     collapseScenes: "收起分景进度",
     expandScenesAndCompanions: "展开分景与配套数据",

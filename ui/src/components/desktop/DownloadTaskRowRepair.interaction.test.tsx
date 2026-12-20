@@ -1035,3 +1035,475 @@ test("TaskDetailView preserves loaded items across same-task revision bumps and 
     assert.ok(view.queryByText("task-b_SCENE_0") !== null);
   });
 });
+
+test("Orbit companion ok=false refresh failure clears stale rows, surfaces error + retry, and recovers on retry", async () => {
+  let orbitRev = 1;
+  let mode: "ok" | "fail" | "stale_rev" = "ok";
+  let releaseRev2: (() => void) | null = null;
+  let holdRev2 = false;
+  let orbitCalls = 0;
+
+  const makePage = (taskId: string, revision: number, displayName: string, extraMeta: Record<string, unknown> = {}) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 1_000,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: displayName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: extraMeta,
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active" as const,
+        bytes_completed: 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "parent-sar-1") {
+          return { ok: true, page: makePage("parent-sar-1", request.expected_revision ?? 1, "S1A_SCENE_1") };
+        }
+        orbitCalls += 1;
+        if (request.expected_revision === 2 && holdRev2) {
+          await new Promise<void>((resolve) => {
+            releaseRev2 = resolve;
+          });
+        }
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "轨道明细读取失败",
+          };
+        }
+        if (mode === "stale_rev") {
+          return {
+            ok: true,
+            page: makePage("orbit-comp-1", 1, "S1A_SCENE_1", { orbit_type: "POEORB" }),
+          };
+        }
+        return {
+          ok: true,
+          page: makePage("orbit-comp-1", orbitRev, "S1A_SCENE_1", { orbit_type: "POEORB" }),
+        };
+      },
+    } as never,
+  });
+
+  const parentTask: ApplicationTask = {
+    task_id: "parent-sar-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 主任务",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const orbitCompanion: ApplicationTask = {
+    task_id: "orbit-comp-1",
+    revision: 1,
+    category: "scene_download",
+    name: "伴随精轨",
+    provider: "CDSE",
+    dataset: "POEORB",
+    source_task_id: "parent-sar-1",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[orbitCompanion]} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") !== null);
+  });
+
+  // In-flight revision bump keeps previous orbit row mounted (disabled by revisionChanged).
+  holdRev2 = true;
+  mode = "fail";
+  orbitRev = 2;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 2 }]} />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByText("AUX_POEORB") !== null);
+
+  // Once ok=false settles, stale orbit row is cleared and error + Retry control appear.
+  await act(async () => {
+    holdRev2 = false;
+    releaseRev2?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") === null);
+    assert.ok(view.queryByRole("button", { name: /重试/ }) !== null);
+  });
+
+  // Clicking Retry succeeds and restores the current revision orbit row.
+  const callsBeforeRetry = orbitCalls;
+  mode = "ok";
+  fireEvent.click(view.getByRole("button", { name: /重试/ }));
+  await waitFor(() => {
+    assert.ok(orbitCalls > callsBeforeRetry);
+    assert.ok(view.queryByText("AUX_POEORB") !== null);
+  });
+
+  // Mismatched stale revision also surfaces error + retry instead of silently rendering stale data.
+  mode = "stale_rev";
+  orbitRev = 3;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 3 }]} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") === null);
+    assert.ok(view.queryByRole("button", { name: /重试/ }) !== null);
+  });
+});
+
+test("DownloadTaskRow scene refresh failure and mismatched revision surface error + retry instead of stale rows", async () => {
+  let mode: "ok" | "fail" | "wrong_rev" = "ok";
+  let servedRev = 1;
+
+  const makePage = (rev: number, sceneName: string) => ({
+    task_id: "scene-err-task",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 500,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "scene-err-item-0",
+          provider_id: "asf.catalog",
+          display_name: sceneName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: rev >= 2 ? ("completed" as const) : ("active" as const),
+        bytes_completed: rev >= 2 ? 1_000 : 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: rev >= 2 ? 0 : 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => {
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "分景刷新接口失败",
+          };
+        }
+        if (mode === "wrong_rev") {
+          return { ok: true, page: makePage(1, "STALE_REV_SCENE") };
+        }
+        return { ok: true, page: makePage(servedRev, servedRev >= 2 ? "FRESH_REV2_SCENE" : "INITIAL_REV1_SCENE") };
+      },
+    } as never,
+  });
+
+  const baseTask: ApplicationTask = {
+    task_id: "scene-err-task",
+    revision: 1,
+    category: "scene_download",
+    name: "分景刷新失败测试",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("INITIAL_REV1_SCENE") !== null);
+  });
+
+  // Refresh fails with ok=false on rev 2: stale rev 1 row is NOT kept as authoritative; error + retry appear.
+  mode = "fail";
+  servedRev = 2;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 2, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
+    assert.ok((view.getByTestId("scene-page-refresh-error").textContent ?? "").includes("分景刷新接口失败"));
+    assert.ok(view.queryByText("INITIAL_REV1_SCENE") === null);
+  });
+
+  // Retry succeeds with matching revision 2.
+  mode = "ok";
+  fireEvent.click(view.getByTestId("scene-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+    assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
+  });
+
+  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  mode = "wrong_rev";
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
+    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
+    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+  });
+});
+
+test("TaskDetailView keyed switch avoids cross-task flash and terminal refresh failure surfaces error + retry", async () => {
+  let mode: "ok" | "fail" | "stale_rev" = "ok";
+  let releaseTaskB: (() => void) | null = null;
+  let holdTaskB = false;
+
+  const makePage = (taskId: string, revision: number, sceneName: string) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 1_000,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: sceneName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: revision >= 2 ? ("completed" as const) : ("active" as const),
+        bytes_completed: revision >= 2 ? 1_000 : 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "detail-b" && holdTaskB) {
+          await new Promise<void>((resolve) => {
+            releaseTaskB = resolve;
+          });
+        }
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "详情明细刷新失败",
+          };
+        }
+        if (mode === "stale_rev") {
+          return { ok: true, page: makePage(request.task_id, 1, "STALE_DETAIL_SCENE") };
+        }
+        return {
+          ok: true,
+          page: makePage(
+            request.task_id,
+            request.expected_revision ?? 1,
+            `${request.task_id}_REV${request.expected_revision ?? 1}_SCENE`,
+          ),
+        };
+      },
+    } as never,
+  });
+
+  const taskA: ApplicationTask = {
+    task_id: "detail-a",
+    revision: 1,
+    category: "scene_download",
+    name: "详情 A",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const taskB: ApplicationTask = { ...taskA, task_id: "detail-b", name: "详情 B" };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, taskB]}
+        focusTaskRequest={{ taskId: "detail-a", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("detail-a_REV1_SCENE") !== null);
+  });
+
+  // Switching focus directly to detail-b (without going back) remounts TaskDetailView via key: zero flash of detail-a.
+  holdTaskB = true;
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, taskB]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByText("detail-a_REV1_SCENE") === null);
+
+  await act(async () => {
+    holdTaskB = false;
+    releaseTaskB?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("detail-b_REV1_SCENE") !== null);
+  });
+
+  // Terminal refresh failure surfaces error + retry and clears stale rev 1 rows.
+  mode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, { ...taskB, revision: 2, status: "completed", done_bytes: 1_000, completed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    assert.ok((view.getByTestId("detail-page-refresh-error").textContent ?? "").includes("详情明细刷新失败"));
+    assert.ok(view.queryByText("detail-b_REV1_SCENE") === null);
+  });
+
+  // Retry succeeds and loads revision 2.
+  mode = "ok";
+  fireEvent.click(view.getByTestId("detail-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") === null);
+    assert.ok(view.queryByText("detail-b_REV2_SCENE") !== null);
+  });
+
+  // Stale revision returned for revision 3 is rejected with error + retry.
+  mode = "stale_rev";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, { ...taskB, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    assert.ok(view.queryByText("STALE_DETAIL_SCENE") === null);
+    assert.ok(view.queryByText("detail-b_REV2_SCENE") === null);
+  });
+});

@@ -150,14 +150,15 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
           page_size: MAX_UI_TASK_PAGE_SIZE,
         });
         const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
+        if (cancelled || current?.revision !== task.revision) {
+          return;
+        }
         if (
-          cancelled ||
           !result.ok ||
           result.page.task_id !== task.task_id ||
-          result.page.revision !== task.revision ||
-          current?.revision !== task.revision
+          result.page.revision !== task.revision
         ) {
-          if (!cancelled && result.ok && current?.revision === task.revision) await failed();
+          await failed();
           return;
         }
         setPages((currentPages) => ({
@@ -170,7 +171,10 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
           },
         }));
       } catch {
-        await failed();
+        const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
+        if (!cancelled && current?.revision === task.revision) {
+          await failed();
+        }
       }
     });
     void Promise.all(requests);
@@ -273,6 +277,12 @@ export function DownloadTaskRow({
     items: TaskSceneItem[];
     hiddenCount: number;
   } | null>(null);
+  const [scenePageError, setScenePageError] = useState<{
+    taskId: string;
+    revision: number;
+    message: string;
+  } | null>(null);
+  const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
   const [nisarMetaState, setNisarMetaState] = useState<{
     taskId: string;
     revision: number;
@@ -381,6 +391,12 @@ export function DownloadTaskRow({
     (!task.scene_items || task.scene_items.length === 0);
 
   const needExpandedLoad = expanded && !hasCachedSingleScene;
+  const isCurrentScenePageError =
+    scenePageError?.taskId === task.task_id && scenePageError.revision === task.revision;
+  const retryScenePage = () => {
+    setScenePageError(null);
+    setScenePageRetryVersion((current) => current + 1);
+  };
   const isActiveTaskForLiveRefresh =
     task.status === "queued" ||
     task.status === "running" ||
@@ -399,6 +415,7 @@ export function DownloadTaskRow({
   useEffect(() => {
     if (
       (!needExpandedLoad && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needNisarMetaAutoLoad) ||
+      isCurrentScenePageError ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       return;
@@ -428,6 +445,11 @@ export function DownloadTaskRow({
               },
         );
       };
+      const recordSceneError = (message: string) => {
+        if (expanded && fetchFullPage) {
+          setScenePageError({ taskId, revision, message });
+        }
+      };
       try {
         const result = await loadApplicationTaskPage({
           task_id: taskId,
@@ -436,16 +458,22 @@ export function DownloadTaskRow({
           page_size: fetchFullPage ? MAX_UI_TASK_PAGE_SIZE : 1,
         });
         const current = latestTaskRef.current;
-        if (cancelled || current.task_id !== taskId) return;
+        if (cancelled || current.task_id !== taskId || current.revision !== revision) return;
         if (!result.ok) {
           markAttemptedEmpty();
+          const errText =
+            typeof result.error === "string" && result.error.trim().length > 0
+              ? result.error.trim()
+              : resolveTaskActionErrorText(result.error, t("downloads.row.sceneRefreshFailed"));
+          recordSceneError(errText);
           return;
         }
         if (
           result.page.task_id !== taskId ||
-          result.page.revision !== revision ||
-          current.revision !== revision
+          result.page.revision !== revision
         ) {
+          markAttemptedEmpty();
+          recordSceneError(t("downloads.row.sceneRefreshFailed"));
           return;
         }
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
@@ -474,6 +502,7 @@ export function DownloadTaskRow({
             return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
           });
           lastLiveRefreshAtRef.current = Date.now();
+          setScenePageError(null);
           setScenePage({
             taskId,
             revision,
@@ -482,9 +511,10 @@ export function DownloadTaskRow({
           });
         }
       } catch {
-        // 展开前的场景清单继续作为静默回退。
-        if (!cancelled) {
+        const current = latestTaskRef.current;
+        if (!cancelled && current.task_id === taskId && current.revision === revision) {
           markAttemptedEmpty();
+          recordSceneError(t("downloads.row.sceneRefreshFailed"));
         }
       } finally {
         if (!cancelled) {
@@ -497,7 +527,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, task.task_id, task.revision, task.status, task.category]);
+  }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, isCurrentScenePageError, scenePageRetryVersion, expanded, task.task_id, task.revision, task.status, task.category, t]);
 
   // Live child-row progress refresh: byte/planning telemetry advances
   // download_engine_state.revision without bumping task_runtime.revision.
@@ -508,6 +538,7 @@ export function DownloadTaskRow({
       !expanded ||
       !isActiveTaskForLiveRefresh ||
       !hasCachedSingleScene ||
+      isCurrentScenePageError ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       liveSessionActiveRef.current = false;
@@ -572,6 +603,15 @@ export function DownloadTaskRow({
           result.page.task_id !== taskId ||
           result.page.revision !== revision
         ) {
+          setScenePageError({
+            taskId,
+            revision,
+            message: !result.ok
+              ? (typeof result.error === "string" && result.error.trim().length > 0
+                  ? result.error.trim()
+                  : resolveTaskActionErrorText(result.error, t("downloads.row.sceneRefreshFailed")))
+              : t("downloads.row.sceneRefreshFailed"),
+          });
           return;
         }
         const loadedHierarchyItems: NisarHierarchyItemInput[] = result.page.items
@@ -598,6 +638,7 @@ export function DownloadTaskRow({
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
         });
+        setScenePageError(null);
         setScenePage({
           taskId,
           revision,
@@ -605,7 +646,20 @@ export function DownloadTaskRow({
           hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
         });
       } catch {
-        // Keep last rendered child-row snapshot on transient background refresh failures.
+        const current = latestTaskRef.current;
+        if (
+          !sessionCancelled &&
+          liveSessionActiveRef.current &&
+          liveRefreshGenRef.current === gen &&
+          current.task_id === taskId &&
+          current.revision === revision
+        ) {
+          setScenePageError({
+            taskId,
+            revision,
+            message: t("downloads.row.sceneRefreshFailed"),
+          });
+        }
       } finally {
         if (liveRefreshGenRef.current === gen) {
           liveRefreshInFlightRef.current = false;
@@ -641,10 +695,12 @@ export function DownloadTaskRow({
     expanded,
     isActiveTaskForLiveRefresh,
     hasCachedSingleScene,
+    isCurrentScenePageError,
     task.task_id,
     task.revision,
     task.status,
     task.category,
+    t,
   ]);
 
   // Telemetry nudge effect: NEVER cancels in-flight reads; marks pendingFollowup
@@ -676,10 +732,13 @@ export function DownloadTaskRow({
   const currentScenePage =
     scenePage?.taskId === task.task_id &&
     (scenePage.revision === task.revision ||
-      (expanded && scenePage.revision <= task.revision))
+      (expanded && !isCurrentScenePageError && scenePage.revision <= task.revision))
       ? scenePage
       : null;
-  const rawSceneItems = currentScenePage?.items ?? task.scene_items;
+  const rawSceneItems =
+    isCurrentScenePageError && scenePage?.revision !== task.revision
+      ? undefined
+      : (currentScenePage?.items ?? task.scene_items);
   const sceneItems = useMemo(
     () => (rawSceneItems ? groupBurstCompanionItems(rawSceneItems) : rawSceneItems),
     [rawSceneItems]
@@ -1399,7 +1458,10 @@ export function DownloadTaskRow({
               type="button"
               onClick={() => {
                 if (hasMultiScene) {
-                  if (expanded) setScenePage(null);
+                  if (expanded) {
+                    setScenePage(null);
+                    setScenePageError(null);
+                  }
                   setExpanded((prev) => !prev);
                 } else {
                   setDetailsExpanded((prev) => !prev);
@@ -1861,6 +1923,24 @@ export function DownloadTaskRow({
       {detailExpanded && (
         <div id={panelId} role="list" aria-label={t(orbitTasks.length > 0 ? "downloads.row.orbitList" : "downloads.row.sceneList")} className="mt-1 mb-2 ml-6 rounded-[10px] bg-sp-surface-muted/70 p-1.5 max-h-64 overflow-y-auto overflow-x-hidden space-y-0.5">
           <TaskConflictCleanup task={task} expanded={detailExpanded} />
+          {isCurrentScenePageError && scenePageError && (
+            <div
+              role="alert"
+              data-testid="scene-page-refresh-error"
+              className="flex items-center justify-between gap-2 rounded-sp-sm bg-sp-danger-bg px-2.5 py-1.5 text-xs text-sp-danger-text"
+            >
+              <span className="truncate">{scenePageError.message}</span>
+              <button
+                type="button"
+                data-testid="scene-page-retry-btn"
+                onClick={retryScenePage}
+                className="shrink-0 inline-flex items-center gap-1 rounded-sp-sm px-1.5 py-0.5 font-semibold text-sp-accent-strong hover:bg-sp-surface cursor-pointer"
+              >
+                <RefreshCw aria-hidden className="h-3 w-3" />
+                <span>{t("downloads.row.retryRefresh")}</span>
+              </button>
+            </div>
+          )}
           {isGacosWebform ? (
             <div
               data-testid="gacos-submitted-summary"
@@ -2135,6 +2215,8 @@ export function DownloadTaskRow({
                 </div>
               )}
             </>
+          ) : isCurrentScenePageError ? (
+            orbitPageMessages()
           ) : task.scene_ids && task.scene_ids.length > 0 ? (
             <>
               <div className="text-xs text-sp-text-muted font-semibold pb-1 px-2">
