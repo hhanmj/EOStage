@@ -2946,6 +2946,7 @@ fn create_task_in_transaction_with_candidates_authorized(
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
         completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
         selected_products: &snapshot.candidates,
         query: &snapshot.query,
         operation: snapshot.operation.as_ref(),

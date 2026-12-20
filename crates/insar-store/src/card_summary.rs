@@ -52,6 +52,7 @@ pub struct TaskCardSummaryContext<'a> {
     pub status: Option<&'a TaskLifecycleStatus>,
     pub selected_item_ids: &'a [String],
     pub completed_item_ids: Option<&'a [String]>,
+    pub skipped_item_ids: &'a [String],
     pub selected_products: &'a [SnapshotItem],
     pub query: &'a Map<String, Value>,
     pub operation: Option<&'a TaskOperationDescriptor>,
@@ -2810,6 +2811,7 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
             &selected_items,
             ctx.destinations_by_item,
             ctx.completed_item_ids,
+            ctx.skipped_item_ids,
         )
     } else {
         (None, None)
@@ -2920,12 +2922,17 @@ fn compute_burst_logical_counts(
     selected_items: &[&SnapshotItem],
     destinations_by_item: &HashMap<String, String>,
     completed_item_ids: Option<&[String]>,
+    skipped_item_ids: &[String],
 ) -> (Option<u64>, Option<u64>) {
     if selected_items.is_empty() {
         return (None, None);
     }
-    let completed_set: Option<HashSet<&str>> =
-        completed_item_ids.map(|ids| ids.iter().map(String::as_str).collect());
+    let completed_set: Option<HashSet<&str>> = completed_item_ids.map(|ids| {
+        ids.iter()
+            .chain(skipped_item_ids)
+            .map(String::as_str)
+            .collect()
+    });
 
     let mut buckets: Vec<BurstLogicalBucket> = Vec::new();
     let mut bucket_indices_by_key: HashMap<String, Vec<usize>> = HashMap::new();
@@ -3178,6 +3185,7 @@ pub(crate) fn compute_card_summary_from_snapshot_and_db(
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
         completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
         selected_products: &hydrated.candidates,
         query: &hydrated.query,
         operation: hydrated.operation.as_ref(),
@@ -3240,6 +3248,7 @@ pub(crate) fn refresh_task_card_summary_in_connection(
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
         completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
         selected_products: &hydrated.candidates,
         query: &hydrated.query,
         operation: hydrated.operation.as_ref(),
@@ -3302,6 +3311,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3356,6 +3366,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Running),
             selected_item_ids: &selected_ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3398,6 +3409,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3439,6 +3451,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3525,6 +3538,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item1, item2],
             query: &Map::new(),
             operation: None,
@@ -3573,6 +3587,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Completed),
             selected_item_ids: &ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item1, item2],
             query: &Map::new(),
             operation: None,
@@ -3639,6 +3654,7 @@ mod tests {
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &ids,
             completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item],
             query: &Map::new(),
             operation: None,
@@ -3689,6 +3705,7 @@ mod tests {
                 status: Some(&TaskLifecycleStatus::Running),
                 selected_item_ids: ids,
                 completed_item_ids: completed,
+                skipped_item_ids: &[],
                 selected_products: items,
                 query: &Map::new(),
                 operation: None,

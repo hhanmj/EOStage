@@ -1,3 +1,4 @@
+import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
 import React, { useState, useEffect, useId, useMemo, useRef } from "react";
 import {
   ChevronRight,
@@ -1450,7 +1451,7 @@ export function DownloadTaskRow({
       });
     }
     if (task.status === "running" && !isTaskFinalizing && !isPrePlanSubset && eta.kind !== "hidden") {
-      line2Parts.push({ text: eta.textZh });
+      line2Parts.push({ text: formatTaskEta(eta) });
     }
   }
 

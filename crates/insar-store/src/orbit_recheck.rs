@@ -393,6 +393,7 @@ impl TaskStore {
         }
         let task = crate::source_index::apply_task_item_rebinds(&transaction, task)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 

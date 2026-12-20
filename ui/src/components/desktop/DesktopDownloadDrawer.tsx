@@ -1,3 +1,4 @@
+import { formatTaskEta } from "../../lib/loadingStateMachine.ts";
 import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   X,
@@ -1838,7 +1839,7 @@ export function TaskCard({
           {task.status === "running" && eta.kind !== "hidden" && (
             <>
               <span>·</span>
-              <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">{eta.textZh}</span>
+              <span data-testid="task-card-eta" className="inline-block min-w-[7ch] tabular-nums">{formatTaskEta(eta)}</span>
             </>
           )}
         </div>

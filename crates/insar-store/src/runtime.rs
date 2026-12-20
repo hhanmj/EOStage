@@ -1095,7 +1095,7 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     let next = reduce_task_state(&state, &command)
         .map_err(|error| StoreError::invalid(format!("{}: {}", error.code, error.user_message)))?;
     let prev_status = runtime.status.clone();
-    let prev_completed_count = runtime.completed_item_ids.len();
+    let prev_satisfied_count = runtime.completed_item_ids.len() + runtime.skipped_item_ids.len();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -1151,8 +1151,9 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
                 | TaskLifecycleStatus::Failed
                 | TaskLifecycleStatus::Cancelled
         );
-    let burst_completion_changed = runtime.completed_item_ids.len() != prev_completed_count
-        && task_has_burst_card_summary(transaction, &runtime.task_id)?;
+    let burst_completion_changed =
+        runtime.completed_item_ids.len() + runtime.skipped_item_ids.len() != prev_satisfied_count
+            && task_has_burst_card_summary(transaction, &runtime.task_id)?;
     if entered_terminal || burst_completion_changed {
         crate::card_summary::refresh_task_card_summary_in_connection(
             transaction,
@@ -2226,6 +2227,8 @@ fn update_task_in_transaction_with_options(
         next.task_paused = false;
     }
     let prev_status = task.runtime.status.clone();
+    let prev_satisfied_count =
+        task.runtime.completed_item_ids.len() + task.runtime.skipped_item_ids.len();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -2273,13 +2276,19 @@ fn update_task_in_transaction_with_options(
             request_json
         ],
     )?;
-    if task.runtime.status != prev_status
+    let entered_terminal = task.runtime.status != prev_status
         && matches!(
             task.runtime.status,
             TaskLifecycleStatus::Completed
                 | TaskLifecycleStatus::Failed
                 | TaskLifecycleStatus::Cancelled
-        )
+        );
+    let satisfaction_changed = task.runtime.completed_item_ids.len()
+        + task.runtime.skipped_item_ids.len()
+        != prev_satisfied_count;
+    if entered_terminal
+        || (satisfaction_changed
+            && task_has_burst_card_summary(transaction, &task.runtime.task_id)?)
     {
         crate::card_summary::refresh_task_card_summary_in_connection(
             transaction,

@@ -514,6 +514,19 @@ test("SLC-BURST and independent companion AUX_POEORB cards render logical counts
     }
     cleanup();
 
+    const running = render(
+      <I18nProvider>
+        <DownloadTaskRow compact={false} companions={[]} task={{
+          ...burstTask, status: "running", total_bytes: 3600, done_bytes: 600, items_count: 6,
+          completed_items_count: 1, bytes_per_second: 100, speed_formatted: "100 B/s",
+        }} />
+      </I18nProvider>,
+    );
+    const runningText = running.container.textContent ?? "";
+    assert.match(runningText, locale === "en" ? /Estimating…/ : /計算中…/);
+    assert.doesNotMatch(runningText, locale === "en" ? /[\u4e00-\u9fff]/ : /估算中|剩余|创建时间|目录|精密轨道/);
+    cleanup();
+
     // 2. SLC-BURST card collapsed & expanded: logical 3/3 count + zero CJK/zh-CN leakage
     const burstView = render(
       <I18nProvider>
