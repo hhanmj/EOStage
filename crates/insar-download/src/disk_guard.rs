@@ -372,12 +372,17 @@ pub struct SingleFlightFreeSpaceRunner {
     mount_resolver: fn(&Path) -> Option<PathBuf>,
 }
 
+fn shared_inflight_probe_counter() -> Arc<std::sync::atomic::AtomicUsize> {
+    static INFLIGHT: OnceLock<Arc<std::sync::atomic::AtomicUsize>> = OnceLock::new();
+    Arc::clone(INFLIGHT.get_or_init(|| Arc::new(std::sync::atomic::AtomicUsize::new(0))))
+}
+
 impl Default for SingleFlightFreeSpaceRunner {
     fn default() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
             resolved_mount_roots: Arc::new(Mutex::new(HashMap::new())),
-            inflight_probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            inflight_probes: shared_inflight_probe_counter(),
             timeout_backoff: DEFAULT_TIMEOUT_BACKOFF_FOR,
             #[cfg(test)]
             mount_resolver: resolve_volume_mount_root,
@@ -1016,6 +1021,26 @@ mod tests {
         }
     }
 
+    fn isolated_guard(
+        probe: Arc<dyn FreeSpaceProbe>,
+        log: DiskProbeLogSink,
+        timeout: Duration,
+    ) -> CoordinatorDiskGuard {
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(probe, log, timeout);
+        guard.runner.inflight_probes = Arc::new(AtomicUsize::new(0));
+        guard
+    }
+
+    fn isolated_runner(
+        mount_resolver: fn(&Path) -> Option<PathBuf>,
+    ) -> SingleFlightFreeSpaceRunner {
+        SingleFlightFreeSpaceRunner {
+            inflight_probes: Arc::new(AtomicUsize::new(0)),
+            mount_resolver,
+            ..SingleFlightFreeSpaceRunner::default()
+        }
+    }
+
     #[test]
     fn cached_free_space_never_probes_and_triggers_external_refresh() {
         let probe = Arc::new(CountingProbe {
@@ -1080,7 +1105,7 @@ mod tests {
         });
         let logs = Arc::new(Mutex::new(Vec::<String>::new()));
         let log_sink = Arc::clone(&logs);
-        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+        let mut guard = isolated_guard(
             probe.clone(),
             Arc::new(move |line| log_sink.lock().unwrap().push(line.to_owned())),
             Duration::from_millis(120),
@@ -1169,11 +1194,7 @@ mod tests {
             delay: Duration::from_millis(200),
             calls: AtomicUsize::new(0),
         });
-        let mut guard = CoordinatorDiskGuard::new_with_timeout(
-            probe.clone(),
-            Arc::new(|_| {}),
-            Duration::from_millis(600),
-        );
+        let mut guard = isolated_guard(probe.clone(), Arc::new(|_| {}), Duration::from_millis(600));
         #[cfg(windows)]
         let roots = [
             Path::new(r"C:\eostage-concurrent-vol-a"),
@@ -1222,11 +1243,7 @@ mod tests {
                 total_bytes: 20 << 30,
             }),
         });
-        let mut guard = CoordinatorDiskGuard::new_with_timeout(
-            probe.clone(),
-            Arc::new(|_| {}),
-            Duration::from_millis(500),
-        );
+        let mut guard = isolated_guard(probe.clone(), Arc::new(|_| {}), Duration::from_millis(500));
         guard.key_fn = Some(shared_volume_key);
         guard.begin_iteration();
         let root_a = Path::new("/tmp/eostage-shared-vol/dir-a");
@@ -1269,11 +1286,7 @@ mod tests {
                 total_bytes: 20 << 30,
             }),
         });
-        let mut guard = CoordinatorDiskGuard::new_with_timeout(
-            probe.clone(),
-            Arc::new(|_| {}),
-            Duration::from_millis(200),
-        );
+        let mut guard = isolated_guard(probe.clone(), Arc::new(|_| {}), Duration::from_millis(200));
         let root = Path::new("/tmp/eostage-slow-scan-ttl");
         assert!(matches!(
             guard.cached_verdict("t1", root, Instant::now()),
@@ -1348,11 +1361,7 @@ mod tests {
                 total_bytes: 20 << 30,
             }),
         });
-        let mut guard = CoordinatorDiskGuard::new_with_timeout(
-            probe.clone(),
-            Arc::new(|_| {}),
-            Duration::from_millis(500),
-        );
+        let mut guard = isolated_guard(probe.clone(), Arc::new(|_| {}), Duration::from_millis(500));
         guard.runner.mount_resolver = fake_resolver;
 
         let mount_path = Path::new("/tmp/eostage-ntfs/mounts/sar_50tb");
@@ -1423,10 +1432,7 @@ mod tests {
                 total_bytes: 20 << 30,
             }),
         });
-        let runner = SingleFlightFreeSpaceRunner {
-            mount_resolver: wedged_resolver,
-            ..SingleFlightFreeSpaceRunner::default()
-        };
+        let runner = isolated_runner(wedged_resolver);
         let path = Path::new("/tmp/eostage-offline-z-mount/sub");
 
         // Fast-path lookup is pure lexical + HashMap: instant, zero syscalls.
@@ -1486,10 +1492,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             release: Arc::clone(&release),
         });
-        let runner = SingleFlightFreeSpaceRunner {
-            mount_resolver: fast_z_resolver,
-            ..SingleFlightFreeSpaceRunner::default()
-        };
+        let runner = isolated_runner(fast_z_resolver);
         let path = Path::new("/tmp/eostage-split-slot/dir-a");
 
         // First call resolves Z:\ quickly inside worker, then hangs on volume_space.
@@ -1554,6 +1557,9 @@ mod tests {
             }
         }
 
+        // Two independent runners sharing one permit pool (mirroring Resume +
+        // Coordinator / rebuilt scheduler sharing the process-wide pool).
+        let shared_pool = Arc::new(AtomicUsize::new(0));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let probe = Arc::new(HungProbe {
             calls: AtomicUsize::new(0),
@@ -1564,6 +1570,11 @@ mod tests {
             Arc::new(|_| {}),
             Duration::from_millis(120),
         );
+        guard.runner.inflight_probes = Arc::clone(&shared_pool);
+        let second_runner = SingleFlightFreeSpaceRunner {
+            inflight_probes: Arc::clone(&shared_pool),
+            ..SingleFlightFreeSpaceRunner::default()
+        };
         for i in 0..16 {
             let root = PathBuf::from(format!("/tmp/eostage-cap-test/dir-{i}"));
             assert!(matches!(
@@ -1580,17 +1591,54 @@ mod tests {
             "bounded refresh exceeded deadline ({elapsed:?})"
         );
         let spawned = probe.calls.load(Ordering::SeqCst);
-        assert!(
-            spawned <= MAX_CONCURRENT_INFLIGHT_PROBES,
-            "spawned {spawned} probes, exceeding cap {MAX_CONCURRENT_INFLIGHT_PROBES}"
-        );
         assert_eq!(spawned, MAX_CONCURRENT_INFLIGHT_PROBES);
 
-        // Release blocked threads cleanly.
+        // Second runner sharing the same pool must fail open without spawning
+        // past the shared cap while all 8 permits are still held.
+        let overflow_outcome = second_runner.measure(
+            probe.clone(),
+            Path::new("/tmp/eostage-cap-test/dir-overflow"),
+            Duration::from_millis(120),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(overflow_outcome, BoundedProbeOutcome::Completed(None));
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            MAX_CONCURRENT_INFLIGHT_PROBES
+        );
+
+        // Release blocked threads, wait for permits to return, and verify reuse.
         {
             let (m, cv) = &*release;
             *m.lock().unwrap() = true;
             cv.notify_all();
         }
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while shared_pool.load(Ordering::Acquire) != 0 && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shared_pool.load(Ordering::Acquire), 0);
+
+        let fast_probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 10 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        let reused_outcome = second_runner.measure(
+            fast_probe.clone(),
+            Path::new("/tmp/eostage-cap-test/dir-after-release"),
+            Duration::from_millis(200),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(
+            reused_outcome,
+            BoundedProbeOutcome::Completed(Some(VolumeSpace {
+                free_bytes: 10 << 30,
+                total_bytes: 20 << 30,
+            }))
+        );
+        assert_eq!(fast_probe.calls.load(Ordering::SeqCst), 1);
     }
 }
