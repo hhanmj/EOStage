@@ -208,52 +208,91 @@ impl Default for InFlightVolumeProbe {
     }
 }
 
-/// Pure cross-platform normalizer for Windows volume keys: strips `\\?\`
-/// verbatim prefixes, canonicalizes `\\?\UNC\server\share\...` to lowercase
-/// `\\server\share`, converts `/` to `\`, and uppercases drive letters
-/// (`z:/dir` -> `Z:\`).
+/// Pure lexical normalizer for paths (ZERO filesystem syscalls). On Windows-
+/// shaped strings, strips `\\?\UNC\` / `\\?\` verbatim prefixes, converts `/`
+/// to `\`, uppercases drive letters, lowercases `\\server\share`, and preserves
+/// directory segments (never truncating NTFS directory mount points like
+/// `C:\mounts\sar_50tb` back to `C:\`), trimming trailing `\` except bare
+/// drive roots (`Z:\`).
 #[cfg(any(windows, test))]
-pub(crate) fn normalize_windows_volume_key_fallback(raw: &str) -> PathBuf {
+pub(crate) fn normalize_path_lexical_str(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::new();
+    }
     let normalized = trimmed.replace('/', "\\");
     if let Some(rest) = normalized
         .strip_prefix(r"\\?\UNC\")
         .or_else(|| normalized.strip_prefix(r"\\?\unc\"))
     {
-        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
-        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
-            return PathBuf::from(format!(
-                r"\\{}\{}",
-                server.to_ascii_lowercase(),
-                share.to_ascii_lowercase()
-            ));
-        }
+        return normalize_unc_lexical(rest);
     }
     let without_verbatim = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
     if let Some(rest) = without_verbatim.strip_prefix(r"\\") {
-        let mut parts = rest.split('\\').filter(|p| !p.is_empty());
-        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
-            return PathBuf::from(format!(
-                r"\\{}\{}",
-                server.to_ascii_lowercase(),
-                share.to_ascii_lowercase()
-            ));
-        }
+        return normalize_unc_lexical(rest);
     }
     let bytes = without_verbatim.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
-        return PathBuf::from(format!(r"{drive}:\"));
+        let rest = without_verbatim[2..].trim_end_matches('\\');
+        if rest.is_empty() {
+            return PathBuf::from(format!(r"{drive}:\"));
+        }
+        let rest = if rest.starts_with('\\') {
+            rest.to_owned()
+        } else {
+            format!(r"\{rest}")
+        };
+        return PathBuf::from(format!(r"{drive}:{rest}"));
     }
-    PathBuf::from(without_verbatim)
+    PathBuf::from(trimmed)
+}
+
+#[cfg(any(windows, test))]
+fn normalize_unc_lexical(rest: &str) -> PathBuf {
+    let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+    let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+        return PathBuf::from(format!(r"\\{}", rest.trim_end_matches('\\')));
+    };
+    let tail: Vec<&str> = parts.collect();
+    if tail.is_empty() {
+        PathBuf::from(format!(
+            r"\\{}\{}",
+            server.to_ascii_lowercase(),
+            share.to_ascii_lowercase()
+        ))
+    } else {
+        PathBuf::from(format!(
+            r"\\{}\{}\{}",
+            server.to_ascii_lowercase(),
+            share.to_ascii_lowercase(),
+            tail.join("\\")
+        ))
+    }
+}
+
+/// Pure lexical normalization of `path` with zero filesystem syscalls.
+pub fn volume_probe_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        normalize_path_lexical_str(&path.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
 }
 
 #[cfg(windows)]
-fn windows_volume_path_name(directory: &Path) -> Option<PathBuf> {
+fn resolve_volume_mount_root(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 
-    let wide = directory
+    let ancestor = path
+        .ancestors()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .find(|candidate| candidate.exists())?;
+    let wide = ancestor
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -270,37 +309,17 @@ fn windows_volume_path_name(directory: &Path) -> Option<PathBuf> {
         return None;
     }
     let resolved = std::ffi::OsString::from_wide(&buf[..len]);
-    Some(normalize_windows_volume_key_fallback(
-        &resolved.to_string_lossy(),
-    ))
+    // Preserve the full resolved NTFS mount root (e.g. `C:\mounts\sar_50tb` or
+    // `Z:\` or `\\server\share`) instead of truncating back to the host drive.
+    Some(normalize_path_lexical_str(&resolved.to_string_lossy()))
 }
 
-/// Canonical key for single-flight deduplication of volume probes. On Windows,
-/// resolves NTFS directory mount points and DFS targets to their real volume
-/// mount root via `GetVolumePathNameW` (falling back to normalized uppercase
-/// drive letter / lowercase UNC root with `\\?\` stripped) so paths on the same
-/// volume always share one probe slot and mount points never alias their host drive.
-pub fn volume_probe_key(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        for ancestor in path.ancestors() {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            if ancestor.exists() {
-                if let Some(root) = windows_volume_path_name(ancestor) {
-                    return root;
-                }
-                break;
-            }
-        }
-        return normalize_windows_volume_key_fallback(&path.to_string_lossy());
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
+#[cfg(not(windows))]
+fn resolve_volume_mount_root(_path: &Path) -> Option<PathBuf> {
+    None
 }
+
+const MAX_RESOLVED_MOUNT_ROOTS: usize = 1024;
 
 /// Default negative-cache window after a single-flight probe times out so
 /// repeated user clicks or optimistic-lock retries do not stack full `2s` waits.
@@ -310,21 +329,55 @@ pub const DEFAULT_TIMEOUT_BACKOFF_FOR: Duration = Duration::from_secs(30);
 /// that exceed `timeout` return `TimedOut` while leaving the single in-flight
 /// thread marked running and recording a short timeout negative cache, so a
 /// wedged SMB/network mount can never spawn unbounded threads or stall retries.
+///
+/// Fast-path lookups NEVER perform filesystem syscalls; mount-root resolution
+/// (`GetVolumePathNameW`) runs strictly inside the bounded probe worker thread
+/// and populates `resolved_mount_roots` for subsequent deduplication/fan-out.
 pub struct SingleFlightFreeSpaceRunner {
     slots: Mutex<HashMap<PathBuf, Arc<InFlightVolumeProbe>>>,
+    resolved_mount_roots: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     timeout_backoff: Duration,
+    #[cfg(test)]
+    mount_resolver: fn(&Path) -> Option<PathBuf>,
 }
 
 impl Default for SingleFlightFreeSpaceRunner {
     fn default() -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            resolved_mount_roots: Arc::new(Mutex::new(HashMap::new())),
             timeout_backoff: DEFAULT_TIMEOUT_BACKOFF_FOR,
+            #[cfg(test)]
+            mount_resolver: resolve_volume_mount_root,
         }
     }
 }
 
 impl SingleFlightFreeSpaceRunner {
+    /// Zero-syscall fast-path key lookup: uses a previously resolved real mount
+    /// root if cached, else the lexically normalized path itself (so distinct
+    /// NTFS mount points never prematurely collapse before resolution).
+    pub fn lookup_probe_key(&self, path: &Path) -> PathBuf {
+        let normalized = volume_probe_key(path);
+        let cache = self
+            .resolved_mount_roots
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.get(&normalized).cloned().unwrap_or(normalized)
+    }
+
+    fn record_resolved_mount_root(
+        cache: &Mutex<HashMap<PathBuf, PathBuf>>,
+        normalized_path: PathBuf,
+        resolved_root: PathBuf,
+    ) {
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.len() >= MAX_RESOLVED_MOUNT_ROOTS && !guard.contains_key(&normalized_path) {
+            guard.clear();
+        }
+        guard.insert(normalized_path, resolved_root);
+    }
+
     pub fn is_running(&self, key: &Path) -> bool {
         let slot = self
             .slots
@@ -365,9 +418,28 @@ impl SingleFlightFreeSpaceRunner {
             let generation = state.generation;
             let worker_slot = Arc::clone(&slot);
             let worker_path = path.to_path_buf();
+            let normalized_worker_path = volume_probe_key(&worker_path);
+            let mount_cache = Arc::clone(&self.resolved_mount_roots);
+            #[cfg(test)]
+            let mount_resolver = self.mount_resolver;
+            #[cfg(not(test))]
+            let mount_resolver = resolve_volume_mount_root;
             let spawned = thread::Builder::new()
                 .name("insar-disk-probe".to_owned())
                 .spawn(move || {
+                    let resolved_root =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            mount_resolver(&worker_path)
+                        }))
+                        .ok()
+                        .flatten();
+                    if let Some(root) = resolved_root {
+                        Self::record_resolved_mount_root(
+                            &mount_cache,
+                            normalized_worker_path,
+                            root,
+                        );
+                    }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         probe.volume_space(&worker_path)
                     }))
@@ -405,7 +477,7 @@ impl SingleFlightFreeSpaceRunner {
         if stopping.load(Ordering::Acquire) {
             return BoundedProbeOutcome::Stopped;
         }
-        let key = volume_probe_key(path);
+        let key = self.lookup_probe_key(path);
         // Short-circuit immediately during the timeout negative-cache window so
         // repeated Resume clicks or lock retries never stack full probe waits.
         if let Some(slot) = self
@@ -606,7 +678,7 @@ pub(crate) struct CoordinatorDiskGuard {
     timeout_logged: HashMap<PathBuf, Instant>,
     iteration_start: Instant,
     #[cfg(test)]
-    key_fn: fn(&Path) -> PathBuf,
+    key_fn: Option<fn(&Path) -> PathBuf>,
 }
 
 impl CoordinatorDiskGuard {
@@ -640,18 +712,22 @@ impl CoordinatorDiskGuard {
             timeout_logged: HashMap::new(),
             iteration_start: Instant::now(),
             #[cfg(test)]
-            key_fn: volume_probe_key,
+            key_fn: None,
         }
     }
 
     #[cfg(test)]
     fn probe_key(&self, path: &Path) -> PathBuf {
-        (self.key_fn)(path)
+        if let Some(key_fn) = self.key_fn {
+            key_fn(path)
+        } else {
+            self.runner.lookup_probe_key(path)
+        }
     }
 
     #[cfg(not(test))]
     fn probe_key(&self, path: &Path) -> PathBuf {
-        volume_probe_key(path)
+        self.runner.lookup_probe_key(path)
     }
 
     /// Marks the start of a coordinator iteration: a pause decision needs a
@@ -1109,7 +1185,7 @@ mod tests {
             Arc::new(|_| {}),
             Duration::from_millis(500),
         );
-        guard.key_fn = shared_volume_key;
+        guard.key_fn = Some(shared_volume_key);
         guard.begin_iteration();
         let root_a = Path::new("/tmp/eostage-shared-vol/dir-a");
         let root_b = Path::new("/tmp/eostage-shared-vol/dir-b");
@@ -1177,24 +1253,165 @@ mod tests {
     #[test]
     fn normalize_windows_volume_key_handles_verbatim_case_and_unc() {
         assert_eq!(
-            normalize_windows_volume_key_fallback(r"\\?\z:\Student\data"),
+            normalize_path_lexical_str(r"\\?\z:\Student\data\"),
+            PathBuf::from(r"Z:\Student\data")
+        );
+        assert_eq!(
+            normalize_path_lexical_str("z:/other/dir"),
+            PathBuf::from(r"Z:\other\dir")
+        );
+        assert_eq!(
+            normalize_path_lexical_str(r"\\?\z:\"),
             PathBuf::from(r"Z:\")
         );
         assert_eq!(
-            normalize_windows_volume_key_fallback("z:/other/dir"),
-            PathBuf::from(r"Z:\")
+            normalize_path_lexical_str(r"\\?\UNC\FileServer\ShareA\sub\dir\"),
+            PathBuf::from(r"\\fileserver\sharea\sub\dir")
         );
         assert_eq!(
-            normalize_windows_volume_key_fallback(r"Z:\root"),
-            PathBuf::from(r"Z:\")
-        );
-        assert_eq!(
-            normalize_windows_volume_key_fallback(r"\\?\UNC\FileServer\ShareA\sub\dir"),
+            normalize_path_lexical_str(r"\\FILESERVER\SHAREA\"),
             PathBuf::from(r"\\fileserver\sharea")
         );
+        // Directory mount points MUST retain their full mount path instead of
+        // collapsing back to the host drive letter `C:\`.
         assert_eq!(
-            normalize_windows_volume_key_fallback(r"\\FILESERVER\SHAREA\other"),
-            PathBuf::from(r"\\fileserver\sharea")
+            normalize_path_lexical_str(r"\\?\c:\mounts\sar_50tb\"),
+            PathBuf::from(r"C:\mounts\sar_50tb")
         );
+        assert_eq!(
+            normalize_path_lexical_str(r"C:\temp\"),
+            PathBuf::from(r"C:\temp")
+        );
+    }
+
+    #[test]
+    fn resolved_mount_roots_keep_ntfs_mount_points_distinct_and_merge_same_volume() {
+        fn fake_resolver(path: &Path) -> Option<PathBuf> {
+            let text = path.to_string_lossy();
+            if text.contains("sar_50tb") {
+                Some(normalize_path_lexical_str(r"C:\mounts\sar_50tb\"))
+            } else if text.contains("temp") {
+                Some(normalize_path_lexical_str(r"C:\"))
+            } else if text.contains("shared-z") {
+                Some(normalize_path_lexical_str(r"Z:\"))
+            } else {
+                None
+            }
+        }
+
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 1 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+            probe.clone(),
+            Arc::new(|_| {}),
+            Duration::from_millis(500),
+        );
+        guard.runner.mount_resolver = fake_resolver;
+
+        let mount_path = Path::new("/tmp/eostage-ntfs/mounts/sar_50tb");
+        let host_path = Path::new("/tmp/eostage-ntfs/temp");
+        let z_dir_a = Path::new("/tmp/eostage-shared-z/dir-a");
+        let z_dir_b = Path::new("/tmp/eostage-shared-z/dir-b");
+
+        // Fast-path before resolution returns the distinct lexical paths with zero syscalls.
+        assert_eq!(guard.runner.lookup_probe_key(mount_path), mount_path);
+        assert_eq!(guard.runner.lookup_probe_key(host_path), host_path);
+
+        for root in [mount_path, host_path, z_dir_a, z_dir_b] {
+            assert!(matches!(
+                guard.cached_verdict("t", root, Instant::now()),
+                CachedDiskVerdict::Pending
+            ));
+        }
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+
+        // After worker-thread resolution: NTFS mount point stays distinct from host C:\.
+        assert_eq!(
+            guard.runner.lookup_probe_key(mount_path),
+            PathBuf::from(r"C:\mounts\sar_50tb")
+        );
+        assert_eq!(
+            guard.runner.lookup_probe_key(host_path),
+            PathBuf::from(r"C:\")
+        );
+        // Same-volume Z:\ subdirs now share the single `Z:\` key!
+        assert_eq!(
+            guard.runner.lookup_probe_key(z_dir_a),
+            PathBuf::from(r"Z:\")
+        );
+        assert_eq!(
+            guard.runner.lookup_probe_key(z_dir_b),
+            PathBuf::from(r"Z:\")
+        );
+
+        // Next pass probes Z:\ only ONCE and fans out the low-space verdict to both dirs.
+        probe.calls.store(0, Ordering::SeqCst);
+        guard.begin_iteration();
+        guard.wanted.insert(z_dir_a.to_path_buf());
+        guard.wanted.insert(z_dir_b.to_path_buf());
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        let now = Instant::now();
+        assert!(matches!(
+            guard.cached_verdict("t1", z_dir_a, now),
+            CachedDiskVerdict::Low(_)
+        ));
+        assert!(matches!(
+            guard.cached_verdict("t2", z_dir_b, now),
+            CachedDiskVerdict::Low(_)
+        ));
+    }
+
+    #[test]
+    fn offline_wedged_mount_resolver_never_blocks_fast_path_or_resume() {
+        fn wedged_resolver(_path: &Path) -> Option<PathBuf> {
+            thread::sleep(Duration::from_secs(5));
+            Some(PathBuf::from(r"Z:\"))
+        }
+
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 10 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        let runner = SingleFlightFreeSpaceRunner {
+            mount_resolver: wedged_resolver,
+            ..SingleFlightFreeSpaceRunner::default()
+        };
+        let path = Path::new("/tmp/eostage-offline-z-mount/sub");
+
+        // Fast-path lookup is pure lexical + HashMap: instant, zero syscalls.
+        let lookup_start = Instant::now();
+        assert_eq!(runner.lookup_probe_key(path), path);
+        assert!(lookup_start.elapsed() < Duration::from_millis(20));
+
+        // Bounded measure times out cleanly inside the worker without hanging.
+        let start = Instant::now();
+        let outcome = runner.measure(
+            probe.clone(),
+            path,
+            Duration::from_millis(100),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(outcome, BoundedProbeOutcome::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        // Follow-up measure hits timeout negative cache immediately.
+        let retry_start = Instant::now();
+        let retry_outcome = runner.measure(
+            probe,
+            path,
+            Duration::from_millis(100),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(retry_outcome, BoundedProbeOutcome::TimedOut);
+        assert!(retry_start.elapsed() < Duration::from_millis(20));
     }
 }

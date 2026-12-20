@@ -545,3 +545,132 @@ fn task_resume_and_item_resume_bypass_corrupt_batch_snapshot_and_negative_cache_
     }
     service.shutdown().unwrap();
 }
+
+#[test]
+fn non_paused_and_archived_item_retry_enforce_low_disk_and_bound_hung_probe() {
+    use insar_application_service::UnifiedTaskItemAction;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct HungVolume {
+        release: Arc<(Mutex<bool>, Condvar)>,
+        calls: AtomicUsize,
+    }
+    impl FreeSpaceProbe for HungVolume {
+        fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.release;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                done = cvar.wait(done).unwrap();
+            }
+            Some(VolumeSpace {
+                free_bytes: 10 * GIB,
+                total_bytes: 20 * GIB,
+            })
+        }
+    }
+
+    let fixture = Fixture::new("retry-item-low-disk");
+    let cancel_item = |store: &mut TaskStore, task_id: &str| -> u64 {
+        let rev = store.load_task(task_id).unwrap().unwrap().runtime.revision;
+        store
+            .update_task(&StoreUpdateTaskRequest {
+                task_id: task_id.to_owned(),
+                expected_revision: rev,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec![format!("{task_id}-item")],
+                },
+                event_id: format!("cancel-{task_id}"),
+                occurred_at: "2026-10-26T00:02:00Z".to_owned(),
+            })
+            .unwrap()
+            .runtime
+            .revision
+    };
+
+    let hung_root = fixture.dir.join("out-hung-retry");
+    let (non_paused_rev, archived_rev, hung_rev) = {
+        let mut store = TaskStore::open(fixture.database()).unwrap();
+        create_task(&mut store, "retry-non-paused", &fixture.output_root());
+        let rev1 = cancel_item(&mut store, "retry-non-paused");
+        create_task(&mut store, "retry-archived", &fixture.output_root());
+        let rev2 = cancel_item(&mut store, "retry-archived");
+        create_task(&mut store, "retry-hung", &hung_root);
+        let rev3 = cancel_item(&mut store, "retry-hung");
+        (rev1, rev2, rev3)
+    };
+    {
+        let conn = rusqlite::Connection::open(fixture.database()).unwrap();
+        conn.execute(
+            "INSERT INTO task_history (task_id, archived_at, layout, record_json) \
+             VALUES ('retry-archived', '2026-10-26T00:02:01Z', 'direct', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let service =
+        ApplicationService::new(ApplicationServiceConfig::business_store(fixture.database()));
+    service.startup().expect("warm up service");
+
+    // 1. Non-paused task single-item Retry MUST refuse on low disk.
+    let err_non_paused = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-non-paused".to_owned(),
+            Some(non_paused_rev),
+            "retry-non-paused-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            Arc::new(Volume(GIB)),
+            Duration::from_millis(200),
+        )
+        .expect_err("non-paused item Retry must refuse on low disk");
+    assert_eq!(err_non_paused.code, "DISK_LOW");
+
+    // 2. Archived task single-item Retry MUST refuse on low disk.
+    let err_archived = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-archived".to_owned(),
+            Some(archived_rev),
+            "retry-archived-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            Arc::new(Volume(GIB)),
+            Duration::from_millis(200),
+        )
+        .expect_err("archived item Retry must refuse on low disk");
+    assert_eq!(err_archived.code, "DISK_LOW");
+
+    // 3. Non-paused item Retry on a hung probe (distinct path) fails open within budget.
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let hung = Arc::new(HungVolume {
+        release: Arc::clone(&release),
+        calls: AtomicUsize::new(0),
+    });
+    let start = Instant::now();
+    let retried = service
+        .task_item_action_with_bounded_free_space_probe(
+            "retry-hung".to_owned(),
+            Some(hung_rev),
+            "retry-hung-item".to_owned(),
+            UnifiedTaskItemAction::Retry,
+            hung.clone(),
+            Duration::from_millis(120),
+        )
+        .expect("hung item Retry must fail open within budget");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "hung item Retry exceeded budget ({elapsed:?})"
+    );
+    assert_eq!(hung.calls.load(Ordering::SeqCst), 1);
+    assert_ne!(retried.status, TaskLifecycleStatus::Cancelled);
+
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    service.shutdown().unwrap();
+}

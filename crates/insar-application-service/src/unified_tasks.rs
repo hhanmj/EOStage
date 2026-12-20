@@ -1515,10 +1515,8 @@ impl ApplicationService {
                             needs_user_confirmation: false,
                         });
                     }
-                    if runtime.task_paused {
-                        self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
-                            .map_err(task_error)?;
-                    }
+                    self.refuse_resume_on_low_disk_mode(&task_id, probe.clone())
+                        .map_err(task_error)?;
                     self.ensure_task_session_for_admission(&task_id)
                         .map_err(task_error)?;
                 }
