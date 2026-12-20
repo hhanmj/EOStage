@@ -23,6 +23,7 @@ import { createAccountSettingsFixture } from "@/test-utils/account-settings-fixt
 import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "@/lib/desktopShellBridge";
 import type { SceneRow, Bbox } from "@/lib/bridge";
 import type { CompanionState } from "@/lib/companionDownloadLogic";
+import { mergeCompanionWarnings } from "@/lib/companionDownloadLogic";
 import type { SourceDescriptor, TypedError } from "@/shell/api/types";
 
 test.afterEach(() => {
@@ -665,4 +666,19 @@ test("7. Multi-page Sentinel-1/Burst allMatchingSelected resolves unloaded pages
   assert.strictEqual(gacosView.queryByText("20240507"), null);
   assert.strictEqual(gacosView.queryByText("20240519"), null);
   assert.strictEqual(importBtn.disabled, false);
+});
+
+test("companion warnings accumulate orbit, GACOS, and DEM failures without overwriting each other", () => {
+  const orbitWarn = "精密轨道未能自动附带（V3_APPLICATION_INVALID_REQUEST），请检查场景元数据或稍后重试";
+  const gacosWarn = "主影像下载已创建；GACOS 配套申请未完成：GACOS source batch is not a frozen Sentinel-1 search batch";
+  const demWarn = "参考 DEM 配套创建未完成：本地地理读写组件未安装或未就绪";
+
+  const combined = mergeCompanionWarnings([orbitWarn, gacosWarn, orbitWarn, "  ", null, undefined, demWarn]);
+  assert.ok(combined !== null);
+  assert.strictEqual(combined, `${orbitWarn}；${gacosWarn}；${demWarn}`);
+
+  // When only orbit succeeds (no warning) and GACOS fails, GACOS error is preserved verbatim.
+  assert.strictEqual(mergeCompanionWarnings([null, gacosWarn]), gacosWarn);
+  // Empty / whitespace-only inputs yield null (no spurious banner).
+  assert.strictEqual(mergeCompanionWarnings([null, undefined, "", "   "]), null);
 });

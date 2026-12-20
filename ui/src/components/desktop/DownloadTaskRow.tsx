@@ -94,6 +94,7 @@ import {
   shouldHideRedundantDatasetToken,
   taskDataChannelLabel,
   extractAllowlistedMultiframeCode,
+  hasCanonicalNisarStitchedOutput,
   taskMultiframeSynthesisSummary,
   taskProductBadgeMeta,
   taskScienceParamSummary,
@@ -339,6 +340,15 @@ export function DownloadTaskRow({
     hasCompleteSceneIds &&
     !hasInlineItemMetadata &&
     (!initialScienceSummary || (task.items_count ?? 1) > 1 || task.category === "dem_convert");
+  const hasInlineCanonicalStitchedOutput = hasCanonicalNisarStitchedOutput(inlineItems);
+  const hasInlineItemDestination = inlineItems.some(
+    (item) => typeof item.destination === "string" && item.destination.trim().length > 0,
+  );
+  const needsStitchOutputLoad =
+    task.status === "completed" &&
+    taskStitchMeta(task, inlineItems) !== null &&
+    !hasInlineCanonicalStitchedOutput &&
+    !hasInlineItemDestination;
   const needNisarMetaAutoLoad =
     (task.category === "scene_download" || task.category === "dem_convert") &&
     !isOrbitTask &&
@@ -346,6 +356,7 @@ export function DownloadTaskRow({
     !hasLoadedNisarMeta &&
     (hasScenesMissingLocalItems ||
       needsMetadataForCompleteSceneIds ||
+      needsStitchOutputLoad ||
       (isNisarTask &&
         (!initialNisarMeta?.band ||
           (!initialNisarMeta?.productType && initialNisarMeta?.productTypes.length === 0) ||
@@ -854,6 +865,113 @@ export function DownloadTaskRow({
     totalCount: currentNisarTotalCount,
   });
   const liveSynthSeqRef = useRef(1_000_000_000);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
+  const [cooldownNowMs, setCooldownNowMs] = useState<number>(() => Date.now());
+  const isBhoonidhiTask = useMemo(() => {
+    const providerText = `${task.provider ?? ""} ${task.source_provider_id ?? ""} ${task.dataset ?? ""}`.toLowerCase();
+    if (providerText.includes("bhoonidhi") || providerText.includes("isro")) return true;
+    if ((task.scene_ids ?? []).some((id) => /^NISAR_S\d*_/i.test(id || ""))) return true;
+    return currentNisarItems.some((item) => {
+      const meta = item.metadata && typeof item.metadata === "object"
+        ? (item.metadata as Record<string, unknown>)
+        : null;
+      const metaProv = typeof meta?.provider_id === "string" ? meta.provider_id.toLowerCase() : "";
+      const metaBand = typeof meta?.band === "string" ? meta.band.toUpperCase() : "";
+      return metaProv.includes("bhoonidhi") || metaProv.includes("isro") || metaBand === "S";
+    });
+  }, [task.provider, task.source_provider_id, task.dataset, task.scene_ids, currentNisarItems]);
+  const prevCooldownProgressRef = useRef({
+    status: task.status,
+    doneBytes: task.done_bytes,
+    completedCount: task.completed_items_count ?? 0,
+    failedCount: task.failed_items_count ?? 0,
+  });
+  useEffect(() => {
+    const prev = prevCooldownProgressRef.current;
+    const next = {
+      status: task.status,
+      doneBytes: task.done_bytes,
+      completedCount: task.completed_items_count ?? 0,
+      failedCount: task.failed_items_count ?? 0,
+    };
+    prevCooldownProgressRef.current = next;
+    if (!isActiveTaskForLiveRefresh) {
+      setCooldownUntilMs(0);
+      return;
+    }
+    const progressChanged =
+      prev.status !== next.status ||
+      prev.doneBytes !== next.doneBytes ||
+      prev.completedCount !== next.completedCount ||
+      prev.failedCount !== next.failedCount;
+    const flowing = typeof task.bytes_per_second === "number" && task.bytes_per_second > 0;
+    if (progressChanged || flowing) {
+      setCooldownUntilMs(0);
+    }
+  }, [
+    isActiveTaskForLiveRefresh,
+    task.status,
+    task.done_bytes,
+    task.bytes_per_second,
+    task.completed_items_count,
+    task.failed_items_count,
+  ]);
+  useEffect(() => {
+    if (!isActiveTaskForLiveRefresh) {
+      setCooldownUntilMs(0);
+      return;
+    }
+    return subscribeDesktopHostEvent<Record<string, unknown>>(
+      "download:rate-limit-cooldown",
+      (payload) => {
+        if (!payload || typeof payload !== "object") return;
+        if (typeof payload.task_id === "string" && payload.task_id !== task.task_id) return;
+        const evProvider = typeof payload.provider_id === "string" ? payload.provider_id.toLowerCase() : "";
+        if (evProvider.includes("bhoonidhi") && !isBhoonidhiTask) return;
+        const remSecs =
+          typeof payload.remaining_seconds === "number" && Number.isFinite(payload.remaining_seconds)
+            ? payload.remaining_seconds
+            : 0;
+        if (remSecs <= 0) {
+          setCooldownUntilMs(0);
+          return;
+        }
+        const untilMs =
+          typeof payload.cooldown_until_ms === "number" && payload.cooldown_until_ms > 0
+            ? payload.cooldown_until_ms
+            : Date.now() + remSecs * 1000;
+        setCooldownNowMs(Date.now());
+        setCooldownUntilMs(untilMs);
+      },
+    );
+  }, [isActiveTaskForLiveRefresh, isBhoonidhiTask, task.task_id]);
+  useEffect(() => {
+    if (!isActiveTaskForLiveRefresh || cooldownUntilMs <= Date.now()) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setCooldownNowMs(now);
+      if (cooldownUntilMs <= now) {
+        setCooldownUntilMs(0);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActiveTaskForLiveRefresh, cooldownUntilMs]);
+  const cooldownRemainingSecs =
+    isActiveTaskForLiveRefresh && cooldownUntilMs > cooldownNowMs
+      ? Math.max(1, Math.ceil((cooldownUntilMs - cooldownNowMs) / 1000))
+      : 0;
+  const rateLimitCooldownLine =
+    cooldownRemainingSecs > 0
+      ? t(
+          isBhoonidhiTask
+            ? "downloads.row.rateLimitCooldownIsro"
+            : "downloads.row.rateLimitCooldownGeneric",
+          { seconds: cooldownRemainingSecs },
+        )
+      : null;
+
   const [liveSynthesisEvents, setLiveSynthesisEvents] = useState<TaskEventLike[]>([]);
   const [persistedSynthesisEvents, setPersistedSynthesisEvents] = useState<{
     taskId: string;
@@ -877,13 +995,7 @@ export function DownloadTaskRow({
   const stitchMeta = taskStitchMeta(task, currentNisarItems, rowEventLikes);
 
   const hasCanonicalStitchedOutput = useMemo(
-    () =>
-      currentNisarItems.some((item) => {
-        const base = (item.destination ?? item.display_name ?? item.scene_id ?? "")
-          .split(/[\\/]/)
-          .pop() ?? "";
-        return /^NISAR_.*_(?:CONCAT|MOSAIC)(?:_SUBSET)?(?:-[0-9a-f]{8})?\.h5$/i.test(base);
-      }),
+    () => hasCanonicalNisarStitchedOutput(currentNisarItems),
     [currentNisarItems],
   );
 
@@ -925,13 +1037,21 @@ export function DownloadTaskRow({
     );
   }, [task.task_id]);
 
-  // After restart, verify persisted task_events once for completed stitch-flagged tasks
-  // whose delivered outputs are separate _SUBSET.h5 files so fallback or unverified tasks
-  // never show a misleading Combine icon on the card row while pending or after failure.
+  // After restart, always verify persisted task_events once for completed
+  // stitch-flagged tasks, tasks with canonical _CONCAT/_MOSAIC filenames (a
+  // mixed-group task can have both a stitched output and a separate
+  // fallback_separate group), and completed multi-scene NISAR tasks whose
+  // stitch completion may exist only as a persisted task event.
+  const isMultiSceneTask =
+    (task.items_count ?? 0) >= 2 ||
+    (task.completed_items_count ?? 0) >= 2 ||
+    (task.scene_ids?.length ?? 0) >= 2 ||
+    currentNisarItems.length >= 2;
   const shouldCheckPersistedFallback =
     task.status === "completed" &&
-    stitchMeta !== null &&
-    !hasCanonicalStitchedOutput &&
+    (stitchMeta !== null ||
+      hasCanonicalStitchedOutput ||
+      (isNisarTask && isMultiSceneTask)) &&
     (persistedSynthesisEvents?.taskId !== task.task_id ||
       persistedSynthesisEvents.revision !== task.revision);
   useEffect(() => {
@@ -942,7 +1062,7 @@ export function DownloadTaskRow({
     void loadPaginatedTaskEvents({
       task_id: taskId,
       expected_revision: revision,
-      page_size: 20,
+      page_size: 50,
       isCancelled: () => cancelled,
     })
       .then((res) => {
@@ -983,12 +1103,18 @@ export function DownloadTaskRow({
     task.status === "completed" ||
     task.status === "failed" ||
     task.status === "cancelled";
+  const hasFallbackOnly = synthesisSummary.hasAnyFallback && !synthesisSummary.hasAnyCompleted;
+  // Fail closed for canonical stitched filenames on completed tasks: never show
+  // the stitch icon while fallback verification is pending/failed or if
+  // fallback_separate is present without a confirmed stitch completion event.
   const showStitchBadge =
     stitchMeta !== null &&
-    (hasCanonicalStitchedOutput ||
-      synthesisSummary.hasAnyCompleted ||
-      !isTerminalStitchTask ||
-      persistedLookupResolved);
+    (task.status === "completed"
+      ? (synthesisSummary.hasAnyCompleted && !hasFallbackOnly) ||
+        (hasCanonicalStitchedOutput &&
+          persistedLookupResolved &&
+          !synthesisSummary.hasAnyFallback)
+      : !isTerminalStitchTask);
   const stitchTooltip = stitchMeta
     ? stitchMeta.mode === "rslc_concat"
       ? t("downloads.row.stitchRslcConcatTooltip")
@@ -1488,6 +1614,17 @@ export function DownloadTaskRow({
                   含 {companions.length} 项伴随精轨 · {companionStatusSummaryZh(companions)}
                 </span>
               </button>
+            </div>
+          )}
+
+          {/* 限流冷却提示行（如 ISRO Bhoonidhi HTTP 429 自动退避） */}
+          {rateLimitCooldownLine && (
+            <div
+              data-testid="rate-limit-cooldown-hint"
+              className="flex items-center gap-1 text-xs text-sp-warning-text tabular-nums"
+            >
+              <Info className="h-3 w-3 shrink-0" />
+              <span>{rateLimitCooldownLine}</span>
             </div>
           )}
 
