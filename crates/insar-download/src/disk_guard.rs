@@ -320,6 +320,36 @@ fn resolve_volume_mount_root(_path: &Path) -> Option<PathBuf> {
 }
 
 const MAX_RESOLVED_MOUNT_ROOTS: usize = 1024;
+/// Global cap on concurrently blocked background probe threads across all
+/// uncached/cold volume paths so an offline hung drive cannot spawn unbounded
+/// threads.
+pub const MAX_CONCURRENT_INFLIGHT_PROBES: usize = 8;
+
+struct InFlightProbePermit(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for InFlightProbePermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_inflight_slot(counter: &std::sync::atomic::AtomicUsize, cap: usize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 /// Default negative-cache window after a single-flight probe times out so
 /// repeated user clicks or optimistic-lock retries do not stack full `2s` waits.
@@ -336,6 +366,7 @@ pub const DEFAULT_TIMEOUT_BACKOFF_FOR: Duration = Duration::from_secs(30);
 pub struct SingleFlightFreeSpaceRunner {
     slots: Mutex<HashMap<PathBuf, Arc<InFlightVolumeProbe>>>,
     resolved_mount_roots: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
+    inflight_probes: Arc<std::sync::atomic::AtomicUsize>,
     timeout_backoff: Duration,
     #[cfg(test)]
     mount_resolver: fn(&Path) -> Option<PathBuf>,
@@ -346,6 +377,7 @@ impl Default for SingleFlightFreeSpaceRunner {
         Self {
             slots: Mutex::new(HashMap::new()),
             resolved_mount_roots: Arc::new(Mutex::new(HashMap::new())),
+            inflight_probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             timeout_backoff: DEFAULT_TIMEOUT_BACKOFF_FOR,
             #[cfg(test)]
             mount_resolver: resolve_volume_mount_root,
@@ -413,6 +445,11 @@ impl SingleFlightFreeSpaceRunner {
         let generation = if state.running {
             state.generation
         } else {
+            // Reserve a global in-flight probe slot before spawning so cold
+            // uncached paths on a hung drive can never spawn unbounded threads.
+            if !try_acquire_inflight_slot(&self.inflight_probes, MAX_CONCURRENT_INFLIGHT_PROBES) {
+                return None;
+            }
             state.running = true;
             state.generation = state.generation.wrapping_add(1);
             let generation = state.generation;
@@ -420,6 +457,7 @@ impl SingleFlightFreeSpaceRunner {
             let worker_path = path.to_path_buf();
             let normalized_worker_path = volume_probe_key(&worker_path);
             let mount_cache = Arc::clone(&self.resolved_mount_roots);
+            let permit = InFlightProbePermit(Arc::clone(&self.inflight_probes));
             #[cfg(test)]
             let mount_resolver = self.mount_resolver;
             #[cfg(not(test))]
@@ -427,19 +465,13 @@ impl SingleFlightFreeSpaceRunner {
             let spawned = thread::Builder::new()
                 .name("insar-disk-probe".to_owned())
                 .spawn(move || {
+                    let _permit = permit;
                     let resolved_root =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             mount_resolver(&worker_path)
                         }))
                         .ok()
                         .flatten();
-                    if let Some(root) = resolved_root {
-                        Self::record_resolved_mount_root(
-                            &mount_cache,
-                            normalized_worker_path,
-                            root,
-                        );
-                    }
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         probe.volume_space(&worker_path)
                     }))
@@ -450,6 +482,16 @@ impl SingleFlightFreeSpaceRunner {
                         .lock()
                         .unwrap_or_else(|err| err.into_inner());
                     if state.generation == generation {
+                        // Publish the resolved mount root only once volume_space
+                        // completes so an in-flight/timed-out slot never splits
+                        // its identity away from its timeout negative cache.
+                        if let Some(root) = resolved_root {
+                            Self::record_resolved_mount_root(
+                                &mount_cache,
+                                normalized_worker_path,
+                                root,
+                            );
+                        }
                         state.last = Some(result);
                         state.timeout_until = None;
                         state.running = false;
@@ -1413,5 +1455,142 @@ mod tests {
         );
         assert_eq!(retry_outcome, BoundedProbeOutcome::TimedOut);
         assert!(retry_start.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn fast_mount_resolve_with_hung_io_keeps_same_slot_and_negative_cache() {
+        struct HungProbe {
+            calls: AtomicUsize,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FreeSpaceProbe for HungProbe {
+            fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (m, cv) = &*self.release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Some(VolumeSpace {
+                    free_bytes: 10 << 30,
+                    total_bytes: 20 << 30,
+                })
+            }
+        }
+        fn fast_z_resolver(_path: &Path) -> Option<PathBuf> {
+            Some(PathBuf::from(r"Z:\"))
+        }
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let probe = Arc::new(HungProbe {
+            calls: AtomicUsize::new(0),
+            release: Arc::clone(&release),
+        });
+        let runner = SingleFlightFreeSpaceRunner {
+            mount_resolver: fast_z_resolver,
+            ..SingleFlightFreeSpaceRunner::default()
+        };
+        let path = Path::new("/tmp/eostage-split-slot/dir-a");
+
+        // First call resolves Z:\ quickly inside worker, then hangs on volume_space.
+        assert_eq!(
+            runner.measure(
+                probe.clone(),
+                path,
+                Duration::from_millis(100),
+                &AtomicBool::new(false),
+            ),
+            BoundedProbeOutcome::TimedOut
+        );
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        // Must NOT publish Z:\ before volume_space finishes, preserving slot identity.
+        assert_eq!(runner.lookup_probe_key(path), path);
+
+        // Second call must hit the exact same lexical slot's negative cache immediately.
+        let retry_start = Instant::now();
+        assert_eq!(
+            runner.measure(
+                probe.clone(),
+                path,
+                Duration::from_millis(100),
+                &AtomicBool::new(false),
+            ),
+            BoundedProbeOutcome::TimedOut
+        );
+        assert!(retry_start.elapsed() < Duration::from_millis(20));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+
+        // Release blocked worker and verify Z:\ is published once volume_space completes.
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let wait_deadline = Instant::now() + Duration::from_secs(1);
+        while runner.lookup_probe_key(path) != Path::new(r"Z:\") && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(runner.lookup_probe_key(path), PathBuf::from(r"Z:\"));
+    }
+
+    #[test]
+    fn cold_paths_respect_max_concurrent_inflight_probe_cap() {
+        struct HungProbe {
+            calls: AtomicUsize,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FreeSpaceProbe for HungProbe {
+            fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (m, cv) = &*self.release;
+                let mut done = m.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Some(VolumeSpace {
+                    free_bytes: 10 << 30,
+                    total_bytes: 20 << 30,
+                })
+            }
+        }
+
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let probe = Arc::new(HungProbe {
+            calls: AtomicUsize::new(0),
+            release: Arc::clone(&release),
+        });
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+            probe.clone(),
+            Arc::new(|_| {}),
+            Duration::from_millis(120),
+        );
+        for i in 0..16 {
+            let root = PathBuf::from(format!("/tmp/eostage-cap-test/dir-{i}"));
+            assert!(matches!(
+                guard.cached_verdict("t", &root, Instant::now()),
+                CachedDiskVerdict::Pending
+            ));
+        }
+
+        let start = Instant::now();
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "bounded refresh exceeded deadline ({elapsed:?})"
+        );
+        let spawned = probe.calls.load(Ordering::SeqCst);
+        assert!(
+            spawned <= MAX_CONCURRENT_INFLIGHT_PROBES,
+            "spawned {spawned} probes, exceeding cap {MAX_CONCURRENT_INFLIGHT_PROBES}"
+        );
+        assert_eq!(spawned, MAX_CONCURRENT_INFLIGHT_PROBES);
+
+        // Release blocked threads cleanly.
+        {
+            let (m, cv) = &*release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
     }
 }
