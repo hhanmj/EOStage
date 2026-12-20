@@ -200,7 +200,7 @@ test("Item 4: NisarMultiLevelSubsetModal map disables legacy Leaflet attribution
   fireEvent.click(attrBtn);
   assert.equal(attrBtn.getAttribute("aria-expanded"), "true");
   const popover = view.getByTestId("aoi-draw-map-attribution-popover");
-  assert.ok(popover.textContent?.includes("Leaflet"));
+  assert.ok(popover.textContent?.includes("MapLibre"));
 
   fireEvent.click(attrBtn);
   assert.equal(attrBtn.getAttribute("aria-expanded"), "false");

@@ -16,12 +16,15 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use flate2::read::ZlibDecoder;
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{Manager, UriSchemeContext, UriSchemeResponder};
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::JpegDecoder;
 
 /// Maximum zoom supported by the allowlisted GCJ-02 basemap providers.
 pub const GCJ02_MAX_ZOOM: u32 = 18;
@@ -47,6 +50,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTONAVI_REFERER: &str = "https://www.amap.com/";
 const PROTOCOL_USER_AGENT: &str = "EOStage-Desktop/0.1 (MapLibre GCJ02 Tile Bridge)";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_SIGNATURE: &[u8; 2] = &[0xFF, 0xD8];
+const MAX_CACHED_HTTP_CLIENTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gcj02Source {
@@ -564,9 +569,103 @@ where
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ProxyConfigKey {
+    Direct,
+    System,
+    Manual(String),
+}
+
+impl ProxyConfigKey {
+    pub fn from_settings(
+        settings: Option<&insar_application_service::ApplicationNetworkSettings>,
+    ) -> Self {
+        let Some(settings) = settings else {
+            return Self::Direct;
+        };
+        match insar_core::resolve_global_proxy(settings) {
+            insar_core::ResolvedProxyPolicy::Direct => Self::Direct,
+            insar_core::ResolvedProxyPolicy::System => Self::System,
+            insar_core::ResolvedProxyPolicy::Manual(url) => {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    Self::Direct
+                } else {
+                    Self::Manual(trimmed.to_owned())
+                }
+            }
+        }
+    }
+}
+
+struct InFlightSlot {
+    done: Mutex<Option<Result<RawTile, &'static str>>>,
+    cvar: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(None),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, result: Result<RawTile, &'static str>) {
+        if let Ok(mut guard) = self.done.lock() {
+            if guard.is_none() {
+                *guard = Some(result);
+            }
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<RawTile, &'static str> {
+        let mut guard = self.done.lock().map_err(|_| "singleflight lock poisoned")?;
+        while guard.is_none() {
+            guard = self
+                .cvar
+                .wait(guard)
+                .map_err(|_| "singleflight lock poisoned")?;
+        }
+        guard
+            .clone()
+            .unwrap_or(Err("singleflight leader finished without result"))
+    }
+}
+
+struct InFlightGuard<'a> {
+    inflight: &'a Mutex<HashMap<TileCoord, Arc<InFlightSlot>>>,
+    key: TileCoord,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete(mut self, result: Result<RawTile, &'static str>) {
+        self.completed = true;
+        if let Ok(mut map) = self.inflight.lock() {
+            map.remove(&self.key);
+        }
+        self.slot.finish(result);
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut map) = self.inflight.lock() {
+                map.remove(&self.key);
+            }
+            self.slot.finish(Err("upstream tile fetch aborted"));
+        }
+    }
+}
+
 pub struct Gcj02TileCache {
     raw: Mutex<ByteBoundedLru<TileCoord, RawTile>>,
     decoded: Mutex<ByteBoundedLru<TileCoord, DecodedTile>>,
+    inflight: Mutex<HashMap<TileCoord, Arc<InFlightSlot>>>,
 }
 
 impl Gcj02TileCache {
@@ -579,6 +678,7 @@ impl Gcj02TileCache {
         Self {
             raw: Mutex::new(ByteBoundedLru::new(raw_entries, raw_bytes)),
             decoded: Mutex::new(ByteBoundedLru::new(decoded_entries, decoded_bytes)),
+            inflight: Mutex::new(HashMap::new()),
         }
     }
 
@@ -600,6 +700,55 @@ impl Gcj02TileCache {
         if let Ok(mut cache) = self.raw.lock() {
             cache.insert(key, tile, size);
         }
+    }
+
+    /// Returns a cached raw tile or coalesces concurrent cold-cache fetches for
+    /// the same `TileCoord` onto a single upstream request.
+    pub fn get_or_fetch_raw_singleflight<F>(
+        &self,
+        key: TileCoord,
+        fetch: F,
+    ) -> Result<RawTile, &'static str>
+    where
+        F: FnOnce(TileCoord) -> Result<RawTile, &'static str>,
+    {
+        if let Some(hit) = self.get_raw(&key) {
+            return Ok(hit);
+        }
+
+        let (slot, is_leader) = {
+            let mut map = self
+                .inflight
+                .lock()
+                .map_err(|_| "singleflight map lock poisoned")?;
+            if let Some(hit) = self.get_raw(&key) {
+                return Ok(hit);
+            }
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(InFlightSlot::new());
+                map.insert(key, Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            return slot.wait();
+        }
+
+        let guard = InFlightGuard {
+            inflight: &self.inflight,
+            key,
+            slot,
+            completed: false,
+        };
+        let result = fetch(key);
+        if let Ok(ref tile) = result {
+            self.insert_raw(key, tile.clone());
+        }
+        guard.complete(result.clone());
+        result
     }
 
     pub fn get_decoded(&self, key: &TileCoord) -> Option<DecodedTile> {
@@ -841,41 +990,116 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+/// Pure-Rust JPEG decoder (Baseline & Progressive) via `zune-jpeg` with strict
+/// dimension bounds and RGBA output. Zero C dependencies.
+pub fn decode_jpeg_rgba(bytes: &[u8]) -> Result<DecodedTile, &'static str> {
+    if bytes.len() < 2 || &bytes[..2] != JPEG_SIGNATURE {
+        return Err("invalid JPEG signature");
+    }
+    let options = DecoderOptions::default()
+        .set_max_width(MAX_DECODED_TILE_DIM as usize)
+        .set_max_height(MAX_DECODED_TILE_DIM as usize)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = JpegDecoder::new_with_options(bytes, options);
+    decoder
+        .decode_headers()
+        .map_err(|_| "invalid or oversized JPEG header")?;
+    let info = decoder.info().ok_or("missing JPEG image info")?;
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    if width == 0 || height == 0 || width > MAX_DECODED_TILE_DIM || height > MAX_DECODED_TILE_DIM {
+        return Err("JPEG dimensions out of bounds");
+    }
+    let rgba = decoder.decode().map_err(|_| "corrupt JPEG pixel stream")?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("JPEG RGBA overflow")?;
+    if rgba.len() != expected {
+        return Err("JPEG decoded length mismatch");
+    }
+    Ok(DecodedTile {
+        width,
+        height,
+        rgba: Arc::new(rgba),
+    })
+}
+
 fn decode_tile_bytes(
     raw: &RawTile,
     native_engine: Option<&insar_gis::LazyNativeGisEngine>,
-) -> Option<DecodedTile> {
+) -> Result<DecodedTile, &'static str> {
     if raw.bytes.len() >= 8 && &raw.bytes[..8] == PNG_SIGNATURE {
-        if let Ok(tile) = decode_png_rgba(&raw.bytes) {
-            return Some(tile);
-        }
+        return decode_png_rgba(&raw.bytes);
     }
-    let engine = native_engine?;
+    if raw.bytes.len() >= 2 && &raw.bytes[..2] == JPEG_SIGNATURE {
+        return decode_jpeg_rgba(&raw.bytes);
+    }
+    let Some(engine) = native_engine else {
+        return Err("unsupported or unrecognized tile image format");
+    };
     let (w, h, buf) = engine
         .decode_xyz_tile_rgba_bytes_reserved(&raw.bytes)
-        .ok()?;
+        .map_err(|_| "native tile decoder failed")?;
     if w == 0 || h == 0 || w > MAX_DECODED_TILE_DIM || h > MAX_DECODED_TILE_DIM {
-        return None;
+        return Err("decoded tile dimensions out of bounds");
     }
-    Some(DecodedTile {
+    Ok(DecodedTile {
         width: w,
         height: h,
         rgba: Arc::new(buf.as_ref().to_vec()),
     })
 }
 
-fn fetch_source_tile_blocking(coord: TileCoord) -> Result<RawTile, &'static str> {
-    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            reqwest::blocking::Client::builder()
-                .timeout(HTTP_TIMEOUT)
-                .user_agent(PROTOCOL_USER_AGENT)
-                .build()
-                .ok()
-        })
-        .as_ref()
-        .ok_or("failed to initialize HTTP client")?;
+fn build_http_client_for_proxy(
+    proxy_key: &ProxyConfigKey,
+) -> Result<reqwest::blocking::Client, &'static str> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent(PROTOCOL_USER_AGENT);
+    match proxy_key {
+        ProxyConfigKey::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyConfigKey::System => {
+            // Default reqwest behavior honors OS/environment proxy settings.
+        }
+        ProxyConfigKey::Manual(url) => {
+            let proxy = reqwest::Proxy::all(url).map_err(|_| "invalid manual proxy URL")?;
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
+        .build()
+        .map_err(|_| "failed to initialize HTTP client")
+}
+
+fn cached_http_client(
+    proxy_key: &ProxyConfigKey,
+) -> Result<reqwest::blocking::Client, &'static str> {
+    static CLIENTS: OnceLock<Mutex<HashMap<ProxyConfigKey, reqwest::blocking::Client>>> =
+        OnceLock::new();
+    let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some(client) = guard.get(proxy_key) {
+            return Ok(client.clone());
+        }
+    }
+    let client = build_http_client_for_proxy(proxy_key)?;
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_CACHED_HTTP_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(proxy_key.clone(), client.clone());
+    }
+    Ok(client)
+}
+
+fn fetch_source_tile_blocking(
+    coord: TileCoord,
+    proxy_key: &ProxyConfigKey,
+) -> Result<RawTile, &'static str> {
+    let client = cached_http_client(proxy_key)?;
 
     let url = coord.source.upstream_url(coord.z, coord.x, coord.y);
     let resp = client
@@ -914,7 +1138,7 @@ pub fn resolve_gcj02_tile_request<F>(
     uri: &str,
     cache: &Gcj02TileCache,
     native_engine: Option<&insar_gis::LazyNativeGisEngine>,
-    mut fetch_raw: F,
+    fetch_raw: F,
 ) -> ProtocolTileResponse
 where
     F: FnMut(TileCoord) -> Result<RawTile, &'static str>,
@@ -936,18 +1160,11 @@ where
         }
     };
 
-    let get_or_fetch_raw = |key: TileCoord, fetch: &mut F| -> Result<RawTile, &'static str> {
-        if let Some(hit) = cache.get_raw(&key) {
-            return Ok(hit);
-        }
-        let fetched = fetch(key)?;
-        cache.insert_raw(key, fetched.clone());
-        Ok(fetched)
-    };
+    let fetch_cell = std::cell::RefCell::new(fetch_raw);
 
     // z <= 8: pass through source GCJ-02 tile directly with zero resampling.
     if coord.z <= GCJ02_PASSTHROUGH_MAX_ZOOM {
-        return match get_or_fetch_raw(coord, &mut fetch_raw) {
+        return match cache.get_or_fetch_raw_singleflight(coord, |k| (fetch_cell.borrow_mut())(k)) {
             Ok(raw) => ProtocolTileResponse {
                 status: StatusCode::OK,
                 content_type: raw.content_type,
@@ -961,7 +1178,7 @@ where
 
     // z >= 9 outside China bounds: GCJ-02 equals WGS84 identically.
     if is_tile_outside_china(coord.z, coord.x, coord.y) {
-        return match get_or_fetch_raw(coord, &mut fetch_raw) {
+        return match cache.get_or_fetch_raw_singleflight(coord, |k| (fetch_cell.borrow_mut())(k)) {
             Ok(raw) => ProtocolTileResponse {
                 status: StatusCode::OK,
                 content_type: raw.content_type,
@@ -974,7 +1191,7 @@ where
     }
 
     // z >= 9 inside China: 4x4 subgrid bilinear resampling across 1-4 cached tiles.
-    let mut decoder_unavailable = false;
+    let mut decode_failed = false;
     let mut fetch_failed = false;
     let warped = resample_gcj02_tile_subgrid_4x4(
         coord.z,
@@ -986,7 +1203,9 @@ where
             if let Some(decoded) = cache.get_decoded(&src_coord) {
                 return Some(decoded);
             }
-            let raw = match get_or_fetch_raw(src_coord, &mut fetch_raw) {
+            let raw = match cache
+                .get_or_fetch_raw_singleflight(src_coord, |k| (fetch_cell.borrow_mut())(k))
+            {
                 Ok(r) => r,
                 Err(_) => {
                     fetch_failed = true;
@@ -994,9 +1213,9 @@ where
                 }
             };
             let decoded = match decode_tile_bytes(&raw, native_engine) {
-                Some(d) => d,
-                None => {
-                    decoder_unavailable = true;
+                Ok(d) => d,
+                Err(_) => {
+                    decode_failed = true;
                     return None;
                 }
             };
@@ -1025,18 +1244,13 @@ where
                 "encode-error",
             ),
         }
-    } else if decoder_unavailable {
-        // Fallback when JPEG/WebP decoding runtime is unavailable on the host.
-        match get_or_fetch_raw(coord, &mut fetch_raw) {
-            Ok(raw) => ProtocolTileResponse {
-                status: StatusCode::OK,
-                content_type: raw.content_type,
-                body: (*raw.bytes).clone(),
-                cache_control: "public, max-age=3600",
-                gcj02_status: "passthrough-no-decoder",
-            },
-            Err(msg) => ProtocolTileResponse::error(StatusCode::BAD_GATEWAY, msg, "upstream-error"),
-        }
+    } else if decode_failed {
+        // Never silently return unrectified or corrupt bytes as HTTP 200.
+        ProtocolTileResponse::error(
+            StatusCode::BAD_GATEWAY,
+            "failed to decode GCJ-02 source tile",
+            "decode-error",
+        )
     } else if fetch_failed {
         ProtocolTileResponse::error(
             StatusCode::BAD_GATEWAY,
@@ -1066,19 +1280,24 @@ pub fn handle_tauri_request<R: tauri::Runtime>(
     let method = request.method().as_str().to_owned();
     let uri = request.uri().to_string();
     let cache = Arc::clone(shared_tile_cache());
-    let native_engine = ctx
+    let app_state = ctx
         .app_handle()
-        .try_state::<crate::application::ApplicationServiceState>()
+        .try_state::<crate::application::ApplicationServiceState>();
+    let native_engine = app_state
+        .as_ref()
         .and_then(|state| state.native_gis_engine());
+    let proxy_key = ProxyConfigKey::from_settings(
+        app_state
+            .as_ref()
+            .and_then(|state| state.get_network_settings().ok())
+            .as_ref(),
+    );
 
     tauri::async_runtime::spawn_blocking(move || {
-        let response = resolve_gcj02_tile_request(
-            &method,
-            &uri,
-            &cache,
-            native_engine.as_ref(),
-            fetch_source_tile_blocking,
-        );
+        let response =
+            resolve_gcj02_tile_request(&method, &uri, &cache, native_engine.as_ref(), |coord| {
+                fetch_source_tile_blocking(coord, &proxy_key)
+            });
         responder.respond(response.into_http_response());
     });
 }
@@ -1385,26 +1604,404 @@ mod tests {
         }
     }
 
+    /// Minimal ITU-T T.81 baseline YCbCr 4:4:4 JPEG encoder (test-only) with
+    /// unit quantization so `zune-jpeg` decodes exact pixel landmarks.
+    fn encode_test_jpeg_256_rgb(rgb: &[u8]) -> Vec<u8> {
+        const W: usize = 256;
+        const H: usize = 256;
+        assert_eq!(rgb.len(), W * H * 3);
+
+        // Zigzag order mapping matrix index -> scan index.
+        const ZIGZAG: [usize; 64] = [
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+            27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37,
+            44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        ];
+
+        // Standard luminance/chrominance DC Huffman codes (bits len 1..=16, vals 0..=11).
+        const DC_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+        const DC_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        // Minimal AC Huffman table covering EOB (0x00), ZRL (0xF0), and magnitude categories 1..=11 for run=0..=15.
+        // Build canonical table with code lengths <= 16 directly from Annex K standard DC+AC luminance tables.
+        const AC_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d];
+        const AC_VALS: [u8; 162] = [
+            0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51,
+            0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1,
+            0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18,
+            0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+            0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+            0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92,
+            0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+            0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+            0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8,
+            0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2,
+            0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa,
+        ];
+
+        fn build_huff_map(bits: &[u8; 16], vals: &[u8]) -> [(u16, u8); 256] {
+            let mut map = [(0u16, 0u8); 256];
+            let mut code: u16 = 0;
+            let mut idx = 0usize;
+            for (len_idx, &count) in bits.iter().enumerate() {
+                let len = (len_idx + 1) as u8;
+                for _ in 0..count {
+                    map[vals[idx] as usize] = (code, len);
+                    idx += 1;
+                    code += 1;
+                }
+                code <<= 1;
+            }
+            map
+        }
+
+        struct BitWriter {
+            buf: Vec<u8>,
+            cur: u32,
+            nbits: u8,
+        }
+        impl BitWriter {
+            fn write(&mut self, val: u16, nbits: u8) {
+                if nbits == 0 {
+                    return;
+                }
+                self.cur = (self.cur << nbits) | u32::from(val);
+                self.nbits += nbits;
+                while self.nbits >= 8 {
+                    self.nbits -= 8;
+                    let byte = ((self.cur >> self.nbits) & 0xff) as u8;
+                    self.buf.push(byte);
+                    if byte == 0xff {
+                        self.buf.push(0x00);
+                    }
+                }
+            }
+            fn flush(&mut self) {
+                if self.nbits > 0 {
+                    let pad = 8 - self.nbits;
+                    self.write((1u16 << pad) - 1, pad);
+                }
+            }
+        }
+
+        fn vli(val: i32) -> (u8, u16) {
+            if val == 0 {
+                return (0, 0);
+            }
+            let mag = val.unsigned_abs();
+            let bits = (32 - mag.leading_zeros()) as u8;
+            let code = if val > 0 {
+                mag as u16
+            } else {
+                ((1u32 << bits) - 1 - mag) as u16
+            };
+            (bits, code)
+        }
+
+        fn dct_8x8(block: &[f64; 64]) -> [i32; 64] {
+            const C_FACTOR: f64 = std::f64::consts::FRAC_1_SQRT_2;
+            let pi_16 = std::f64::consts::PI / 16.0;
+            // Separable 1D DCT on rows then columns.
+            let mut tmp = [0.0f64; 64];
+            for y in 0..8 {
+                for u in 0..8 {
+                    let cu = if u == 0 { C_FACTOR } else { 1.0 };
+                    let mut sum = 0.0;
+                    for x in 0..8 {
+                        sum += block[y * 8 + x] * (((2 * x + 1) * u) as f64 * pi_16).cos();
+                    }
+                    tmp[y * 8 + u] = 0.5 * cu * sum;
+                }
+            }
+            let mut out = [0i32; 64];
+            for v in 0..8 {
+                let cv = if v == 0 { C_FACTOR } else { 1.0 };
+                for u in 0..8 {
+                    let mut sum = 0.0;
+                    for y in 0..8 {
+                        sum += tmp[y * 8 + u] * (((2 * y + 1) * v) as f64 * pi_16).cos();
+                    }
+                    out[v * 8 + u] = (0.5 * cv * sum).round().clamp(-2047.0, 2047.0) as i32;
+                }
+            }
+            out
+        }
+
+        fn write_block(
+            bw: &mut BitWriter,
+            coeffs: &[i32; 64],
+            prev_dc: &mut i32,
+            dc_map: &[(u16, u8); 256],
+            ac_map: &[(u16, u8); 256],
+        ) {
+            let dc = coeffs[ZIGZAG[0]];
+            let diff = dc - *prev_dc;
+            *prev_dc = dc;
+            let (dc_cat, dc_bits) = vli(diff);
+            let (hc, hl) = dc_map[dc_cat as usize];
+            bw.write(hc, hl);
+            bw.write(dc_bits, dc_cat);
+
+            let mut last_nz = 0usize;
+            for k in (1..64).rev() {
+                if coeffs[ZIGZAG[k]] != 0 {
+                    last_nz = k;
+                    break;
+                }
+            }
+            let mut zeros = 0usize;
+            for &zz in &ZIGZAG[1..=last_nz] {
+                let val = coeffs[zz];
+                if val == 0 {
+                    zeros += 1;
+                    if zeros == 16 {
+                        let (hc, hl) = ac_map[0xf0];
+                        bw.write(hc, hl);
+                        zeros = 0;
+                    }
+                } else {
+                    let (cat, bits) = vli(val);
+                    let sym = (zeros << 4) | (cat as usize);
+                    let (hc, hl) = ac_map[sym];
+                    bw.write(hc, hl);
+                    bw.write(bits, cat);
+                    zeros = 0;
+                }
+            }
+            if last_nz < 63 {
+                let (hc, hl) = ac_map[0x00];
+                bw.write(hc, hl);
+            }
+        }
+
+        let dc_map = build_huff_map(&DC_BITS, &DC_VALS);
+        let ac_map = build_huff_map(&AC_BITS, &AC_VALS);
+
+        let mut out = vec![0xFF, 0xD8]; // SOI
+                                        // DQT (quant = 1 for all 64 entries -> near-lossless pixel accuracy)
+        out.extend_from_slice(&[0xFF, 0xDB, 0x00, 67, 0x00]);
+        out.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8-bit, 256x256, 3 components, 1x1 sampling (4:4:4)
+        out.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 17, 8, 1, 0, 1, 0, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        // DHT DC table 0
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 31, 0x00]);
+        out.extend_from_slice(&DC_BITS);
+        out.extend_from_slice(&DC_VALS);
+        // DHT AC table 0
+        out.extend_from_slice(&[0xFF, 0xC4, 0x00, 181, 0x10]);
+        out.extend_from_slice(&AC_BITS);
+        out.extend_from_slice(&AC_VALS);
+        // SOS
+        out.extend_from_slice(&[0xFF, 0xDA, 0x00, 12, 3, 1, 0x00, 2, 0x00, 3, 0x00, 0, 63, 0]);
+
+        let mut bw = BitWriter {
+            buf: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        };
+        let mut prev_dc = [0i32; 3];
+        for by in 0..(H / 8) {
+            for bx in 0..(W / 8) {
+                let mut y_blk = [0.0f64; 64];
+                let mut cb_blk = [0.0f64; 64];
+                let mut cr_blk = [0.0f64; 64];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        let idx = ((by * 8 + dy) * W + (bx * 8 + dx)) * 3;
+                        let r = f64::from(rgb[idx]);
+                        let g = f64::from(rgb[idx + 1]);
+                        let b = f64::from(rgb[idx + 2]);
+                        let p = dy * 8 + dx;
+                        y_blk[p] = 0.299 * r + 0.587 * g + 0.114 * b - 128.0;
+                        cb_blk[p] = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                        cr_blk[p] = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                    }
+                }
+                let cy = dct_8x8(&y_blk);
+                let ccb = dct_8x8(&cb_blk);
+                let ccr = dct_8x8(&cr_blk);
+                write_block(&mut bw, &cy, &mut prev_dc[0], &dc_map, &ac_map);
+                write_block(&mut bw, &ccb, &mut prev_dc[1], &dc_map, &ac_map);
+                write_block(&mut bw, &ccr, &mut prev_dc[2], &dc_map, &ac_map);
+            }
+        }
+        bw.flush();
+        out.extend_from_slice(&bw.buf);
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        out
+    }
+
     #[test]
-    fn zoom_gte_9_jpeg_without_native_decoder_falls_back_gracefully() {
+    fn zoom_gte_9_jpeg_without_native_decoder_resamples_within_one_pixel() {
+        let z = 14u32;
+        let landmark_wgs_lon = 117.227239_f64;
+        let landmark_wgs_lat = 31.820586_f64;
+        let (wgs_tx_f, wgs_ty_f) = lonlat_to_tile_xy(z, landmark_wgs_lon, landmark_wgs_lat);
+        let target_tx = wgs_tx_f.floor() as u32;
+        let target_ty = wgs_ty_f.floor() as u32;
+        let expected_px = ((wgs_tx_f - f64::from(target_tx)) * 256.0).floor() as i32;
+        let expected_py = ((wgs_ty_f - f64::from(target_ty)) * 256.0).floor() as i32;
+
+        let (gcj_lon, gcj_lat) = insar_gis::lbs::wgs84_to_gcj02(landmark_wgs_lon, landmark_wgs_lat);
+        let (gcj_tx_f, gcj_ty_f) = lonlat_to_tile_xy(z, gcj_lon, gcj_lat);
+        let marker_tx = gcj_tx_f.floor() as u32;
+        let marker_ty = gcj_ty_f.floor() as u32;
+        let marker_px = ((gcj_tx_f - f64::from(marker_tx)) * 256.0).floor() as i32;
+        let marker_py = ((gcj_ty_f - f64::from(marker_ty)) * 256.0).floor() as i32;
+
         let cache = Gcj02TileCache::default_bounded();
+        let uri = format!("gcj02://localhost/gaodeSatellite/{z}/{target_tx}/{target_ty}");
+        let resp = resolve_gcj02_tile_request("GET", &uri, &cache, None, |coord| {
+            let mut rgb = vec![0u8; 256 * 256 * 3];
+            for px in rgb.chunks_exact_mut(3) {
+                px.copy_from_slice(&[12, 24, 36]);
+            }
+            if coord.x == marker_tx && coord.y == marker_ty {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let mx = marker_px + dx;
+                        let my = marker_py + dy;
+                        if (0..256).contains(&mx) && (0..256).contains(&my) {
+                            let idx = ((my as usize) * 256 + (mx as usize)) * 3;
+                            rgb[idx..idx + 3].copy_from_slice(&[255, 0, 0]);
+                        }
+                    }
+                }
+            }
+            let jpg = encode_test_jpeg_256_rgb(&rgb);
+            Ok(RawTile {
+                bytes: Arc::new(jpg),
+                content_type: "image/jpeg".to_owned(),
+            })
+        });
+
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.gcj02_status, "resampled-4x4");
+        assert_eq!(resp.content_type, "image/png");
+
+        let decoded = decode_png_rgba(&resp.body).expect("decode resampled PNG from JPEG");
+        let mut best_x = 0i32;
+        let mut best_y = 0i32;
+        let mut best_r = -1i32;
+        for y in 0..256i32 {
+            for x in 0..256i32 {
+                let idx = ((y as usize) * 256 + (x as usize)) * 4;
+                let r = i32::from(decoded.rgba[idx]) - i32::from(decoded.rgba[idx + 2]);
+                if r > best_r {
+                    best_r = r;
+                    best_x = x;
+                    best_y = y;
+                }
+            }
+        }
+        assert!(
+            best_r > 150,
+            "expected strong red JPEG marker, got {best_r}"
+        );
+        assert!(
+            (best_x - expected_px).abs() <= 1 && (best_y - expected_py).abs() <= 1,
+            "JPEG marker at ({best_x},{best_y}) drifted from expected ({expected_px},{expected_py})"
+        );
+    }
+
+    #[test]
+    fn zoom_gte_9_corrupt_or_unknown_bytes_return_502_bad_gateway() {
         let (tx_f, ty_f) = lonlat_to_tile_xy(12, 116.4, 39.9);
         let uri = format!(
             "gcj02://localhost/gaodeSatellite/12/{}/{}",
             tx_f.floor() as u32,
             ty_f.floor() as u32
         );
-        let jpeg_stub = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
-        let resp = resolve_gcj02_tile_request("GET", &uri, &cache, None, |_| {
-            Ok(RawTile {
-                bytes: Arc::new(jpeg_stub.clone()),
-                content_type: "image/jpeg".to_owned(),
-            })
-        });
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(resp.gcj02_status, "passthrough-no-decoder");
-        assert_eq!(resp.content_type, "image/jpeg");
-        assert_eq!(resp.body, jpeg_stub);
+        for bad_bytes in [
+            vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10], // truncated JPEG
+            b"not-an-image-at-all".to_vec(),          // unrecognized bytes
+        ] {
+            let cache = Gcj02TileCache::default_bounded();
+            let resp = resolve_gcj02_tile_request("GET", &uri, &cache, None, |_| {
+                Ok(RawTile {
+                    bytes: Arc::new(bad_bytes.clone()),
+                    content_type: "image/jpeg".to_owned(),
+                })
+            });
+            assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(resp.gcj02_status, "decode-error");
+        }
+    }
+
+    #[test]
+    fn singleflight_coalesces_concurrent_cold_tile_fetches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let cache = Arc::new(Gcj02TileCache::default_bounded());
+        let coord = TileCoord::new(Gcj02Source::GaodeMap, 8, 210, 103).unwrap();
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let cache = Arc::clone(&cache);
+            let fetch_count = Arc::clone(&fetch_count);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                cache.get_or_fetch_raw_singleflight(coord, |_| {
+                    fetch_count.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    Ok(RawTile {
+                        bytes: Arc::new(b"COALESCED_TILE".to_vec()),
+                        content_type: "image/png".to_owned(),
+                    })
+                })
+            }));
+        }
+        for h in handles {
+            let res = h.join().unwrap().unwrap();
+            assert_eq!(res.bytes.as_slice(), b"COALESCED_TILE");
+        }
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn proxy_config_key_tracks_direct_system_and_manual_settings() {
+        use insar_application_service::ApplicationNetworkSettings;
+        use insar_core::GlobalProxyMode;
+
+        assert_eq!(ProxyConfigKey::from_settings(None), ProxyConfigKey::Direct);
+        let direct = ApplicationNetworkSettings {
+            global_mode: Some(GlobalProxyMode::Direct),
+            ..ApplicationNetworkSettings::default()
+        };
+        assert_eq!(
+            ProxyConfigKey::from_settings(Some(&direct)),
+            ProxyConfigKey::Direct
+        );
+        let system = ApplicationNetworkSettings {
+            global_mode: Some(GlobalProxyMode::System),
+            ..ApplicationNetworkSettings::default()
+        };
+        assert_eq!(
+            ProxyConfigKey::from_settings(Some(&system)),
+            ProxyConfigKey::System
+        );
+        let manual = ApplicationNetworkSettings {
+            global_mode: Some(GlobalProxyMode::Manual),
+            proxy_url: "http://127.0.0.1:7897".to_owned(),
+            ..ApplicationNetworkSettings::default()
+        };
+        assert_eq!(
+            ProxyConfigKey::from_settings(Some(&manual)),
+            ProxyConfigKey::Manual("http://127.0.0.1:7897".to_owned())
+        );
+
+        assert!(build_http_client_for_proxy(&ProxyConfigKey::Direct).is_ok());
+        assert!(build_http_client_for_proxy(&ProxyConfigKey::System).is_ok());
+        assert!(build_http_client_for_proxy(&ProxyConfigKey::Manual(
+            "http://127.0.0.1:7897".to_owned()
+        ))
+        .is_ok());
     }
 
     #[test]

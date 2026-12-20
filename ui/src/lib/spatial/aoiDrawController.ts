@@ -54,6 +54,82 @@ function sameCoord(a: readonly [number, number], b: readonly [number, number]): 
   return Math.abs(a[0] - b[0]) < 1e-12 && Math.abs(a[1] - b[1]) < 1e-12;
 }
 
+function segmentsProperlyIntersectOrOverlap(
+  a1: readonly [number, number],
+  a2: readonly [number, number],
+  b1: readonly [number, number],
+  b2: readonly [number, number],
+): boolean {
+  const eps = 1e-10;
+  const cross = (o: readonly [number, number], p: readonly [number, number], q: readonly [number, number]) =>
+    (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
+  const d1 = cross(a1, a2, b1);
+  const d2 = cross(a1, a2, b2);
+  const d3 = cross(b1, b2, a1);
+  const d4 = cross(b1, b2, a2);
+  if (((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+    && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))) {
+    return true;
+  }
+  const onSegment = (o: readonly [number, number], p: readonly [number, number], q: readonly [number, number]) =>
+    q[0] >= Math.min(o[0], p[0]) - eps
+    && q[0] <= Math.max(o[0], p[0]) + eps
+    && q[1] >= Math.min(o[1], p[1]) - eps
+    && q[1] <= Math.max(o[1], p[1]) + eps;
+  if (Math.abs(d1) <= eps && onSegment(a1, a2, b1)) return true;
+  if (Math.abs(d2) <= eps && onSegment(a1, a2, b2)) return true;
+  if (Math.abs(d3) <= eps && onSegment(b1, b2, a1)) return true;
+  if (Math.abs(d4) <= eps && onSegment(b1, b2, a2)) return true;
+  return false;
+}
+
+/**
+ * Detects self-intersections and collinear overlaps in a closed polygon ring.
+ * Unwraps longitude across the antimeridian before checking so Pacific rings
+ * spanning +-180 deg are tested in their true local plane.
+ */
+export function hasSelfIntersection(closedRing: readonly (readonly [number, number])[]): boolean {
+  const open = openRingFromClosed(closedRing);
+  if (open.length < 3) return true;
+  const unwrapped: [number, number][] = [[open[0]![0], open[0]![1]]];
+  for (let i = 1; i < open.length; i += 1) {
+    const prev = unwrapped[i - 1]!;
+    let lon = open[i]![0];
+    while (lon - prev[0] > 180) lon -= 360;
+    while (lon - prev[0] < -180) lon += 360;
+    unwrapped.push([lon, open[i]![1]]);
+  }
+  const n = unwrapped.length;
+  for (let i = 0; i < n; i += 1) {
+    const a1 = unwrapped[i]!;
+    const a2 = unwrapped[(i + 1) % n]!;
+    for (let j = i + 1; j < n; j += 1) {
+      const adjacent = j === i + 1 || (i === 0 && j === n - 1);
+      const b1 = unwrapped[j]!;
+      const b2 = unwrapped[(j + 1) % n]!;
+      if (adjacent) {
+        // Adjacent edges still must not fold back directly over each other.
+        const v1x = a2[0] - a1[0];
+        const v1y = a2[1] - a1[1];
+        const v2x = b2[0] - b1[0];
+        const v2y = b2[1] - b1[1];
+        const cross = Math.abs(v1x * v2y - v1y * v2x);
+        const dot = v1x * v2x + v1y * v2y;
+        if (cross < 1e-10 && dot < -1e-10) return true;
+        continue;
+      }
+      if (segmentsProperlyIntersectOrOverlap(a1, a2, b1, b2)) return true;
+    }
+  }
+  return false;
+}
+
+function isValidSimplePolygonRing(ring: readonly (readonly [number, number])[]): boolean {
+  if (ring.length < 4) return false;
+  if (hasSelfIntersection(ring)) return false;
+  return computeGeodesicAreaSqKm(ring) > 0;
+}
+
 function bboxToClosedRing(bbox: Bbox): [number, number][] {
   return [
     [bbox.west, bbox.south],
@@ -131,6 +207,8 @@ export class AoiDrawStateMachine {
   private activeBbox: Bbox | null = null;
   private point: [number, number] | null = null;
   private dragTarget: AoiDragTarget | null = null;
+  private preDragPolygon: [number, number][] | null = null;
+  private preDragBbox: Bbox | null = null;
 
   getMode(): AoiInteractionMode {
     return this.mode;
@@ -146,7 +224,17 @@ export class AoiDrawStateMachine {
     return this.dragTarget !== null || (this.mode === "draw_rect" && this.rectStart !== null);
   }
 
+  hasActiveTransient(): boolean {
+    return this.rectStart !== null || this.polyVertices.length > 0 || this.dragTarget !== null;
+  }
+
   cancelTransient(): void {
+    if (this.dragTarget !== null && this.preDragPolygon) {
+      this.activePolygon = this.preDragPolygon.map((p) => [...p] as [number, number]);
+      this.activeBbox = this.preDragBbox ? { ...this.preDragBbox } : ringToBbox(this.activePolygon);
+    }
+    this.preDragPolygon = null;
+    this.preDragBbox = null;
     this.rectStart = null;
     this.rectCurrent = null;
     this.polyVertices = [];
@@ -201,6 +289,8 @@ export class AoiDrawStateMachine {
       const open = openRingFromClosed(this.activePolygon);
       if (hitTarget.kind === "vertex") {
         if (hitTarget.index >= 0 && hitTarget.index < open.length) {
+          this.preDragPolygon = this.activePolygon.map((p) => [...p] as [number, number]);
+          this.preDragBbox = this.activeBbox ? { ...this.activeBbox } : null;
           this.dragTarget = hitTarget;
           return true;
         }
@@ -209,6 +299,8 @@ export class AoiDrawStateMachine {
       if (hitTarget.kind === "midpoint") {
         const idx = hitTarget.insertAfterIndex;
         if (idx >= 0 && idx < open.length) {
+          this.preDragPolygon = this.activePolygon.map((p) => [...p] as [number, number]);
+          this.preDragBbox = this.activeBbox ? { ...this.activeBbox } : null;
           open.splice(idx + 1, 0, point);
           this.activePolygon = [...open, [...open[0]!] as [number, number]];
           this.activeBbox = ringToBbox(this.activePolygon);
@@ -277,10 +369,20 @@ export class AoiDrawStateMachine {
 
     if (this.mode === "edit_vertex" && this.dragTarget) {
       if (coord) this.pointerMove(coord);
+      const rollbackPolygon = this.preDragPolygon;
+      const rollbackBbox = this.preDragBbox;
       this.dragTarget = null;
+      this.preDragPolygon = null;
+      this.preDragBbox = null;
       if (!this.activePolygon) return null;
       const canonical = canonicalizeLeafletPolygonRing(this.activePolygon);
-      if (!canonical) return null;
+      if (!canonical || !isValidSimplePolygonRing(canonical)) {
+        if (rollbackPolygon) {
+          this.activePolygon = rollbackPolygon.map((p) => [...p] as [number, number]);
+          this.activeBbox = rollbackBbox ? { ...rollbackBbox } : ringToBbox(this.activePolygon);
+        }
+        return null;
+      }
       this.activePolygon = canonical;
       this.activeBbox = ringToBbox(canonical);
       return { kind: "polygon", ring: canonical };
@@ -328,7 +430,7 @@ export class AoiDrawStateMachine {
     this.hover = null;
     if (raw.length < 3) return null;
     const ring = canonicalizeLeafletPolygonRing(raw);
-    if (!ring) return null;
+    if (!ring || !isValidSimplePolygonRing(ring)) return null;
     this.activePolygon = ring;
     this.activeBbox = ringToBbox(ring);
     return ring;
@@ -340,7 +442,7 @@ export class AoiDrawStateMachine {
     if (open.length <= 3 || index < 0 || index >= open.length) return null;
     open.splice(index, 1);
     const ring = canonicalizeLeafletPolygonRing(open);
-    if (!ring) return null;
+    if (!ring || !isValidSimplePolygonRing(ring)) return null;
     this.activePolygon = ring;
     this.activeBbox = ringToBbox(ring);
     return ring;
@@ -692,13 +794,41 @@ export function attachAoiDrawController(
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape") {
+      // Only consume Escape while an in-flight sketch/drag is active so idle
+      // maps allow parent modals to close normally.
+      if (!machine.hasActiveTransient()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
       machine.cancelTransient();
+      if (machine.getMode() === "edit_vertex") {
+        restoreInteraction();
+        map.getCanvas().style.cursor = "grab";
+      }
       syncVisuals();
-    } else if (event.key === "Enter" && machine.getMode() === "draw_poly") {
+    } else if (event.key === "Enter" && machine.getMode() === "draw_poly" && machine.hasActiveTransient()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
       const ring = machine.finishPolygon();
       syncVisuals();
       if (ring) options.callbacks.onPolygonDraw?.(ring);
     }
+  };
+
+  const onWindowRelease = (event: Event) => {
+    if (!machine.isDragging()) return;
+    if (event.type !== "blur") {
+      const target = event.target;
+      const container = map.getContainer();
+      if (target instanceof Node && container?.contains(target)) return;
+    }
+    machine.cancelTransient();
+    if (machine.getMode() === "edit_vertex") {
+      restoreInteraction();
+      map.getCanvas().style.cursor = "grab";
+    } else {
+      applyInteractionForMode();
+    }
+    syncVisuals();
   };
 
   map.on("mousedown", onMouseDown as never);
@@ -706,7 +836,10 @@ export function attachAoiDrawController(
   map.on("mouseup", onMouseUp as never);
   map.on("click", onClick as never);
   map.on("dblclick", onDblClick as never);
-  window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("pointerup", onWindowRelease);
+  window.addEventListener("mouseup", onWindowRelease);
+  window.addEventListener("blur", onWindowRelease);
   applyInteractionForMode();
 
   return {
@@ -754,7 +887,10 @@ export function attachAoiDrawController(
       map.off?.("mouseup", onMouseUp as never);
       map.off?.("click", onClick as never);
       map.off?.("dblclick", onDblClick as never);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("mouseup", onWindowRelease);
+      window.removeEventListener("blur", onWindowRelease);
       restoreInteraction();
     },
   };

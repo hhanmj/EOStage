@@ -28,7 +28,7 @@ import {
   MaskedRasterCompositor,
   type CompositorGlLike,
 } from "./maskedRasterCompositor.ts";
-import { AoiDrawStateMachine } from "./aoiDrawController.ts";
+import { AoiDrawStateMachine, hasSelfIntersection } from "./aoiDrawController.ts";
 
 test("gcj02TileUrlTemplate returns platform-appropriate scheme and opt-in buildGlobeMapStyle uses it", () => {
   assert.equal(
@@ -305,4 +305,61 @@ test("AoiDrawStateMachine supports rect, polygon, vertex drag, midpoint insert, 
   m.clear();
   assert.equal(m.snapshot().activePolygon, null);
   assert.equal(m.getAreaSqKm(), 0);
+});
+
+test("AoiDrawStateMachine guards self-intersections, zero-area rings, and rolls back cancelled or invalid drags", () => {
+  // Hourglass / bowtie self-intersecting quad
+  assert.equal(
+    hasSelfIntersection([[0, 0], [2, 2], [2, 0], [0, 2], [0, 0]]),
+    true,
+  );
+  // Simple rectangle & dateline-crossing rectangle
+  assert.equal(
+    hasSelfIntersection([[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]),
+    false,
+  );
+  assert.equal(
+    hasSelfIntersection([[175, -5], [-175, -5], [-175, 5], [175, 5], [175, -5]]),
+    false,
+  );
+
+  const m = new AoiDrawStateMachine();
+  assert.equal(m.hasActiveTransient(), false);
+
+  // Reject bowtie polygon draw without polluting activePolygon
+  m.setMode("draw_poly");
+  m.click([114, 30]);
+  assert.equal(m.hasActiveTransient(), true);
+  m.click([116, 32]);
+  m.click([116, 30]);
+  m.click([114, 32]);
+  assert.equal(m.finishPolygon(), null);
+  assert.equal(m.snapshot().activePolygon, null);
+  assert.equal(m.hasActiveTransient(), false);
+
+  // Reject collinear zero-area triangle
+  m.click([114, 30]);
+  m.click([115, 30]);
+  m.click([116, 30]);
+  assert.equal(m.finishPolygon(), null);
+  assert.equal(m.snapshot().activePolygon, null);
+
+  // Valid quad -> drag vertex across opposite edge (116,32)-(114,32) to create bowtie -> rollback!
+  const original = [[114, 30], [116, 30], [116, 32], [114, 32], [114, 30]];
+  m.syncFromExternalBbox({ west: 114, south: 30, east: 116, north: 32, crs: "EPSG:4326" });
+  m.setMode("edit_vertex");
+  assert.equal(m.pointerDown([114, 30], { kind: "vertex", index: 0 }), true);
+  assert.equal(m.hasActiveTransient(), true);
+  m.pointerMove([115, 33]); // edge (115,33)->(116,30) crosses (116,32)->(114,32)
+  assert.equal(m.pointerUp([115, 33]), null);
+  assert.equal(m.hasActiveTransient(), false);
+  assert.deepEqual(m.snapshot().activePolygon, original);
+
+  // Drag valid move, then cancelTransient (Escape) -> rollback to pre-drag snapshot!
+  assert.equal(m.pointerDown([114, 30], { kind: "vertex", index: 0 }), true);
+  m.pointerMove([113.5, 29.5]);
+  assert.equal(m.snapshot().activeBbox?.west, 113.5);
+  m.cancelTransient();
+  assert.equal(m.hasActiveTransient(), false);
+  assert.deepEqual(m.snapshot().activePolygon, original);
 });

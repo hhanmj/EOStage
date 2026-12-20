@@ -227,3 +227,164 @@ test("AoiDrawMap mounts MapLibre (no Leaflet), toggles 2D/3D projection in place
   view.unmount();
   assert.equal(fake.state.removed, 1);
 });
+
+test("AoiDrawMap capture-phase Escape cancels active sketch without closing parent modal, then passes through when idle", async () => {
+  const fake = createFakeMapLibreRuntime();
+  let modalCloseCount = 0;
+  const onModalKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Escape") modalCloseCount += 1;
+  };
+  window.addEventListener("keydown", onModalKeyDown);
+  try {
+    const view = render(
+      <AoiDrawMap
+        bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+        mode="polygon"
+        drawActive
+        loadRuntime={async () => fake.runtime}
+      />,
+    );
+    await waitFor(() => assert.equal(fake.sources.has("aoi"), true));
+
+    // Start a polygon sketch (2 vertices) -> Escape cancels sketch ONLY.
+    act(() => {
+      fake.getMap().emit("click", { point: { x: 114, y: 30 }, originalEvent: { detail: 1 } });
+      fake.getMap().emit("click", { point: { x: 115, y: 30 }, originalEvent: { detail: 1 } });
+    });
+    const activeVertices = (fake.sources.get("aoi").data.features as any[]).filter((f) => f.properties?.kind === "vertex").length;
+    assert.equal(activeVertices, 2);
+
+    act(() => {
+      window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+    });
+    assert.equal(modalCloseCount, 0);
+    const clearedVertices = (fake.sources.get("aoi").data.features as any[]).filter((f) => f.properties?.kind === "vertex").length;
+    assert.equal(clearedVertices, 0);
+
+    // No active sketch -> Escape reaches parent modal listener normally.
+    act(() => {
+      window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", cancelable: true, bubbles: true }));
+    });
+    assert.equal(modalCloseCount, 1);
+
+    // Verify outside-canvas pointerup cancels active rect drag (zero stale sketch).
+    view.rerender(
+      <AoiDrawMap
+        bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+        mode="rect"
+        drawActive
+        loadRuntime={async () => fake.runtime}
+      />,
+    );
+    act(() => {
+      fake.getMap().emit("mousedown", { point: { x: 114, y: 30 }, preventDefault() {} });
+      fake.getMap().emit("mousemove", { point: { x: 114.6, y: 30.6 } });
+    });
+    assert.equal(
+      (fake.sources.get("aoi").data.features as any[]).some((f) => f.properties?.sketch === true),
+      true,
+    );
+    act(() => {
+      window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+    });
+    assert.equal(
+      (fake.sources.get("aoi").data.features as any[]).some((f) => f.properties?.sketch === true),
+      false,
+    );
+
+    // Verify edit_vertex outside-canvas pointerup rolls back drag and restores dragPan + cursor.
+    view.rerender(
+      <AoiDrawMap
+        bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+        mode="polygon"
+        drawActive
+        loadRuntime={async () => fake.runtime}
+      />,
+    );
+    fireEvent.click(view.getByTestId("aoi-draw-map-edit-vertex-btn"));
+    await waitFor(() => assert.equal(view.getByTestId("aoi-draw-map-edit-vertex-btn").getAttribute("aria-pressed"), "true"));
+    fake.state.queryResult = [{ properties: { kind: "vertex", index: 0 } }];
+    act(() => {
+      fake.getMap().emit("mousedown", { point: { x: 114, y: 30 }, preventDefault() {} });
+      fake.getMap().emit("mousemove", { point: { x: 113, y: 29 } });
+    });
+    assert.equal(fake.state.dragPan, false);
+    assert.equal(fake.state.canvas.style.cursor, "grabbing");
+    act(() => {
+      window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true }));
+    });
+    assert.equal(fake.state.dragPan, true);
+    assert.equal(fake.state.canvas.style.cursor, "grab");
+
+    // Exiting draw mode restores dragPan cleanly.
+    view.rerender(
+      <AoiDrawMap
+        bbox={{ west: 114, south: 30, east: 115, north: 31 }}
+        mode="rect"
+        drawActive={false}
+        loadRuntime={async () => fake.runtime}
+      />,
+    );
+    assert.equal(fake.state.dragPan, true);
+
+    view.unmount();
+  } finally {
+    window.removeEventListener("keydown", onModalKeyDown);
+  }
+});
+
+test("AoiDrawMap syncs external requestedGeometry/bbox without boundBbox and clears stale drawn shape on restore", async () => {
+  const fake = createFakeMapLibreRuntime();
+  const originalBbox: Bbox = { west: 114, south: 30, east: 115, north: 31, crs: "EPSG:4326" };
+  const originalGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[114, 30], [115, 30], [115, 31], [114, 31], [114, 30]]],
+  };
+  const customBbox: Bbox = { west: 114, south: 30, east: 116, north: 32, crs: "EPSG:4326" };
+  const customGeom = {
+    type: "Polygon" as const,
+    coordinates: [[[114, 30], [116, 30], [116, 32], [114, 32], [114, 30]]],
+  };
+
+  function Harness() {
+    const [useCustom, setUseCustom] = React.useState(false);
+    return (
+      <>
+        <button type="button" data-testid="restore-orig" onClick={() => setUseCustom(false)}>恢复原研究区</button>
+        <AoiDrawMap
+          bbox={useCustom ? customBbox : originalBbox}
+          requestedGeometry={useCustom ? customGeom : originalGeom}
+          mode="rect"
+          drawActive
+          onRectDraw={() => setUseCustom(true)}
+          loadRuntime={async () => fake.runtime}
+        />
+      </>
+    );
+  }
+
+  const view = render(<Harness />);
+  await waitFor(() => assert.equal(fake.sources.has("aoi"), true));
+  const initialArea = view.getByTestId("aoi-draw-map-area-readout").textContent;
+  assert.ok(initialArea && initialArea.includes("km²"), `expected initial area badge, got ${initialArea}`);
+
+  // Draw a larger rectangle -> updates area and active AOI source.
+  act(() => {
+    fake.getMap().emit("mousedown", { point: { x: 114, y: 30 }, preventDefault() {} });
+    fake.getMap().emit("mousemove", { point: { x: 116, y: 32 } });
+    fake.getMap().emit("mouseup", { point: { x: 116, y: 32 } });
+  });
+  await waitFor(() => assert.notEqual(view.getByTestId("aoi-draw-map-area-readout").textContent, initialArea));
+
+  // Click restore -> clears old drawn shape and restores exact original area & geometry.
+  fireEvent.click(view.getByTestId("restore-orig"));
+  await waitFor(() => assert.equal(view.getByTestId("aoi-draw-map-area-readout").textContent, initialArea));
+  const fillFeatures = (fake.sources.get("aoi").data.features as any[]).filter((f) => f.properties?.kind === "aoi-fill");
+  assert.equal(fillFeatures.length, 1);
+  assert.equal(fillFeatures[0].properties.sketch, false);
+  const ring = fillFeatures[0].geometry.coordinates[0] as [number, number][];
+  const maxLon = Math.max(...ring.map(([lon]) => lon));
+  assert.equal(maxLon, 115);
+
+  view.unmount();
+});

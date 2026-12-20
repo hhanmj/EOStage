@@ -345,38 +345,40 @@ export function AoiDrawMap({
     [footprintGeometries, previewOverlay, requestedGeometry, effectiveGeometries],
   );
 
+  const syncMachineFromExternalProps = useCallback(() => {
+    const machine = machineRef.current;
+    if (boundBbox) {
+      machine.syncFromExternalBbox(boundBbox);
+    } else if (requestedGeometry && machine.syncFromExternalGeometry(requestedGeometry)) {
+      // Seeded cleanly from requestedGeometry.
+    } else {
+      machine.syncFromExternalBbox(bbox);
+    }
+    controllerRef.current?.syncVisuals();
+  }, [boundBbox, requestedGeometry, bbox]);
+
   const handleStyleReady = useCallback(
     (map: MapLibreMap) => {
       styleReadyRef.current = true;
-      machineRef.current.syncFromExternalBbox(boundBbox ?? null);
+      syncMachineFromExternalProps();
       syncAllOverlays(map);
       controllerRef.current?.setMode(modeToInteraction(mode, drawActive, editingVertices));
       controllerRef.current?.setLegacyPointMode(drawActive && mode === "point" && !editingVertices);
       setMapReadyVersion((v) => v + 1);
     },
-    [boundBbox, drawActive, mode, editingVertices, syncAllOverlays],
+    [syncMachineFromExternalProps, drawActive, mode, editingVertices, syncAllOverlays],
   );
 
-  // Sync external bbox/geometry changes bidirectionally into the single AOI source.
+  // Sync external `boundBbox ?? requestedGeometry ?? bbox` changes bidirectionally
+  // into the single AOI source (and clear any stale drawn shape on reset).
+  const externalSyncKey = useMemo(
+    () => JSON.stringify([boundBbox ?? null, requestedGeometry ?? null, bbox ?? null]),
+    [boundBbox, requestedGeometry, bbox],
+  );
   useEffect(() => {
-    if (boundBbox) {
-      machineRef.current.syncFromExternalBbox(boundBbox);
-    } else if (!editingVertices) {
-      machineRef.current.syncFromExternalBbox(null);
-    }
-    controllerRef.current?.syncVisuals();
-  }, [boundBbox?.west, boundBbox?.south, boundBbox?.east, boundBbox?.north, editingVertices, mapReadyVersion]);
-
-  // When entering vertex edit mode with no drawn polygon yet, seed from requestedGeometry or bbox.
-  useEffect(() => {
-    if (!editingVertices) return;
-    if (!machineRef.current.snapshot().activePolygon) {
-      if (!machineRef.current.syncFromExternalGeometry(requestedGeometry)) {
-        machineRef.current.syncFromExternalBbox(boundBbox ?? bbox);
-      }
-      controllerRef.current?.syncVisuals();
-    }
-  }, [editingVertices, requestedGeometry, boundBbox, bbox]);
+    machineRef.current.cancelTransient();
+    syncMachineFromExternalProps();
+  }, [externalSyncKey, mapReadyVersion, syncMachineFromExternalProps]);
 
   // Sync interaction mode & projection onto the attached controller.
   useEffect(() => {
