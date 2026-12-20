@@ -70,10 +70,18 @@ import {
   vectorImportErrorMessage,
 } from "@/lib/vectorDropImport";
 import {
+  inspectLocalGisFile,
+  partitionDroppedMapPaths,
+  pushLocalGisResultToMapLayer,
+  runMixedMapDrop,
+} from "@/lib/localGisDrop";
+import {
   advanceWorkingAoiMutationEpoch,
   captureWorkingAoiMutationEpoch,
   isCancelledWorkingAoiResult,
+  isTauriDesktopHost,
   openExternalUrl,
+  setWorkingAoi,
   type AoiPreviewOk,
   type Bbox,
   type Json,
@@ -107,6 +115,7 @@ import {
   subscribeGeeLayerStore,
   updateGeeMapLayer,
   zoomToGeeBbox,
+  type GeeMapLayerItem,
 } from "@/lib/geeCloudSuiteClient";
 import {
   MAP_ANNOTATION_PROVIDERS,
@@ -1617,19 +1626,51 @@ function FitToData({
   useEffect(() => {
     if (!focusBoundsRequest || focusBoundsRequest === lastFocusRequestRef.current) return;
     lastFocusRequestRef.current = focusBoundsRequest;
-    map.fitBounds(boundsFromBbox(focusBoundsRequest.bbox), {
-      padding: [36, 36],
-      maxZoom: 13,
-    });
-    if (typeof (map as { fire?: unknown }).fire === "function") {
-      map.fire("moveend");
+    const targetBbox = focusBoundsRequest.bbox;
+    const applyFocusFit = () => {
+      try {
+        if (typeof map.invalidateSize === "function") {
+          map.invalidateSize({ animate: false });
+        }
+        const size = typeof map.getSize === "function" ? map.getSize() : null;
+        if (size && (size.x <= 0 || size.y <= 0)) {
+          return false;
+        }
+        map.fitBounds(boundsFromBbox(targetBbox), {
+          padding: [36, 36],
+          maxZoom: 13,
+          animate: false,
+        });
+        if (typeof (map as { fire?: unknown }).fire === "function") {
+          map.fire("moveend");
+        }
+        const center = map.getCenter();
+        defaultMapFitReporter.reportFit({
+          center: { lat: center.lat, lng: center.lng },
+          zoom: map.getZoom(),
+          bbox: targetBbox,
+        });
+        return true;
+      } catch {
+        return true;
+      }
+    };
+    const fittedNow = applyFocusFit();
+    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      return;
     }
-    const center = map.getCenter();
-    defaultMapFitReporter.reportFit({
-      center: { lat: center.lat, lng: center.lng },
-      zoom: map.getZoom(),
-      bbox: focusBoundsRequest.bbox,
+    let raf2 = 0;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (!applyFocusFit() || !fittedNow) {
+        raf2 = window.requestAnimationFrame(() => {
+          applyFocusFit();
+        });
+      }
     });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+    };
   }, [focusBoundsRequest, map]);
 
   return null;
@@ -3111,7 +3152,10 @@ function WorkbenchMapComponent({
     [],
   );
 
-  const inspectAndAttachLocalPmTilesRef = useRef<(filePath: string) => Promise<void>>(async () => {});
+  const inspectAndAttachLocalPmTilesRef = useRef<
+    (filePath: string, options?: { suppressErrorState?: boolean }) => Promise<string | null>
+  >(async () => null);
+  const mixedDropBatchGenRef = useRef(0);
 
   const applyDroppedVectorResult = useCallback(
     (res: Awaited<ReturnType<typeof importVectorPreview>>) => {
@@ -3167,40 +3211,161 @@ function WorkbenchMapComponent({
     void importPreview(preview, name, undefined, undefined, token);
   }, [importPreview]);
 
-  useNativeVectorDropTarget({
-    enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport),
-    priority: onVectorAoiImported ? 10 : 1,
-    onHoverChange: setNativeVectorDrag,
-    onPathsDropped: (paths) => {
-      const pmtPath = paths.find((p) => p.toLowerCase().endsWith(".pmtiles"));
-      if (pmtPath) {
-        void inspectAndAttachLocalPmTilesRef.current(pmtPath);
+  const handleSetLayerAsAoi = useCallback(
+    (layer: GeeMapLayerItem) => {
+      const [west, south, east, north] = layer.bbox;
+      const bbox: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+      const rectGeometry: Record<string, unknown> = {
+        type: "Polygon",
+        coordinates: [
+          [
+            [west, south],
+            [east, south],
+            [east, north],
+            [west, north],
+            [west, south],
+          ],
+        ],
+      };
+      const candidateGeometry =
+        layer.aoiGeometry && typeof layer.aoiGeometry === "object"
+          ? layer.aoiGeometry
+          : rectGeometry;
+      if (onVectorAoiImported) {
+        onVectorAoiImported(candidateGeometry, bbox, layer.title);
         return;
       }
-      if (!onVectorAoiImported) return;
+      if (isTauriDesktopHost()) {
+        const version = ++vectorImportVersionRef.current;
+        const epoch = advanceWorkingAoiMutationEpoch();
+        const isCurrent = () =>
+          version === vectorImportVersionRef.current &&
+          epoch === captureWorkingAoiMutationEpoch();
+        void setWorkingAoi(candidateGeometry as Json, layer.title, "uploaded_geometry", {
+          shouldCommit: isCurrent,
+        })
+          .then((res) => {
+            if (!isCurrent() || isCancelledWorkingAoiResult(res)) return;
+            if (!res.ok) {
+              setVectorDropError(res.error || t("mapWorkbench.conditions.vectorImportFailed"));
+            }
+          })
+          .catch((err) => {
+            if (!isCurrent()) return;
+            setVectorDropError(
+              vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
+            );
+          });
+      }
+    },
+    [onVectorAoiImported, t],
+  );
+
+  useNativeVectorDropTarget({
+    enabled: Boolean(onVectorAoiImported || hasLocalPmTilesSupport || isTauriDesktopHost()),
+    priority: 10,
+    containerRef,
+    onHoverChange: setNativeVectorDrag,
+    onPathsDropped: (paths) => {
+      const { pmtilesPath, remainingPaths, gisPaths } = partitionDroppedMapPaths(paths);
+      const batchGen = (mixedDropBatchGenRef.current += 1);
+      const isCurrentBatch = () => mixedDropBatchGenRef.current === batchGen;
+      if (pmtilesPath && remainingPaths.length === 0) {
+        setVectorImportBusy(true);
+        const pmtilesOnlyTask = inspectAndAttachLocalPmTilesRef.current(pmtilesPath, {
+          suppressErrorState: true,
+        });
+        void runMixedMapDrop({
+          pmtilesTask: pmtilesOnlyTask,
+          otherTask: Promise.resolve([]),
+          isCurrent: isCurrentBatch,
+          onSettledError: setVectorDropError,
+        }).finally(() => {
+          if (isCurrentBatch()) setVectorImportBusy(false);
+        });
+        return;
+      }
+
+      const hasInspectBridge =
+        typeof getDesktopShellBridge().application.inspectLocalGisFile === "function";
+      const pmtilesTask = pmtilesPath
+        ? inspectAndAttachLocalPmTilesRef.current(pmtilesPath, { suppressErrorState: true })
+        : null;
+
+      if (gisPaths.length > 0 && hasInspectBridge) {
+        setVectorImportBusy(true);
+        const gisTask = (async (): Promise<string[]> => {
+          const errors: string[] = [];
+          try {
+            for (const targetPath of gisPaths) {
+              const inspected = await inspectLocalGisFile(targetPath, { renderPreview: true });
+              const pushed = pushLocalGisResultToMapLayer(inspected);
+              if (!pushed.ok) {
+                errors.push(pushed.error);
+              }
+            }
+          } catch (err) {
+            errors.push(
+              vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")),
+            );
+          }
+          return errors;
+        })();
+        void runMixedMapDrop({
+          pmtilesTask,
+          otherTask: gisTask,
+          isCurrent: isCurrentBatch,
+          onSettledError: setVectorDropError,
+        }).finally(() => {
+          if (isCurrentBatch()) setVectorImportBusy(false);
+        });
+        return;
+      }
+
+      if (!onVectorAoiImported) {
+        if (pmtilesTask) {
+          setVectorImportBusy(true);
+          void runMixedMapDrop({
+            pmtilesTask,
+            otherTask: Promise.resolve([]),
+            isCurrent: isCurrentBatch,
+            onSettledError: setVectorDropError,
+          }).finally(() => {
+            if (isCurrentBatch()) setVectorImportBusy(false);
+          });
+        }
+        return;
+      }
+
       const version = ++vectorImportVersionRef.current;
       const epoch = advanceWorkingAoiMutationEpoch();
       const isCurrent = () =>
         version === vectorImportVersionRef.current &&
         epoch === captureWorkingAoiMutationEpoch();
       setVectorImportBusy(true);
-      void previewVectorFromNativePaths(paths)
-        .then((result) => {
-          if (!isCurrent()) return;
+      const vectorTask = previewVectorFromNativePaths(remainingPaths)
+        .then((result): string[] => {
+          if (!isCurrent()) return [];
           if (!result.ok) {
-            setVectorDropError(result.error);
-            return;
+            return [result.error];
           }
           beginVectorPreview(result.preview, result.primaryFile, { version, epoch });
+          return [];
         })
-        .catch((err) => {
-          if (isCurrent()) {
-            setVectorDropError(vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed")));
-          }
-        })
-        .finally(() => {
-          if (version === vectorImportVersionRef.current) setVectorImportBusy(false);
+        .catch((err): string[] => {
+          if (!isCurrent()) return [];
+          return [vectorImportErrorMessage(err, t("mapWorkbench.conditions.vectorImportFailed"))];
         });
+      void runMixedMapDrop({
+        pmtilesTask,
+        otherTask: vectorTask,
+        isCurrent: () => isCurrentBatch() && isCurrent(),
+        onSettledError: setVectorDropError,
+      }).finally(() => {
+        if (isCurrentBatch()) {
+          setVectorImportBusy(false);
+        }
+      });
     },
   });
   const [containerWidth, setContainerWidth] = useState<number>(1000);
@@ -4508,9 +4673,12 @@ function WorkbenchMapComponent({
   }, [previewTileLayer?.identity, previewTileLayerVisible]);
 
   const inspectAndAttachLocalPmTiles = useCallback(
-    async (filePath: string) => {
+    async (
+      filePath: string,
+      options?: { suppressErrorState?: boolean },
+    ): Promise<string | null> => {
       const trimmed = filePath.trim();
-      if (!trimmed) return;
+      if (!trimmed) return null;
       let bridge: DesktopShellBridge | null = null;
       try {
         bridge = getDesktopShellBridge();
@@ -4518,23 +4686,34 @@ function WorkbenchMapComponent({
         bridge = null;
       }
       const inspectFn = bridge?.application?.inspectLocalPmTiles;
-      if (typeof inspectFn !== "function") return;
+      if (typeof inspectFn !== "function") return null;
       const myGen = (pmTilesInspectGenRef.current += 1);
-      setVectorImportBusy(true);
+      const suppressErrorState = Boolean(options?.suppressErrorState);
+      if (!suppressErrorState) {
+        setVectorImportBusy(true);
+      }
       try {
         const info = await inspectFn(trimmed);
-        if (pmTilesInspectGenRef.current !== myGen) return;
+        if (pmTilesInspectGenRef.current !== myGen) return null;
         if (info && info.archive_id) {
-          setVectorDropError(null);
+          if (!suppressErrorState) {
+            setVectorDropError(null);
+          }
           updateActiveLocalPmTiles(info, false);
           flyToLocalPmTilesBounds(info, mapApi, providerCrs);
+          return null;
         }
+        return null;
       } catch (err) {
-        if (pmTilesInspectGenRef.current !== myGen) return;
+        if (pmTilesInspectGenRef.current !== myGen) return null;
         const msg = err instanceof Error ? err.message : String(err);
-        setVectorDropError(t("panels.map.localPmTilesLoadFailed", { error: msg }));
+        const formatted = t("panels.map.localPmTilesLoadFailed", { error: msg });
+        if (!suppressErrorState) {
+          setVectorDropError(formatted);
+        }
+        return formatted;
       } finally {
-        if (pmTilesInspectGenRef.current === myGen) {
+        if (!suppressErrorState && pmTilesInspectGenRef.current === myGen) {
           setVectorImportBusy(false);
         }
       }
@@ -5989,6 +6168,7 @@ function WorkbenchMapComponent({
         swipePosition={swipePosition}
         onSwipePositionChange={onSwipePositionChange}
         onClearSwipe={onClearSwipe}
+        onSetLayerAsAoi={handleSetLayerAsAoi}
       />
       )}
 

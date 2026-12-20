@@ -900,7 +900,6 @@ export function burstExtensionSummary(assetBasenames: readonly string[] | undefi
  */
 export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskSceneItem[] {
   if (items.length <= 1) return [...items];
-  const groupKeyCounts = new Map<string, number>();
   const isCandidateBurstItem = (item: TaskSceneItem): boolean => {
     if (item.is_burst_asset) return true;
     const dest = item.destination ?? "";
@@ -908,40 +907,130 @@ export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskS
     const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
     return Boolean(key && /-BURST$/i.test(key));
   };
-  for (const item of items) {
-    if (!isCandidateBurstItem(item)) continue;
-    const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
-    if (!key) continue;
-    groupKeyCounts.set(key, (groupKeyCounts.get(key) ?? 0) + 1);
+  const burstParentDir = (item: TaskSceneItem): string | null => {
+    const dest = (item.destination ?? "").trim();
+    if (!dest) return null;
+    const normalized = dest.replace(/\\/g, "/");
+    const slashIdx = normalized.lastIndexOf("/");
+    return slashIdx > 0 ? normalized.slice(0, slashIdx) : null;
+  };
+  const burstAssetRole = (item: TaskSceneItem): "tiff" | "xml" | "other" => {
+    const names = [
+      ...(item.asset_basenames ?? []),
+      item.destination?.split(/[\\/]+/).pop() ?? "",
+    ];
+    if (names.some((n) => /\.tiff?$/i.test(n))) return "tiff";
+    if (names.some((n) => /\.xml$/i.test(n))) return "xml";
+    return "other";
+  };
+  const isAlreadyGrouped = (item: TaskSceneItem): boolean =>
+    (item.member_item_ids?.length ?? 0) > 1 || (item.burst_member_count ?? 1) > 1;
+
+  interface BurstGroupBucket {
+    baseKey: string;
+    outputIdx: number;
+    members: TaskSceneItem[];
+    parentDir: string | null;
+    hasTiff: boolean;
+    hasXml: boolean;
+    memberIds: Set<string>;
   }
+
   const output: TaskSceneItem[] = [];
-  const groupedIndices = new Map<string, number>();
-  const groupMembers = new Map<string, TaskSceneItem[]>();
+  const bucketsByBaseKey = new Map<string, BurstGroupBucket[]>();
+  const allBuckets: BurstGroupBucket[] = [];
 
   for (const item of items) {
-    const key = (item.burst_group_key ?? item.scene_id ?? "").trim();
-    const shouldGroup = isCandidateBurstItem(item) && key && (groupKeyCounts.get(key) ?? 0) > 1;
-    if (!shouldGroup) {
+    const baseKey = (item.burst_group_key ?? item.scene_id ?? "").trim();
+    if (!isCandidateBurstItem(item) || !baseKey) {
       output.push(item);
       continue;
     }
-    const existingIdx = groupedIndices.get(key);
-    if (existingIdx === undefined) {
-      groupedIndices.set(key, output.length);
-      groupMembers.set(key, [item]);
-      output.push(item);
+    const itemDir = burstParentDir(item);
+    const role = burstAssetRole(item);
+    const alreadyGrouped = isAlreadyGrouped(item);
+    const itemId = item.item_id?.trim() || "";
+    const candidates = bucketsByBaseKey.get(baseKey) ?? [];
+
+    let target: BurstGroupBucket | undefined;
+    if (!alreadyGrouped) {
+      target = candidates.find((bucket) => {
+        if (bucket.members.length >= 2) return false;
+        if (bucket.members.some((m) => isAlreadyGrouped(m))) return false;
+        if (itemDir && bucket.parentDir && itemDir !== bucket.parentDir) return false;
+        if (itemId && bucket.memberIds.has(itemId)) return false;
+        if (role === "tiff" && bucket.hasTiff) return false;
+        if (role === "xml" && bucket.hasXml) return false;
+        return true;
+      });
+    }
+
+    if (target) {
+      target.members.push(item);
+      if (!target.parentDir && itemDir) target.parentDir = itemDir;
+      if (role === "tiff") target.hasTiff = true;
+      if (role === "xml") target.hasXml = true;
+      if (itemId) target.memberIds.add(itemId);
     } else {
-      groupMembers.get(key)!.push(item);
+      const bucket: BurstGroupBucket = {
+        baseKey,
+        outputIdx: output.length,
+        members: [item],
+        parentDir: itemDir,
+        hasTiff: role === "tiff",
+        hasXml: role === "xml",
+        memberIds: new Set(itemId ? [itemId] : []),
+      };
+      output.push(item);
+      allBuckets.push(bucket);
+      if (candidates.length === 0) {
+        bucketsByBaseKey.set(baseKey, [bucket]);
+      } else {
+        candidates.push(bucket);
+      }
     }
   }
 
-  for (const [key, members] of groupMembers.entries()) {
-    const idx = groupedIndices.get(key);
-    if (idx === undefined || members.length <= 1) continue;
+  const usedGroupKeys = new Set<string>();
+  const allocateGroupKey = (baseKey: string, primary: TaskSceneItem, bucketIdx: number): string => {
+    if (!usedGroupKeys.has(baseKey)) {
+      usedGroupKeys.add(baseKey);
+      return baseKey;
+    }
+    const suffix = primary.item_id?.trim() || `slot-${bucketIdx}`;
+    let candidate = `${baseKey}::${suffix}`;
+    let attempt = 1;
+    while (usedGroupKeys.has(candidate)) {
+      attempt += 1;
+      candidate = `${baseKey}::${suffix}-${attempt}`;
+    }
+    usedGroupKeys.add(candidate);
+    return candidate;
+  };
+
+  for (let bIdx = 0; bIdx < allBuckets.length; bIdx += 1) {
+    const bucket = allBuckets[bIdx]!;
+    const { baseKey, outputIdx, members } = bucket;
+    const hasCollision = (bucketsByBaseKey.get(baseKey)?.length ?? 0) > 1;
+    if (members.length <= 1) {
+      if (hasCollision) {
+        const only = members[0]!;
+        const uniqueKey = allocateGroupKey(baseKey, only, bIdx);
+        output[outputIdx] = {
+          ...only,
+          is_burst_asset: true,
+          burst_group_key: uniqueKey,
+        };
+      } else {
+        usedGroupKeys.add(baseKey);
+      }
+      continue;
+    }
     const primary =
       members.find((m) => (m.asset_basenames ?? []).some((n) => /\.tiff?$/i.test(n))) ??
       members.find((m) => /\.tiff?$/i.test(m.destination ?? "")) ??
       members[0]!;
+    const groupKey = allocateGroupKey(baseKey, primary, bIdx);
     const doneBytes = members.reduce(
       (sum, m) => sum + (typeof m.done_bytes === "number" && Number.isFinite(m.done_bytes) ? m.done_bytes : 0),
       0,
@@ -976,15 +1065,15 @@ export function groupBurstCompanionItems(items: readonly TaskSceneItem[]): TaskS
       }),
     );
     const failure = members.find((m) => m.failure?.reason_zh)?.failure ?? null;
-    output[idx] = {
+    output[outputIdx] = {
       ...primary,
-      scene_id: key,
+      scene_id: baseKey,
       status: combinedBurstStatus(members.map((m) => m.status)),
       done_bytes: doneBytes,
       total_bytes: totalBytes,
       failure,
       is_burst_asset: true,
-      burst_group_key: key,
+      burst_group_key: groupKey,
       ...(memberIds.length > 0 ? { item_id: primary.item_id ?? memberIds[0], member_item_ids: memberIds } : {}),
       ...(Object.keys(memberStatuses).length > 0 ? { member_statuses: memberStatuses } : {}),
       ...(basenames.length > 0 ? { asset_basenames: basenames } : {}),

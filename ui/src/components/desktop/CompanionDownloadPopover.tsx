@@ -361,13 +361,28 @@ export function CompanionDownloadPopover({
 
       {/* 底部操作条：随主影像附带说明 + 独立「仅下载已选配套」按钮 */}
       <div className="pt-2 border-t border-sp-line flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs text-sp-text-secondary min-w-0">
-          <Check className="h-3.5 w-3.5 text-sp-accent shrink-0" />
-          <span className="truncate">
-            {hasActiveOrbit
-              ? t("panels.companionDownload.preciseOrbitDefaultNotice")
-              : "下载主影像时自动同步附带"}
-          </span>
+        <div
+          data-testid="companion-footer-status"
+          className={`flex items-center gap-1.5 text-xs min-w-0 ${
+            hasActiveOrbit || hasActiveDem || hasActiveGacos
+              ? "text-sp-text-secondary"
+              : "text-sp-text-muted"
+          }`}
+        >
+          {hasActiveOrbit || hasActiveDem || hasActiveGacos ? (
+            <>
+              <Check className="h-3.5 w-3.5 text-sp-accent shrink-0" />
+              <span className="truncate">
+                {hasActiveOrbit
+                  ? t("panels.companionDownload.preciseOrbitDefaultNotice")
+                  : t("panels.companionDownload.autoAttachNotice")}
+              </span>
+            </>
+          ) : (
+            <span className="truncate">
+              {t("panels.companionDownload.noCompanionSelected")}
+            </span>
+          )}
         </div>
         {onTriggerStandaloneCompanion && (
           <button

@@ -617,7 +617,7 @@ test("SAR companion toggles (GACOS, DEM, WGS84 ellipsoid, SARscape) prefill the 
   await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
 });
 
-test("primary task creation failure keeps confirmation dialog open with Retry, never starts companion DEM, and Retry succeeds", async () => {
+test("primary task creation failure closes modal immediately, surfaces Retry in Download Center, never starts companion DEM, and Retry succeeds", async () => {
   const { taskCalls, demCalls } = installBridge(SAR_RESOURCE_ID, "sar", { withDemCore: true });
   const prevBase = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
   let failOnce = true;
@@ -645,16 +645,16 @@ test("primary task creation failure keeps confirmation dialog open with Retry, n
   fireEvent.click(within(dialog).getByTestId("confirm-checkbox-dem"));
 
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+  await waitFor(() => assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null));
   await waitFor(() => assert.equal(taskCalls.length, 1));
-  const retryBtn = await within(dialog).findByTestId("confirm-retry-btn");
-  assert.ok(within(dialog).getByRole("alert").textContent?.includes("主下载队列创建被拒绝"));
-  assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) !== null);
+  const retryBtn = await rendered.findByTestId("prep-retry-btn");
+  assert.ok(rendered.container.textContent?.includes("主下载队列创建被拒绝"));
   assert.equal(demCalls.length, 0, "companion DEM MUST NOT be started when primary download creation fails");
 
   fireEvent.click(retryBtn);
   await waitFor(() => assert.equal(taskCalls.length, 2));
   await waitFor(() => assert.equal(demCalls.length, 1));
-  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
+  await waitFor(() => assert.equal(rendered.queryByTestId("prep-retry-btn"), null));
 });
 
 test("same-source optical async draft race ignores stale earlier response and never re-opens dismissed dialog", async () => {
@@ -732,7 +732,7 @@ test("same-source optical async draft race ignores stale earlier response and ne
   assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null);
 });
 
-test("failed optical confirmation followed by successful modal Retry leaves zero lingering failed preparation banners", async () => {
+test("failed optical confirmation closes modal immediately and Download Center Retry leaves zero lingering failed preparation banners", async () => {
   const { bandTaskCalls } = installBridge(OPTICAL_RESOURCE_ID, "optical");
   const prevBase = (await import("@/lib/desktopShellBridge")).getDesktopShellBridge();
   let failOnce = true;
@@ -758,19 +758,19 @@ test("failed optical confirmation followed by successful modal Retry leaves zero
   fireEvent.click(within(dialog).getByRole("radio", { name: /分析波段/ }));
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
 
+  await waitFor(() => assert.equal(rendered.queryByRole("dialog", { name: "确认下载任务" }), null));
   await waitFor(() => assert.equal(bandTaskCalls.length, 1));
-  const retryBtn = await within(dialog).findByTestId("confirm-retry-btn");
-  assert.ok(within(dialog).getByRole("alert").textContent?.includes("光学签名准备工作台拒绝"));
+  const retryBtn = await rendered.findByTestId("prep-retry-btn");
+  assert.ok(rendered.container.textContent?.includes("光学签名准备工作台拒绝"));
 
-  // Retry cleanly inside modal -> succeeds, closes modal, opens drawer with zero stale failed prep card
+  // Retry cleanly inside Download Center -> succeeds and clears failed preparation card
   fireEvent.click(retryBtn);
   await waitFor(() => assert.equal(bandTaskCalls.length, 2));
-  await waitFor(() => assert.ok(rendered.queryByRole("dialog", { name: "确认下载任务" }) === null));
   await waitFor(() => assert.ok(rendered.queryByText(/下载队列/) !== null || rendered.queryByTestId("download-drawer") !== null));
+  await waitFor(() => assert.equal(rendered.queryByTestId("prep-retry-btn"), null));
   assert.equal(
     rendered.container.textContent?.includes("光学签名准备工作台拒绝"),
     false,
-    "resolved modal Retry must leave zero lingering failed preparation banners",
+    "resolved Download Center Retry must leave zero lingering failed preparation banners",
   );
-  assert.equal(rendered.queryByTestId("pending-preparation-retry"), null);
 });

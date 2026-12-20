@@ -28,7 +28,13 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
 use crate::repository::StoredTask;
-use crate::{StoreError, TaskStore, MAX_WORKBENCH_PAGE_SIZE};
+use crate::{StoreError, TaskStore};
+
+/// Shared upper bound for explicit task item selections and progressive
+/// loading admissions, aligned with `all_match` batch admission (10,000 items).
+/// Store queries pass the ID list via SQLite `json_each` (single bind param),
+/// keeping bind-parameter usage constant regardless of selection size.
+pub const MAX_EXPLICIT_TASK_ITEMS: usize = 10_000;
 
 /// `query.delivery_kind` of a batch frozen from arrived rows of a loading
 /// batch. Admission deduplication follows `derived` links only for tasks
@@ -81,8 +87,7 @@ pub(crate) fn verified_progressive_source(
     source.validate().map_err(StoreError::invalid)?;
     let derived = crate::repository::load_batch(connection, &snapshot.batch_id)?
         .ok_or_else(|| StoreError::invalid("progressive admission batch is missing"))?;
-    if derived.candidates.is_empty() || derived.candidates.len() > MAX_WORKBENCH_PAGE_SIZE as usize
-    {
+    if derived.candidates.is_empty() || derived.candidates.len() > MAX_EXPLICIT_TASK_ITEMS {
         return Err(StoreError::invalid(
             "progressive admission candidate count is invalid",
         ));
@@ -221,10 +226,10 @@ fn decode_item(json: &str) -> Result<SnapshotItem, StoreError> {
 }
 
 fn validate_item_ids(item_ids: &[String]) -> Result<(), StoreError> {
-    if item_ids.is_empty() || item_ids.len() > MAX_WORKBENCH_PAGE_SIZE as usize {
-        return Err(StoreError::invalid(
-            "a loading admission names between 1 and 250 rows",
-        ));
+    if item_ids.is_empty() || item_ids.len() > MAX_EXPLICIT_TASK_ITEMS {
+        return Err(StoreError::invalid(format!(
+            "a loading admission names between 1 and {MAX_EXPLICIT_TASK_ITEMS} rows"
+        )));
     }
     let unique = item_ids
         .iter()

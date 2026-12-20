@@ -330,6 +330,14 @@ export const errors = {
     aoiFormatUnsupported: "不支持该矢量文件格式，请选择 GeoJSON、JSON、Shapefile (.shp 或 .zip)、KML 或 KMZ。",
     aoiImportFailedFallback: "无法导入或解析该矢量文件，请检查文件内容后重试。",
     aoiNormalizeFailedFallback: "无法完成矢量范围归一化，请检查多边形拓扑后重试。",
+    localGisInvalidPath: "文件路径无效。",
+    localGisBridgeUnavailable: "当前桌面环境暂未提供本地 GIS 文件读取接口。",
+    localGisInvalidResponse: "本地 GIS 文件读取返回无效结果。",
+    localGisReadFailed: "无法读取本地 GIS 文件。",
+    localGisMapPreviewUnsupported: "该文件暂不支持直接叠加到地图（仍可拖入对话区交给 AI 分析）。",
+    localGisMissingWgs84Bbox: "该文件缺少有效的 WGS84 地理范围，无法叠加到地图。",
+    localGisRasterPreviewMissing: "未能生成该栅格的地图预览影像。",
+    localGisVectorGeometryMissing: "未能解析该矢量的地图几何。",
   },
   messageKeys: {
     shell: {

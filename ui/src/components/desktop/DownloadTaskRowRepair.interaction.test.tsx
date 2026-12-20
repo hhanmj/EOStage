@@ -606,3 +606,1170 @@ test("expanded active DownloadTaskRow does not starve slow 300ms taskPage reads 
     assert.ok(view.getByText(/规划元数据 22\.0 MB/) !== null);
   }, { timeout: 2500 });
 });
+
+test("Sentinel-1 Burst batch keeps completed pair in slot 0 with stable DOM identity across revision bumps and out-of-order completion", async () => {
+  const burstIds = [
+    "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B001-BURST",
+    "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B002-BURST",
+    "S1A_IW_SLC__1SDV_20261201T120000_IW3_VV_B003-BURST",
+  ];
+  let currentRevision = 1;
+  let statuses: Array<["queued" | "active" | "completed" | "failed", "queued" | "active" | "completed" | "failed"]> = [
+    ["active", "active"],
+    ["active", "queued"],
+    ["queued", "queued"],
+  ];
+  let releasePendingRev2: (() => void) | null = null;
+  let holdRev2 = false;
+
+  const buildPage = (rev: number) => ({
+    task_id: "s1-burst-stable-order",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: burstIds.length * 2,
+    source_total_bytes: burstIds.length * 121_000_000,
+    network_bytes_received: 0,
+    items: burstIds.flatMap((burstId, idx) => [
+      {
+        ordinal: idx * 2,
+        item: {
+          item_id: `b-${idx}-tiff`,
+          provider_id: "asf.catalog",
+          display_name: "3.tiff",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: burstId,
+            asset_basename: "3.tiff",
+            burst_asset_policy: "all",
+          },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: statuses[idx]![0],
+        bytes_completed: statuses[idx]![0] === "completed" ? 120_000_000 : 1_000_000,
+        total_bytes: 120_000_000,
+        source_total_bytes: 120_000_000,
+        bytes_per_second: statuses[idx]![0] === "active" ? 5_000_000 : 0,
+        attempt: 1,
+        destination: statuses[idx]![0] === "completed" ? `/out/${burstId}/3.tiff` : null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+      {
+        ordinal: idx * 2 + 1,
+        item: {
+          item_id: `b-${idx}-xml`,
+          provider_id: "asf.catalog",
+          display_name: "3.xml",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {
+            dataset: "SLC-BURST",
+            product_family: "BURST",
+            product_id: burstId,
+            asset_basename: "3.xml",
+            burst_asset_policy: "all",
+          },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: statuses[idx]![1],
+        bytes_completed: statuses[idx]![1] === "completed" ? 1_000_000 : 0,
+        total_bytes: 1_000_000,
+        source_total_bytes: 1_000_000,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: statuses[idx]![1] === "completed" ? `/out/${burstId}/3.xml` : null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ]),
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.expected_revision === 2 && holdRev2) {
+          await new Promise<void>((resolve) => {
+            releasePendingRev2 = resolve;
+          });
+        }
+        return {
+          ok: true,
+          page: buildPage(currentRevision),
+        };
+      },
+    } as never,
+  });
+
+  const listRowOrder = (container: HTMLElement) =>
+    Array.from(container.querySelectorAll('[role="listitem"]')).map((el) =>
+      burstIds.find((id) => (el.textContent ?? "").includes(id)) ?? "",
+    );
+
+  const baseTask: ApplicationTask = {
+    task_id: "s1-burst-stable-order",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 Burst 批量",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    status: "running",
+    done_bytes: 2_000_000,
+    total_bytes: burstIds.length * 121_000_000,
+    items_count: burstIds.length * 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+  await waitFor(() => {
+    assert.deepEqual(listRowOrder(view.container), burstIds);
+  });
+
+  const firstRowNodeBefore = view.container.querySelectorAll('[role="listitem"]')[0]!;
+  assert.ok(firstRowNodeBefore !== undefined);
+
+  // Transition burst #0 to completed (.xml finished before .tiff), burst #1 running, burst #2 queued,
+  // while holding the rev 2 IPC read in flight to verify no collapse/unmount occurs on revision bump.
+  holdRev2 = true;
+  currentRevision = 2;
+  statuses = [
+    ["completed", "completed"],
+    ["active", "queued"],
+    ["queued", "queued"],
+  ];
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={{ ...baseTask, revision: 2, completed_items_count: 2 }}
+      />
+    </I18nProvider>,
+  );
+
+  // While rev 2 page is still loading, previous rows stay mounted in exact slot order (zero jump/collapse).
+  assert.deepEqual(listRowOrder(view.container), burstIds);
+  assert.ok(view.container.querySelectorAll('[role="listitem"]')[0] === firstRowNodeBefore);
+
+  await act(async () => {
+    holdRev2 = false;
+    releasePendingRev2?.();
+  });
+
+  await waitFor(() => {
+    const firstText = view.container.querySelectorAll('[role="listitem"]')[0]?.textContent ?? "";
+    assert.ok(firstText.includes("已完成"), `expected burst #0 to show completed, got: ${firstText}`);
+  });
+  assert.deepEqual(listRowOrder(view.container), burstIds);
+  assert.ok(view.container.querySelectorAll('[role="listitem"]')[0] === firstRowNodeBefore);
+
+  // Burst #1 fails while burst #2 runs: order remains strictly [B001, B002, B003].
+  currentRevision = 3;
+  statuses = [
+    ["completed", "completed"],
+    ["failed", "completed"],
+    ["active", "active"],
+  ];
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow
+        task={{ ...baseTask, revision: 3, completed_items_count: 3, failed_items_count: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    const secondText = view.container.querySelectorAll('[role="listitem"]')[1]?.textContent ?? "";
+    assert.ok(secondText.includes("失败"), `expected burst #1 to show failed, got: ${secondText}`);
+  });
+  assert.deepEqual(listRowOrder(view.container), burstIds);
+  assert.ok(view.container.querySelectorAll('[role="listitem"]')[0] === firstRowNodeBefore);
+});
+
+test("All other multi-scene data types keep completed scene #0 in slot #0 without reordering", () => {
+  const datasets: Array<{ label: string; dataset: string; provider: string; ids: string[] }> = [
+    {
+      label: "NISAR L-Band",
+      dataset: "NISAR_L1_RSLC",
+      provider: "NASA Earthdata",
+      ids: ["NISAR_L1_001", "NISAR_L1_002", "NISAR_L1_003", "NISAR_L1_004"],
+    },
+    {
+      label: "Sentinel-1 SLC",
+      dataset: "SLC",
+      provider: "ASF",
+      ids: ["S1A_SLC_001", "S1A_SLC_002", "S1A_SLC_003", "S1A_SLC_004"],
+    },
+    {
+      label: "Landsat",
+      dataset: "LANDSAT_8_C2_L2",
+      provider: "USGS",
+      ids: ["LC08_001_MTL.txt", "LC08_001_B4.TIF", "LC08_002_MTL.txt", "LC08_002_B4.TIF"],
+    },
+    {
+      label: "Precise Orbit",
+      dataset: "POEORB",
+      provider: "CDSE",
+      ids: ["S1A_POEORB_001.EOF", "S1A_POEORB_002.EOF", "S1A_POEORB_003.EOF", "S1A_POEORB_004.EOF"],
+    },
+  ];
+
+  for (const spec of datasets) {
+    const task: ApplicationTask = {
+      task_id: `stable-${spec.dataset.toLowerCase()}`,
+      revision: 1,
+      category: "scene_download",
+      name: `${spec.label} 批量下载`,
+      provider: spec.provider,
+      dataset: spec.dataset,
+      status: "running",
+      done_bytes: 200,
+      total_bytes: 400,
+      items_count: spec.ids.length,
+      completed_items_count: 1,
+      failed_items_count: 1,
+      output_dir: "fixture-output",
+      scene_items: [
+        { item_id: spec.ids[0], scene_id: spec.ids[0]!, status: "completed", done_bytes: 100, total_bytes: 100 },
+        { item_id: spec.ids[1], scene_id: spec.ids[1]!, status: "failed", done_bytes: 20, total_bytes: 100 },
+        { item_id: spec.ids[2], scene_id: spec.ids[2]!, status: "running", done_bytes: 50, total_bytes: 100 },
+        { item_id: spec.ids[3], scene_id: spec.ids[3]!, status: "queued", done_bytes: 0, total_bytes: 100 },
+      ],
+    };
+    const view = render(
+      <I18nProvider>
+        <DownloadTaskRow task={task} />
+      </I18nProvider>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /展开分景|展开/ }));
+    const renderedOrder = Array.from(view.container.querySelectorAll('[role="listitem"]')).map((el) =>
+      spec.ids.find((id) => (el.textContent ?? "").includes(id)) ?? "",
+    );
+    assert.deepEqual(renderedOrder, spec.ids, `${spec.label} reordered rows on completion`);
+    cleanup();
+  }
+});
+
+test("TaskDetailView preserves loaded items across same-task revision bumps and clears on task switch", async () => {
+  let releaseRev2: (() => void) | null = null;
+  let holdRev2 = false;
+  let releaseTaskB: (() => void) | null = null;
+  let holdTaskB = false;
+
+  const makePage = (taskId: string, revision: number, status0: string) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 2,
+    source_total_bytes: 200,
+    network_bytes_received: 100,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: `${taskId}_SCENE_0`,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: status0,
+        bytes_completed: 100,
+        total_bytes: 100,
+        source_total_bytes: 100,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+      {
+        ordinal: 1,
+        item: {
+          item_id: `${taskId}-item-1`,
+          provider_id: "asf.catalog",
+          display_name: `${taskId}_SCENE_1`,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active",
+        bytes_completed: 50,
+        total_bytes: 100,
+        source_total_bytes: 100,
+        bytes_per_second: 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "task-a" && request.expected_revision === 2 && holdRev2) {
+          await new Promise<void>((resolve) => { releaseRev2 = resolve; });
+        }
+        if (request.task_id === "task-b" && holdTaskB) {
+          await new Promise<void>((resolve) => { releaseTaskB = resolve; });
+        }
+        return {
+          ok: true,
+          page: makePage(
+            request.task_id,
+            request.expected_revision ?? 1,
+            request.expected_revision === 2 ? "completed" : "active",
+          ),
+        };
+      },
+    } as never,
+  });
+
+  const taskA: ApplicationTask = {
+    task_id: "task-a",
+    revision: 1,
+    category: "scene_download",
+    name: "任务 A",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 100,
+    total_bytes: 200,
+    items_count: 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const taskB: ApplicationTask = {
+    ...taskA,
+    task_id: "task-b",
+    name: "任务 B",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer open variant="page" tasks={[taskA, taskB]} />
+    </I18nProvider>,
+  );
+
+  fireEvent.click(view.getAllByRole("button", { name: /详情/ })[0]!);
+  await waitFor(() => {
+    assert.ok(view.queryByText("task-a_SCENE_0") !== null);
+  });
+
+  // Same-task revision bump keeps task-a_SCENE_0 mounted while rev 2 is loading.
+  holdRev2 = true;
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer open variant="page" tasks={[{ ...taskA, revision: 2, completed_items_count: 1 }, taskB]} />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByText("task-a_SCENE_0") !== null);
+  assert.ok(view.queryByText("加载明细中") === null);
+
+  await act(async () => {
+    holdRev2 = false;
+    releaseRev2?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("task-a_SCENE_0") !== null);
+  });
+
+  // Switching to task-b immediately clears task-a items before task-b loads.
+  holdTaskB = true;
+  fireEvent.click(view.getByRole("button", { name: /返回/ }));
+  fireEvent.click(view.getAllByRole("button", { name: /详情/ })[1]!);
+  assert.ok(view.queryByText("task-a_SCENE_0") === null);
+  await act(async () => {
+    holdTaskB = false;
+    releaseTaskB?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("task-b_SCENE_0") !== null);
+  });
+});
+
+test("Orbit companion ok=false refresh failure clears stale rows, surfaces error + retry, and recovers on retry", async () => {
+  let orbitRev = 1;
+  let mode: "ok" | "fail" | "stale_rev" = "ok";
+  let releaseRev2: (() => void) | null = null;
+  let holdRev2 = false;
+  let orbitCalls = 0;
+
+  const makePage = (taskId: string, revision: number, displayName: string, extraMeta: Record<string, unknown> = {}) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 1_000,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: displayName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: extraMeta,
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active" as const,
+        bytes_completed: 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "parent-sar-1") {
+          return { ok: true, page: makePage("parent-sar-1", request.expected_revision ?? 1, "S1A_SCENE_1") };
+        }
+        orbitCalls += 1;
+        if (request.expected_revision === 2 && holdRev2) {
+          await new Promise<void>((resolve) => {
+            releaseRev2 = resolve;
+          });
+        }
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "轨道明细读取失败",
+          };
+        }
+        if (mode === "stale_rev") {
+          return {
+            ok: true,
+            page: makePage("orbit-comp-1", 1, "S1A_SCENE_1", { orbit_type: "POEORB" }),
+          };
+        }
+        return {
+          ok: true,
+          page: makePage("orbit-comp-1", orbitRev, "S1A_SCENE_1", { orbit_type: "POEORB" }),
+        };
+      },
+    } as never,
+  });
+
+  const parentTask: ApplicationTask = {
+    task_id: "parent-sar-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 主任务",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const orbitCompanion: ApplicationTask = {
+    task_id: "orbit-comp-1",
+    revision: 1,
+    category: "scene_download",
+    name: "伴随精轨",
+    provider: "CDSE",
+    dataset: "POEORB",
+    source_task_id: "parent-sar-1",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[orbitCompanion]} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") !== null);
+  });
+
+  // In-flight revision bump keeps previous orbit row mounted (disabled by revisionChanged).
+  holdRev2 = true;
+  mode = "fail";
+  orbitRev = 2;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 2 }]} />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByText("AUX_POEORB") !== null);
+
+  // Once ok=false settles, stale orbit row is cleared and error + Retry control appear.
+  await act(async () => {
+    holdRev2 = false;
+    releaseRev2?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") === null);
+    assert.ok(view.queryByRole("button", { name: /重试/ }) !== null);
+  });
+
+  // Clicking Retry succeeds and restores the current revision orbit row.
+  const callsBeforeRetry = orbitCalls;
+  mode = "ok";
+  fireEvent.click(view.getByRole("button", { name: /重试/ }));
+  await waitFor(() => {
+    assert.ok(orbitCalls > callsBeforeRetry);
+    assert.ok(view.queryByText("AUX_POEORB") !== null);
+  });
+
+  // Mismatched stale revision also surfaces error + retry instead of silently rendering stale data.
+  mode = "stale_rev";
+  orbitRev = 3;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 3 }]} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("AUX_POEORB") === null);
+    assert.ok(view.queryByRole("button", { name: /重试/ }) !== null);
+  });
+});
+
+test("DownloadTaskRow scene refresh failure and mismatched revision surface error + retry instead of stale rows", async () => {
+  let mode: "ok" | "fail" | "wrong_rev" = "ok";
+  let servedRev = 1;
+
+  const makePage = (rev: number, sceneName: string) => ({
+    task_id: "scene-err-task",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 500,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "scene-err-item-0",
+          provider_id: "asf.catalog",
+          display_name: sceneName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: rev >= 2 ? ("completed" as const) : ("active" as const),
+        bytes_completed: rev >= 2 ? 1_000 : 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: rev >= 2 ? 0 : 10,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => {
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "分景刷新接口失败",
+          };
+        }
+        if (mode === "wrong_rev") {
+          return { ok: true, page: makePage(1, "STALE_REV_SCENE") };
+        }
+        return { ok: true, page: makePage(servedRev, servedRev >= 2 ? "FRESH_REV2_SCENE" : "INITIAL_REV1_SCENE") };
+      },
+    } as never,
+  });
+
+  const baseTask: ApplicationTask = {
+    task_id: "scene-err-task",
+    revision: 1,
+    category: "scene_download",
+    name: "分景刷新失败测试",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /展开/ }));
+  await waitFor(() => {
+    assert.ok(view.queryByText("INITIAL_REV1_SCENE") !== null);
+  });
+
+  // Refresh fails with ok=false on rev 2: stale rev 1 row is NOT kept as authoritative; error + retry appear.
+  mode = "fail";
+  servedRev = 2;
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 2, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
+    assert.ok((view.getByTestId("scene-page-refresh-error").textContent ?? "").includes("分景刷新接口失败"));
+    assert.ok(view.queryByText("INITIAL_REV1_SCENE") === null);
+  });
+
+  // Retry succeeds with matching revision 2.
+  mode = "ok";
+  fireEvent.click(view.getByTestId("scene-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") === null);
+    assert.ok(view.queryByText("FRESH_REV2_SCENE") !== null);
+  });
+
+  // Mismatched revision 1 returned when expecting revision 3 is rejected with error + retry.
+  mode = "wrong_rev";
+  view.rerender(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("scene-page-refresh-error") !== null);
+    assert.ok(view.queryByText("STALE_REV_SCENE") === null);
+    assert.ok(view.queryByText("FRESH_REV2_SCENE") === null);
+  });
+});
+
+test("TaskDetailView keyed switch avoids cross-task flash and terminal refresh failure surfaces error + retry", async () => {
+  let mode: "ok" | "fail" | "stale_rev" = "ok";
+  let releaseTaskB: (() => void) | null = null;
+  let holdTaskB = false;
+
+  const makePage = (taskId: string, revision: number, sceneName: string) => ({
+    task_id: taskId,
+    revision,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 1_000,
+    network_bytes_received: 1_000,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: `${taskId}-item-0`,
+          provider_id: "asf.catalog",
+          display_name: sceneName,
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: {},
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: revision >= 2 ? ("completed" as const) : ("active" as const),
+        bytes_completed: revision >= 2 ? 1_000 : 500,
+        total_bytes: 1_000,
+        source_total_bytes: 1_000,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => {
+        if (request.task_id === "detail-b" && holdTaskB) {
+          await new Promise<void>((resolve) => {
+            releaseTaskB = resolve;
+          });
+        }
+        if (mode === "fail") {
+          return {
+            ok: false,
+            code: "IO_ERR",
+            error: "详情明细刷新失败",
+          };
+        }
+        if (mode === "stale_rev") {
+          return { ok: true, page: makePage(request.task_id, 1, "STALE_DETAIL_SCENE") };
+        }
+        return {
+          ok: true,
+          page: makePage(
+            request.task_id,
+            request.expected_revision ?? 1,
+            `${request.task_id}_REV${request.expected_revision ?? 1}_SCENE`,
+          ),
+        };
+      },
+    } as never,
+  });
+
+  const taskA: ApplicationTask = {
+    task_id: "detail-a",
+    revision: 1,
+    category: "scene_download",
+    name: "详情 A",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: 500,
+    total_bytes: 1_000,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+  const taskB: ApplicationTask = { ...taskA, task_id: "detail-b", name: "详情 B" };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, taskB]}
+        focusTaskRequest={{ taskId: "detail-a", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("detail-a_REV1_SCENE") !== null);
+  });
+
+  // Switching focus directly to detail-b (without going back) remounts TaskDetailView via key: zero flash of detail-a.
+  holdTaskB = true;
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, taskB]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  assert.ok(view.queryByText("detail-a_REV1_SCENE") === null);
+
+  await act(async () => {
+    holdTaskB = false;
+    releaseTaskB?.();
+  });
+  await waitFor(() => {
+    assert.ok(view.queryByText("detail-b_REV1_SCENE") !== null);
+  });
+
+  // Terminal refresh failure surfaces error + retry and clears stale rev 1 rows.
+  mode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, { ...taskB, revision: 2, status: "completed", done_bytes: 1_000, completed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    assert.ok((view.getByTestId("detail-page-refresh-error").textContent ?? "").includes("详情明细刷新失败"));
+    assert.ok(view.queryByText("detail-b_REV1_SCENE") === null);
+  });
+
+  // Retry succeeds and loads revision 2.
+  mode = "ok";
+  fireEvent.click(view.getByTestId("detail-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") === null);
+    assert.ok(view.queryByText("detail-b_REV2_SCENE") !== null);
+  });
+
+  // Stale revision returned for revision 3 is rejected with error + retry.
+  mode = "stale_rev";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[taskA, { ...taskB, revision: 3, status: "completed", done_bytes: 1_000, completed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "detail-b", nonce: 2 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    assert.ok(view.queryByText("STALE_DETAIL_SCENE") === null);
+    assert.ok(view.queryByText("detail-b_REV2_SCENE") === null);
+  });
+});
+
+test("TaskDetailView GACOS failed terminal refresh clears stale ledger counts and shows error + retry banner", async () => {
+  let gacosMode: "ok_initial" | "fail" | "ok_retry" = "ok_initial";
+  const makeGacosPage = (rev: number) => ({
+    task_id: "gacos-detail-1",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 0,
+    network_bytes_received: 0,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "gacos-item-0",
+          provider_id: "gacos.webform",
+          display_name: "GACOS 请求 1",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { format: "geotiff" },
+          payload: { hour: 12, minute: 0, output_format: "geotiff", dates: ["2026-12-01"] },
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: rev >= 2 ? ("failed" as const) : ("active" as const),
+        bytes_completed: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: makeGacosPage(request.expected_revision ?? 1),
+      }),
+      gacosRequestStatus: async () => {
+        if (gacosMode === "fail") {
+          return { ok: false, error: "GACOS 账本刷新失败" };
+        }
+        return {
+          ok: true,
+          task_id: "gacos-detail-1",
+          task_status: gacosMode === "ok_retry" ? "failed" : "completed",
+          application_completed: gacosMode !== "ok_retry",
+          submitted_count: gacosMode === "ok_retry" ? 0 : 1,
+          message: "",
+          request_groups: [
+            {
+              item_id: "gacos-item-0",
+              hour: 12,
+              minute: 0,
+              bbox: [110, 30, 111, 31],
+              dates: ["2026-12-01"],
+            },
+          ],
+          records: [
+            {
+              attempt_id: gacosMode === "ok_retry" ? "att-2" : "att-1",
+              attempt_number: gacosMode === "ok_retry" ? 1 : 0,
+              state: gacosMode === "ok_retry" ? "rejected" : "submitted",
+              http_status: gacosMode === "ok_retry" ? 429 : 200,
+              reason_code: gacosMode === "ok_retry" ? "RATE_LIMITED" : null,
+              updated_at: "2026-12-01T12:00:00Z",
+            },
+          ],
+        };
+      },
+    } as never,
+  });
+
+  const gacosTask: ApplicationTask = {
+    task_id: "gacos-detail-1",
+    revision: 1,
+    category: "scene_download",
+    name: "GACOS 大气延迟",
+    provider: "GACOS",
+    source_provider_id: "gacos.webform",
+    dataset: "GACOS",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: null,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[gacosTask]}
+        focusTaskRequest={{ taskId: "gacos-detail-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText(/#1 ·/) !== null);
+  });
+
+  // Terminal refresh fails on rev 2: stale submitted ledger counts/records are cleared, error + retry banner appears.
+  gacosMode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[{ ...gacosTask, revision: 2, status: "failed", failed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "gacos-detail-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    const errBanner = view.queryByTestId("detail-page-refresh-error");
+    assert.ok(errBanner !== null);
+    assert.ok((errBanner.textContent ?? "").includes("GACOS 账本刷新失败"));
+    assert.ok(view.queryByText(/#1 ·/) === null);
+    assert.ok(view.queryByTestId("detail-page-retry-btn") !== null);
+  });
+
+  // Retry succeeds and renders fresh rejected ledger record (#2).
+  gacosMode = "ok_retry";
+  fireEvent.click(view.getByTestId("detail-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") === null);
+    assert.ok(view.queryByText(/#2 ·/) !== null);
+  });
+});
+
+test("TaskDetailView uses effectiveTaskPage so rejected old page never overrides newer network bytes or totals", async () => {
+  let mode: "ok" | "fail" = "ok";
+  const makeNisarPage = (rev: number, totalCount: number, networkBytes: number) => ({
+    task_id: "nisar-eff-page-1",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: totalCount,
+    source_total_bytes: 5_000_000,
+    network_bytes_received: networkBytes,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "nisar-eff-item-0",
+          provider_id: "asf.nasa.earthdata",
+          display_name: "NISAR_L1_PR_RSLC_001.h5",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { delivery_kind: "remote_derived_subset_v2", dataset: "NISAR_HDF5_SUBSET" },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active" as const,
+        bytes_completed: networkBytes,
+        total_bytes: null,
+        source_total_bytes: 5_000_000,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => {
+        if (mode === "fail") {
+          return { ok: false, code: "IO_ERR", error: "明细刷新失败" };
+        }
+        return { ok: true, page: makeNisarPage(1, 1, 1_024 * 1024) };
+      },
+    } as never,
+  });
+
+  const baseTask: ApplicationTask = {
+    task_id: "nisar-eff-page-1",
+    revision: 1,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "NISAR 裁剪网络字节保护",
+    provider: "NASA Earthdata",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "running",
+    done_bytes: 1_024 * 1024,
+    total_bytes: null,
+    network_bytes_received: 1_024 * 1024,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[baseTask]}
+        focusTaskRequest={{ taskId: "nisar-eff-page-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("NISAR_L1_PR_RSLC_001.h5") !== null);
+    assert.ok((view.container.textContent ?? "").includes("1.0 MB"));
+  });
+
+  // Refresh fails on rev 2 where the task summary has newer network_bytes_received (4.0 MB) and items_count (3).
+  // Rejected old rev 1 page (1.0 MB / total_count 1) must NOT override the newer summary values.
+  mode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[
+          {
+            ...baseTask,
+            revision: 2,
+            status: "completed",
+            items_count: 3,
+            completed_items_count: 3,
+            done_bytes: 4 * 1024 * 1024,
+            network_bytes_received: 4 * 1024 * 1024,
+          },
+        ]}
+        focusTaskRequest={{ taskId: "nisar-eff-page-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    const body = view.container.textContent ?? "";
+    assert.ok(body.includes("网络实收4.0 MB") || body.includes("4.0 MB"), `expected newer 4.0 MB network bytes, got: ${body}`);
+    assert.ok(body.includes("共 3") && body.includes("(3)"), `expected newer total count 3, got: ${body}`);
+  });
+});

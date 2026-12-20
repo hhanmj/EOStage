@@ -240,6 +240,47 @@ export type DesktopAoiNormalizeRequest = {
   download_mode?: "merge" | "split" | string;
 };
 
+export type DesktopInspectLocalGisFileRequest = {
+  path: string;
+  render_preview?: boolean;
+  max_preview_dim?: number;
+};
+
+export type DesktopLocalGisMetadata = {
+  driver?: string | null;
+  width?: number | null;
+  height?: number | null;
+  band_count?: number | null;
+  dtype?: unknown;
+  feature_count?: number | null;
+  fields?: string[];
+  display_field?: string | null;
+  bbox_truncated?: boolean | null;
+};
+
+export type DesktopLocalGisInspectResult =
+  | {
+      ok: true;
+      kind: "raster" | "vector";
+      path: string;
+      file_name: string;
+      extension: string;
+      size_bytes: number;
+      can_map_preview: boolean;
+      map_preview_reason?: string | null;
+      crs?: string | null;
+      wgs84_bbox?: [number, number, number, number] | null;
+      preview_data_url?: string | null;
+      vector_geojson?: DesktopJsonObject | null;
+      aoi_geometry?: DesktopJsonObject | null;
+      metadata?: DesktopLocalGisMetadata;
+    }
+  | {
+      ok: false;
+      error: string;
+      code?: string | null;
+    };
+
 export type DesktopAdminBoundarySearchRequest = {
   query?: string;
   province?: string;
@@ -1954,6 +1995,9 @@ export type DesktopApplicationBridge = {
   /** Present on the formal Tauri route; legacy/browser adapters do not own these tasks. */
   aoiImport?(request: DesktopAoiImportRequest): Promise<DesktopNativeJsonResult>;
   aoiNormalize?(request: DesktopAoiNormalizeRequest): Promise<DesktopNativeJsonResult>;
+  inspectLocalGisFile?(
+    request: DesktopInspectLocalGisFileRequest,
+  ): Promise<DesktopLocalGisInspectResult>;
   adminBoundarySearch?(request: DesktopAdminBoundarySearchRequest): Promise<DesktopNativeJsonResult>;
   adminBoundaryResolve?(request: DesktopAdminBoundaryResolveRequest): Promise<DesktopNativeJsonResult>;
   adminOptions?(request: DesktopAdminBoundaryOptionsRequest): Promise<DesktopNativeJsonResult>;
