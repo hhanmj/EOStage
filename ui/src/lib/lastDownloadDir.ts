@@ -188,6 +188,7 @@ export function rememberLastDownloadDir(
   const rollbackToValidated = () => {
     // Even if a newer save is still in flight, invalidate lastValidatedDir if
     // this rejected write matches it and no newer save has succeeded since.
+    let invalidatedLastValidated = false;
     if (lastValidatedEpoch < writeEpoch) {
       rejectedDesktopWriteDirs.add(cleanKey);
       if (
@@ -196,9 +197,16 @@ export function rememberLastDownloadDir(
       ) {
         lastValidatedDir = "";
         lastValidatedEpoch = writeEpoch;
+        invalidatedLastValidated = true;
       }
     }
-    if (hydrationEpoch !== writeEpoch) return;
+    if (hydrationEpoch !== writeEpoch) {
+      if (invalidatedLastValidated && pendingOptimisticDir === null) {
+        safeWriteStorage("");
+        notifyListeners("");
+      }
+      return;
+    }
     pendingOptimisticDir = null;
     const safeValidated =
       lastValidatedDir !== null &&

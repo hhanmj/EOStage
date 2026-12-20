@@ -393,6 +393,37 @@ test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir 
 
     assert.equal(readLastDownloadDir(), "/removed");
     assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/removed");
+
+    // Case (e): reverse rejection order (/bad rejects first, /removed rejects second)
+    // must clear memory, localStorage, and notify listeners with "".
+    resetLastDownloadDirCacheForTests();
+    const revNotifications: string[] = [];
+    const unsubscribeRev = subscribeLastDownloadDirChange((dir) => revNotifications.push(dir));
+    try {
+      await hydrateLastDownloadDirFromDesktop(async () => "/removed");
+      revNotifications.length = 0;
+
+      let rejectRemovedRev!: (err: Error) => void;
+      let rejectBadRev!: (err: Error) => void;
+      rememberLastDownloadDir(
+        "/removed",
+        () => new Promise((_res, rej) => { rejectRemovedRev = rej; }),
+      );
+      rememberLastDownloadDir(
+        "/bad",
+        () => new Promise((_res, rej) => { rejectBadRev = rej; }),
+      );
+      rejectBadRev(new Error("bad rejected first"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      rejectRemovedRev(new Error("removed rejected second"));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(readLastDownloadDir(), "");
+      assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+      assert.equal(revNotifications[revNotifications.length - 1], "");
+    } finally {
+      unsubscribeRev();
+    }
   } finally {
     unsubscribe();
     env.restore();
