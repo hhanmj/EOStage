@@ -312,11 +312,18 @@ export function DownloadDestinationConfirmation({
       return;
     }
     if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
-      prevDraftPrefillRef.current = draft.destinationPrefill;
-      if (!userEditedOutputRootRef.current && state.status === "reviewing") {
-        dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
-        onOutputRootChange?.(draft.destinationPrefill);
+      if (userEditedOutputRootRef.current) {
+        prevDraftPrefillRef.current = draft.destinationPrefill;
+        return;
       }
+      // Defer applying incoming prefill until reviewing resumes (e.g., after
+      // the native directory picker closes without a user selection).
+      if (state.status !== "reviewing") {
+        return;
+      }
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
+      onOutputRootChange?.(draft.destinationPrefill);
     }
   }, [draft.destinationPrefill, draft.sourceBatchId, draft.sourceBatchRevision, draft.selectedProductIds, state.status, onOutputRootChange]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -542,6 +549,7 @@ export function DownloadDestinationConfirmation({
     try {
       const outputRoot = await chooseDirectory(currentOutputRoot);
       if (outputRoot && isTemporarySystemDownloadPath(outputRoot)) {
+        userEditedOutputRootRef.current = true;
         dispatch({ type: "directory_selection_cancelled" });
         dispatch({ type: "output_root_changed", outputRoot });
         return;

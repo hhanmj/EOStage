@@ -16,6 +16,7 @@ type LastDownloadDirListener = (dir: string) => void;
  *   backend save is pending.
  */
 let lastValidatedDir: string | null = null;
+let lastValidatedEpoch = 0;
 let pendingOptimisticDir: string | null = null;
 let hydrationEpoch = 0;
 let rejectedDesktopWriteDirs = new Set<string>();
@@ -131,6 +132,7 @@ export function writeLastDownloadDir(rawDir?: string | null): string {
   hydrationEpoch += 1;
   rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
   lastValidatedDir = clean;
+  lastValidatedEpoch = hydrationEpoch;
   pendingOptimisticDir = null;
   safeWriteStorage(clean);
   notifyListeners(clean);
@@ -162,6 +164,7 @@ export function rememberLastDownloadDir(
   if (!hasWriter) {
     rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
     lastValidatedDir = clean;
+    lastValidatedEpoch = writeEpoch;
     pendingOptimisticDir = null;
     safeWriteStorage(clean);
     notifyListeners(clean);
@@ -180,9 +183,22 @@ export function rememberLastDownloadDir(
       return typeof fn === "function" ? fn(path) : Promise.resolve(path);
     });
 
+  const cleanKey = normalizeOutputDirForCompare(clean);
+
   const rollbackToValidated = () => {
+    // Even if a newer save is still in flight, invalidate lastValidatedDir if
+    // this rejected write matches it and no newer save has succeeded since.
+    if (lastValidatedEpoch < writeEpoch) {
+      rejectedDesktopWriteDirs.add(cleanKey);
+      if (
+        lastValidatedDir !== null &&
+        normalizeOutputDirForCompare(lastValidatedDir) === cleanKey
+      ) {
+        lastValidatedDir = "";
+        lastValidatedEpoch = writeEpoch;
+      }
+    }
     if (hydrationEpoch !== writeEpoch) return;
-    rejectedDesktopWriteDirs.add(normalizeOutputDirForCompare(clean));
     pendingOptimisticDir = null;
     const safeValidated =
       lastValidatedDir !== null &&
@@ -202,6 +218,7 @@ export function rememberLastDownloadDir(
         if (canonical) {
           pendingOptimisticDir = null;
           lastValidatedDir = canonical;
+          lastValidatedEpoch = writeEpoch;
           rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(canonical));
           safeWriteStorage(canonical);
           if (canonical !== clean) {
@@ -219,6 +236,7 @@ export function rememberLastDownloadDir(
       // Undefined / opaque success response: promote clean candidate as validated.
       pendingOptimisticDir = null;
       lastValidatedDir = clean;
+      lastValidatedEpoch = writeEpoch;
       safeWriteStorage(clean);
     })
     .catch(() => {
@@ -254,8 +272,12 @@ export async function hydrateLastDownloadDirFromDesktop(
       return readLastDownloadDir();
     }
     const clean = nonTemporaryOutputDir(raw);
+    if (clean) {
+      rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
+    }
     pendingOptimisticDir = null;
     lastValidatedDir = clean;
+    lastValidatedEpoch = startEpoch;
     safeWriteStorage(clean);
     notifyListeners(clean);
     return clean;
@@ -266,6 +288,7 @@ export async function hydrateLastDownloadDirFromDesktop(
     }
     pendingOptimisticDir = null;
     lastValidatedDir = "";
+    lastValidatedEpoch = startEpoch;
     safeWriteStorage("");
     notifyListeners("");
     return "";
@@ -313,6 +336,7 @@ export function shouldShowResetToDefaultDir(
 
 export function resetLastDownloadDirCacheForTests(): void {
   lastValidatedDir = null;
+  lastValidatedEpoch = 0;
   pendingOptimisticDir = null;
   hydrationEpoch = 0;
   rejectedDesktopWriteDirs = new Set();

@@ -349,6 +349,50 @@ test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir 
 
     assert.equal(readLastDownloadDir(), "");
     assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+
+    // Case (c): hydrate /removed, start save(/removed) then overlapping save(/bad),
+    // reject both in order -> must invalidate /removed (never leave it in memory/localStorage)
+    resetLastDownloadDirCacheForTests();
+    await hydrateLastDownloadDirFromDesktop(async () => "/removed");
+    assert.equal(readLastDownloadDir(), "/removed");
+
+    let rejectRemoved!: (err: Error) => void;
+    let rejectBad!: (err: Error) => void;
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((_res, rej) => { rejectRemoved = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/bad",
+      () => new Promise((_res, rej) => { rejectBad = rej; }),
+    );
+    rejectRemoved(new Error("removed no longer exists"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    rejectBad(new Error("bad rejected"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+
+    // Case (d): a stale rejection of /removed must NOT displace a newer successful save of /removed
+    resetLastDownloadDirCacheForTests();
+    let rejectOldRemoved!: (err: Error) => void;
+    let resolveNewRemoved!: (val: string) => void;
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((_res, rej) => { rejectOldRemoved = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((res) => { resolveNewRemoved = res; }),
+    );
+    resolveNewRemoved("/removed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    rejectOldRemoved(new Error("old attempt failed"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(readLastDownloadDir(), "/removed");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/removed");
   } finally {
     unsubscribe();
     env.restore();

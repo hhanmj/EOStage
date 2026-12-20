@@ -294,3 +294,52 @@ test("DownloadDestinationConfirmation syncs untouched prefill on hydration updat
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(input.value, "/data/user-typed");
 });
+
+test("DownloadDestinationConfirmation defers incoming prefill while picker is open and applies after cancel", async () => {
+  const changedDirs: string[] = [];
+  let resolvePicker!: (val: string | null) => void;
+  const chooseDirectory = () =>
+    new Promise<string | null>((resolve) => {
+      resolvePicker = resolve;
+    });
+
+  const { rerender } = render(
+    <DownloadDestinationConfirmation
+      draft={makeDraft("/data/settings-default")}
+      defaultOutputRoot="/data/settings-default"
+      chooseDirectory={chooseDirectory}
+      onOutputRootChange={(dir) => { changedDirs.push(dir); }}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+
+  const input = screen.getByLabelText("目的目录") as HTMLInputElement;
+  assert.equal(input.value, "/data/settings-default");
+
+  // Open the native directory picker (status -> choosing_directory).
+  const browseBtn = screen.getByRole("button", { name: "选择目录" }) as HTMLButtonElement;
+  fireEvent.click(browseBtn);
+  await waitFor(() => assert.equal(browseBtn.disabled, true));
+
+  // Hydration arrives while picker is open -> deferred, not dropped.
+  rerender(
+    <DownloadDestinationConfirmation
+      draft={makeDraft("/data/hydrated-during-picker")}
+      defaultOutputRoot="/data/settings-default"
+      chooseDirectory={chooseDirectory}
+      onOutputRootChange={(dir) => { changedDirs.push(dir); }}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+  assert.equal(input.value, "/data/settings-default");
+
+  // User cancels the picker -> reviewing resumes and deferred prefill applies.
+  resolvePicker(null);
+  await waitFor(() => {
+    assert.equal(browseBtn.disabled, false);
+    assert.equal(input.value, "/data/hydrated-during-picker");
+  });
+  assert.ok(changedDirs.includes("/data/hydrated-during-picker"));
+});
