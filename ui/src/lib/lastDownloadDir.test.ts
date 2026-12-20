@@ -424,6 +424,41 @@ test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir 
     } finally {
       unsubscribeRev();
     }
+
+    // Case (f): overlapping save A succeeds while save B is pending, then B fails
+    // -> B MUST roll back memory, localStorage, and listeners to A (not pre-A state)
+    resetLastDownloadDirCacheForTests();
+    const overlapNotifications: string[] = [];
+    const unsubscribeOverlap = subscribeLastDownloadDirChange((dir) => overlapNotifications.push(dir));
+    try {
+      await hydrateLastDownloadDirFromDesktop(async () => "/data/pre-A");
+      overlapNotifications.length = 0;
+
+      let resolveA!: (val: string) => void;
+      let rejectB!: (err: Error) => void;
+      rememberLastDownloadDir(
+        "/data/save-A",
+        () => new Promise((res) => { resolveA = res; }),
+      );
+      rememberLastDownloadDir(
+        "/data/save-B",
+        () => new Promise((_res, rej) => { rejectB = rej; }),
+      );
+      // While B is still pending, A succeeds with canonicalized path.
+      resolveA("/data/save-A-canon");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(readLastDownloadDir(), "/data/save-B");
+
+      // B then fails -> must roll back to A's validated canonical path, NOT /data/pre-A.
+      rejectB(new Error("B rejected"));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(readLastDownloadDir(), "/data/save-A-canon");
+      assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/save-A-canon");
+      assert.equal(overlapNotifications[overlapNotifications.length - 1], "/data/save-A-canon");
+    } finally {
+      unsubscribeOverlap();
+    }
   } finally {
     unsubscribe();
     env.restore();

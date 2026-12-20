@@ -13,9 +13,14 @@ import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
 } from "../../lib/desktopShellBridge";
+import { resetLastDownloadDirCacheForTests } from "../../lib/lastDownloadDir";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import type { SourceDescriptor } from "../../shell/api/types";
 import { updateWorkbenchToolOptions } from "./ManualConditionsPanel";
+
+test.afterEach(() => {
+  resetLastDownloadDirCacheForTests();
+});
 
 function stubScrollIntoView(): () => void {
   const candidates = [

@@ -218,20 +218,35 @@ export function rememberLastDownloadDir(
     notifyListeners(safeValidated);
   };
 
+  const recordValidatedSuccess = (validatedDir: string) => {
+    const isLatest = hydrationEpoch === writeEpoch;
+    if (writeEpoch > lastValidatedEpoch) {
+      lastValidatedDir = validatedDir;
+      lastValidatedEpoch = writeEpoch;
+      rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(validatedDir));
+    }
+    if (!isLatest) {
+      // If a newer save already failed/settled with no pending candidate, sync
+      // the newly validated backend directory to localStorage and listeners.
+      if (pendingOptimisticDir === null && writeEpoch === lastValidatedEpoch) {
+        safeWriteStorage(validatedDir);
+        notifyListeners(validatedDir);
+      }
+      return;
+    }
+    pendingOptimisticDir = null;
+    safeWriteStorage(validatedDir);
+    if (validatedDir !== clean) {
+      notifyListeners(validatedDir);
+    }
+  };
+
   void writer(clean)
     .then((result) => {
-      if (hydrationEpoch !== writeEpoch) return;
       if (typeof result === "string") {
         const canonical = nonTemporaryOutputDir(result);
         if (canonical) {
-          pendingOptimisticDir = null;
-          lastValidatedDir = canonical;
-          lastValidatedEpoch = writeEpoch;
-          rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(canonical));
-          safeWriteStorage(canonical);
-          if (canonical !== clean) {
-            notifyListeners(canonical);
-          }
+          recordValidatedSuccess(canonical);
           return;
         }
         rollbackToValidated();
@@ -242,10 +257,7 @@ export function rememberLastDownloadDir(
         return;
       }
       // Undefined / opaque success response: promote clean candidate as validated.
-      pendingOptimisticDir = null;
-      lastValidatedDir = clean;
-      lastValidatedEpoch = writeEpoch;
-      safeWriteStorage(clean);
+      recordValidatedSuccess(clean);
     })
     .catch(() => {
       rollbackToValidated();
