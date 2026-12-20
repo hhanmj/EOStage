@@ -11698,7 +11698,7 @@ mod tests {
             assert_eq!(ds.shape(), vec![26, 12]);
             let (_, bytes, _) = read_dataset_raw_bytes(&ds).unwrap();
             let mut nonzero = 0usize;
-            for chunk in bytes.chunks_exact(4) {
+            for chunk in bytes.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 assert!(v.is_finite(), "non-finite sample in SSAR {pol}");
                 if v != 0.0 {
