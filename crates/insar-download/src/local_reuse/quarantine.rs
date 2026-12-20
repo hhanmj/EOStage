@@ -90,9 +90,143 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+fn is_hard_link_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    // macOS: ENOTSUP = 45, EOPNOTSUPP = 102, EXDEV = 18, EPERM = 1 (ExFAT/FAT32)
+    // Linux: EOPNOTSUPP/ENOTSUP = 95, EXDEV = 18, EPERM = 1
+    #[cfg(target_os = "macos")]
+    {
+        matches!(error.raw_os_error(), Some(45 | 102 | 18 | 1))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        matches!(error.raw_os_error(), Some(95 | 18 | 1))
+    }
+}
+
+#[cfg(not(windows))]
+fn copy_no_replace_and_remove(from: &Path, to: &Path) -> io::Result<()> {
+    let expected_len = std::fs::metadata(from)?.len();
+    let mut src = std::fs::File::open(from)?;
+    // Atomically reserve the target path without replacing an existing file.
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    let copy_result = (|| -> io::Result<()> {
+        let copied = io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+        let written_len = dst.metadata()?.len();
+        if copied != expected_len || written_len != expected_len {
+            return Err(io::Error::other(
+                "quarantine copy byte count did not match source file",
+            ));
+        }
+        Ok(())
+    })();
+    drop(dst);
+    drop(src);
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::remove_file(from) {
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace_with<F>(from: &Path, to: &Path, link_fn: F) -> io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
     // A hard link fails when the target exists; the original name is removed
-    // only after the conflict name holds the file.
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    // only after the conflict name holds the file. On filesystems that do not
+    // support hard links (e.g. ExFAT/FAT32), fall back to an exclusive copy +
+    // exact-size verification + remove.
+    match link_fn(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        Err(error) if is_hard_link_unsupported(&error) => copy_no_replace_and_remove(from, to),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    rename_no_replace_with(from, to, |src, dst| std::fs::hard_link(src, dst))
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "insar-quarantine-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn rename_no_replace_falls_back_to_verified_copy_when_hard_link_is_unsupported() {
+        let dir = unique_test_dir("unsupported");
+        let src = dir.join("burst.tiff");
+        let dst = dir.join("burst.tiff.eostage-conflict-20261220T000000Z");
+        let payload = b"synthetic-exfat-burst-payload-1234567890";
+        std::fs::write(&src, payload).expect("write source");
+
+        rename_no_replace_with(&src, &dst, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hard links unsupported on exfat",
+            ))
+        })
+        .expect("fallback copy must succeed");
+
+        assert!(
+            !src.exists(),
+            "source file must be removed after verified copy"
+        );
+        assert_eq!(std::fs::read(&dst).expect("read quarantined copy"), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_no_replace_fallback_preserves_already_exists_without_overwriting() {
+        let dir = unique_test_dir("exists");
+        let src = dir.join("burst.xml");
+        let dst = dir.join("burst.xml.eostage-conflict-20261220T000000Z");
+        std::fs::write(&src, b"new-conflict").expect("write source");
+        std::fs::write(&dst, b"existing-quarantined").expect("write existing");
+
+        let err = rename_no_replace_with(&src, &dst, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "hard links unsupported on exfat",
+            ))
+        })
+        .expect_err("existing target must not be overwritten");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            src.exists(),
+            "source must remain untouched on AlreadyExists"
+        );
+        assert_eq!(
+            std::fs::read(&dst).expect("read existing"),
+            b"existing-quarantined"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

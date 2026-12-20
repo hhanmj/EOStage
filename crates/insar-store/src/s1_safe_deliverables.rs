@@ -89,7 +89,7 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        crate::runtime::reject_closed_task(&transaction, &request.task_id)?;
+        crate::runtime::reject_tombstoned_task(&transaction, &request.task_id)?;
         let mut task =
             crate::repository::load_compact_task_connection(&transaction, &request.task_id)?
                 .ok_or(StoreError::NotFound)?;
@@ -132,6 +132,10 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        transaction.execute(
+            "UPDATE task_history_summary SET revision=?1, updated_at=?2 WHERE task_id=?3",
+            params![revision_sql, runtime.updated_at, request.task_id],
+        )?;
         transaction.execute(
             "DELETE FROM task_events WHERE task_id = ?1 AND event_type = ?2",
             params![request.task_id, S1_SAFE_DELIVERABLES_EVENT_TYPE],

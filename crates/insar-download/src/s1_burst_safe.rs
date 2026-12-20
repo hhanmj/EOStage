@@ -362,24 +362,28 @@ pub fn commit_s1_burst_safe_synthesis(
         return Ok(None);
     }
 
-    for event in &completed.events {
-        let _ = store.record_multiframe_synthesis_event(
-            task_id,
-            "s1_burst_safe",
-            event.status,
-            Some(&event.group_key),
-            event.static_code,
-            &completed.occurred_at,
-        );
-    }
-
     if !completed.outcome.deliverables.is_empty() {
         let request = StoreTaskS1SafeDeliverablesRequest {
             task_id: task_id.to_owned(),
             deliverables: completed.outcome.deliverables.clone(),
-            occurred_at: completed.occurred_at,
+            occurred_at: completed.occurred_at.clone(),
         };
-        let _ = store.record_task_s1_safe_deliverables(&request);
+        store
+            .record_task_s1_safe_deliverables(&request)
+            .map_err(|err| format!("record S1 SAFE deliverables for '{task_id}': {err}"))?;
+    }
+
+    for event in &completed.events {
+        store
+            .record_multiframe_synthesis_event(
+                task_id,
+                "s1_burst_safe",
+                event.status,
+                Some(&event.group_key),
+                event.static_code,
+                &completed.occurred_at,
+            )
+            .map_err(|err| format!("record S1 SAFE synthesis event for '{task_id}': {err}"))?;
     }
 
     Ok(Some(completed.outcome))

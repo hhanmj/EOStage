@@ -345,3 +345,242 @@ test("production.ts forwards reconstruct_safe + enforce_esd_min_bursts and dupli
     "S1A_135524_IW1_20230502T100934_VV_E764-BURST",
   ]);
 });
+
+test("Bug A: taskSnapshotChanged detects card_summary.stitch_outcome transition from planned to stitched", async () => {
+  const { taskSnapshotChanged } = await import("../shell/api/taskOverviewSource");
+  const planned = {
+    ...makeS1SafeCardTask("fallback_separate"),
+    revision: 4,
+    card_summary: {
+      ...makeS1SafeCardTask("fallback_separate").card_summary!,
+      stitch_outcome: {
+        mode: "s1_burst_safe",
+        status: "planned",
+        has_canonical_output: false,
+        constituent_frames: [],
+        frame_span: null,
+        frame_count: null,
+        scene_count: 2,
+      },
+    },
+  } as unknown as TaskOverviewItem;
+  const stitched = {
+    ...planned,
+    card_summary: {
+      ...planned.card_summary!,
+      stitch_outcome: {
+        ...planned.card_summary!.stitch_outcome!,
+        status: "stitched",
+        has_canonical_output: true,
+      },
+    },
+  } as unknown as TaskOverviewItem;
+
+  assert.equal(taskSnapshotChanged([planned], [stitched]), true);
+  assert.equal(taskSnapshotChanged([stitched], [stitched]), false);
+});
+
+test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1 RSLC), deliverable path, Copy Path, and Open Folder across zh-CN, en, ja", async () => {
+  const { TaskDetailView } = await import("./desktop/DesktopDownloadDrawer");
+  const {
+    clearTestDesktopShellBridge,
+    registerTestDesktopShellBridge,
+  } = await import("../lib/desktopShellBridge");
+  const { createBrowserFixtureDesktopShellBridge } = await import(
+    "../lib/desktopShellBridgeFixture"
+  );
+
+  const safeDirName = "S1D_IW_SLC__1SSV_20250501T100928_20250501T100934_000001_000001_E764.SAFE";
+  const safePath = `/data/s1-burst-out/${safeDirName}`;
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+
+  const copiedTexts: string[] = [];
+  Object.defineProperty(globalThis.navigator, "clipboard", {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedTexts.push(text);
+      },
+    },
+  });
+
+  const makeRawTaskPage = (req: {
+    task_id: string;
+    expected_revision: number;
+    page_index: number;
+    page_size: number;
+  }) => ({
+    task_id: req.task_id,
+    revision: req.expected_revision,
+    page_index: req.page_index,
+    page_size: req.page_size,
+    total_count: 2,
+    items: [
+      {
+        ordinal: 0,
+        checked: true,
+        item: {
+          item_id: "burst-1",
+          provider_id: "asf.catalog",
+          display_name: "S1D_135522_IW2_20250501T100928_VV_E764-BURST.tiff",
+          acquisition_datetime: "2025-05-01T10:09:28Z",
+          footprint_geojson: null,
+          metadata: {
+            dataset: "SLC-BURST",
+            s1_reconstruct_safe: true,
+            s1_safe_deliverables: [
+              {
+                path: safePath,
+                subswaths: ["IW2"],
+                polarizations: ["VV"],
+                burst_count: 2,
+                group_key: "S1D_IW_20250501",
+              },
+            ],
+          },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        status: "completed",
+        bytes_completed: 1024,
+        total_bytes: 1024,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: "/data/s1-burst-out/S1D_135522_IW2_20250501T100928_VV_E764-BURST/0.tiff",
+        failure: null,
+        started_at: "2026-12-20T00:00:01Z",
+        finished_at: "2026-12-20T00:00:05Z",
+        retryable: false,
+      },
+    ],
+  });
+
+  const { parseTaskPage } = await import("../lib/coreRestoreProjection");
+  const parsedPage = parseTaskPage(
+    makeRawTaskPage({
+      task_id: "task-s1-safe-parse-check",
+      expected_revision: 7,
+      page_index: 0,
+      page_size: 50,
+    }),
+  );
+  assert.ok(parsedPage !== null, "parseTaskPage must accept StoreTaskPage with s1_safe_deliverables");
+  assert.equal(parsedPage.revision, 7);
+
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { task_id: string; expected_revision: number; page_index: number; page_size: number }) => ({
+        ok: true,
+        page: makeRawTaskPage(req),
+      }),
+      taskEventPage: async (req: { task_id: string; expected_revision: number; page_size: number }) => ({
+        ok: true,
+        page: {
+          task_id: req.task_id,
+          revision: req.expected_revision,
+          page_size: req.page_size,
+          has_more: false,
+          next_before_sequence: null,
+          items: [
+            {
+              sequence: 12,
+              occurred_at: "2026-12-20T00:01:00Z",
+              level: "info",
+              event_kind: "updated",
+              item_label: null,
+              // Exact persisted StoreTaskEventPageItem shape: code is null, message_zh carries the .SAFE completion text.
+              code: null,
+              message_zh: "Sentinel-1 Burst .SAFE 重构已完成",
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  try {
+    for (const [lang, expectedModeLabel] of [
+      ["zh-CN", "标准 ESA .SAFE 重构"],
+      ["en", "Standard ESA .SAFE reconstruction"],
+      ["ja", "標準 ESA .SAFE 再構成"],
+    ] as const) {
+      setCurrentLocale(lang);
+      const openedRefs: unknown[] = [];
+      const task = {
+        ...makeS1SafeCardTask("stitched"),
+        task_id: `task-s1-safe-detail-${lang}`,
+        revision: 7,
+        name: "Sentinel-1 Burst",
+        provider: "ASF",
+        source_provider_id: "asf.catalog",
+        dataset: "SLC-BURST",
+        status: "completed",
+        output_dir: "/data/s1-burst-out",
+        items_count: 2,
+        completed_items_count: 2,
+        failed_items_count: 0,
+        skipped_items_count: 0,
+        frozen_search_params: {
+          dataset: "SLC-BURST",
+          s1_reconstruct_safe: true,
+        },
+      } as never;
+
+      const view = render(
+        React.createElement(TaskDetailView, {
+          task,
+          onOpenFolder: (ref) => {
+            openedRefs.push(ref);
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        assert.ok(view.getByTestId("detail-s1-safe-deliverables"), `expected .SAFE deliverables in ${lang}`);
+      });
+
+      const fullText = view.container.textContent ?? "";
+      assert.equal(fullText.includes("L1 RSLC"), false, `must never render L1 RSLC in ${lang}`);
+      assert.equal(fullText.includes("沿轨无缝拼接"), false, `must never render 沿轨无缝拼接 in ${lang}`);
+      assert.equal(fullText.toLowerCase().includes("along-track"), false, `must never render along-track in ${lang}`);
+      assert.ok(
+        fullText.includes(expectedModeLabel),
+        `expected '${expectedModeLabel}' in ${lang}, got: ${fullText}`,
+      );
+
+      const deliverableSection = view.getByTestId("detail-s1-safe-deliverables");
+      assert.ok(deliverableSection.textContent?.includes(safeDirName));
+      if (lang === "en") {
+        assert.equal(
+          CJK_RE.test(deliverableSection.textContent ?? ""),
+          false,
+          `zero CJK leak in en .SAFE deliverables section: ${deliverableSection.textContent}`,
+        );
+      }
+
+      const copyBtn = view.getByTestId("detail-s1-safe-copy-path");
+      await act(async () => {
+        fireEvent.click(copyBtn);
+      });
+      await waitFor(() => {
+        assert.ok(copiedTexts.includes(safePath), `Copy Path must copy ${safePath} in ${lang}`);
+      });
+
+      const openBtn = view.getByTestId("detail-s1-safe-reveal-folder");
+      await act(async () => {
+        fireEvent.click(openBtn);
+      });
+      await waitFor(() => {
+        assert.ok(openedRefs.length >= 1, `Open Folder must invoke handler in ${lang}`);
+      });
+
+      view.unmount();
+    }
+  } finally {
+    clearTestDesktopShellBridge();
+  }
+});

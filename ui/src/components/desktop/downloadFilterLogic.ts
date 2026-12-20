@@ -3635,9 +3635,15 @@ export function taskMultiframeSynthesisSummary(
         msgText.includes("跨帧合成已完成") ||
         msgText.includes(".SAFE 重构已完成"));
 
+    const isS1BurstSafeHint =
+      /s1_burst_safe/i.test(codeText) ||
+      /s1_burst_safe/i.test(msgText) ||
+      msgText.includes(".SAFE") ||
+      task.card_summary?.stitch_outcome?.mode === "s1_burst_safe";
+
     if (isFallbackMsg) {
       const m: TaskStitchMode =
-        (evType === "s1_burst_safe_fallback" || /s1_burst_safe/i.test(codeText)
+        (evType === "s1_burst_safe_fallback" || isS1BurstSafeHint
           ? "s1_burst_safe"
           : /mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
             ? "l2_mosaic"
@@ -3662,7 +3668,7 @@ export function taskMultiframeSynthesisSummary(
       });
     } else if (isCompletedMsg) {
       const m: TaskStitchMode =
-        (evType === "s1_burst_safe_completed" || /s1_burst_safe/i.test(codeText)
+        (evType === "s1_burst_safe_completed" || isS1BurstSafeHint
           ? "s1_burst_safe"
           : /mosaic|l2/i.test(codeText) || /mosaic|l2/i.test(msgText)
             ? "l2_mosaic"

@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use insar_core::{
     DownloadItemResult, DownloadLayout, DownloadOutcome, FrozenSearchBatch, SearchWorkbenchState,
-    SnapshotItem, StoreCreateTaskRequest, StoreSearchBatchRequest, StoreTaskCommand,
-    StoreTaskPageRequest, StoreUpdateTaskRequest, TaskCardSummaryStitchMode,
+    SnapshotItem, StoreArchiveTaskRequest, StoreCreateTaskRequest, StoreSearchBatchRequest,
+    StoreTaskCommand, StoreTaskPageRequest, StoreUpdateTaskRequest, TaskCardSummaryStitchMode,
     TaskCardSummaryStitchStatus, TaskLifecycleStatus, TaskStateCommandKind,
 };
 use insar_download::s1_burst_safe::maybe_synthesize_completed_burst_task;
@@ -13,7 +13,7 @@ use insar_s1_safe::{
     verify_safe_directory, MeasurementTiffSpec, MeasurementTiffWriter, Platform, Polarization,
     Subswath, UtcTimestamp,
 };
-use insar_store::TaskStore;
+use insar_store::{StoreTaskHistoryPageRequest, TaskStore};
 use serde_json::{json, Map, Value};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -828,4 +828,128 @@ fn production_asf_slc_burst_prefix_and_numeric_stem_multi_product_xml_synthesize
     assert_eq!(outcome.deliverables[0].polarizations, vec!["VV"]);
     verify_safe_directory(Path::new(&outcome.deliverables[0].path))
         .expect("production-shape .SAFE must pass verification");
+}
+
+#[test]
+fn archived_completed_burst_task_persists_safe_deliverables_and_keeps_history_revision_in_sync() {
+    let root = make_temp_dir("archived_race");
+    let db_path = root.join("store.sqlite");
+    let output_root = root.join("output");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let native_b1 = "S1A_135522_IW2_20250501T100928_VV_E764-BURST";
+    let native_b2 = "S1A_135523_IW2_20250501T100931_VV_E764-BURST";
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW2,
+        Polarization::VV,
+        &[
+            (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+            (135523u32, "2025-05-01T10:09:31.000000", 103.0f64),
+        ],
+        8,
+        16,
+    );
+
+    let b1_dir = output_root.join(native_b1);
+    let b2_dir = output_root.join(native_b2);
+    fs::create_dir_all(&b1_dir).unwrap();
+    fs::create_dir_all(&b2_dir).unwrap();
+    let b1_tiff = b1_dir.join("0.tiff");
+    let b1_xml = b1_dir.join("0.xml");
+    let b2_tiff = b2_dir.join("1.tiff");
+    let b2_xml = b2_dir.join("1.xml");
+    write_cint16_tiff(&b1_tiff, 16, 8, 17);
+    write_cint16_tiff(&b2_tiff, 16, 8, 29);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    let task_id = "task-s1-safe-archived-race";
+    setup_completed_burst_task(
+        &mut store,
+        task_id,
+        &output_root,
+        &[
+            (format!("ASF::SLC-BURST::{native_b1}"), b1_tiff, b1_xml),
+            (format!("ASF::SLC-BURST::{native_b2}"), b2_tiff, b2_xml),
+        ],
+    );
+
+    // Simulate application_task_overview auto-archiving the Completed task while
+    // off-lock .SAFE synthesis is still running.
+    let pre_rev = store
+        .core_restore(true)
+        .unwrap()
+        .tasks
+        .into_iter()
+        .find(|t| t.task_id == task_id)
+        .expect("task exists before archive")
+        .revision;
+    store
+        .archive_task(&StoreArchiveTaskRequest {
+            task_id: task_id.to_string(),
+            expected_revision: pre_rev,
+            archived_at: "2026-12-20T01:02:03Z".to_string(),
+        })
+        .expect("archive completed task before off-lock synthesis commits");
+
+    let outcome = maybe_synthesize_completed_burst_task(&mut store, task_id)
+        .expect("synthesis commit must succeed on auto-archived task")
+        .expect("synthesis outcome");
+    assert!(outcome.fallback_groups.is_empty());
+    assert_eq!(outcome.deliverables.len(), 1);
+    let safe_path = outcome.deliverables[0].path.clone();
+
+    // History summary must reflect both the updated card_summary AND the new revision
+    // so live taskOverviewSource polling updates immediately and load_task_page matches.
+    let history_page = store
+        .load_task_history_page(&StoreTaskHistoryPageRequest {
+            page_size: 20,
+            after_archived_at_epoch_ms: None,
+            after_task_id: None,
+        })
+        .expect("load task history page");
+    let history_entry = history_page
+        .items
+        .iter()
+        .find(|entry| entry.task.task_id == task_id)
+        .expect("archived task must exist in history summary");
+    assert!(
+        history_entry.task.revision > pre_rev,
+        "task_history_summary.revision must advance after off-lock synthesis commit"
+    );
+    let stitch = history_entry
+        .task
+        .card_summary
+        .as_ref()
+        .and_then(|cs| cs.stitch_outcome.as_ref())
+        .expect("archived history card_summary must expose stitch_outcome");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+    assert!(stitch.has_canonical_output);
+
+    // load_task_page with the history summary revision must succeed with matching revision
+    // and return persisted s1_safe_deliverables in item metadata.
+    let page = store
+        .load_task_page(&StoreTaskPageRequest {
+            task_id: task_id.to_string(),
+            expected_revision: history_entry.task.revision,
+            page_index: 0,
+            page_size: 50,
+        })
+        .expect("load_task_page must succeed with history_entry.task.revision");
+    assert_eq!(page.revision, history_entry.task.revision);
+    assert!(!page.items.is_empty());
+    let deliverables = page.items[0]
+        .item
+        .metadata
+        .get("s1_safe_deliverables")
+        .and_then(|v| v.as_array())
+        .expect("s1_safe_deliverables must be persisted even on auto-archived tasks");
+    assert_eq!(deliverables.len(), 1);
+    assert_eq!(
+        deliverables[0].get("path").and_then(|v| v.as_str()),
+        Some(safe_path.as_str())
+    );
 }

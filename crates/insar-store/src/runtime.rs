@@ -1829,6 +1829,7 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reject_tombstoned_task(&transaction, task_id)?;
         let Some(mut runtime) = load_runtime_snapshot_connection(&transaction, task_id)? else {
             return Ok(false);
         };
@@ -1853,6 +1854,10 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        transaction.execute(
+            "UPDATE task_history_summary SET revision=?1, updated_at=?2 WHERE task_id=?3",
+            params![revision_sql, runtime.updated_at, task_id],
+        )?;
         let event_id = format!("{event_type}:{task_id}:{next_revision}");
         let mut payload_obj = serde_json::Map::new();
         payload_obj.insert("mode".to_owned(), Value::String(clean_mode.to_owned()));
