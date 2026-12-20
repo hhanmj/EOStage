@@ -366,14 +366,14 @@ impl CompatWorkerState {
         let stdout = match child.stdout.take() {
             Some(stdout) => stdout,
             None => {
-                reap_child(&mut child, self.shutdown_timeout);
+                reap_child(child, self.shutdown_timeout);
                 return Err(worker_error("COMPAT_WORKER_STDOUT_UNAVAILABLE"));
             }
         };
         let stdin = match child.stdin.take() {
             Some(stdin) => stdin,
             None => {
-                reap_child(&mut child, self.shutdown_timeout);
+                reap_child(child, self.shutdown_timeout);
                 return Err(worker_error("COMPAT_WORKER_STDIN_UNAVAILABLE"));
             }
         };
@@ -536,9 +536,9 @@ impl CompatWorkerState {
         manager.pending.clear();
         manager.stdin.take();
         manager.responses.take();
-        if let Some(mut child) = manager.child.take() {
+        if let Some(child) = manager.child.take() {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if !reap_child(&mut child, remaining) {
+            if !reap_child(child, remaining) {
                 clean = false;
             }
         }
@@ -894,23 +894,30 @@ fn compat_worker_command(component_path: &std::path::Path) -> Command {
     command
 }
 
-fn reap_child(child: &mut Child, timeout: Duration) -> bool {
+fn reap_child(mut child: Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
+    // Reserve part of the caller's deadline for SIGKILL + reaping so we never
+    // wait out the entire budget before killing, and never overrun `deadline`.
+    let kill_reserve = (timeout / 2).min(Duration::from_millis(250));
+    let graceful_deadline = deadline.checked_sub(kill_reserve).unwrap_or(deadline);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
             Ok(None) => {
                 let now = Instant::now();
-                if now >= deadline {
+                if now >= graceful_deadline {
                     break;
                 }
                 thread::sleep(
-                    deadline
+                    graceful_deadline
                         .saturating_duration_since(now)
                         .min(FRAME_POLL_INTERVAL),
                 );
             }
-            Err(_) => return false,
+            Err(_) => {
+                spawn_background_reaper(child);
+                return false;
+            }
         }
     }
     let _ = child.kill();
@@ -920,6 +927,7 @@ fn reap_child(child: &mut Child, timeout: Duration) -> bool {
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    spawn_background_reaper(child);
                     return false;
                 }
                 thread::sleep(
@@ -928,9 +936,23 @@ fn reap_child(child: &mut Child, timeout: Duration) -> bool {
                         .min(Duration::from_millis(10)),
                 );
             }
-            Err(_) => return false,
+            Err(_) => {
+                spawn_background_reaper(child);
+                return false;
+            }
         }
     }
+}
+
+fn spawn_background_reaper(mut child: Child) {
+    // Hand off the already-killed Child so Unix never leaks a zombie while the
+    // caller returns strictly within its bounded deadline.
+    let _ = thread::Builder::new()
+        .name("eostage-child-reap".to_owned())
+        .spawn(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
 }
 
 #[cfg(test)]
@@ -1366,25 +1388,26 @@ mod tests {
     #[test]
     fn reap_child_respects_strict_deadline_without_extra_grace_window() {
         #[cfg(windows)]
-        let mut child = std::process::Command::new("cmd.exe")
+        let child = std::process::Command::new("cmd.exe")
             .args(["/c", "ping -n 10 127.0.0.1 >nul"])
             .spawn()
             .expect("spawn sleeping child");
         #[cfg(not(windows))]
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 10"])
+        let child = std::process::Command::new("sleep")
+            .arg("10")
             .spawn()
             .expect("spawn sleeping child");
 
         let start = Instant::now();
-        let _ = super::reap_child(&mut child, Duration::from_millis(80));
+        let reaped = super::reap_child(child, Duration::from_millis(120));
         let elapsed = start.elapsed();
+        assert!(
+            reaped,
+            "reap_child must kill and synchronously reap within its deadline ({elapsed:?})"
+        );
         assert!(
             elapsed < Duration::from_millis(200),
             "reap_child exceeded strict deadline budget: {elapsed:?}"
         );
-        // Ensure the child is gone after the test.
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
