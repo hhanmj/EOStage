@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ use insar_store::{
 
 use crate::disk_guard::{
     default_free_space_probe, stderr_disk_probe_log, CachedDiskVerdict, CoordinatorDiskGuard,
-    DiskProbeLogSink, FreeSpaceProbe,
+    DiskProbeLogSink, FreeSpaceProbe, DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
 };
 use crate::transfer_engine_prefs::{
     active_transfer_engine_prefs, active_transfer_engine_prefs_override, SmartConcurrencyInputs,
@@ -439,10 +439,10 @@ impl TailRetryBookkeeping {
     /// which reverts to pending instead). A user `RetryTask`/`RetryItems`
     /// always starts from clean tail-retry state: its items left the
     /// terminal set first, so their entries are gone before the retry.
-    fn reconcile(&mut self, store: &TaskStore) {
-        let Ok(tasks) = store.load_scheduler_tasks() else {
+    fn reconcile(&mut self, store: &TaskStore, tasks: &[StoredTask]) {
+        if self.entries.is_empty() {
             return;
-        };
+        }
         let live: HashMap<&str, &TaskRuntimeSnapshot> = tasks
             .iter()
             .map(|task| (task.runtime.task_id.as_str(), &task.runtime))
@@ -1843,6 +1843,7 @@ pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
     coordinator_stopping: Arc<AtomicBool>,
+    coordinator_done: Arc<(Mutex<bool>, Condvar)>,
     dem_limits: Arc<AtomicU64>,
     worker: Arc<dyn DownloadWorker>,
     network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
@@ -1968,6 +1969,7 @@ impl DownloadScheduler {
             diagnostics,
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -1994,6 +1996,30 @@ impl DownloadScheduler {
         )
     }
 
+    /// Start with a substituted free-space probe and custom soft timeout for
+    /// bounded single-flight probe tests.
+    pub fn start_with_store_free_space_probe_and_timeout(
+        store: SharedTaskStore,
+        worker: Arc<dyn DownloadWorker>,
+        poll_interval: Duration,
+        probe: Arc<dyn FreeSpaceProbe>,
+        probe_timeout: Duration,
+    ) -> Self {
+        Self::start_internal(
+            store,
+            worker,
+            poll_interval,
+            Arc::new(StderrTransferCheckpointDiagnosticSink),
+            DemTaskLimits::default(),
+            probe,
+            probe_timeout,
+            stderr_disk_probe_log(),
+            #[cfg(test)]
+            None,
+            Arc::new(SystemOrbitRecheckClock),
+        )
+    }
+
     /// `start_with_store_and_free_space_probe` with a substituted sink for the
     /// one-per-task "volume cannot be measured" diagnostic line.
     pub fn start_with_store_free_space_probe_and_log(
@@ -2010,6 +2036,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             probe,
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             log,
             #[cfg(test)]
             None,
@@ -2031,6 +2058,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             limits,
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -2055,6 +2083,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             #[cfg(test)]
             None,
@@ -2147,6 +2176,7 @@ impl DownloadScheduler {
             Arc::new(StderrTransferCheckpointDiagnosticSink),
             DemTaskLimits::default(),
             default_free_space_probe(),
+            DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
             stderr_disk_probe_log(),
             Some(Arc::clone(&gate)),
             Arc::new(SystemOrbitRecheckClock),
@@ -2162,6 +2192,7 @@ impl DownloadScheduler {
         diagnostics: Arc<dyn TransferCheckpointDiagnosticSink>,
         limits: DemTaskLimits,
         disk_probe: Arc<dyn FreeSpaceProbe>,
+        disk_probe_timeout: Duration,
         disk_log: DiskProbeLogSink,
         #[cfg(test)] freeze_handler_gate: Option<Arc<NisarPlanFreezeHandlerGate>>,
         orbit_clock: Arc<dyn OrbitRecheckClock>,
@@ -2171,6 +2202,8 @@ impl DownloadScheduler {
         let scheduler_worker = Arc::clone(&worker);
         let coordinator_stopping = Arc::new(AtomicBool::new(false));
         let worker_coordinator_stopping = Arc::clone(&coordinator_stopping);
+        let coordinator_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_coordinator_done = Arc::clone(&coordinator_done);
         let dem_limits = Arc::new(AtomicU64::new(limits.packed()));
         let coordinator_dem_limits = Arc::clone(&dem_limits);
         let network_policy = Arc::new(RwLock::new(None));
@@ -2178,6 +2211,15 @@ impl DownloadScheduler {
         let coordinator = thread::Builder::new()
             .name("insar-download-coordinator".to_string())
             .spawn(move || {
+                struct CoordinatorDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                impl Drop for CoordinatorDoneGuard {
+                    fn drop(&mut self) {
+                        let (lock, cvar) = &*self.0;
+                        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        cvar.notify_all();
+                    }
+                }
+                let _done_guard = CoordinatorDoneGuard(worker_coordinator_done);
                 coordinate(
                     store,
                     worker,
@@ -2190,6 +2232,7 @@ impl DownloadScheduler {
                         stopping: worker_coordinator_stopping,
                         dem_limits: coordinator_dem_limits,
                         disk_probe,
+                        disk_probe_timeout,
                         disk_log,
                         network_policy: coordinator_network_policy,
                         #[cfg(test)]
@@ -2202,6 +2245,7 @@ impl DownloadScheduler {
             sender,
             coordinator: Some(coordinator),
             coordinator_stopping,
+            coordinator_done,
             dem_limits,
             worker: scheduler_worker,
             network_policy,
@@ -2216,12 +2260,49 @@ impl DownloadScheduler {
         self.stop();
     }
 
+    /// Signals shutdown and waits up to `timeout` for the coordinator and its
+    /// workers to exit cleanly. Returns `true` if joined within `timeout`, or
+    /// `false` if wedged SMB/network threads were detached after the deadline.
+    pub fn shutdown_with_timeout(mut self, timeout: Duration) -> bool {
+        self.stop_with_timeout(timeout)
+    }
+
     fn stop(&mut self) {
         self.coordinator_stopping.store(true, Ordering::SeqCst);
         let _ = self.sender.send(Message::Shutdown);
         if let Some(coordinator) = self.coordinator.take() {
             let _ = coordinator.join();
         }
+    }
+
+    fn stop_with_timeout(&mut self, timeout: Duration) -> bool {
+        self.coordinator_stopping.store(true, Ordering::SeqCst);
+        let _ = self.sender.send(Message::Shutdown);
+        let Some(coordinator) = self.coordinator.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.coordinator_done;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let now = Instant::now();
+            if now >= deadline {
+                drop(done);
+                drop(coordinator);
+                eprintln!(
+                    "download coordinator shutdown timed out after {}ms; detaching",
+                    timeout.as_millis()
+                );
+                return false;
+            }
+            done = cvar
+                .wait_timeout(done, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(done);
+        let _ = coordinator.join();
+        true
     }
 }
 
@@ -2235,6 +2316,7 @@ struct CoordinatorControl {
     stopping: Arc<AtomicBool>,
     dem_limits: Arc<AtomicU64>,
     disk_probe: Arc<dyn FreeSpaceProbe>,
+    disk_probe_timeout: Duration,
     disk_log: DiskProbeLogSink,
     network_policy: Arc<RwLock<Option<LiveNetworkPolicy>>>,
     #[cfg(test)]
@@ -2272,10 +2354,12 @@ fn coordinate(
     let mut pending_cancelled: HashMap<(String, String), PendingCancelledFinish> = HashMap::new();
     restore_pending_cancelled_finishes(&store, &mut pending_cancelled, &mut finish_backoff);
     let mut orbit_gate = OrbitRecheckGate::default();
-    let mut disk = CoordinatorDiskGuard::new(
+    let mut disk = CoordinatorDiskGuard::new_with_timeout(
         Arc::clone(&control.disk_probe),
         Arc::clone(&control.disk_log),
+        control.disk_probe_timeout,
     );
+    let mut last_remaining: HashMap<(String, String), Option<u64>> = HashMap::new();
     let mut last_network_check = Instant::now();
     let mut observed_network_generation = control
         .network_policy
@@ -2290,9 +2374,7 @@ fn coordinate(
         // §3.4: the nearest future orbit recheck folds into the existing
         // receive-timeout computation so a due check wakes the coordinator
         // without touching the poll interval constant.
-        let orbit_wake = orbit_gate
-            .next_due(orbit_clock.now_utc_seconds())
-            .map(|due| Duration::from_secs(due - orbit_clock.now_utc_seconds()));
+        let orbit_wake = orbit_wake_duration(&orbit_gate, orbit_clock.now_utc_seconds());
         let timeout = orbit_wake
             .map_or_else(
                 || checkpoints.receive_timeout(Instant::now(), poll_interval),
@@ -2321,8 +2403,17 @@ fn coordinate(
                 return;
             }
             Ok(Message::Progress(progress)) => {
-                // Measured before the Store lock: a slow volume never blocks
-                // Store readers.
+                // Evaluated strictly from cached free space (no blocking probe
+                // on the coordinator thread); stale/missing roots are queued
+                // for the bounded single-flight refresh below.
+                if progress.status == insar_core::DownloadItemStatus::Active {
+                    last_remaining.insert(
+                        (progress.task_id.clone(), progress.item_id.clone()),
+                        progress
+                            .total_bytes
+                            .map(|total| total.saturating_sub(progress.bytes_completed)),
+                    );
+                }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 if let Ok(mut store) = store.lock() {
                     persist_progress(&mut store, &progress);
@@ -2527,6 +2618,7 @@ fn coordinate(
                 false
             }
             Ok(Message::Finished(result)) => {
+                last_remaining.remove(&(result.task_id.clone(), result.item_id.clone()));
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2779,12 +2871,38 @@ fn coordinate(
             Err(RecvTimeoutError::Timeout) => true,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        // Volumes a scheduling pass asked about are measured here, outside
-        // the Store lock, and that pass is repeated.
-        if disk.refresh_wanted() {
+        // Volumes a scheduling pass or progress sample asked about are measured
+        // here on a bounded single-flight probe thread outside the Store lock,
+        // and that pass is repeated.
+        let disk_refreshed = disk.refresh_wanted_until(&control.stopping);
+        if disk_refreshed {
             run_schedule = true;
         }
         if let Ok(mut store) = store.lock() {
+            if disk_refreshed && !running.is_empty() {
+                let eval_now = Instant::now();
+                let mut low_tasks: Vec<(String, TaskPauseReason)> = Vec::new();
+                for ((task_id, item_id), worker) in &running {
+                    let remaining = last_remaining
+                        .get(&(task_id.clone(), item_id.clone()))
+                        .copied()
+                        .flatten();
+                    if let Some(reason) = disk.evaluate_cached_for_active(
+                        &worker.snapshot.output_root,
+                        remaining,
+                        eval_now,
+                    ) {
+                        low_tasks.push((task_id.clone(), reason));
+                    }
+                }
+                let mut paused_any = false;
+                for (task_id, reason) in low_tasks {
+                    paused_any |= pause_unless_paused(&mut store, &task_id, &reason);
+                }
+                if paused_any {
+                    let _ = reconcile_live_controls(&store, &mut running);
+                }
+            }
             let now = Instant::now();
             if !running.is_empty() {
                 network_watch_active = true;
@@ -3313,20 +3431,10 @@ fn requeue_for_tail_retry(
 /// entirely between two reconcile ticks (a snapshot-only membership check
 /// would never see the intermediate cancelled state).
 fn latest_user_retry_sequence(store: &TaskStore, task_id: &str) -> Option<u64> {
-    let events = match store.list_task_events(task_id) {
-        Ok(events) => events,
-        Err(_) => return None,
-    };
-    events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "retry_task" | "retry_items" | "cancel_task" | "cancel_items"
-            )
-        })
-        .map(|event| event.sequence)
-        .max()
+    store
+        .latest_user_retry_event_sequence(task_id)
+        .ok()
+        .flatten()
 }
 
 /// Item 49 deferral decision for one finished item. Returns the re-enqueued
@@ -3733,8 +3841,12 @@ fn schedule(
     if reconcile_live_controls(store, running).is_err() {
         return;
     }
-    let Ok(stored) = store.load_scheduler_tasks() else {
-        return;
+    let stored = match store.load_scheduler_tasks() {
+        Ok(stored) => stored,
+        Err(error) => {
+            log_scheduler_error("load_scheduler_tasks", None, error.code());
+            return;
+        }
     };
     scans.retain(
         &stored
@@ -3744,7 +3856,7 @@ fn schedule(
     );
     // Item 49: drop tail-retry entries whose task left the schedulable set or
     // whose item settled or was user-held; a user retry starts clean.
-    tail_retries.reconcile(store);
+    tail_retries.reconcile(store, &stored);
     for stored_task in stored {
         schedule_stored_task(
             store,
@@ -4014,8 +4126,12 @@ fn schedule_stored_task(
         event_id: event_id(&runtime.task_id, "activate"),
         occurred_at: timestamp_now(),
     };
-    let Ok(activated) = store.update_scheduler_runtime(&request) else {
-        return;
+    let activated = match store.update_scheduler_runtime(&request) {
+        Ok(activated) => activated,
+        Err(error) => {
+            log_scheduler_error("activate_items", Some(&runtime.task_id), error.code());
+            return;
+        }
     };
     for item_id in claims {
         let key = (task.task_id.clone(), item_id.clone());
@@ -4232,9 +4348,40 @@ fn pause_for_disk_low(
         .is_ok()
 }
 
+fn orbit_wake_duration(orbit_gate: &OrbitRecheckGate, orbit_now: u64) -> Option<Duration> {
+    orbit_gate
+        .next_due(orbit_now)
+        .map(|due| Duration::from_secs(due.saturating_sub(orbit_now)))
+}
+
+fn log_scheduler_error(op: &str, task_id: Option<&str>, code: &str) {
+    static LAST_LOGGED: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    const INTERVAL: Duration = Duration::from_secs(60);
+    let key = match task_id {
+        Some(task_id) => format!("{op}:{task_id}:{code}"),
+        None => format!("{op}:{code}"),
+    };
+    let now = Instant::now();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|err| err.into_inner());
+    let should_log = guard
+        .get(&key)
+        .is_none_or(|last| now.saturating_duration_since(*last) >= INTERVAL);
+    if should_log {
+        guard.insert(key, now);
+        match task_id {
+            Some(task_id) => {
+                eprintln!("download scheduler {op} failed: task_id={task_id} code={code}")
+            }
+            None => eprintln!("download scheduler {op} failed: code={code}"),
+        }
+    }
+}
+
 /// At the forwarded progress cadence of a writing item, before the Store
-/// lock: the pause reason when the drive is below the floor, counting the
-/// file's unwritten bytes when its size is known.
+/// lock: checks the cached free-space reading (never probing synchronously)
+/// and queues an async single-flight refresh if stale or missing.
 fn disk_reason_while_writing(
     disk: &mut CoordinatorDiskGuard,
     running: &HashMap<(String, String), RunningWorker>,
@@ -4247,7 +4394,12 @@ fn disk_reason_while_writing(
     let remaining = progress
         .total_bytes
         .map(|total| total.saturating_sub(progress.bytes_completed));
-    disk.verdict_while_writing(&progress.task_id, &worker.snapshot.output_root, remaining)
+    disk.cached_verdict_while_writing(
+        &progress.task_id,
+        &worker.snapshot.output_root,
+        remaining,
+        Instant::now(),
+    )
 }
 
 /// Under the Store lock: pause through the user's transition unless the task
@@ -5328,5 +5480,46 @@ mod tests {
         assert_eq!(effective_base_concurrency(true, 0), 0);
         assert_eq!(effective_base_concurrency(false, 4), 4);
         assert_eq!(effective_base_concurrency(false, 2), 2);
+    }
+
+    #[test]
+    fn orbit_wake_duration_saturates_when_clock_advances() {
+        let mut gate = OrbitRecheckGate::default();
+        gate.entries.insert(
+            ("task-1".to_owned(), "item-1".to_owned()),
+            OrbitRecheckEntry {
+                task_id: "task-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                scene_id: "scene-1".to_owned(),
+                acquisition_at: "2026-10-01T00:00:00Z".to_owned(),
+                attempt: 1,
+                next_check_at: 100,
+                waiting: true,
+            },
+        );
+        assert_eq!(orbit_wake_duration(&gate, 95), Some(Duration::from_secs(5)));
+        assert_eq!(orbit_wake_duration(&gate, 100), None);
+        assert_eq!(orbit_wake_duration(&gate, 105), None);
+        assert_eq!(orbit_wake_duration(&gate, u64::MAX), None);
+    }
+
+    #[test]
+    fn tail_retries_reconcile_short_circuits_when_empty_and_uses_scalar_query() {
+        let db = std::env::temp_dir().join(format!(
+            "insar-tail-retry-empty-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = TaskStore::open(&db).expect("open store");
+        let mut book = TailRetryBookkeeping::default();
+        assert!(book.entries.is_empty());
+        // Must return immediately without touching any task rows or task_events.
+        book.reconcile(&store, &[]);
+        assert_eq!(latest_user_retry_sequence(&store, "nonexistent-task"), None);
+        drop(store);
+        let _ = std::fs::remove_file(db);
     }
 }

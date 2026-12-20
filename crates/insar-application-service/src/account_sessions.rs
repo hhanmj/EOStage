@@ -738,7 +738,7 @@ impl ApplicationService {
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             store
-                .load_task(task_id)?
+                .load_scheduler_task(task_id)?
                 .map(|task| task.snapshot.candidates)
                 .unwrap_or_default()
         };

@@ -12747,7 +12747,14 @@ impl ApplicationService {
         request: &StoreUpdateTaskRequest,
     ) -> Result<CoreServiceSnapshot, ApplicationServiceError> {
         let probe = insar_download::disk_guard::default_free_space_probe();
-        self.update_download_task_with_free_space_probe(request, probe.as_ref())
+        let _ = self.apply_download_task_update_with_resume_probe(
+            request,
+            unified_tasks::ResumeProbeMode::Bounded {
+                probe,
+                timeout: insar_download::disk_guard::DEFAULT_FREE_SPACE_PROBE_TIMEOUT,
+            },
+        )?;
+        self.with_business_runtime(Self::snapshot_from_runtime)
     }
 
     pub(crate) fn update_download_task_with_free_space_probe(
@@ -12763,6 +12770,17 @@ impl ApplicationService {
         &self,
         request: &StoreUpdateTaskRequest,
         probe: &dyn insar_download::disk_guard::FreeSpaceProbe,
+    ) -> Result<Option<(u64, TaskLifecycleStatus)>, ApplicationServiceError> {
+        self.apply_download_task_update_with_resume_probe(
+            request,
+            unified_tasks::ResumeProbeMode::Direct(probe),
+        )
+    }
+
+    pub(crate) fn apply_download_task_update_with_resume_probe(
+        &self,
+        request: &StoreUpdateTaskRequest,
+        probe: unified_tasks::ResumeProbeMode<'_>,
     ) -> Result<Option<(u64, TaskLifecycleStatus)>, ApplicationServiceError> {
         let read_reacquire = || {
             self.with_business_runtime(|runtime| {
@@ -12807,7 +12825,7 @@ impl ApplicationService {
                 request.command.kind,
                 TaskStateCommandKind::ResumeTask | TaskStateCommandKind::ResumeItems
             ) {
-                self.refuse_resume_on_low_disk(&request.task_id, probe)?;
+                self.refuse_resume_on_low_disk_mode(&request.task_id, probe)?;
             }
             if let Err(error) = self.ensure_task_session_for_admission(&request.task_id) {
                 if reacquire && matches!(read_reacquire(), Ok(ReacquireEventStatus::Committed)) {
@@ -12976,12 +12994,101 @@ impl ApplicationService {
     /// Stop accepting new operations, stop/join the one scheduler, and drop the
     /// one Store lease. It is intentionally idempotent.
     pub fn shutdown(&self) -> Result<(), ApplicationServiceError> {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut runtime = self
             .runtime
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        self.shutting_down.store(true, Ordering::Release);
         runtime.take();
+        drop(runtime);
+        self.logout_provider_sessions()
+    }
+
+    /// Bounded shutdown for interactive desktop close paths: sets
+    /// `shutting_down` immediately before touching any lock, stops the
+    /// scheduler with `timeout` (detaching wedged SMB/network threads past the
+    /// deadline), and performs provider session logouts on a background thread
+    /// capped at `1.5s` so the UI never hangs.
+    pub fn shutdown_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<bool, ApplicationServiceError> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + timeout;
+        let runtime_taken = loop {
+            match self.runtime.try_lock() {
+                Ok(mut guard) => break Some(guard.take()),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                    break Some(poisoned.into_inner().take());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        eprintln!(
+                            "application runtime lock timed out during shutdown after {}ms; detaching",
+                            timeout.as_millis()
+                        );
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let mut clean = runtime_taken.is_some();
+        if let Some(Some(mut rt)) = runtime_taken {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if let Some(scheduler) = rt.scheduler.take() {
+                clean &= scheduler.shutdown_with_timeout(remaining);
+            }
+            drop(rt);
+        }
+        let cdse = self
+            .cdse_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let usgs = self
+            .usgs_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let bhoonidhi = self
+            .bhoonidhi_session
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if cdse.is_some() || usgs.is_some() || bhoonidhi.is_some() {
+            let logout_budget = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_millis(1500));
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("eostage-session-logout".to_owned())
+                .spawn(move || {
+                    if let Some(session) = cdse {
+                        let _ = session.session.logout();
+                    }
+                    if let Some(runtime) = usgs {
+                        let _ = runtime.session.logout(&|| false);
+                    }
+                    if let Some(runtime) = bhoonidhi {
+                        let _ = runtime.provider.logout();
+                    }
+                    let _ = tx.send(());
+                })
+                .is_ok()
+                && rx.recv_timeout(logout_budget).is_err()
+            {
+                eprintln!(
+                    "provider logout timed out during shutdown after {}ms; detaching",
+                    logout_budget.as_millis()
+                );
+                clean = false;
+            }
+        }
+        Ok(clean)
+    }
+
+    fn logout_provider_sessions(&self) -> Result<(), ApplicationServiceError> {
         let mut session = self
             .cdse_session
             .lock()

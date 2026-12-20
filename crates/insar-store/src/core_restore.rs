@@ -2849,6 +2849,67 @@ fn validate_candidate_delta(
     crate::batch_page::validate_candidate_delta_connection(connection, batch_id, item_ids)
 }
 
+pub(crate) struct SchedulerTaskRowEnvelope<'a> {
+    pub(crate) task_id: &'a str,
+    pub(crate) batch_id: &'a str,
+    pub(crate) provider_id: &'a str,
+    pub(crate) created_at: &'a str,
+    pub(crate) output_root: &'a std::path::Path,
+    pub(crate) layout: &'a str,
+    pub(crate) runtime_status: &'a str,
+    pub(crate) runtime_revision: i64,
+    pub(crate) runtime_updated_at: &'a str,
+}
+
+/// Validates actionability against an already-fetched row envelope and
+/// already-decoded snapshot/runtime so `load_compact_tasks` never re-queries
+/// or re-parses `snapshot_json` / `state_json`.
+pub(crate) fn decoded_task_is_actionable(
+    envelope: SchedulerTaskRowEnvelope<'_>,
+    snapshot: &StoredTaskSnapshot,
+    runtime: &TaskRuntimeSnapshot,
+) -> bool {
+    let Some(layout) = parse_download_layout(envelope.layout) else {
+        return false;
+    };
+    if validate_task_snapshot_row_envelope(
+        TaskSnapshotRowEnvelope {
+            task_id: envelope.task_id,
+            batch_id: envelope.batch_id,
+            provider_id: envelope.provider_id,
+            created_at: envelope.created_at,
+            output_root: envelope.output_root,
+            layout: &layout,
+        },
+        snapshot,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    if runtime.validate().is_err() {
+        return false;
+    }
+    let runtime_envelope_matches = runtime.task_id == envelope.task_id
+        && envelope.runtime_status == lifecycle_status_name(&runtime.status)
+        && u64::try_from(envelope.runtime_revision).ok() == Some(runtime.revision)
+        && envelope.runtime_updated_at == runtime.updated_at;
+    if !runtime_envelope_matches {
+        return false;
+    }
+    match snapshot {
+        StoredTaskSnapshot::CompactV2(compact) => {
+            !compact.selected_products.is_empty()
+                && !has_missing_legacy_display_fields(compact)
+                && validate_runtime_lifecycle_partition(runtime).is_ok()
+        }
+        StoredTaskSnapshot::LegacyV2(legacy) => {
+            validate_runtime_item_graph(&legacy.candidates, runtime).is_ok()
+        }
+        StoredTaskSnapshot::V3(_) => false,
+    }
+}
+
 pub(crate) fn task_is_actionable(
     connection: &Connection,
     task_id: &str,

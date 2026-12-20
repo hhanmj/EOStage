@@ -1099,3 +1099,58 @@ fn task_page_preserves_submission_order_across_pages_when_early_items_complete()
     assert_eq!(page1.items[0].ordinal, 100);
     assert_eq!(page1.items[67].ordinal, 167);
 }
+
+#[test]
+fn load_scheduler_tasks_isolates_corrupt_task_row_and_keeps_valid_siblings() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    for task_id in ["good-sibling-1", "corrupt-task", "good-sibling-2"] {
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: batch_id.clone(),
+                selected_item_ids: vec!["ITEM-A".to_owned()],
+                checked_item_ids: vec!["ITEM-A".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.join(task_id),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-08-17T00:01:00Z".to_owned(),
+            })
+            .expect("create task");
+    }
+    drop(store);
+
+    // Corrupt one task row directly in SQLite (simulating post-crash malformed JSON).
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute(
+        "UPDATE task_runtime SET state_json = '{not-valid-json' WHERE task_id = 'corrupt-task'",
+        [],
+    )
+    .expect("corrupt runtime json");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_scheduler_tasks()
+        .expect("corrupt sibling must not abort loading valid tasks");
+    let ids: Vec<&str> = loaded.iter().map(|t| t.runtime.task_id.as_str()).collect();
+    assert!(ids.contains(&"good-sibling-1"), "got {ids:?}");
+    assert!(ids.contains(&"good-sibling-2"), "got {ids:?}");
+    assert!(!ids.contains(&"corrupt-task"), "got {ids:?}");
+    assert_eq!(
+        store
+            .latest_user_retry_event_sequence("good-sibling-1")
+            .unwrap(),
+        None
+    );
+}

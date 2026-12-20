@@ -2330,21 +2330,33 @@ fn run_desktop_with_application_service(
         })
         .on_window_event(|window, event| {
             match event {
-                tauri::WindowEvent::CloseRequested { .. } => {
-                    #[cfg(target_os = "macos")]
-                    macos_cdp_bridge::shutdown();
-                    if let Some(state) = window
-                        .app_handle()
-                        .try_state::<application::ApplicationServiceState>()
-                    {
-                        let _ = state.shutdown();
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    static CLOSING: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    api.prevent_close();
+                    if CLOSING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
                     }
-                    if let Some(worker) = window
-                        .app_handle()
-                        .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
-                    {
-                        let _ = worker.shutdown();
-                    }
+                    let _ = window.hide();
+                    let app_handle = window.app_handle().clone();
+                    let _ = std::thread::Builder::new()
+                        .name("eostage-shutdown".to_owned())
+                        .spawn(move || {
+                            #[cfg(target_os = "macos")]
+                            macos_cdp_bridge::shutdown();
+                            if let Some(state) =
+                                app_handle.try_state::<application::ApplicationServiceState>()
+                            {
+                                let _ = state
+                                    .shutdown_with_timeout(std::time::Duration::from_secs(3));
+                            }
+                            if let Some(worker) = app_handle
+                                .try_state::<std::sync::Arc<compat_worker::CompatWorkerState>>()
+                            {
+                                let _ = worker.shutdown();
+                            }
+                            app_handle.exit(0);
+                        });
                 }
                 tauri::WindowEvent::DragDrop(drop_event) => {
                     let scale_factor = window.scale_factor().unwrap_or(1.0);

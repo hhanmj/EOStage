@@ -4983,6 +4983,13 @@ impl ApplicationServiceState {
     pub fn shutdown(&self) -> Result<(), insar_application_service::ApplicationServiceError> {
         self.service.shutdown()
     }
+
+    pub fn shutdown_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<bool, insar_application_service::ApplicationServiceError> {
+        self.service.shutdown_with_timeout(timeout)
+    }
 }
 
 impl Default for ApplicationServiceState {

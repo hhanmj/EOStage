@@ -3842,9 +3842,21 @@ impl HttpTransfer {
         auth: &TransferAuth,
         endpoints: &BurstAuthEndpoints,
     ) -> Result<(), BurstSessionError> {
+        self.establish_burst_session_cancellable(auth, endpoints, &|| false)
+    }
+
+    pub fn establish_burst_session_cancellable(
+        &self,
+        auth: &TransferAuth,
+        endpoints: &BurstAuthEndpoints,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), BurstSessionError> {
         let TransferAuth::Basic { username, password } = auth else {
             return Err(BurstSessionError::CookieRequired);
         };
+        if cancelled() {
+            return Err(BurstSessionError::Remote);
+        }
         let token_response = self
             .active_streaming_client()
             .post(endpoints.token_url.clone())
@@ -3866,6 +3878,9 @@ impl HttpTransfer {
         let mut current = initial.clone();
         let mut redirect_budget = RedirectBudget::default();
         loop {
+            if cancelled() {
+                return Err(BurstSessionError::Remote);
+            }
             let mut builder = self.active_streaming_client().get(current.clone());
             if current == initial || auth_allowed_redirect(&initial, &current) {
                 builder = builder.basic_auth(username.expose(), Some(password.expose()));
