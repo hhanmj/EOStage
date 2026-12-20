@@ -392,3 +392,55 @@ test("parseTaskCardSummaryV1 validates valid payloads and rejects invalid schema
   assert.strictEqual(parseTaskCardSummaryV1({ ...valid, schema_version: 2 }), undefined);
   assert.strictEqual(parseTaskCardSummaryV1({ ...valid, unexpected: true }), undefined);
 });
+
+test("parseTaskCardSummaryV1 measures string lengths by Unicode code points (accepts 130+ supplementary chars)", () => {
+  const single130 = "𐐷".repeat(130); // 130 code points, 260 UTF-16 code units
+  const single256 = "𐐷".repeat(256); // 256 code points, 512 UTF-16 code units
+  const single257 = "𐐷".repeat(257); // > 256 code points -> must reject
+  const datum64 = "𐐷".repeat(64);
+  const datum65 = "𐐷".repeat(65);
+  const val96 = "𐐷".repeat(96);
+  const val97 = "𐐷".repeat(97);
+  const frame32 = "𐐷".repeat(32);
+  const frame33 = "𐐷".repeat(33);
+
+  const valid = emptyCardSummary({
+    single_scene_name: single130,
+    dem_vertical_datum: datum64,
+    sar_modes: vlist([val96]),
+    stitch_outcome: {
+      mode: "l2_mosaic",
+      status: "stitched",
+      has_canonical_output: true,
+      constituent_frames: [frame32],
+      frame_span: datum64,
+      frame_count: 1,
+      scene_count: 2,
+    },
+  });
+  assert.deepStrictEqual(parseTaskCardSummaryV1(valid), valid);
+  assert.deepStrictEqual(
+    parseTaskCardSummaryV1(emptyCardSummary({ single_scene_name: single256 })),
+    emptyCardSummary({ single_scene_name: single256 }),
+  );
+
+  assert.strictEqual(parseTaskCardSummaryV1(emptyCardSummary({ single_scene_name: single257 })), undefined);
+  assert.strictEqual(parseTaskCardSummaryV1(emptyCardSummary({ dem_vertical_datum: datum65 })), undefined);
+  assert.strictEqual(parseTaskCardSummaryV1(emptyCardSummary({ sar_modes: vlist([val97]) })), undefined);
+  assert.strictEqual(
+    parseTaskCardSummaryV1(
+      emptyCardSummary({
+        stitch_outcome: {
+          mode: "l2_mosaic",
+          status: "stitched",
+          has_canonical_output: true,
+          constituent_frames: [frame33],
+          frame_span: null,
+          frame_count: null,
+          scene_count: null,
+        },
+      }),
+    ),
+    undefined,
+  );
+});

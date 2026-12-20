@@ -1962,3 +1962,24 @@ test("CoreRestore accepts Store task operation bbox (null and WGS84 4-tuple) alo
     assert.equal(rejected, null, `invalid bbox ${JSON.stringify(invalidBbox)} must be rejected`);
   }
 });
+
+test("parseCoreRestore accepts 130+ supplementary Unicode code points in task card_summary without rejecting page", () => {
+  const single130 = "𐐷".repeat(130); // 130 Unicode code points (260 UTF-16 code units)
+  const val70 = "𐐷".repeat(70); // 70 code points (140 UTF-16 code units)
+  const payload = corePayload() as unknown as Record<string, unknown>;
+  payload.tasks = [
+    {
+      ...taskSummaryPayload(),
+      card_summary: {
+        schema_version: 1,
+        single_scene_name: single130,
+        sar_modes: { values: [val70], total_unique_count: 1 },
+      },
+    },
+  ];
+  const parsed = parseCoreRestore(payload);
+  assert.ok(parsed, "130 supplementary Unicode code points must not reject core_restore page");
+  assert.equal(parsed.tasks.length, 1);
+  assert.equal(parsed.tasks[0]?.card_summary?.single_scene_name, single130);
+  assert.deepEqual(parsed.tasks[0]?.card_summary?.sar_modes?.values, [val70]);
+});

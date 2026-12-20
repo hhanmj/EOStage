@@ -1176,7 +1176,8 @@ impl TaskStore {
                     h.operation_id, h.operation_kind, h.operation_phase, h.operation_region_id,
                     h.approved_worker_operation, h.transfer_active_millis, h.dataset_id,
                     CASE
-                        WHEN json_type(r.state_json, '$.concurrency') = 'integer'
+                        WHEN json_valid(r.state_json)
+                             AND json_type(r.state_json, '$.concurrency') = 'integer'
                              AND json_extract(r.state_json, '$.concurrency') >= 1
                         THEN json_extract(r.state_json, '$.concurrency')
                         ELSE NULL
@@ -3712,6 +3713,47 @@ impl TaskStore {
         Ok(projection)
     }
 
+    fn persist_backfilled_history_card_summary(
+        &self,
+        task_id: &str,
+        json: &str,
+    ) -> Result<(), StoreError> {
+        self.connection
+            .execute_batch("SAVEPOINT card_summary_backfill")?;
+        let write_res = (|| -> Result<(), rusqlite::Error> {
+            self.connection.execute(
+                "UPDATE task_history_summary SET card_summary_json = ?1 WHERE task_id = ?2",
+                params![json, task_id],
+            )?;
+            self.connection.execute(
+                "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = ?2",
+                params![json, task_id],
+            )?;
+            Ok(())
+        })();
+        match write_res {
+            Ok(()) => {
+                if let Err(err) = self
+                    .connection
+                    .execute_batch("RELEASE SAVEPOINT card_summary_backfill")
+                {
+                    let _ = self.connection.execute_batch(
+                        "ROLLBACK TO SAVEPOINT card_summary_backfill; RELEASE SAVEPOINT card_summary_backfill",
+                    );
+                    return Err(err.into());
+                }
+                self.invalidate_snapshot_header_cache(task_id);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT card_summary_backfill; RELEASE SAVEPOINT card_summary_backfill",
+                );
+                Err(err.into())
+            }
+        }
+    }
+
     fn backfill_history_card_summary_row(
         &self,
         summary: &mut StoreTaskSummary,
@@ -3731,15 +3773,26 @@ impl TaskStore {
             self.record_snapshot_parse();
             if let Some(state_json) = state_json_opt {
                 if let Ok(runtime) = serde_json::from_str::<TaskRuntimeSnapshot>(&state_json) {
-                    crate::card_summary::compute_card_summary_from_snapshot_and_db(
+                    let result = crate::card_summary::compute_card_summary_from_snapshot_and_db(
                         &self.connection,
                         &summary.task_id,
                         &snapshot_json,
                         &runtime,
                         summary.dataset_id.as_deref(),
                         summary.task_type.as_deref(),
-                    )?
+                    )?;
+                    if result.is_none() {
+                        eprintln!(
+                            "history card_summary backfill skipped malformed snapshot for task_id={}",
+                            crate::repository::sanitize_log_token(&summary.task_id)
+                        );
+                    }
+                    result
                 } else {
+                    eprintln!(
+                        "history card_summary backfill skipped malformed runtime_json for task_id={}",
+                        crate::repository::sanitize_log_token(&summary.task_id)
+                    );
                     None
                 }
             } else {
@@ -3792,6 +3845,10 @@ impl TaskStore {
                         },
                     ))
                 } else {
+                    eprintln!(
+                        "history card_summary backfill skipped malformed history record for task_id={}",
+                        crate::repository::sanitize_log_token(&summary.task_id)
+                    );
                     None
                 }
             } else {
@@ -3801,16 +3858,8 @@ impl TaskStore {
 
         if let Some(card_summary) = computed {
             if !self.read_only {
-                if let Ok(json) = crate::serialize_card_summary_json(&card_summary) {
-                    self.connection.execute(
-                        "UPDATE task_history_summary SET card_summary_json = ?1 WHERE task_id = ?2",
-                        params![json, summary.task_id],
-                    )?;
-                    let _ = self.connection.execute(
-                        "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = ?2",
-                        params![json, summary.task_id],
-                    )?;
-                }
+                let json = crate::serialize_card_summary_json(&card_summary)?;
+                self.persist_backfilled_history_card_summary(&summary.task_id, &json)?;
             }
             summary.card_summary = Some(card_summary);
         }

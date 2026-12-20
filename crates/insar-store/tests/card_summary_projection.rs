@@ -886,3 +886,263 @@ fn download_result_destination_update_refreshes_canonical_stitch_output() {
     assert_eq!(so.frame_span.as_deref(), Some("F001-002"));
     assert_eq!(so.frame_count, Some(2));
 }
+
+#[test]
+fn history_backfill_dual_table_write_is_atomic_on_snapshot_trigger_failure() {
+    let db = TempDatabase::new("atomic-backfill");
+    {
+        let mut store = TaskStore::open(db.path()).unwrap();
+        let item = make_item(
+            "s1-atom",
+            "asf.sentinel1",
+            "S1A_IW_SLC__1SDV_20261001T000000",
+            map(json!({ "beam_mode": "IW", "polarization": "VV+VH" })),
+            Map::new(),
+        );
+        seed_batch_and_create_task(
+            &mut store,
+            SeedTaskSpec {
+                task_id: "hist-atomic-1",
+                batch_id: "b-atom",
+                provider_id: "asf.sentinel1",
+                query: map(json!({ "dataset": "SENTINEL-1" })),
+                candidates: vec![item],
+                layout: DownloadLayout::Sentinel1Slc,
+                created_at: "2026-10-01T00:00:00Z",
+            },
+        );
+        store
+            .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                task_id: "hist-atomic-1".to_owned(),
+                expected_revision: 0,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkCompleted,
+                    item_ids: vec!["s1-atom".to_owned()],
+                },
+                event_id: "ev-atom".to_owned(),
+                occurred_at: "2026-10-01T00:01:00Z".to_owned(),
+            })
+            .unwrap();
+        store
+            .archive_task(&StoreArchiveTaskRequest {
+                task_id: "hist-atomic-1".to_owned(),
+                expected_revision: 1,
+                archived_at: "2026-10-01T00:02:00Z".to_owned(),
+            })
+            .unwrap();
+    }
+
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE task_snapshots SET card_summary_json = NULL WHERE task_id = 'hist-atomic-1';
+             UPDATE task_history_summary SET card_summary_json = NULL WHERE task_id = 'hist-atomic-1';
+             CREATE TRIGGER fail_snapshot_backfill
+             BEFORE UPDATE OF card_summary_json ON task_snapshots
+             FOR EACH ROW
+             BEGIN
+                 SELECT RAISE(ABORT, 'inject_snapshot_write_failure');
+             END;",
+        )
+        .unwrap();
+    }
+
+    {
+        let store = TaskStore::open(db.path()).unwrap();
+        let err = store
+            .load_task_history_page(&StoreTaskHistoryPageRequest {
+                page_size: 20,
+                after_archived_at_epoch_ms: None,
+                after_task_id: None,
+            })
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+
+    // Verify no half-written row was committed to task_history_summary.
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        let hist_json: Option<String> = conn
+            .query_row(
+                "SELECT card_summary_json FROM task_history_summary WHERE task_id = 'hist-atomic-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let snap_json: Option<String> = conn
+            .query_row(
+                "SELECT card_summary_json FROM task_snapshots WHERE task_id = 'hist-atomic-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            hist_json.is_none(),
+            "task_history_summary must roll back cleanly"
+        );
+        assert!(snap_json.is_none());
+        conn.execute_batch("DROP TRIGGER fail_snapshot_backfill;")
+            .unwrap();
+    }
+
+    // Once trigger clears, retry backfills BOTH tables atomically.
+    let store = TaskStore::open(db.path()).unwrap();
+    let page = store
+        .load_task_history_page(&StoreTaskHistoryPageRequest {
+            page_size: 20,
+            after_archived_at_epoch_ms: None,
+            after_task_id: None,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].task.card_summary.is_some());
+
+    let conn = Connection::open(db.path()).unwrap();
+    let hist_json: Option<String> = conn
+        .query_row(
+            "SELECT card_summary_json FROM task_history_summary WHERE task_id = 'hist-atomic-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let snap_json: Option<String> = conn
+        .query_row(
+            "SELECT card_summary_json FROM task_snapshots WHERE task_id = 'hist-atomic-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(hist_json.is_some());
+    assert_eq!(hist_json, snap_json);
+}
+
+#[test]
+fn history_page_isolates_corrupt_runtime_json_without_breaking_siblings() {
+    let db = TempDatabase::new("corrupt-runtime-isolation");
+    {
+        let mut store = TaskStore::open(db.path()).unwrap();
+        for (idx, (task_id, batch_id, created_at, archived_at)) in [
+            (
+                "hist-bad-rt",
+                "b-bad-rt",
+                "2026-10-01T00:00:00Z",
+                "2026-10-01T00:01:00Z",
+            ),
+            (
+                "hist-good-rt",
+                "b-good-rt",
+                "2026-10-01T00:02:00Z",
+                "2026-10-01T00:03:00Z",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = make_item(
+                &format!("item-{idx}"),
+                "asf.sentinel1",
+                &format!("S1A_IW_SLC__1SDV_20261001T00000{idx}"),
+                map(json!({ "beam_mode": "IW", "polarization": "VV+VH" })),
+                Map::new(),
+            );
+            seed_batch_and_create_task(
+                &mut store,
+                SeedTaskSpec {
+                    task_id,
+                    batch_id,
+                    provider_id: "asf.sentinel1",
+                    query: map(json!({ "dataset": "SENTINEL-1" })),
+                    candidates: vec![item],
+                    layout: DownloadLayout::Sentinel1Slc,
+                    created_at,
+                },
+            );
+            store
+                .update_scheduler_runtime(&StoreUpdateTaskRequest {
+                    task_id: task_id.to_owned(),
+                    expected_revision: 0,
+                    command: StoreTaskCommand {
+                        kind: TaskStateCommandKind::MarkCompleted,
+                        item_ids: vec![format!("item-{idx}")],
+                    },
+                    event_id: format!("ev-{idx}"),
+                    occurred_at: archived_at.to_owned(),
+                })
+                .unwrap();
+            store
+                .archive_task(&StoreArchiveTaskRequest {
+                    task_id: task_id.to_owned(),
+                    expected_revision: 1,
+                    archived_at: archived_at.to_owned(),
+                })
+                .unwrap();
+        }
+    }
+
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "UPDATE task_snapshots SET card_summary_json = NULL;
+             UPDATE task_history_summary SET card_summary_json = NULL;
+             UPDATE task_runtime SET state_json = '{corrupt-runtime' WHERE task_id = 'hist-bad-rt';",
+        )
+        .unwrap();
+    }
+
+    let store = TaskStore::open(db.path()).unwrap();
+    let page = store
+        .load_task_history_page(&StoreTaskHistoryPageRequest {
+            page_size: 20,
+            after_archived_at_epoch_ms: None,
+            after_task_id: None,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+
+    let good = page
+        .items
+        .iter()
+        .find(|i| i.task.task_id == "hist-good-rt")
+        .unwrap();
+    let bad = page
+        .items
+        .iter()
+        .find(|i| i.task.task_id == "hist-bad-rt")
+        .unwrap();
+    assert!(good.task.card_summary.is_some());
+    assert!(bad.task.card_summary.is_none());
+    assert!(bad.task.concurrency.is_none());
+}
+
+#[test]
+fn supplementary_plane_unicode_130_chars_serializes_within_bounds() {
+    let long_sup = "𐐷".repeat(130);
+    let item = make_item(
+        "sup-item",
+        "asf.sentinel1",
+        &long_sup,
+        map(json!({ "beam_mode": "IW" })),
+        Map::new(),
+    );
+    let selected_ids = vec!["sup-item".to_owned()];
+    let summary = compute_task_card_summary(&TaskCardSummaryContext {
+        task_id: "t-sup",
+        batch_id: "b-sup",
+        provider_id: "asf.sentinel1",
+        dataset_id: Some("SENTINEL-1"),
+        task_type: Some("sentinel1_slc"),
+        status: None,
+        selected_item_ids: &selected_ids,
+        selected_products: &[item],
+        query: &Map::new(),
+        operation: None,
+        destinations_by_item: &HashMap::new(),
+        dem_deliverables_by_item: &HashMap::new(),
+        synthesis_events: &[],
+    });
+    let json = serialize_card_summary_json(&summary).unwrap();
+    let decoded = parse_card_summary_json(&json).unwrap();
+    let name = decoded.single_scene_name.as_deref().unwrap();
+    assert!(name.chars().count() <= 256);
+    assert!(name.encode_utf16().count() <= 256);
+}

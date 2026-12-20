@@ -72,7 +72,7 @@ impl ValueListBuilder {
         if trimmed.is_empty() || contains_cloud_cover_token(trimmed) {
             return;
         }
-        let bounded = truncate_chars(trimmed, MAX_VALUE_CHARS);
+        let bounded = truncate_unicode_and_utf16(trimmed, MAX_VALUE_CHARS);
         if bounded.is_empty() || !self.seen.insert(bounded.clone()) {
             return;
         }
@@ -100,11 +100,30 @@ impl ValueListBuilder {
     }
 }
 
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    if raw.chars().count() <= max_chars {
-        return raw.to_owned();
+/// Truncates `raw` cleanly at char boundaries so BOTH Unicode scalar count
+/// (`chars().count()`) and UTF-16 code unit count (`encode_utf16().count()`)
+/// stay `<= max_units`.
+fn truncate_unicode_and_utf16(raw: &str, max_units: usize) -> String {
+    let mut utf16_count = 0usize;
+    let mut end_byte = 0usize;
+    for (scalar_count, ch) in raw.chars().enumerate() {
+        let next_utf16 = utf16_count + ch.len_utf16();
+        if scalar_count >= max_units || next_utf16 > max_units {
+            break;
+        }
+        utf16_count = next_utf16;
+        end_byte += ch.len_utf8();
     }
-    raw.chars().take(max_chars).collect()
+    raw[..end_byte].to_owned()
+}
+
+fn strip_prefix_ascii_case<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = raw.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        raw.get(prefix.len()..)
+    } else {
+        None
+    }
 }
 
 /// Strictly excludes any cloud-cover metadata/tokens from materialized card summaries.
@@ -557,36 +576,34 @@ fn format_readable_scene_id(item: &SnapshotItem, destination: Option<&str>) -> O
     if is_burst_entry(raw_id, meta, destination) {
         if let Some(product_id) = meta.and_then(|m| json_str(m.get("product_id"))) {
             if !is_bare_burst_asset_filename(product_id) {
-                return Some(truncate_chars(product_id, 256));
+                return Some(truncate_unicode_and_utf16(product_id, 256));
             }
         }
         if let Some(scene_id) = meta.and_then(|m| json_str(m.get("scene_id"))) {
             if !is_bare_burst_asset_filename(scene_id) {
-                return Some(truncate_chars(scene_id, 256));
+                return Some(truncate_unicode_and_utf16(scene_id, 256));
             }
         }
         if let Some(src) = meta.and_then(|m| json_str(m.get("source_item_id"))) {
-            let prefix = "ASF::SLC-BURST::";
-            if src.len() > prefix.len() && src[..prefix.len()].eq_ignore_ascii_case(prefix) {
-                let tail = src[prefix.len()..].trim();
+            if let Some(tail) = strip_prefix_ascii_case(src, "ASF::SLC-BURST::").map(str::trim) {
                 if !tail.is_empty() && !is_bare_burst_asset_filename(tail) {
-                    return Some(truncate_chars(tail, 256));
+                    return Some(truncate_unicode_and_utf16(tail, 256));
                 }
             }
         }
         if let Some(folder) = burst_folder_from_destination(destination) {
-            return Some(truncate_chars(&folder, 256));
+            return Some(truncate_unicode_and_utf16(&folder, 256));
         }
         if let Some(ppid) = meta.and_then(|m| json_str(m.get("provider_product_id"))) {
             if !is_bare_burst_asset_filename(ppid) {
-                return Some(truncate_chars(ppid, 256));
+                return Some(truncate_unicode_and_utf16(ppid, 256));
             }
         }
         if !raw_id.is_empty() && !is_bare_burst_asset_filename(raw_id) && !is_numeric_only(raw_id) {
-            return Some(truncate_chars(raw_id, 256));
+            return Some(truncate_unicode_and_utf16(raw_id, 256));
         }
         let fallback = if !item_id.is_empty() { item_id } else { raw_id };
-        return (!fallback.is_empty()).then(|| truncate_chars(fallback, 256));
+        return (!fallback.is_empty()).then(|| truncate_unicode_and_utf16(fallback, 256));
     }
 
     let product_from_meta = meta.and_then(|m| json_str(m.get("provider_product_id")));
@@ -594,20 +611,21 @@ fn format_readable_scene_id(item: &SnapshotItem, destination: Option<&str>) -> O
         let candidate = if !item_id.is_empty() { item_id } else { raw_id };
         candidate
             .rfind("::ITEM::")
-            .map(|idx| candidate[idx + "::ITEM::".len()..].trim())
+            .and_then(|idx| candidate.get(idx + "::ITEM::".len()..))
+            .map(str::trim)
             .filter(|v| !v.is_empty())
     };
     if !raw_id.is_empty() && !is_numeric_only(raw_id) && !raw_id.contains("::ITEM::") {
-        return Some(truncate_chars(raw_id, 256));
+        return Some(truncate_unicode_and_utf16(raw_id, 256));
     }
     if let Some(p) = product_from_meta {
-        return Some(truncate_chars(p, 256));
+        return Some(truncate_unicode_and_utf16(p, 256));
     }
     if let Some(t) = item_tail {
-        return Some(truncate_chars(t, 256));
+        return Some(truncate_unicode_and_utf16(t, 256));
     }
     let fallback = if !raw_id.is_empty() { raw_id } else { item_id };
-    (!fallback.is_empty()).then(|| truncate_chars(fallback, 256))
+    (!fallback.is_empty()).then(|| truncate_unicode_and_utf16(fallback, 256))
 }
 
 fn normalize_frequency_token(raw: &Value) -> Option<String> {
@@ -664,28 +682,29 @@ fn decode_nisar_2char_pol(code: &str) -> Option<&'static [&'static str]> {
 
 fn decode_nisar_pol_code(raw: &str) -> (Option<String>, Option<String>) {
     let code = raw.trim().to_ascii_uppercase();
-    if code.len() == 4 {
-        let p1 = &code[..2];
-        let p2 = &code[2..];
-        if let (Some(list1), Some(list2)) = (decode_nisar_2char_pol(p1), decode_nisar_2char_pol(p2))
-        {
-            if p1 != "NA" || p2 != "NA" {
-                let freq = if p1 != "NA" && p2 != "NA" {
-                    "A+B"
-                } else if p1 != "NA" {
-                    "A"
-                } else {
-                    "B"
-                };
-                let mut seen = HashSet::new();
-                let mut ordered = Vec::new();
-                for pol in list1.iter().chain(list2.iter()) {
-                    if seen.insert(*pol) {
-                        ordered.push(*pol);
+    if code.is_ascii() && code.len() == 4 {
+        if let (Some(p1), Some(p2)) = (code.get(..2), code.get(2..)) {
+            if let (Some(list1), Some(list2)) =
+                (decode_nisar_2char_pol(p1), decode_nisar_2char_pol(p2))
+            {
+                if p1 != "NA" || p2 != "NA" {
+                    let freq = if p1 != "NA" && p2 != "NA" {
+                        "A+B"
+                    } else if p1 != "NA" {
+                        "A"
+                    } else {
+                        "B"
+                    };
+                    let mut seen = HashSet::new();
+                    let mut ordered = Vec::new();
+                    for pol in list1.iter().chain(list2.iter()) {
+                        if seen.insert(*pol) {
+                            ordered.push(*pol);
+                        }
                     }
+                    let pol = (!ordered.is_empty()).then(|| ordered.join("+"));
+                    return (Some(freq.to_owned()), pol);
                 }
-                let pol = (!ordered.is_empty()).then(|| ordered.join("+"));
-                return (Some(freq.to_owned()), pol);
             }
         }
     }
@@ -760,7 +779,7 @@ fn detect_nisar_band_in_text(raw: &str, allow_provider_hint: bool) -> Option<&'s
     let upper = trimmed.to_ascii_uppercase();
     if let Some(idx) = upper.find("NISAR_") {
         let prefix_ok = idx == 0 || !upper.as_bytes()[idx - 1].is_ascii_alphanumeric();
-        let rest = &upper[idx + "NISAR_".len()..];
+        let rest = upper.get(idx + "NISAR_".len()..).unwrap_or("");
         let bytes = rest.as_bytes();
         if prefix_ok
             && bytes.len() >= 6
@@ -870,7 +889,7 @@ fn parse_nisar_granule_filename(raw: &str) -> ParsedNisarFilename {
     if let Some(idx) = upper.find("NISAR_") {
         let prefix_ok = idx == 0 || !upper.as_bytes()[idx - 1].is_ascii_alphanumeric();
         if prefix_ok {
-            let parts: Vec<&str> = upper[idx..].split('_').collect();
+            let parts: Vec<&str> = upper.get(idx..).unwrap_or("").split('_').collect();
             if parts.len() >= 10
                 && parts[0] == "NISAR"
                 && parts[1].len() == 2
@@ -985,7 +1004,7 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
         if let Some(idx) = upper.find(prefix) {
             let left_ok = idx == 0 || !upper.as_bytes()[idx - 1].is_ascii_alphanumeric();
             if left_ok {
-                let parts: Vec<&str> = upper[idx..].split('_').collect();
+                let parts: Vec<&str> = upper.get(idx..).unwrap_or("").split('_').collect();
                 if parts.len() >= 4 {
                     let mode = parts[1];
                     let valid_mode = matches!(mode, "IW" | "EW" | "SM" | "WV")
@@ -1009,7 +1028,8 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
                                     && matches!(b[0], b'0' | b'1' | b'2')
                                     && matches!(b[1], b'S' | b'A')
                                 {
-                                    if let Some(pol) = s1_filename_pol(&base_tag[2..4]) {
+                                    if let Some(pol) = base_tag.get(2..4).and_then(s1_filename_pol)
+                                    {
                                         return ParsedOtherSarFilename {
                                             mode: Some(mode.to_owned()),
                                             subswath: None,
@@ -1029,7 +1049,7 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
     if let Some(idx) = upper.find("S1_") {
         let left_ok = idx == 0 || !upper.as_bytes()[idx - 1].is_ascii_alphanumeric();
         if left_ok {
-            let parts: Vec<&str> = upper[idx..].split('_').collect();
+            let parts: Vec<&str> = upper.get(idx..).unwrap_or("").split('_').collect();
             if parts.len() >= 5
                 && !parts[1].is_empty()
                 && parts[1].bytes().all(|b| b.is_ascii_digit())
@@ -1041,7 +1061,7 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
                 if matches!(pol_raw, "VV" | "VH" | "HH" | "HV") {
                     let swath = parts[2].to_owned();
                     return ParsedOtherSarFilename {
-                        mode: Some(swath[..2].to_owned()),
+                        mode: swath.get(..2).map(str::to_owned),
                         subswath: Some(swath),
                         pol: Some(pol_raw.to_owned()),
                         track: None,
@@ -1053,14 +1073,13 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
 
     let mut opera_track: Option<String> = None;
     if let Some(idx) = upper.find("OPERA_L") {
-        let parts: Vec<&str> = upper[idx..].split('_').collect();
+        let parts: Vec<&str> = upper.get(idx..).unwrap_or("").split('_').collect();
         if parts.len() >= 4 && parts[1].len() >= 2 && parts[1].as_bytes()[1].is_ascii_digit() {
             let tpart = parts[3].split('-').next().unwrap_or(parts[3]);
-            if tpart.starts_with('T')
-                && tpart.len() == 4
-                && tpart[1..].bytes().all(|b| b.is_ascii_digit())
-            {
-                opera_track = json_pos_int_str(Some(&Value::String(tpart[1..].to_owned())));
+            if let Some(track_digits) = tpart.strip_prefix('T') {
+                if track_digits.len() == 3 && track_digits.bytes().all(|b| b.is_ascii_digit()) {
+                    opera_track = json_pos_int_str(Some(&Value::String(track_digits.to_owned())));
+                }
             }
         }
     }
@@ -1073,7 +1092,10 @@ fn parse_other_sar_filename(raw: &str) -> ParsedOtherSarFilename {
         }
     }
     ParsedOtherSarFilename {
-        mode: found_swath.as_ref().map(|s| s[..2].to_owned()),
+        mode: found_swath
+            .as_deref()
+            .and_then(|s| s.get(..2))
+            .map(str::to_owned),
         subswath: found_swath,
         pol: None,
         track: opera_track,
@@ -1102,19 +1124,20 @@ fn normalize_optical_platform_token(raw: &str) -> Option<String> {
         && upper.starts_with('L')
         && matches!(upper.as_bytes()[1], b'C' | b'E' | b'T' | b'M')
     {
-        let tail = &upper[2..];
-        let digits = tail.strip_prefix('0').unwrap_or(tail);
-        let b = digits.as_bytes();
-        if b.len() >= 6
-            && matches!(b[0], b'4' | b'5' | b'7' | b'8' | b'9')
-            && b[1] == b'_'
-            && b[2] == b'L'
-            && matches!(b[3], b'1' | b'2')
-            && b[4].is_ascii_alphabetic()
-            && b[5].is_ascii_alphabetic()
-            && b.get(6) == Some(&b'_')
-        {
-            return Some(format!("L{}", b[0] as char));
+        if let Some(tail) = upper.get(2..) {
+            let digits = tail.strip_prefix('0').unwrap_or(tail);
+            let b = digits.as_bytes();
+            if b.len() >= 6
+                && matches!(b[0], b'4' | b'5' | b'7' | b'8' | b'9')
+                && b[1] == b'_'
+                && b[2] == b'L'
+                && matches!(b[3], b'1' | b'2')
+                && b[4].is_ascii_alphabetic()
+                && b[5].is_ascii_alphabetic()
+                && b.get(6) == Some(&b'_')
+            {
+                return Some(format!("L{}", b[0] as char));
+            }
         }
     }
     for prefix in ["LANDSAT-", "LANDSAT_", "LANDSAT ", "LC0", "LC", "LANDSAT"] {
@@ -1191,11 +1214,12 @@ fn extract_optical_band_from_filename(raw: &str) -> Option<String> {
     }
     if matches!(ext, "JP2" | "TIF" | "TIFF") {
         let no_res = if let Some((base, res)) = stem.rsplit_once('_') {
-            if res.len() >= 2
-                && res.ends_with('M')
-                && res[..res.len() - 1].bytes().all(|b| b.is_ascii_digit())
-            {
-                base
+            if let Some(digits) = res.strip_suffix('M') {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    base
+                } else {
+                    stem
+                }
             } else {
                 stem
             }
@@ -1493,22 +1517,26 @@ fn read_envelope_bool(meta: &Map<String, Value>, key: &str) -> bool {
 
 fn is_canonical_nisar_stitched_base(base: &str, concat: bool) -> bool {
     let upper = base.trim().to_ascii_uppercase();
-    if !upper.starts_with("NISAR_") || !upper.ends_with(".H5") {
+    if !upper.starts_with("NISAR_") {
         return false;
     }
-    let stem = &upper[..upper.len() - 3];
+    let Some(stem) = upper.strip_suffix(".H5") else {
+        return false;
+    };
     let marker = if concat { "_CONCAT" } else { "_MOSAIC" };
     let Some(idx) = stem.rfind(marker) else {
         return false;
     };
-    let rest = &stem[idx + marker.len()..];
+    let Some(rest) = stem.get(idx + marker.len()..) else {
+        return false;
+    };
     let after_subset = rest.strip_prefix("_SUBSET").unwrap_or(rest);
     if after_subset.is_empty() {
         return true;
     }
-    after_subset.len() == 9
-        && after_subset.starts_with('-')
-        && after_subset[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    after_subset
+        .strip_prefix('-')
+        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn extract_stitch_frame_span(base: &str) -> Option<(String, u64)> {
@@ -1517,7 +1545,9 @@ fn extract_stitch_frame_span(base: &str) -> Option<(String, u64)> {
         return None;
     }
     for (idx, _) in upper.match_indices("_F") {
-        let rest = &upper[idx + 2..];
+        let Some(rest) = upper.get(idx + 2..) else {
+            continue;
+        };
         let mut split = rest.split(['_', '.']);
         let seg = split.next().unwrap_or("");
         if let Some((a, b)) = seg.split_once('-') {
@@ -1665,7 +1695,7 @@ fn compute_stitch_outcome(
             ] {
                 if explicit_frame_span.is_none() {
                     if let Some(span) = json_str(meta.get(span_key)) {
-                        explicit_frame_span = Some(truncate_chars(span, 64));
+                        explicit_frame_span = Some(truncate_unicode_and_utf16(span, 64));
                     }
                 }
             }
@@ -1831,7 +1861,7 @@ fn compute_stitch_outcome(
     };
     constituent_frames.truncate(16);
     for frame in &mut constituent_frames {
-        *frame = truncate_chars(frame, 32);
+        *frame = truncate_unicode_and_utf16(frame, 32);
     }
     let scene_count = (selected_items.len() > 1).then_some(selected_items.len() as u64);
 
@@ -2780,14 +2810,17 @@ fn enforce_card_summary_json_budget(summary: &mut TaskCardSummaryV1) {
     }
 
     if let Some(name) = &mut summary.single_scene_name {
-        *name = truncate_chars(name, 128);
+        *name = truncate_unicode_and_utf16(name, 128);
     }
     if fits(summary) {
         return;
     }
     if let Some(stitch) = &mut summary.stitch_outcome {
         stitch.constituent_frames.clear();
-        stitch.frame_span = stitch.frame_span.as_deref().map(|s| truncate_chars(s, 24));
+        stitch.frame_span = stitch
+            .frame_span
+            .as_deref()
+            .map(|s| truncate_unicode_and_utf16(s, 24));
     }
 }
 
@@ -3086,5 +3119,101 @@ mod tests {
         assert!(rel_orbits.values.len() <= 16);
         let serialized = serialize_card_summary_json(&summary).unwrap();
         assert!(serialized.len() <= CARD_SUMMARY_MAX_JSON_BYTES);
+    }
+
+    #[test]
+    fn utf8_boundary_burst_source_item_id_and_unicode_fields_never_panic() {
+        let mut meta = Map::new();
+        meta.insert("dataset".to_owned(), json!("SLC-BURST"));
+        meta.insert("source_item_id".to_owned(), json!("123456789012345中𐐷"));
+        meta.insert("beam_mode".to_owned(), json!("𐐷中"));
+        meta.insert("polarization".to_owned(), json!("𐐷𐐷"));
+        meta.insert("subswath".to_owned(), json!("中IW1"));
+        let items = vec![sample_item("123456789012345中", "123456789012345中𐐷", meta)];
+        let selected_ids = vec!["123456789012345中".to_owned()];
+        let mut dests = HashMap::new();
+        dests.insert(
+            "123456789012345中".to_owned(),
+            "/tmp/中文𐐷-BURST/123456789012345中".to_owned(),
+        );
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-utf8-slice",
+            batch_id: "b-utf8-slice",
+            provider_id: "asf.sentinel1",
+            dataset_id: Some("SLC-BURST"),
+            task_type: Some("sentinel1_slc_burst"),
+            status: Some(&TaskLifecycleStatus::Queued),
+            selected_item_ids: &selected_ids,
+            selected_products: &items,
+            query: &Map::new(),
+            operation: None,
+            destinations_by_item: &dests,
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+        assert!(summary.is_burst_task);
+        let json = serialize_card_summary_json(&summary).unwrap();
+        assert!(json.len() <= CARD_SUMMARY_MAX_JSON_BYTES);
+
+        assert!(!is_canonical_nisar_stitched_base("NISAR_中.h5", true));
+        assert_eq!(
+            extract_stitch_frame_span("NISAR_中_F001-002_𐐷.H5")
+                .unwrap()
+                .0,
+            "F001-002"
+        );
+        assert!(normalize_optical_platform_token("Lß12345678").is_none());
+    }
+
+    #[test]
+    fn supplementary_unicode_truncation_respects_both_scalars_and_utf16_bounds() {
+        let name_300 = "𐐷".repeat(300);
+        let val_80 = "𐐷".repeat(80);
+        let span_80 = "𐐷".repeat(80);
+        let mut meta = Map::new();
+        meta.insert("beam_mode".to_owned(), json!(val_80));
+        meta.insert("mosaic_adjacent_frames".to_owned(), json!(true));
+        meta.insert("eostage_mosaic_frame_span".to_owned(), json!(span_80));
+        let items = vec![sample_item("sup-1", &name_300, meta)];
+        let selected_ids = vec!["sup-1".to_owned()];
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-sup-unicode",
+            batch_id: "b-sup-unicode",
+            provider_id: "asf.nisar",
+            dataset_id: Some("NISAR"),
+            task_type: Some("nisar_complete"),
+            status: Some(&TaskLifecycleStatus::Queued),
+            selected_item_ids: &selected_ids,
+            selected_products: &items,
+            query: &Map::new(),
+            operation: None,
+            destinations_by_item: &HashMap::new(),
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+
+        let single_name = summary.single_scene_name.as_deref().unwrap();
+        assert!(single_name.chars().count() <= 256);
+        assert!(single_name.encode_utf16().count() <= 256);
+        assert_eq!(single_name.encode_utf16().count(), 256);
+        assert_eq!(single_name.chars().count(), 128);
+
+        if let Some(modes) = &summary.sar_modes {
+            for value in &modes.values {
+                assert!(value.chars().count() <= MAX_VALUE_CHARS);
+                assert!(value.encode_utf16().count() <= MAX_VALUE_CHARS);
+            }
+        }
+        if let Some(stitch) = &summary.stitch_outcome {
+            if let Some(span) = &stitch.frame_span {
+                assert!(span.chars().count() <= 64);
+                assert!(span.encode_utf16().count() <= 64);
+            }
+            for frame in &stitch.constituent_frames {
+                assert!(frame.chars().count() <= 32);
+                assert!(frame.encode_utf16().count() <= 32);
+            }
+        }
+        assert!(serialize_card_summary_json(&summary).is_ok());
     }
 }

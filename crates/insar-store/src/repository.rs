@@ -3202,7 +3202,7 @@ pub(crate) fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
     )
 }
 
-fn sanitize_log_token(raw: &str) -> String {
+pub(crate) fn sanitize_log_token(raw: &str) -> String {
     const MAX_LEN: usize = 48;
     let is_safe = !raw.is_empty()
         && raw.len() <= MAX_LEN

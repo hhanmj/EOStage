@@ -19,6 +19,10 @@ function hasExactKeys(rec: Record<string, unknown>, allowed: readonly string[]):
   return keys.length === allowed.length && allowed.every((k) => Object.prototype.hasOwnProperty.call(rec, k));
 }
 
+function codePointLength(value: string): number {
+  return Array.from(value).length;
+}
+
 function asNonNegInt(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
 }
@@ -29,7 +33,7 @@ function parseValueList(raw: unknown): TaskCardSummaryValueList | null {
   if (!Array.isArray(rec.values) || rec.values.length > 16) return null;
   const values: string[] = [];
   for (const item of rec.values) {
-    if (typeof item !== "string" || item.length === 0 || item.length > 96) return null;
+    if (typeof item !== "string" || item.length === 0 || codePointLength(item) > 96) return null;
     values.push(item);
   }
   const totalUnique = asNonNegInt(rec.total_unique_count);
@@ -113,12 +117,12 @@ function parseStitchOutcome(raw: unknown): TaskCardSummaryStitchOutcome | null |
   }
   const constituentFrames: string[] = [];
   for (const frame of rec.constituent_frames) {
-    if (typeof frame !== "string" || frame.length === 0 || frame.length > 32) return undefined;
+    if (typeof frame !== "string" || frame.length === 0 || codePointLength(frame) > 32) return undefined;
     constituentFrames.push(frame);
   }
   let frameSpan: string | null = null;
   if (rec.frame_span !== null && rec.frame_span !== undefined) {
-    if (typeof rec.frame_span !== "string" || rec.frame_span.length > 64) return undefined;
+    if (typeof rec.frame_span !== "string" || codePointLength(rec.frame_span) > 64) return undefined;
     frameSpan = rec.frame_span;
   }
   const frameCount =
@@ -188,7 +192,7 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
   if (rec.schema_version !== 1) return undefined;
   let singleSceneName: string | null = null;
   if (rec.single_scene_name !== null && rec.single_scene_name !== undefined) {
-    if (typeof rec.single_scene_name !== "string" || rec.single_scene_name.length > 256) {
+    if (typeof rec.single_scene_name !== "string" || codePointLength(rec.single_scene_name) > 256) {
       return undefined;
     }
     singleSceneName = rec.single_scene_name;
@@ -264,7 +268,7 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
 
   let demVerticalDatum: string | null = null;
   if (rec.dem_vertical_datum !== null && rec.dem_vertical_datum !== undefined) {
-    if (typeof rec.dem_vertical_datum !== "string" || rec.dem_vertical_datum.length > 64) {
+    if (typeof rec.dem_vertical_datum !== "string" || codePointLength(rec.dem_vertical_datum) > 64) {
       return undefined;
     }
     demVerticalDatum = rec.dem_vertical_datum;
