@@ -1,0 +1,73 @@
+name: Provider Endpoint Health
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Endpoint tier to probe"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core
+
+permissions:
+  contents: read
+
+jobs:
+  endpoint-health:
+    name: Probe Upstream EO Endpoints
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate endpoint registry (offline)
+        run: python3 scripts/check_endpoints.py --offline-validate
+
+      - name: Run endpoint checker unit tests
+        run: python3 -m unittest discover -s scripts -p "test_check_endpoints.py" -v
+
+      - name: Run live endpoint liveness probes
+        id: probe
+        continue-on-error: true
+        env:
+          PROBE_TIER: ${{ inputs.tier || 'all' }}
+        run: |
+          mkdir -p artifacts/endpoint-health
+          python3 scripts/check_endpoints.py \
+            --live \
+            --tier "${PROBE_TIER}" \
+            --retries 2 \
+            --json-report artifacts/endpoint-health/report.json \
+            --markdown-summary artifacts/endpoint-health/summary.md
+
+      - name: Publish step summary
+        if: always()
+        run: |
+          if [ -f artifacts/endpoint-health/summary.md ]; then
+            cat artifacts/endpoint-health/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload health report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: provider-endpoint-health-${{ github.run_number }}
+          path: artifacts/endpoint-health/
+          retention-days: 30
+
+      - name: Fail job if core endpoints failed
+        if: steps.probe.outcome == 'failure'
+        run: |
+          echo "One or more core-tier upstream provider endpoints failed liveness checks." >&2
+          exit 1

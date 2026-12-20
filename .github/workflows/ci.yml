@@ -100,6 +100,12 @@ jobs:
       - name: Run public repository hygiene gate
         run: python3 scripts/check_public_hygiene.py
 
+      - name: Validate provider endpoint registry (offline)
+        run: python3 scripts/check_endpoints.py --offline-validate
+
+      - name: Run provider endpoint checker tests
+        run: python3 -m unittest discover -s scripts -p "test_check_endpoints.py" -v
+
       - name: Set up Node
         if: needs.changes.outputs.docs_only != 'true'
         uses: actions/setup-node@v4
