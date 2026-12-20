@@ -121,7 +121,9 @@ fn seed_batch_and_create_task(store: &mut TaskStore, spec: SeedTaskSpec<'_>) {
             checked_item_ids: ids,
             page_index: 0,
             page_size: 25,
-            output_root: PathBuf::from("/tmp/out").join(task_id),
+            output_root: std::env::temp_dir()
+                .join("eostage-card-summary-out")
+                .join(task_id),
             layout,
             concurrency: 2,
             created_at: created_at.to_owned(),
@@ -680,7 +682,9 @@ fn stitch_outcome_and_dem_deliverables_update_on_settlement_and_archive() {
             created_at: "2026-10-02T00:00:00Z",
         },
     );
-    let dem_root = PathBuf::from("/tmp/out/dem-task-1");
+    let dem_root = std::env::temp_dir()
+        .join("eostage-card-summary-out")
+        .join("dem-task-1");
     store
         .record_task_dem_deliverables(&StoreTaskDemDeliverablesRequest {
             task_id: "dem-task-1".to_owned(),
@@ -811,13 +815,14 @@ fn download_result_destination_update_refreshes_canonical_stitch_output() {
             created_at: "2026-10-01T00:00:00Z",
         },
     );
+    let test_dest_root = std::env::temp_dir().join("eostage-card-summary-stitch");
     store
         .save_download_result(
             &DownloadItemResult {
                 task_id: "stitch-dest".to_owned(),
                 item_id: "c1".to_owned(),
                 outcome: DownloadOutcome::Completed,
-                destination: PathBuf::from("/tmp/raw.h5"),
+                destination: test_dest_root.join("raw.h5"),
                 bytes_written: 100,
                 finished_at: "2026-10-01T00:00:20Z".to_owned(),
                 attempt_count: 1,
@@ -832,7 +837,7 @@ fn download_result_destination_update_refreshes_canonical_stitch_output() {
                 task_id: "stitch-dest".to_owned(),
                 item_id: "c2".to_owned(),
                 outcome: DownloadOutcome::Completed,
-                destination: PathBuf::from("/tmp/raw2.h5"),
+                destination: test_dest_root.join("raw2.h5"),
                 bytes_written: 100,
                 finished_at: "2026-10-01T00:00:25Z".to_owned(),
                 attempt_count: 1,
@@ -870,7 +875,7 @@ fn download_result_destination_update_refreshes_canonical_stitch_output() {
             "stitch-dest",
             &[(
                 "c1".to_owned(),
-                PathBuf::from("/tmp/NISAR_L1_PR_RSLC_001_042_A_F001-002_2005_DHDH_A_CONCAT.h5"),
+                test_dest_root.join("NISAR_L1_PR_RSLC_001_042_A_F001-002_2005_DHDH_A_CONCAT.h5"),
             )],
         )
         .unwrap();
@@ -1308,6 +1313,7 @@ fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill
             },
         })
         .unwrap();
+    let app_root = std::env::temp_dir().join("eostage-card-summary-app");
     store
         .create_task(&StoreCreateTaskRequest {
             task_id: "t-app".to_owned(),
@@ -1316,7 +1322,7 @@ fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill
             checked_item_ids: vec!["i-a".to_owned()],
             page_index: 0,
             page_size: 25,
-            output_root: PathBuf::from("/tmp/out"),
+            output_root: app_root.clone(),
             layout: DownloadLayout::Sentinel1Slc,
             concurrency: 2,
             created_at: "2026-10-01T00:00:00Z".to_owned(),
@@ -1366,14 +1372,14 @@ fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill
             items: vec![
                 insar_store::StoreLocalReuseBatchItem {
                     item_id: "i-a".to_owned(),
-                    destination: PathBuf::from("/tmp/out/a.zip"),
+                    destination: app_root.join("a.zip"),
                     size_bytes: 100,
                     grade: "service_checksum".to_owned(),
                     landed: None,
                 },
                 insar_store::StoreLocalReuseBatchItem {
                     item_id: "i-b".to_owned(),
-                    destination: PathBuf::from("/tmp/out/b.zip"),
+                    destination: app_root.join("b.zip"),
                     size_bytes: 200,
                     grade: "service_checksum".to_owned(),
                     landed: None,

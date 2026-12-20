@@ -6228,7 +6228,7 @@ mod telemetry_query_tests {
                     batch_id: format!("batch-{idx}"),
                     provider_id: "asf.sentinel1".to_owned(),
                     created_at: "2026-10-01T00:00:00Z".to_owned(),
-                    output_root: PathBuf::from("/tmp/out"),
+                    output_root: std::env::temp_dir().join("eostage-cache-cap"),
                     layout: DownloadLayout::Direct,
                     dataset_id: Some("SENTINEL-1".to_owned()),
                     task_type: Some("sentinel1_slc".to_owned()),
