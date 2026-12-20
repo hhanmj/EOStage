@@ -25,10 +25,11 @@ use insar_core::{
 };
 
 pub use bhoonidhi::{
+    bhoonidhi_rate_limit_cooldown_remaining_secs, set_bhoonidhi_rate_limit_cooldown_listener,
     try_acquire_bhoonidhi_download_slot, BhoonidhiAssetResolver, BhoonidhiDownloadPermit,
     BhoonidhiDownloadProbe, BhoonidhiDownloadProbeError, BhoonidhiDownloadProbeEvidence,
-    ReqwestBhoonidhiDownloadProbe, BHOONIDHI_DOWNLOAD_ASSET_KEY, BHOONIDHI_DOWNLOAD_ORIGIN,
-    BHOONIDHI_DOWNLOAD_PATH, BHOONIDHI_DOWNLOAD_PROBE_CONNECT_TIMEOUT,
+    RateLimitCooldownListener, ReqwestBhoonidhiDownloadProbe, BHOONIDHI_DOWNLOAD_ASSET_KEY,
+    BHOONIDHI_DOWNLOAD_ORIGIN, BHOONIDHI_DOWNLOAD_PATH, BHOONIDHI_DOWNLOAD_PROBE_CONNECT_TIMEOUT,
     BHOONIDHI_DOWNLOAD_PROBE_MAX_RESPONSE_BYTES, BHOONIDHI_DOWNLOAD_PROBE_RANGE,
     BHOONIDHI_DOWNLOAD_PROBE_TOTAL_TIMEOUT, BHOONIDHI_DOWNLOAD_RESOLVER_ID, BHOONIDHI_DOWNLOAD_URL,
     BHOONIDHI_MAX_CONCURRENT_DOWNLOADS,

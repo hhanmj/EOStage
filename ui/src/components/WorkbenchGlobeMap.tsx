@@ -9,6 +9,7 @@ import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
 import { sampleMapLibreMetersPerPixel } from "@/lib/mapScale";
+import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
 import {
   computeGlobeButtonTargetZoom,
   configureGlobeZoomHandlers,
@@ -51,9 +52,18 @@ function validBbox(bbox: Bbox): boolean {
     && bbox.west < bbox.east && bbox.south < bbox.north;
 }
 
+export function resolveGlobeFocusBbox(bbox: Bbox, geojson?: unknown): Bbox | null {
+  const resolved = resolveSceneFocusBbox({
+    footprint_bbox: bbox,
+    footprint_geojson: geojson,
+  });
+  return resolved && validBbox(resolved) ? resolved : null;
+}
+
 function zoomForBbox(bbox: Bbox, width: number): number {
-  if (!validBbox(bbox) || width <= 0) return 2;
-  const span = Math.max(bbox.east - bbox.west, (bbox.north - bbox.south) * 1.4);
+  const target = resolveGlobeFocusBbox(bbox);
+  if (!target || width <= 0) return 2;
+  const span = Math.max(target.east - target.west, (target.north - target.south) * 1.4);
   return Math.max(0, Math.min(12, Math.log2(360 * width / (256 * Math.max(span, 0.01))) - 1));
 }
 
@@ -188,7 +198,7 @@ export function WorkbenchGlobeMap({
   loadImage?: (url: string) => Promise<HTMLImageElement>;
   resizeSuspended?: boolean;
   /** One-shot Zoom-to-Layer fit request keyed by nonce; newer nonces always win. */
-  focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
+  focusBoundsRequest?: { bbox: Bbox; nonce: number; geojson?: unknown } | null;
 }) {
   const resolvedPlaceLabelMode: PlaceLabelMode =
     placeLabelMode ?? (placeLabelsEnabled === false ? "off" : "image");
@@ -581,12 +591,13 @@ export function WorkbenchGlobeMap({
     if (!mapApi || !focusBoundsRequest) return;
     if (appliedFocusRequestRef.current === focusBoundsRequest) return;
     appliedFocusRequestRef.current = focusBoundsRequest;
-    if (!validBbox(focusBoundsRequest.bbox)) return;
+    const targetBbox = resolveGlobeFocusBbox(focusBoundsRequest.bbox, focusBoundsRequest.geojson);
+    if (!targetBbox) return;
     pendingButtonZoomRef.current = null;
     const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     mapApi.fitBounds(
-      [[focusBoundsRequest.bbox.west, focusBoundsRequest.bbox.south], [focusBoundsRequest.bbox.east, focusBoundsRequest.bbox.north]],
-      { padding: 40, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
+      [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
+      { padding: 40, maxZoom: 13, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
     );
   }, [mapApi, focusBoundsRequest]);
 

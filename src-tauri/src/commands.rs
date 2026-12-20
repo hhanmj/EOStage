@@ -1338,6 +1338,22 @@ pub async fn application_retire_source_view(
 }
 
 #[tauri::command]
+pub async fn application_record_source_view_batch(
+    window: tauri::WebviewWindow,
+    request: insar_application_service::RecordSourceViewBatchRequest,
+) -> Result<insar_application_service::RecordSourceViewBatchOutcome, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<ApplicationServiceState>()
+            .record_source_view_batch(request)
+            .map_err(application_error)
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub fn application_provider_capabilities(
     window: tauri::WebviewWindow,
     state: tauri::State<'_, ApplicationServiceState>,
@@ -7809,6 +7825,26 @@ pub fn dispatch_macos_cdp_command(
                 arg_resource_id,
                 arg_expected_batch_id,
                 arg_cutoff_at,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_record_source_view_batch" => {
+            let req_val = args.get("request").cloned().ok_or_else(
+                || serde_json::json!({"code": "BAD_ARG", "message": "missing request"}),
+            )?;
+            let req: insar_application_service::RecordSourceViewBatchRequest =
+                serde_json::from_value(req_val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )?;
+            match tauri::async_runtime::block_on(application_record_source_view_batch(
+                window.clone(),
+                req,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
