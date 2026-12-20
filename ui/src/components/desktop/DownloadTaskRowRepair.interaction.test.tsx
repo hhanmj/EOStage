@@ -1507,3 +1507,269 @@ test("TaskDetailView keyed switch avoids cross-task flash and terminal refresh f
     assert.ok(view.queryByText("detail-b_REV2_SCENE") === null);
   });
 });
+
+test("TaskDetailView GACOS failed terminal refresh clears stale ledger counts and shows error + retry banner", async () => {
+  let gacosMode: "ok_initial" | "fail" | "ok_retry" = "ok_initial";
+  const makeGacosPage = (rev: number) => ({
+    task_id: "gacos-detail-1",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: 1,
+    source_total_bytes: 0,
+    network_bytes_received: 0,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "gacos-item-0",
+          provider_id: "gacos.webform",
+          display_name: "GACOS 请求 1",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { format: "geotiff" },
+          payload: { hour: 12, minute: 0, output_format: "geotiff", dates: ["2026-12-01"] },
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: rev >= 2 ? ("failed" as const) : ("active" as const),
+        bytes_completed: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (request) => ({
+        ok: true,
+        page: makeGacosPage(request.expected_revision ?? 1),
+      }),
+      gacosRequestStatus: async () => {
+        if (gacosMode === "fail") {
+          return { ok: false, error: "GACOS 账本刷新失败" };
+        }
+        return {
+          ok: true,
+          task_id: "gacos-detail-1",
+          task_status: gacosMode === "ok_retry" ? "failed" : "completed",
+          application_completed: gacosMode !== "ok_retry",
+          submitted_count: gacosMode === "ok_retry" ? 0 : 1,
+          message: "",
+          request_groups: [
+            {
+              item_id: "gacos-item-0",
+              hour: 12,
+              minute: 0,
+              bbox: [110, 30, 111, 31],
+              dates: ["2026-12-01"],
+            },
+          ],
+          records: [
+            {
+              attempt_id: gacosMode === "ok_retry" ? "att-2" : "att-1",
+              attempt_number: gacosMode === "ok_retry" ? 1 : 0,
+              state: gacosMode === "ok_retry" ? "rejected" : "submitted",
+              http_status: gacosMode === "ok_retry" ? 429 : 200,
+              reason_code: gacosMode === "ok_retry" ? "RATE_LIMITED" : null,
+              updated_at: "2026-12-01T12:00:00Z",
+            },
+          ],
+        };
+      },
+    } as never,
+  });
+
+  const gacosTask: ApplicationTask = {
+    task_id: "gacos-detail-1",
+    revision: 1,
+    category: "scene_download",
+    name: "GACOS 大气延迟",
+    provider: "GACOS",
+    source_provider_id: "gacos.webform",
+    dataset: "GACOS",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: null,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[gacosTask]}
+        focusTaskRequest={{ taskId: "gacos-detail-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText(/#1 ·/) !== null);
+  });
+
+  // Terminal refresh fails on rev 2: stale submitted ledger counts/records are cleared, error + retry banner appears.
+  gacosMode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[{ ...gacosTask, revision: 2, status: "failed", failed_items_count: 1 }]}
+        focusTaskRequest={{ taskId: "gacos-detail-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    const errBanner = view.queryByTestId("detail-page-refresh-error");
+    assert.ok(errBanner !== null);
+    assert.ok((errBanner.textContent ?? "").includes("GACOS 账本刷新失败"));
+    assert.ok(view.queryByText(/#1 ·/) === null);
+    assert.ok(view.queryByTestId("detail-page-retry-btn") !== null);
+  });
+
+  // Retry succeeds and renders fresh rejected ledger record (#2).
+  gacosMode = "ok_retry";
+  fireEvent.click(view.getByTestId("detail-page-retry-btn"));
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") === null);
+    assert.ok(view.queryByText(/#2 ·/) !== null);
+  });
+});
+
+test("TaskDetailView uses effectiveTaskPage so rejected old page never overrides newer network bytes or totals", async () => {
+  let mode: "ok" | "fail" = "ok";
+  const makeNisarPage = (rev: number, totalCount: number, networkBytes: number) => ({
+    task_id: "nisar-eff-page-1",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: totalCount,
+    source_total_bytes: 5_000_000,
+    network_bytes_received: networkBytes,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "nisar-eff-item-0",
+          provider_id: "asf.nasa.earthdata",
+          display_name: "NISAR_L1_PR_RSLC_001.h5",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { delivery_kind: "remote_derived_subset_v2", dataset: "NISAR_HDF5_SUBSET" },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "active" as const,
+        bytes_completed: networkBytes,
+        total_bytes: null,
+        source_total_bytes: 5_000_000,
+        bytes_per_second: 0,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async () => {
+        if (mode === "fail") {
+          return { ok: false, code: "IO_ERR", error: "明细刷新失败" };
+        }
+        return { ok: true, page: makeNisarPage(1, 1, 1_024 * 1024) };
+      },
+    } as never,
+  });
+
+  const baseTask: ApplicationTask = {
+    task_id: "nisar-eff-page-1",
+    revision: 1,
+    category: "scene_download",
+    task_type: "nisar_subset",
+    name: "NISAR 裁剪网络字节保护",
+    provider: "NASA Earthdata",
+    dataset: "NISAR_HDF5_SUBSET",
+    status: "running",
+    done_bytes: 1_024 * 1024,
+    total_bytes: null,
+    network_bytes_received: 1_024 * 1024,
+    items_count: 1,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+  };
+
+  const view = render(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[baseTask]}
+        focusTaskRequest={{ taskId: "nisar-eff-page-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByText("NISAR_L1_PR_RSLC_001.h5") !== null);
+    assert.ok((view.container.textContent ?? "").includes("1.0 MB"));
+  });
+
+  // Refresh fails on rev 2 where the task summary has newer network_bytes_received (4.0 MB) and items_count (3).
+  // Rejected old rev 1 page (1.0 MB / total_count 1) must NOT override the newer summary values.
+  mode = "fail";
+  view.rerender(
+    <I18nProvider>
+      <DesktopDownloadDrawer
+        open
+        variant="page"
+        tasks={[
+          {
+            ...baseTask,
+            revision: 2,
+            status: "completed",
+            items_count: 3,
+            completed_items_count: 3,
+            done_bytes: 4 * 1024 * 1024,
+            network_bytes_received: 4 * 1024 * 1024,
+          },
+        ]}
+        focusTaskRequest={{ taskId: "nisar-eff-page-1", nonce: 1 }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => {
+    assert.ok(view.queryByTestId("detail-page-refresh-error") !== null);
+    const body = view.container.textContent ?? "";
+    assert.ok(body.includes("网络实收4.0 MB") || body.includes("4.0 MB"), `expected newer 4.0 MB network bytes, got: ${body}`);
+    assert.ok(body.includes("共 3") && body.includes("(3)"), `expected newer total count 3, got: ${body}`);
+  });
+});
