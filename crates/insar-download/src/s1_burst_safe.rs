@@ -2,24 +2,30 @@
 //!
 //! When a Sentinel-1 `SLC-BURST` task opts in (`s1_reconstruct_safe = true`)
 //! and every selected burst `.tiff + .xml` pair reaches completion (downloaded
-//! or locally reused), this module groups completed pairs by
-//! `(platform, mission_data_take_id)`, plans and assembles one atomic `.SAFE`
-//! directory per acquisition into the task's `output_root`, independently
-//! verifies the result, and persists canonical deliverable & stitch-outcome
-//! truth in `TaskStore` (falling back cleanly to raw bursts on any error).
+//! or locally reused), this module extracts immutable synthesis inputs under a
+//! brief `TaskStore` lock, runs XML parsing, topology planning, atomic `.SAFE`
+//! assembly, and independent verification completely outside the Store lock
+//! (with shutdown/cancellation checks before starting and between each
+//! `(platform, mission_data_take_id)` group), and re-acquires `TaskStore`
+//! briefly at the end to persist canonical deliverable & stitch-outcome truth
+//! (falling back cleanly to raw bursts on any error).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use insar_core::{DownloadOutcome, SnapshotItem, TaskLifecycleStatus};
 use insar_s1_safe::{
     assemble_safe_product, parse_asf_burst_xml_file, plan_burst_topology, validate_asset_pairs,
-    verify_safe_directory, AssembleOptions, BurstMetadata, PlannerOptions, Platform, S1SafeError,
-    XmlBurstSelector,
+    verify_safe_directory, AssembleOptions, BurstMetadata, PlannerOptions, Platform, Polarization,
+    S1SafeError, Subswath, XmlBurstSelector,
 };
 use insar_store::{StoreTaskS1SafeDeliverable, StoreTaskS1SafeDeliverablesRequest, TaskStore};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+const ASF_SLC_BURST_PREFIX: &str = "ASF::SLC-BURST::";
 
 /// Outcome of running post-download Sentinel-1 Burst → `.SAFE` synthesis.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,13 +34,72 @@ pub struct S1BurstSafeSynthesisOutcome {
     pub fallback_groups: Vec<(String, String)>,
 }
 
-/// Checks whether a completed task requested Sentinel-1 `.SAFE` reconstruction
-/// and, if not yet synthesized, performs atomic `.SAFE` assembly per
-/// `(platform, mission_data_take_id)` group.
-pub fn maybe_synthesize_completed_burst_task(
-    store: &mut TaskStore,
+/// Immutable per-burst input extracted under a brief `TaskStore` lock before
+/// dropping the lock and running heavy XML/TIFF `.SAFE` synthesis off-lock.
+#[derive(Debug, Clone)]
+pub struct BurstAssetPairInput {
+    pub source_item_id: Option<String>,
+    pub metadata: Map<String, Value>,
+    pub tiff_path: PathBuf,
+    pub xml_path: PathBuf,
+}
+
+/// Immutable synthesis inputs extracted under a brief `TaskStore` lock.
+#[derive(Debug, Clone)]
+pub struct PreparedS1BurstSafeSynthesis {
+    pub task_id: String,
+    pub output_root: PathBuf,
+    pub enforce_esd_min_bursts: bool,
+    pub pairs: Vec<BurstAssetPairInput>,
+    pub preflight_fallback_code: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSynthesisEvent {
+    status: &'static str,
+    group_key: String,
+    static_code: Option<&'static str>,
+}
+
+/// Completed off-lock synthesis result ready to be committed under a brief
+/// `TaskStore` lock.
+#[derive(Debug, Clone)]
+pub struct CompletedS1BurstSafeSynthesis {
+    pub task_id: String,
+    pub occurred_at: String,
+    events: Vec<PendingSynthesisEvent>,
+    pub outcome: S1BurstSafeSynthesisOutcome,
+}
+
+/// Strips any leading `"ASF::SLC-BURST::"` prefix case-insensitively.
+pub fn strip_asf_burst_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let prefix_len = ASF_SLC_BURST_PREFIX.len();
+    if trimmed
+        .get(..prefix_len)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ASF_SLC_BURST_PREFIX))
+    {
+        trimmed[prefix_len..].trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Stage A (runs under a brief `TaskStore` lock): checks whether `task_id` is a
+/// completed Sentinel-1 `SLC-BURST` task requesting `.SAFE` reconstruction that
+/// has not yet recorded a terminal synthesis event, and extracts immutable
+/// synthesis inputs so the caller can immediately drop `store.lock()`.
+pub fn prepare_s1_burst_safe_synthesis(
+    store: &TaskStore,
     task_id: &str,
-) -> Result<Option<S1BurstSafeSynthesisOutcome>, String> {
+) -> Result<Option<PreparedS1BurstSafeSynthesis>, String> {
+    if store
+        .is_task_tombstoned(task_id)
+        .map_err(|err| format!("check tombstone for '{task_id}': {err}"))?
+    {
+        return Ok(None);
+    }
+
     let Some(task) = store
         .load_task(task_id)
         .map_err(|err| format!("load task '{task_id}': {err}"))?
@@ -83,7 +148,6 @@ pub fn maybe_synthesize_completed_burst_task(
             })
         });
 
-    let occurred_at = utc_now_rfc3339();
     let download_snapshot = store
         .load_download_snapshot(task_id)
         .map_err(|err| format!("load download snapshot for '{task_id}': {err}"))?;
@@ -107,47 +171,72 @@ pub fn maybe_synthesize_completed_burst_task(
         .map(|item| (item.item_id.as_str(), item))
         .collect();
 
-    let pairs = match collect_burst_pairs(
+    let (pairs, preflight_fallback_code) = match collect_burst_pairs(
         &task.runtime.selected_item_ids,
         &candidate_by_id,
         &result_by_item,
         &task.snapshot.output_root,
     ) {
-        Ok(pairs) if !pairs.is_empty() => pairs,
-        Ok(_) => {
-            let _ = store.record_multiframe_synthesis_event(
-                task_id,
-                "s1_burst_safe",
-                "fallback_separate",
-                Some("all"),
-                Some("S1_BURST_SAFE_MISSING_PAIR"),
-                &occurred_at,
-            );
-            return Ok(Some(S1BurstSafeSynthesisOutcome {
-                deliverables: Vec::new(),
-                fallback_groups: vec![("all".to_owned(), "S1_BURST_SAFE_MISSING_PAIR".to_owned())],
-            }));
-        }
-        Err(code) => {
-            let _ = store.record_multiframe_synthesis_event(
-                task_id,
-                "s1_burst_safe",
-                "fallback_separate",
-                Some("all"),
-                Some(code),
-                &occurred_at,
-            );
-            return Ok(Some(S1BurstSafeSynthesisOutcome {
-                deliverables: Vec::new(),
-                fallback_groups: vec![("all".to_owned(), code.to_owned())],
-            }));
-        }
+        Ok(pairs) if !pairs.is_empty() => (pairs, None),
+        Ok(_) => (Vec::new(), Some("S1_BURST_SAFE_MISSING_PAIR")),
+        Err(code) => (Vec::new(), Some(code)),
     };
 
+    Ok(Some(PreparedS1BurstSafeSynthesis {
+        task_id: task_id.to_owned(),
+        output_root: task.snapshot.output_root,
+        enforce_esd_min_bursts,
+        pairs,
+        preflight_fallback_code,
+    }))
+}
+
+/// Stage B (runs completely OUTSIDE `store.lock()`): parses burst XMLs, plans
+/// topology, assembles atomic `.SAFE` directories per
+/// `(platform, mission_data_take_id)` group, and verifies each output.
+///
+/// Calls `should_abort()` BEFORE starting, before each XML parse, and between
+/// every `(platform, mission_data_take_id)` group; returns `None` immediately
+/// when aborted (shutdown or task cancellation/tombstone) without committing.
+pub fn execute_s1_burst_safe_synthesis<F>(
+    prepared: &PreparedS1BurstSafeSynthesis,
+    should_abort: F,
+) -> Option<CompletedS1BurstSafeSynthesis>
+where
+    F: Fn() -> bool,
+{
+    if should_abort() {
+        return None;
+    }
+
+    let occurred_at = utc_now_rfc3339();
+    if let Some(code) = prepared.preflight_fallback_code {
+        return Some(CompletedS1BurstSafeSynthesis {
+            task_id: prepared.task_id.clone(),
+            occurred_at,
+            events: vec![PendingSynthesisEvent {
+                status: "fallback_separate",
+                group_key: "all".to_owned(),
+                static_code: Some(code),
+            }],
+            outcome: S1BurstSafeSynthesisOutcome {
+                deliverables: Vec::new(),
+                fallback_groups: vec![("all".to_owned(), code.to_owned())],
+            },
+        });
+    }
+
     let mut grouped: BTreeMap<(Platform, u32), Vec<BurstMetadata>> = BTreeMap::new();
-    for (source_id_opt, tiff_path, xml_path) in pairs {
-        let selector = build_burst_selector(source_id_opt.as_deref(), &tiff_path);
-        match parse_asf_burst_xml_file(&xml_path, &tiff_path, &selector) {
+    for pair in &prepared.pairs {
+        if should_abort() {
+            return None;
+        }
+        let selector = build_burst_selector(
+            pair.source_item_id.as_deref(),
+            &pair.metadata,
+            &pair.tiff_path,
+        );
+        match parse_asf_burst_xml_file(&pair.xml_path, &pair.tiff_path, &selector) {
             Ok(meta) => {
                 grouped
                     .entry((meta.platform, meta.mission_data_take_id))
@@ -156,36 +245,40 @@ pub fn maybe_synthesize_completed_burst_task(
             }
             Err(err) => {
                 let code = map_s1_safe_error_code(&err);
-                let _ = store.record_multiframe_synthesis_event(
-                    task_id,
-                    "s1_burst_safe",
-                    "fallback_separate",
-                    Some("all"),
-                    Some(code),
-                    &occurred_at,
-                );
-                return Ok(Some(S1BurstSafeSynthesisOutcome {
-                    deliverables: Vec::new(),
-                    fallback_groups: vec![("all".to_owned(), code.to_owned())],
-                }));
+                return Some(CompletedS1BurstSafeSynthesis {
+                    task_id: prepared.task_id.clone(),
+                    occurred_at,
+                    events: vec![PendingSynthesisEvent {
+                        status: "fallback_separate",
+                        group_key: "all".to_owned(),
+                        static_code: Some(code),
+                    }],
+                    outcome: S1BurstSafeSynthesisOutcome {
+                        deliverables: Vec::new(),
+                        fallback_groups: vec![("all".to_owned(), code.to_owned())],
+                    },
+                });
             }
         }
     }
 
     let planner_options = PlannerOptions {
-        enforce_esd_min_bursts,
+        enforce_esd_min_bursts: prepared.enforce_esd_min_bursts,
         ..PlannerOptions::default()
     };
     let assemble_options = AssembleOptions::default();
 
     let mut deliverables = Vec::new();
     let mut fallback_groups = Vec::new();
+    let mut events = Vec::new();
 
     for ((platform, mission_data_take_id), bursts) in grouped {
+        if should_abort() {
+            return None;
+        }
         let group_key = format!("{}:{mission_data_take_id:06}", platform.as_str());
         let assembly_result = plan_burst_topology(bursts, &planner_options).and_then(|plan| {
-            let report =
-                assemble_safe_product(&plan, &task.snapshot.output_root, &assemble_options)?;
+            let report = assemble_safe_product(&plan, &prepared.output_root, &assemble_options)?;
             verify_safe_directory(&report.safe_dir)?;
             Ok((plan, report))
         });
@@ -207,55 +300,183 @@ pub fn maybe_synthesize_completed_burst_task(
                     subswaths: subswaths.into_iter().collect(),
                     polarizations: polarizations.into_iter().collect(),
                 });
-                let _ = store.record_multiframe_synthesis_event(
-                    task_id,
-                    "s1_burst_safe",
-                    "s1_burst_safe_completed",
-                    Some(&group_key),
-                    None,
-                    &occurred_at,
-                );
+                events.push(PendingSynthesisEvent {
+                    status: "s1_burst_safe_completed",
+                    group_key,
+                    static_code: None,
+                });
             }
             Err(err) => {
                 let code = map_s1_safe_error_code(&err);
-                let _ = store.record_multiframe_synthesis_event(
-                    task_id,
-                    "s1_burst_safe",
-                    "fallback_separate",
-                    Some(&group_key),
-                    Some(code),
-                    &occurred_at,
-                );
+                events.push(PendingSynthesisEvent {
+                    status: "fallback_separate",
+                    group_key: group_key.clone(),
+                    static_code: Some(code),
+                });
                 fallback_groups.push((group_key, code.to_owned()));
             }
         }
     }
 
-    if !deliverables.is_empty() {
+    Some(CompletedS1BurstSafeSynthesis {
+        task_id: prepared.task_id.clone(),
+        occurred_at,
+        events,
+        outcome: S1BurstSafeSynthesisOutcome {
+            deliverables,
+            fallback_groups,
+        },
+    })
+}
+
+/// Stage C (runs under a brief `TaskStore` lock): re-verifies the task is still
+/// `Completed`, not cancelled/tombstoned, and still lacks a terminal synthesis
+/// event, then commits synthesis events, `.SAFE` deliverables, and refreshed
+/// `card_summary`.
+pub fn commit_s1_burst_safe_synthesis(
+    store: &mut TaskStore,
+    completed: CompletedS1BurstSafeSynthesis,
+) -> Result<Option<S1BurstSafeSynthesisOutcome>, String> {
+    let task_id = completed.task_id.as_str();
+    if store
+        .is_task_tombstoned(task_id)
+        .map_err(|err| format!("check tombstone for '{task_id}': {err}"))?
+    {
+        return Ok(None);
+    }
+
+    let Some(runtime) = store
+        .load_scheduler_control_runtime(task_id)
+        .map_err(|err| format!("load runtime for '{task_id}': {err}"))?
+    else {
+        return Ok(None);
+    };
+    if runtime.status != TaskLifecycleStatus::Completed {
+        return Ok(None);
+    }
+
+    if store
+        .has_s1_burst_safe_synthesis_event(task_id)
+        .map_err(|err| format!("check S1 SAFE synthesis event for '{task_id}': {err}"))?
+    {
+        return Ok(None);
+    }
+
+    for event in &completed.events {
+        let _ = store.record_multiframe_synthesis_event(
+            task_id,
+            "s1_burst_safe",
+            event.status,
+            Some(&event.group_key),
+            event.static_code,
+            &completed.occurred_at,
+        );
+    }
+
+    if !completed.outcome.deliverables.is_empty() {
         let request = StoreTaskS1SafeDeliverablesRequest {
             task_id: task_id.to_owned(),
-            deliverables: deliverables.clone(),
-            occurred_at,
+            deliverables: completed.outcome.deliverables.clone(),
+            occurred_at: completed.occurred_at,
         };
         let _ = store.record_task_s1_safe_deliverables(&request);
     }
 
-    Ok(Some(S1BurstSafeSynthesisOutcome {
-        deliverables,
-        fallback_groups,
-    }))
+    Ok(Some(completed.outcome))
 }
 
-type BurstAssetPair = (Option<String>, PathBuf, PathBuf);
+/// Runs prepared `.SAFE` synthesis completely outside `store.lock()`, checking
+/// `stopping` and task cancellation/tombstone before starting and between each
+/// `(platform, mission_data_take_id)` group, and briefly re-acquires
+/// `store.lock()` only at the end to commit results.
+pub fn run_prepared_synthesis_off_lock(
+    store: &Arc<Mutex<TaskStore>>,
+    prepared: PreparedS1BurstSafeSynthesis,
+    stopping: &AtomicBool,
+    in_flight: &Mutex<HashSet<String>>,
+) -> Result<Option<S1BurstSafeSynthesisOutcome>, String> {
+    struct InFlightGuard<'a> {
+        task_id: String,
+        in_flight: &'a Mutex<HashSet<String>>,
+    }
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.in_flight.lock() {
+                guard.remove(&self.task_id);
+            }
+        }
+    }
+
+    let _guard = InFlightGuard {
+        task_id: prepared.task_id.clone(),
+        in_flight,
+    };
+
+    let task_id_for_check = prepared.task_id.clone();
+    let should_abort = || {
+        if stopping.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok(store_guard) = store.lock() else {
+            return true;
+        };
+        if store_guard
+            .is_task_tombstoned(&task_id_for_check)
+            .unwrap_or(true)
+        {
+            return true;
+        }
+        match store_guard.load_scheduler_control_runtime(&task_id_for_check) {
+            Ok(Some(rt)) => rt.status != TaskLifecycleStatus::Completed,
+            _ => true,
+        }
+    };
+
+    let Some(completed) = execute_s1_burst_safe_synthesis(&prepared, should_abort) else {
+        return Ok(None);
+    };
+
+    if stopping.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+
+    let mut store_guard = store
+        .lock()
+        .map_err(|_| "store mutex poisoned during S1 SAFE commit".to_owned())?;
+    commit_s1_burst_safe_synthesis(&mut store_guard, completed)
+}
+
+/// Synchronous convenience entry point for direct unit/integration tests that
+/// already hold `&mut TaskStore`.
+pub fn maybe_synthesize_completed_burst_task(
+    store: &mut TaskStore,
+    task_id: &str,
+) -> Result<Option<S1BurstSafeSynthesisOutcome>, String> {
+    let Some(prepared) = prepare_s1_burst_safe_synthesis(store, task_id)? else {
+        return Ok(None);
+    };
+    let Some(completed) = execute_s1_burst_safe_synthesis(&prepared, || false) else {
+        return Ok(None);
+    };
+    commit_s1_burst_safe_synthesis(store, completed)
+}
 
 fn collect_burst_pairs(
     selected_item_ids: &[String],
     candidate_by_id: &HashMap<&str, &SnapshotItem>,
     result_by_item: &HashMap<&str, &insar_core::DownloadItemResult>,
     output_root: &Path,
-) -> Result<Vec<BurstAssetPair>, &'static str> {
-    let mut by_source: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
+) -> Result<Vec<BurstAssetPairInput>, &'static str> {
+    struct SourcePairBuilder {
+        tiff: Option<PathBuf>,
+        xml: Option<PathBuf>,
+        tiff_meta: Option<Map<String, Value>>,
+        xml_meta: Option<Map<String, Value>>,
+    }
+
+    let mut by_source: BTreeMap<String, SourcePairBuilder> = BTreeMap::new();
     let mut ungrouped_paths: Vec<PathBuf> = Vec::new();
+    let mut ungrouped_meta_by_path: HashMap<PathBuf, Map<String, Value>> = HashMap::new();
     let mut saw_source_grouping = false;
 
     for item_id in selected_item_ids {
@@ -286,24 +507,46 @@ fn collect_burst_pairs(
             .filter(|s| !s.is_empty())
         {
             saw_source_grouping = true;
-            let entry = by_source
-                .entry(source_id.to_owned())
-                .or_insert((None, None));
+            let entry =
+                by_source
+                    .entry(source_id.to_owned())
+                    .or_insert_with(|| SourcePairBuilder {
+                        tiff: None,
+                        xml: None,
+                        tiff_meta: None,
+                        xml_meta: None,
+                    });
             if ext == "xml" {
-                entry.1 = Some(path);
+                entry.xml = Some(path);
+                entry.xml_meta = Some(candidate.metadata.clone());
             } else {
-                entry.0 = Some(path);
+                entry.tiff = Some(path);
+                entry.tiff_meta = Some(candidate.metadata.clone());
             }
         } else {
+            ungrouped_meta_by_path.insert(path.clone(), candidate.metadata.clone());
             ungrouped_paths.push(path);
         }
     }
 
     let mut pairs = Vec::new();
     if saw_source_grouping {
-        for (source_id, (tiff_opt, xml_opt)) in by_source {
-            match (tiff_opt, xml_opt) {
-                (Some(tiff), Some(xml)) => pairs.push((Some(source_id), tiff, xml)),
+        for (source_id, builder) in by_source {
+            match (builder.tiff, builder.xml) {
+                (Some(tiff), Some(xml)) => {
+                    let mut metadata = builder.xml_meta.unwrap_or_default();
+                    if let Some(tiff_meta) = builder.tiff_meta {
+                        for (k, v) in tiff_meta {
+                            metadata.insert(k, v);
+                        }
+                    }
+                    pairs.push(BurstAssetPairInput {
+                        source_item_id: Some(source_id),
+                        metadata,
+                        tiff_path: tiff,
+                        xml_path: xml,
+                    });
+                }
                 _ => return Err("S1_BURST_SAFE_MISSING_PAIR"),
             }
         }
@@ -313,7 +556,21 @@ fn collect_burst_pairs(
         let validated =
             validate_asset_pairs(&ungrouped_paths).map_err(|_| "S1_BURST_SAFE_MISSING_PAIR")?;
         for pair in validated {
-            pairs.push((None, pair.tiff_path, pair.xml_path));
+            let mut metadata = ungrouped_meta_by_path
+                .get(&pair.xml_path)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(tiff_meta) = ungrouped_meta_by_path.get(&pair.tiff_path) {
+                for (k, v) in tiff_meta {
+                    metadata.insert(k.clone(), v.clone());
+                }
+            }
+            pairs.push(BurstAssetPairInput {
+                source_item_id: None,
+                metadata,
+                tiff_path: pair.tiff_path,
+                xml_path: pair.xml_path,
+            });
         }
     }
 
@@ -352,18 +609,123 @@ fn resolve_completed_item_path(
     None
 }
 
-fn build_burst_selector(source_id: Option<&str>, tiff_path: &Path) -> XmlBurstSelector {
+fn merge_selector(target: &mut XmlBurstSelector, incoming: XmlBurstSelector) {
+    if target.subswath.is_none() {
+        target.subswath = incoming.subswath;
+    }
+    if target.polarization.is_none() {
+        target.polarization = incoming.polarization;
+    }
+    if target.relative_burst_id.is_none() {
+        target.relative_burst_id = incoming.relative_burst_id;
+    }
+    if target.full_burst_id.is_none() {
+        target.full_burst_id = incoming.full_burst_id;
+    }
+    if target.burst_index.is_none() {
+        target.burst_index = incoming.burst_index;
+    }
+    if target.azimuth_time.is_none() {
+        target.azimuth_time = incoming.azimuth_time;
+    }
+}
+
+fn merge_selector_from_id(target: &mut XmlBurstSelector, raw: &str) {
+    let stripped = strip_asf_burst_prefix(raw);
+    if stripped.is_empty() {
+        return;
+    }
+    if let Ok(parsed) = XmlBurstSelector::from_burst_id(stripped) {
+        merge_selector(target, parsed);
+    }
+}
+
+fn apply_metadata_selector_fields(target: &mut XmlBurstSelector, obj: &Map<String, Value>) {
+    for key in ["full_burst_id", "product_id", "scene_id"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            merge_selector_from_id(target, raw);
+        }
+    }
+    if target.burst_index.is_none() {
+        if let Some(idx) = obj.get("burst_index").and_then(Value::as_u64) {
+            if let Ok(idx_usize) = usize::try_from(idx) {
+                target.burst_index = Some(idx_usize);
+            }
+        }
+    }
+    if target.relative_burst_id.is_none() {
+        if let Some(rel) = obj.get("relative_burst_id").and_then(Value::as_u64) {
+            if let Ok(rel_u32) = u32::try_from(rel) {
+                target.relative_burst_id = Some(rel_u32);
+            }
+        }
+    }
+    if target.subswath.is_none() {
+        if let Some(sw) = obj
+            .get("subswath")
+            .and_then(Value::as_str)
+            .and_then(|s| Subswath::parse(s).ok())
+        {
+            target.subswath = Some(sw);
+        }
+    }
+    if target.polarization.is_none() {
+        if let Some(pol) = obj
+            .get("polarization")
+            .and_then(Value::as_str)
+            .and_then(|s| Polarization::parse(s).ok())
+        {
+            target.polarization = Some(pol);
+        }
+    }
+}
+
+/// Builds an unambiguous `XmlBurstSelector` for both synthetic and real
+/// production ASF burst layouts (`ASF::SLC-BURST::<native_id>`,
+/// `<output_root>/<native_id>/<N>.tiff`, and structured candidate metadata).
+pub fn build_burst_selector(
+    source_id: Option<&str>,
+    metadata: &Map<String, Value>,
+    tiff_path: &Path,
+) -> XmlBurstSelector {
+    let mut sel = XmlBurstSelector::default();
+
+    // (a) Stripped `source_item_id` (e.g., `ASF::SLC-BURST::S1A_135523_IW1_...`).
     if let Some(raw) = source_id {
-        if let Ok(sel) = XmlBurstSelector::from_burst_id(raw) {
-            return sel;
-        }
+        merge_selector_from_id(&mut sel, raw);
     }
+
+    // (b) Candidate metadata (`product_id`, `scene_id`, `full_burst_id`,
+    //     `burst.*`, `polarization`, `subswath`, `relative_burst_id`, `burst_index`).
+    if let Some(burst_obj) = metadata.get("burst").and_then(Value::as_object) {
+        apply_metadata_selector_fields(&mut sel, burst_obj);
+    }
+    apply_metadata_selector_fields(&mut sel, metadata);
+
+    // (c) Parent directory name (`<output_root>/<native_burst_id>/0.tiff`).
+    if let Some(parent_name) = tiff_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        merge_selector_from_id(&mut sel, parent_name);
+    }
+
+    // (d) File stem: numeric (`0.tiff` -> `burst_index: Some(0)`) or burst ID.
     if let Some(stem) = tiff_path.file_stem().and_then(|s| s.to_str()) {
-        if let Ok(sel) = XmlBurstSelector::from_burst_id(stem) {
-            return sel;
+        let trimmed = stem.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = trimmed.parse::<usize>() {
+                if sel.burst_index.is_none() {
+                    sel.burst_index = Some(idx);
+                }
+            }
+        } else {
+            merge_selector_from_id(&mut sel, trimmed);
         }
     }
-    XmlBurstSelector::default()
+
+    sel
 }
 
 fn map_s1_safe_error_code(err: &S1SafeError) -> &'static str {
@@ -418,6 +780,7 @@ fn format_unix_seconds_utc(total_secs: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let year = y + if m <= 2 { 1 } else { 0 };
+
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

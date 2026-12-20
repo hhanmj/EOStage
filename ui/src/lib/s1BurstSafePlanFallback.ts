@@ -22,7 +22,7 @@ const BURST_ID_RE =
   /^(S1[A-D]?)[-_](\d+)[-_](IW[123])[-_](\d{8})T(\d{6})[-_](VV|VH|HH|HV)[-_][A-Za-z0-9]+(?:-BURST)?$/i;
 
 function parseLocalBurst(input: DesktopS1BurstSafePlanBurstInput): ParsedLocalBurst | null {
-  const id = input.burst_id.trim();
+  const id = input.burst_id.trim().replace(/^ASF::SLC-BURST::/i, "").trim();
   if (!id) return null;
   const match = BURST_ID_RE.exec(id);
   if (match) {
@@ -252,5 +252,30 @@ export function computeLocalS1BurstSafePlan(
     sbas_tracks,
     requires_paired_assets: true,
     unparseable_burst_ids,
+  };
+}
+
+/**
+ * When Sentinel-1 `.SAFE` reconstruction is enabled with `duplicatePolicy === "skip"`,
+ * keep all selected burst IDs in `itemIds` (with `reacquire_requested: false`) so
+ * scheduler D3 `local_scan` reuses existing on-disk bursts in-task (`Skipped`) and
+ * assembles the complete `.SAFE` without false `S1_BURST_SAFE_GAP` or 0-item aborts.
+ */
+export function resolveS1SafeDuplicateSkipSelection(params: {
+  candidateProductIds: string[];
+  resolvedItemIds: string[];
+  resolvedSkipIds: string[];
+  reconstructSafe: boolean;
+  duplicatePolicy: string;
+}): { itemIds: string[]; skipIds: string[] } {
+  if (params.reconstructSafe && params.duplicatePolicy === "skip") {
+    return {
+      itemIds: [...params.candidateProductIds],
+      skipIds: [],
+    };
+  }
+  return {
+    itemIds: params.resolvedItemIds,
+    skipIds: params.resolvedSkipIds,
   };
 }

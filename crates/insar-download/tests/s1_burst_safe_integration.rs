@@ -518,3 +518,314 @@ fn burst_gap_falls_back_cleanly_and_preserves_raw_burst_pairs() {
     assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
     assert_eq!(stitch.status, TaskCardSummaryStitchStatus::FallbackSeparate);
 }
+
+#[test]
+fn off_lock_synthesis_does_not_hold_store_lock_and_honors_stopping_flag() {
+    use insar_download::s1_burst_safe::{
+        prepare_s1_burst_safe_synthesis, run_prepared_synthesis_off_lock,
+    };
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
+
+    let root = make_temp_dir("off_lock_and_stopping");
+    let db_path = root.join("store.sqlite");
+    let output_root = root.join("output");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b2_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135523u32, "2025-05-01T10:09:31.000000", 103.0f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b2_tiff = output_root.join(format!("{b2_id}.tiff"));
+    let b2_xml = output_root.join(format!("{b2_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b2_tiff, 16, 8, 20);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-off-lock",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff.clone(), b1_xml.clone()),
+            (b2_id.clone(), b2_tiff.clone(), b2_xml.clone()),
+        ],
+    );
+    let prepared = prepare_s1_burst_safe_synthesis(&store, "task-s1-safe-off-lock")
+        .expect("prepare should succeed")
+        .expect("task should be eligible for synthesis");
+
+    let shared_store = Arc::new(Mutex::new(store));
+    let in_flight = Arc::new(Mutex::new(HashSet::new()));
+
+    // (a) When `stopping == true`, synthesis is skipped cleanly with zero disk writes or events.
+    let stopping_true = AtomicBool::new(true);
+    in_flight
+        .lock()
+        .unwrap()
+        .insert("task-s1-safe-off-lock".to_owned());
+    let skipped = run_prepared_synthesis_off_lock(
+        &shared_store,
+        prepared.clone(),
+        &stopping_true,
+        &in_flight,
+    )
+    .expect("stopping synthesis should return Ok");
+    assert!(skipped.is_none(), "stopping=true must skip synthesis");
+    assert!(
+        !in_flight.lock().unwrap().contains("task-s1-safe-off-lock"),
+        "in-flight guard must release on early abort"
+    );
+    assert!(
+        !shared_store
+            .lock()
+            .unwrap()
+            .has_s1_burst_safe_synthesis_event("task-s1-safe-off-lock")
+            .unwrap(),
+        "stopping=true must not record synthesis event"
+    );
+
+    // (b) When `stopping == false`, synthesis runs off-lock so concurrent Store reads succeed without blocking.
+    let stopping_false = Arc::new(AtomicBool::new(false));
+    in_flight
+        .lock()
+        .unwrap()
+        .insert("task-s1-safe-off-lock".to_owned());
+    let store_for_worker = Arc::clone(&shared_store);
+    let stopping_for_worker = Arc::clone(&stopping_false);
+    let in_flight_for_worker = Arc::clone(&in_flight);
+    let worker = std::thread::spawn(move || {
+        run_prepared_synthesis_off_lock(
+            &store_for_worker,
+            prepared,
+            &stopping_for_worker,
+            &in_flight_for_worker,
+        )
+    });
+
+    // Perform concurrent Store reads while the worker executes.
+    for _ in 0..5 {
+        let guard = shared_store.lock().expect("concurrent store read");
+        let _ = guard.load_task("task-s1-safe-off-lock").unwrap();
+    }
+
+    let outcome = worker
+        .join()
+        .expect("worker thread")
+        .expect("off-lock synthesis result")
+        .expect("off-lock synthesis outcome");
+    assert_eq!(outcome.deliverables.len(), 1);
+    verify_safe_directory(Path::new(&outcome.deliverables[0].path))
+        .expect("off-lock assembled .SAFE must pass verification");
+}
+
+#[test]
+fn scheduler_startup_recovery_synthesizes_stranded_completed_task() {
+    use insar_download::{DownloadScheduler, DownloadWork, DownloadWorker, WorkerControl};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct NoopWorker;
+    impl DownloadWorker for NoopWorker {
+        fn execute(
+            &self,
+            _work: DownloadWork,
+            _control: WorkerControl,
+            _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+        ) -> DownloadItemResult {
+            unreachable!("startup recovery test must not invoke download worker")
+        }
+    }
+
+    let root = make_temp_dir("startup_recovery");
+    let db_path = root.join("store.sqlite");
+    let output_root = root.join("output");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b2_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135523u32, "2025-05-01T10:09:31.000000", 103.0f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b2_tiff = output_root.join(format!("{b2_id}.tiff"));
+    let b2_xml = output_root.join(format!("{b2_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b2_tiff, 16, 8, 20);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-stranded",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff.clone(), b1_xml.clone()),
+            (b2_id.clone(), b2_tiff.clone(), b2_xml.clone()),
+        ],
+    );
+    // Confirm the task starts stranded (Completed, no synthesis event yet, Planned card summary).
+    assert!(!store
+        .has_s1_burst_safe_synthesis_event("task-s1-safe-stranded")
+        .unwrap());
+    drop(store);
+
+    let scheduler =
+        DownloadScheduler::start(&db_path, Arc::new(NoopWorker), Duration::from_millis(25))
+            .expect("start scheduler");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut recovered = false;
+    while Instant::now() < deadline {
+        if TaskStore::open(&db_path)
+            .unwrap()
+            .has_s1_burst_safe_synthesis_event("task-s1-safe-stranded")
+            .unwrap()
+        {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    scheduler.shutdown();
+
+    assert!(
+        recovered,
+        "scheduler startup recovery must synthesize stranded Completed s1_reconstruct_safe task"
+    );
+    let restore = TaskStore::open(&db_path)
+        .unwrap()
+        .core_restore(true)
+        .unwrap();
+    let stitch = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-stranded")
+        .and_then(|t| t.card_summary.as_ref())
+        .and_then(|cs| cs.stitch_outcome.as_ref())
+        .expect("stitch_outcome must exist after startup recovery");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+    assert!(stitch.has_canonical_output);
+}
+
+#[test]
+fn production_asf_slc_burst_prefix_and_numeric_stem_multi_product_xml_synthesizes_safe() {
+    let root = make_temp_dir("production_layout");
+    let db_path = root.join("store.sqlite");
+    let output_root = root.join("output");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let native_b1 = "S1A_135522_IW2_20250501T100928_VV_E764-BURST";
+    let native_b2 = "S1A_135523_IW2_20250501T100931_VV_E764-BURST";
+
+    // Build a real multi-<product> (IW1 + IW2 + IW3) multi-<burst> ASF <content> XML.
+    let strip_decl = |xml: &str| -> String {
+        let start = xml.find("<metadata>").expect("metadata start");
+        let end = xml.rfind("</metadata>").expect("metadata end") + "</metadata>".len();
+        xml[start..end].to_owned()
+    };
+    let iw1_prod = strip_decl(&build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &[
+            (135520u32, "2025-05-01T10:09:22.000000", 94.0f64),
+            (135521u32, "2025-05-01T10:09:25.000000", 97.0f64),
+        ],
+        8,
+        16,
+    ));
+    let iw2_prod = strip_decl(&build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW2,
+        Polarization::VV,
+        &[
+            (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+            (135523u32, "2025-05-01T10:09:31.000000", 103.0f64),
+        ],
+        8,
+        16,
+    ));
+    let iw3_prod = strip_decl(&build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW3,
+        Polarization::VV,
+        &[
+            (135524u32, "2025-05-01T10:09:34.000000", 106.0f64),
+            (135525u32, "2025-05-01T10:09:37.000000", 109.0f64),
+        ],
+        8,
+        16,
+    ));
+    let multi_product_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><content>{iw1_prod}{iw2_prod}{iw3_prod}</content>"
+    );
+
+    // Exact production disk layout: <output_root>/<native_burst_id>/0.tiff + 0.xml
+    let b1_dir = output_root.join(native_b1);
+    let b2_dir = output_root.join(native_b2);
+    fs::create_dir_all(&b1_dir).unwrap();
+    fs::create_dir_all(&b2_dir).unwrap();
+    let b1_tiff = b1_dir.join("0.tiff");
+    let b1_xml = b1_dir.join("0.xml");
+    let b2_tiff = b2_dir.join("1.tiff");
+    let b2_xml = b2_dir.join("1.xml");
+    write_cint16_tiff(&b1_tiff, 16, 8, 11);
+    write_cint16_tiff(&b2_tiff, 16, 8, 22);
+    fs::write(&b1_xml, &multi_product_xml).unwrap();
+    fs::write(&b2_xml, &multi_product_xml).unwrap();
+
+    // Exact production source_item_id with "ASF::SLC-BURST::" prefix.
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-prod-shape",
+        &output_root,
+        &[
+            (format!("ASF::SLC-BURST::{native_b1}"), b1_tiff, b1_xml),
+            (format!("ASF::SLC-BURST::{native_b2}"), b2_tiff, b2_xml),
+        ],
+    );
+
+    let outcome = maybe_synthesize_completed_burst_task(&mut store, "task-s1-safe-prod-shape")
+        .expect("production shape synthesis must succeed")
+        .expect("synthesis outcome");
+    assert!(
+        outcome.fallback_groups.is_empty(),
+        "unexpected fallbacks: {:?}",
+        outcome.fallback_groups
+    );
+    assert_eq!(outcome.deliverables.len(), 1);
+    assert_eq!(outcome.deliverables[0].burst_count, 2);
+    assert_eq!(outcome.deliverables[0].subswaths, vec!["IW2"]);
+    assert_eq!(outcome.deliverables[0].polarizations, vec!["VV"]);
+    verify_safe_directory(Path::new(&outcome.deliverables[0].path))
+        .expect("production-shape .SAFE must pass verification");
+}

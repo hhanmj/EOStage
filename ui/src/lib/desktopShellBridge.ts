@@ -391,6 +391,7 @@ export type DesktopS1BurstSafePlanBurstInput = {
 export type DesktopS1BurstSafePlanRequest = {
   selected_bursts: DesktopS1BurstSafePlanBurstInput[];
   candidate_batch_bursts?: DesktopS1BurstSafePlanBurstInput[];
+  source_batch_id?: string | null;
   enforce_esd_min_bursts?: boolean;
 };
 

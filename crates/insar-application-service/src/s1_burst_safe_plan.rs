@@ -44,6 +44,8 @@ pub struct S1BurstSafePlanRequest {
     #[serde(default)]
     pub candidate_batch_bursts: Vec<S1BurstSafePlanBurstInput>,
     #[serde(default)]
+    pub source_batch_id: Option<String>,
+    #[serde(default)]
     pub enforce_esd_min_bursts: bool,
 }
 
@@ -102,8 +104,23 @@ struct NormalizedBurst {
     group_key: String,
 }
 
+const ASF_SLC_BURST_PREFIX: &str = "ASF::SLC-BURST::";
+
+fn strip_asf_burst_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let prefix_len = ASF_SLC_BURST_PREFIX.len();
+    if trimmed
+        .get(..prefix_len)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ASF_SLC_BURST_PREFIX))
+    {
+        trimmed[prefix_len..].trim()
+    } else {
+        trimmed
+    }
+}
+
 fn normalize_burst(input: &S1BurstSafePlanBurstInput) -> Option<NormalizedBurst> {
-    let trimmed_id = input.burst_id.trim();
+    let trimmed_id = strip_asf_burst_prefix(&input.burst_id);
     if trimmed_id.is_empty() {
         return None;
     }
@@ -374,6 +391,7 @@ mod tests {
                 burst("S1A_135522_IW1_20230502T100928_VV_E764-BURST"),
                 burst("S1A_135526_IW1_20230502T100940_VV_E764-BURST"),
             ],
+            source_batch_id: None,
             enforce_esd_min_bursts: false,
         };
         let report = plan_s1_burst_safe(&req);
@@ -392,6 +410,29 @@ mod tests {
     }
 
     #[test]
+    fn strips_asf_slc_burst_prefix_case_insensitively() {
+        let req = S1BurstSafePlanRequest {
+            selected_bursts: vec![burst(
+                "ASF::SLC-BURST::S1A_135523_IW1_20230502T100931_VV_E764-BURST",
+            )],
+            candidate_batch_bursts: vec![
+                burst("asf::slc-burst::S1A_135524_IW1_20230502T100934_VV_E764-BURST"),
+                burst("ASF::SLC-BURST::S1A_135523_IW1_20230502T100931_VV_E764-BURST"),
+            ],
+            source_batch_id: None,
+            enforce_esd_min_bursts: false,
+        };
+        let report = plan_s1_burst_safe(&req);
+        assert_eq!(report.selected_burst_count, 1);
+        assert!(report.unparseable_burst_ids.is_empty());
+        assert_eq!(report.esd_warnings.len(), 1);
+        assert_eq!(
+            report.esd_warnings[0].suggested_neighbor_burst_ids,
+            vec!["S1A_135524_IW1_20230502T100934_VV_E764-BURST".to_owned()]
+        );
+    }
+
+    #[test]
     fn computes_sbas_common_stack_and_surfaces_incomplete_dates() {
         let req = S1BurstSafePlanRequest {
             selected_bursts: vec![
@@ -405,6 +446,7 @@ mod tests {
                 burst("S1A_135523_IW1_20230526T100931_VV_B222-BURST"),
             ],
             candidate_batch_bursts: Vec::new(),
+            source_batch_id: None,
             enforce_esd_min_bursts: false,
         };
         let report = plan_s1_burst_safe(&req);

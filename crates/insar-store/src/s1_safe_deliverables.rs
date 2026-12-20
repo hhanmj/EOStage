@@ -173,6 +173,41 @@ impl TaskStore {
         )?;
         Ok(found != 0)
     }
+
+    /// Lists completed, non-tombstoned tasks that requested Sentinel-1 `.SAFE`
+    /// reconstruction (`s1_reconstruct_safe`) and still lack a terminal
+    /// synthesis event (`s1_burst_safe_completed` or `s1_burst_safe_fallback`).
+    /// Used by scheduler startup recovery so a shutdown or crash right after
+    /// the last burst item finishes never strands `stitch_outcome` in `Planned`.
+    pub fn list_completed_tasks_pending_s1_burst_safe_synthesis(
+        &self,
+    ) -> Result<Vec<String>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT r.task_id \
+             FROM task_runtime r \
+             JOIN task_snapshots s ON s.task_id = r.task_id \
+             WHERE r.status = 'completed' \
+               AND s.snapshot_json LIKE '%s1_reconstruct_safe%' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM task_tombstones t WHERE t.task_id = r.task_id \
+               ) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM task_events e \
+                   WHERE e.task_id = r.task_id \
+                     AND e.event_type IN ('s1_burst_safe_completed', 's1_burst_safe_fallback') \
+               ) \
+             ORDER BY r.updated_at ASC, r.task_id ASC",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut pending = Vec::new();
+        for row in rows {
+            let task_id = row?;
+            if crate::core_restore::task_is_actionable(&self.connection, &task_id)? {
+                pending.push(task_id);
+            }
+        }
+        Ok(pending)
+    }
 }
 
 /// Latest recorded reconstructed `.SAFE` deliverables of one task.

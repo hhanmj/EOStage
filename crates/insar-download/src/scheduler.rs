@@ -1559,6 +1559,7 @@ enum Message {
         response: mpsc::SyncSender<Result<bool, NisarExecutionAnchorAuthorityError>>,
     },
     Finished(DownloadItemResult),
+    S1SafeFinished(String),
     Shutdown,
 }
 
@@ -1588,6 +1589,101 @@ impl PendingCancelledFinish {
             persisted: false,
             restored: false,
         }
+    }
+}
+
+/// Checks shutdown & per-task in-flight guard under a brief Store lock and
+/// extracts immutable Sentinel-1 Burst -> `.SAFE` synthesis inputs so heavy
+/// XML/TIFF assembly can run completely outside `store.lock()`.
+fn try_prepare_s1_safe_for_task(
+    store: &TaskStore,
+    task_id: &str,
+    stopping: &AtomicBool,
+    in_flight: &Mutex<std::collections::HashSet<String>>,
+) -> Option<crate::s1_burst_safe::PreparedS1BurstSafeSynthesis> {
+    if stopping.load(Ordering::SeqCst) {
+        return None;
+    }
+    {
+        let guard = in_flight.lock().ok()?;
+        if guard.contains(task_id) {
+            return None;
+        }
+    }
+    match crate::s1_burst_safe::prepare_s1_burst_safe_synthesis(store, task_id) {
+        Ok(Some(prepared)) => {
+            let mut guard = in_flight.lock().ok()?;
+            if guard.insert(prepared.task_id.clone()) {
+                Some(prepared)
+            } else {
+                None
+            }
+        }
+        Ok(None) | Err(_) => None,
+    }
+}
+
+/// Spawns a bounded background thread to run Sentinel-1 Burst -> `.SAFE`
+/// synthesis completely outside `store.lock()` and off the coordinator thread.
+fn spawn_s1_safe_synthesis_worker(
+    store: SharedTaskStore,
+    prepared: crate::s1_burst_safe::PreparedS1BurstSafeSynthesis,
+    stopping: Arc<AtomicBool>,
+    in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
+    workers: &mut HashMap<String, JoinHandle<()>>,
+    sender: Sender<Message>,
+) {
+    let task_id = prepared.task_id.clone();
+    let task_id_for_worker = task_id.clone();
+    let handle = thread::spawn(move || {
+        let _ = crate::s1_burst_safe::run_prepared_synthesis_off_lock(
+            &store, prepared, &stopping, &in_flight,
+        );
+        let _ = sender.send(Message::S1SafeFinished(task_id_for_worker));
+    });
+    if let Some(prev) = workers.insert(task_id, handle) {
+        let _ = prev.join();
+    }
+}
+
+/// On scheduler startup, recovers any `Completed` task with
+/// `s1_reconstruct_safe = true` that still lacks a terminal synthesis event so
+/// a crash or shutdown right after the last burst item finishes never strands
+/// `stitch_outcome` in `Planned`.
+fn recover_pending_s1_safe_tasks(
+    store: &SharedTaskStore,
+    stopping: &Arc<AtomicBool>,
+    in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
+    workers: &mut HashMap<String, JoinHandle<()>>,
+    sender: &Sender<Message>,
+) {
+    if stopping.load(Ordering::SeqCst) {
+        return;
+    }
+    let prepared_batch: Vec<crate::s1_burst_safe::PreparedS1BurstSafeSynthesis> = {
+        let Ok(store_guard) = store.lock() else {
+            return;
+        };
+        let Ok(task_ids) = store_guard.list_completed_tasks_pending_s1_burst_safe_synthesis()
+        else {
+            return;
+        };
+        task_ids
+            .into_iter()
+            .filter_map(|task_id| {
+                try_prepare_s1_safe_for_task(&store_guard, &task_id, stopping, in_flight)
+            })
+            .collect()
+    };
+    for prepared in prepared_batch {
+        spawn_s1_safe_synthesis_worker(
+            Arc::clone(store),
+            prepared,
+            Arc::clone(stopping),
+            Arc::clone(in_flight),
+            workers,
+            sender.clone(),
+        );
     }
 }
 
@@ -2402,6 +2498,16 @@ fn coordinate(
     let mut tail_retries = TailRetryBookkeeping::default();
     let mut pending_cancelled: HashMap<(String, String), PendingCancelledFinish> = HashMap::new();
     restore_pending_cancelled_finishes(&store, &mut pending_cancelled, &mut finish_backoff);
+    let s1_safe_in_flight: Arc<Mutex<std::collections::HashSet<String>>> =
+        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let mut s1_safe_workers: HashMap<String, JoinHandle<()>> = HashMap::new();
+    recover_pending_s1_safe_tasks(
+        &store,
+        &control.stopping,
+        &s1_safe_in_flight,
+        &mut s1_safe_workers,
+        &sender,
+    );
     let mut orbit_gate = OrbitRecheckGate::default();
     let mut disk = CoordinatorDiskGuard::new_with_timeout(
         Arc::clone(&control.disk_probe),
@@ -2449,7 +2555,16 @@ fn coordinate(
                 for (_, worker) in running.drain() {
                     let _ = worker.handle.join();
                 }
+                for (_, handle) in s1_safe_workers.drain() {
+                    let _ = handle.join();
+                }
                 return;
+            }
+            Ok(Message::S1SafeFinished(task_id)) => {
+                if let Some(handle) = s1_safe_workers.remove(&task_id) {
+                    let _ = handle.join();
+                }
+                false
             }
             Ok(Message::Progress(progress)) => {
                 // Evaluated strictly from cached free space (no blocking probe
@@ -2476,25 +2591,41 @@ fn coordinate(
                 false
             }
             Ok(Message::LocalScanReport(report)) => {
-                if let Ok(mut store) = store.lock() {
-                    let released = commit_local_scan_report(&mut store, &report);
+                let prepared_s1_safe = if let Ok(mut store_guard) = store.lock() {
+                    let released = commit_local_scan_report(&mut store_guard, &report);
                     scans.report(&report, released);
                     record_local_scan_progress(
-                        &mut store,
+                        &mut store_guard,
                         &report,
                         scans.scan_pending(&report.task_id),
                     );
-                    if store
+                    if store_guard
                         .load_scheduler_control_runtime(&report.task_id)
                         .ok()
                         .flatten()
                         .is_some_and(|rt| rt.status == TaskLifecycleStatus::Completed)
                     {
-                        let _ = crate::s1_burst_safe::maybe_synthesize_completed_burst_task(
-                            &mut store,
+                        try_prepare_s1_safe_for_task(
+                            &store_guard,
                             &report.task_id,
-                        );
+                            &control.stopping,
+                            &s1_safe_in_flight,
+                        )
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(prepared) = prepared_s1_safe {
+                    spawn_s1_safe_synthesis_worker(
+                        Arc::clone(&store),
+                        prepared,
+                        Arc::clone(&control.stopping),
+                        Arc::clone(&s1_safe_in_flight),
+                        &mut s1_safe_workers,
+                        sender.clone(),
+                    );
                 }
                 true
             }
@@ -2705,7 +2836,9 @@ fn coordinate(
                     .as_ref()
                     .map(|(_, _, _, revision)| *revision);
                 let cached_snapshot = finished_worker.map(|(snapshot, _, _, _)| snapshot);
-                let scheduled_directly = if result.outcome == DownloadOutcome::Cancelled {
+                let (scheduled_directly, prepared_s1_safe) = if result.outcome
+                    == DownloadOutcome::Cancelled
+                {
                     if let Some(started_revision) = finished_revision {
                         let key = (result.task_id.clone(), result.item_id.clone());
                         finish_backoff.blocked.insert(key.clone());
@@ -2720,7 +2853,7 @@ fn coordinate(
                             .blocked
                             .insert((result.task_id.clone(), result.item_id.clone()));
                     }
-                    false
+                    (false, None)
                 } else if let Ok(mut store) = store.lock() {
                     // Orbit scheduled-fetch S3 (§3.4): an ORB002 finish is a
                     // "not published yet" verdict, not a failure. When the
@@ -2754,7 +2887,7 @@ fn coordinate(
                     {
                         checkpoints.request(&result.task_id, true, Instant::now());
                         let _ = sender.send(Message::Wake);
-                        false
+                        (false, None)
                     } else {
                         let updated_runtime = if preserve {
                             let runtime = finish_budget_migration(
@@ -2889,17 +3022,23 @@ fn coordinate(
                         };
                         tail_retries.remove_if_terminal(&store, &result);
                         if let Some(updated_runtime) = updated_runtime {
-                            if updated_runtime.status == TaskLifecycleStatus::Completed {
-                                let _ = crate::s1_burst_safe::maybe_synthesize_completed_burst_task(
-                                    &mut store,
-                                    &result.task_id,
-                                );
-                            }
-                            if let Some(updated_task) = stored_task_for_updated_runtime(
-                                &store,
-                                cached_snapshot,
-                                updated_runtime,
-                            ) {
+                            let prepared =
+                                if updated_runtime.status == TaskLifecycleStatus::Completed {
+                                    try_prepare_s1_safe_for_task(
+                                        &store,
+                                        &result.task_id,
+                                        &control.stopping,
+                                        &s1_safe_in_flight,
+                                    )
+                                } else {
+                                    None
+                                };
+                            let scheduled = if let Some(updated_task) =
+                                stored_task_for_updated_runtime(
+                                    &store,
+                                    cached_snapshot,
+                                    updated_runtime,
+                                ) {
                                 schedule_stored_task(
                                     &mut store,
                                     updated_task,
@@ -2918,14 +3057,25 @@ fn coordinate(
                                 true
                             } else {
                                 false
-                            }
+                            };
+                            (scheduled, prepared)
                         } else {
-                            false
+                            (false, None)
                         }
                     }
                 } else {
-                    false
+                    (false, None)
                 };
+                if let Some(prepared) = prepared_s1_safe {
+                    spawn_s1_safe_synthesis_worker(
+                        Arc::clone(&store),
+                        prepared,
+                        Arc::clone(&control.stopping),
+                        Arc::clone(&s1_safe_in_flight),
+                        &mut s1_safe_workers,
+                        sender.clone(),
+                    );
+                }
                 checkpoints.request(&result.task_id, true, Instant::now());
                 !scheduled_directly
             }

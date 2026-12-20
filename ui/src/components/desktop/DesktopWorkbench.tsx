@@ -15319,11 +15319,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   : [preparation, ...prev];
               });
               try {
-                const { itemIds, skipIds } = await resolveDownloadIdsAfterDuplicatePolicy(
+                const duplicateResolution = await resolveDownloadIdsAfterDuplicatePolicy(
                   candidateProductIds,
                   confirmed.outputRoot,
                   precheckSnapshot,
                 );
+                // When Sentinel-1 .SAFE reconstruction is enabled with duplicatePolicy === "skip",
+                // keep ALL selected bursts in itemIds (with reacquireRequested: false) so scheduler
+                // D3 local_scan reuses existing on-disk bursts in-task and assembles the complete .SAFE.
+                const { itemIds, skipIds } =
+                  confirmed.reconstructSafe === true && precheckSnapshot.duplicatePolicy === "skip"
+                    ? { itemIds: [...candidateProductIds], skipIds: [] as string[] }
+                    : duplicateResolution;
                 if (confirmed.selectionScope !== "all_matching" && itemIds.length === 0) {
                   setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                   setTaskOutcomeNotice({

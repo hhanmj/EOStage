@@ -331,13 +331,17 @@ export function DownloadDestinationConfirmation({
   const [manifestOpen, setManifestOpen] = useState(false);
   const [s1SafePlan, setS1SafePlan] = useState<DesktopS1BurstSafePlanReport | null>(null);
   const isBurstAcquisition = state.status !== "idle" && state.draft.acquisition.kind === "burst";
-  const reconstructSafe =
+  const isHistoricalSuccessorDraft =
     state.status !== "idle" &&
-    state.draft.acquisition.kind === "burst" &&
+    typeof state.draft.acquisition.frozenParameters.source_task_id === "string" &&
+    state.draft.acquisition.frozenParameters.source_task_id.trim().length > 0;
+  const showS1SafeReconstructToggle = isBurstAcquisition && !isHistoricalSuccessorDraft;
+  const reconstructSafe =
+    showS1SafeReconstructToggle &&
     state.draft.acquisition.frozenParameters.reconstruct_safe === true;
 
   useEffect(() => {
-    if (!isBurstAcquisition || !reconstructSafe) {
+    if (!showS1SafeReconstructToggle || !reconstructSafe) {
       setS1SafePlan(null);
       return;
     }
@@ -354,7 +358,10 @@ export function DownloadDestinationConfirmation({
             pass_direction: scene.orbit_direction ?? null,
           }))
         : state.draft.selectedProductIds.map((id) => ({ burst_id: id }));
-    void planApplicationS1BurstSafe({ selected_bursts: selectedInputs })
+    void planApplicationS1BurstSafe({
+      selected_bursts: selectedInputs,
+      source_batch_id: state.draft.sourceBatchId || null,
+    })
       .then((report) => {
         if (!cancelled) setS1SafePlan(report);
       })
@@ -364,7 +371,7 @@ export function DownloadDestinationConfirmation({
     return () => {
       cancelled = true;
     };
-  }, [isBurstAcquisition, reconstructSafe, effSelectedScenes, state]);
+  }, [showS1SafeReconstructToggle, reconstructSafe, effSelectedScenes, state]);
 
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
   const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
@@ -1161,7 +1168,7 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {isBurstAcquisition && (
+        {showS1SafeReconstructToggle && (
           <div
             data-testid="confirm-s1-safe-section"
             className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"

@@ -219,3 +219,129 @@ test("DownloadTaskRow: compact 14px stitch-badge renders for s1_burst_safe with 
   );
   assert.equal(screen.queryByTestId("stitch-badge"), null);
 });
+
+test("i18n interpolation across zh-CN, en, ja leaves zero literal '{' or '}' brace residue", async () => {
+  const { t } = await import("../i18n");
+  for (const lang of ["zh-CN", "en", "ja"] as const) {
+    setCurrentLocale(lang);
+    const { unmount } = render(
+      React.createElement(DownloadDestinationConfirmation, {
+        draft: makeBurstDraft([
+          "ASF::SLC-BURST::S1A_135523_IW1_20230502T100931_VV_E764-BURST",
+          "ASF::SLC-BURST::S1A_135523_IW1_20230514T100931_VV_A111-BURST",
+        ]),
+        chooseDirectory: async () => null,
+        onCancel: () => {},
+        onConfirm: async () => {},
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+    });
+    await waitFor(() => {
+      assert.ok(screen.getByTestId("confirm-s1-safe-plan-summary"));
+      assert.ok(screen.getByTestId("confirm-s1-safe-esd-warning"));
+      assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
+    });
+    const sectionText = screen.getByTestId("confirm-s1-safe-section").textContent ?? "";
+    assert.equal(
+      /[{}]/.test(sectionText),
+      false,
+      `literal brace residue in ${lang} confirmation section: ${sectionText}`,
+    );
+
+    const detailTexts = [
+      t("downloads.detail.s1SafeSectionTitle", { count: 2 }),
+      t("downloads.detail.s1SafeBurstSummary", {
+        bursts: 4,
+        subswaths: "IW1/IW2",
+        polarizations: "VV",
+      }),
+      t("panels.downloadDestination.s1SafeEsdNeighbors", {
+        ids: "S1A_135522_IW1_20230502T100928_VV_E764-BURST",
+      }),
+      t("panels.downloadDestination.s1SafeSbasIncompleteDates", {
+        details: "2023-05-14 (-135524)",
+      }),
+    ];
+    for (const rendered of detailTexts) {
+      assert.equal(
+        /[{}]/.test(rendered),
+        false,
+        `literal brace residue in ${lang} string: ${rendered}`,
+      );
+    }
+    unmount();
+  }
+});
+
+test("DownloadDestinationConfirmation hides .SAFE toggle on historical burst successor drafts", () => {
+  setCurrentLocale("en");
+  render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft(["S1A_135523_IW1_20230502T100931_VV_E764-BURST"], {
+        source_task_id: "task-history-origin-1",
+        expected_source_task_revision: 4,
+      }),
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async () => {},
+    }),
+  );
+  assert.equal(screen.queryByTestId("confirm-s1-safe-section"), null);
+});
+
+test("production.ts forwards reconstruct_safe + enforce_esd_min_bursts and duplicate-skip preserves bursts for .SAFE", async () => {
+  const { buildProductionCreateTaskOptions } = await import("../shell/api/production");
+  const { computeLocalS1BurstSafePlan, resolveS1SafeDuplicateSkipSelection } = await import(
+    "../lib/s1BurstSafePlanFallback"
+  );
+
+  const opts = buildProductionCreateTaskOptions("/data/out", {
+    concurrency: 3,
+    layout: "direct",
+    reconstruct_safe: true,
+    enforce_esd_min_bursts: true,
+  });
+  assert.equal(opts.reconstruct_safe, true);
+  assert.equal(opts.enforce_esd_min_bursts, true);
+
+  const plainOpts = buildProductionCreateTaskOptions("/data/out", {
+    concurrency: 2,
+    layout: "direct",
+  });
+  assert.equal("reconstruct_safe" in plainOpts, false);
+  assert.equal("enforce_esd_min_bursts" in plainOpts, false);
+
+  const preserved = resolveS1SafeDuplicateSkipSelection({
+    candidateProductIds: ["B1", "B2", "B3"],
+    resolvedItemIds: ["B2"],
+    resolvedSkipIds: ["B1", "B3"],
+    reconstructSafe: true,
+    duplicatePolicy: "skip",
+  });
+  assert.deepEqual(preserved.itemIds, ["B1", "B2", "B3"]);
+  assert.deepEqual(preserved.skipIds, []);
+
+  const normalSkip = resolveS1SafeDuplicateSkipSelection({
+    candidateProductIds: ["B1", "B2", "B3"],
+    resolvedItemIds: ["B2"],
+    resolvedSkipIds: ["B1", "B3"],
+    reconstructSafe: false,
+    duplicatePolicy: "skip",
+  });
+  assert.deepEqual(normalSkip.itemIds, ["B2"]);
+  assert.deepEqual(normalSkip.skipIds, ["B1", "B3"]);
+
+  const plan = computeLocalS1BurstSafePlan({
+    selected_bursts: [{ burst_id: "ASF::SLC-BURST::S1A_135523_IW1_20230502T100931_VV_E764-BURST" }],
+    candidate_batch_bursts: [
+      { burst_id: "asf::slc-burst::S1A_135524_IW1_20230502T100934_VV_E764-BURST" },
+    ],
+  });
+  assert.equal(plan.selected_burst_count, 1);
+  assert.equal(plan.unparseable_burst_ids.length, 0);
+  assert.deepEqual(plan.esd_warnings[0]?.suggested_neighbor_burst_ids, [
+    "S1A_135524_IW1_20230502T100934_VV_E764-BURST",
+  ]);
+});

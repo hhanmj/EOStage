@@ -2577,6 +2577,9 @@ impl ApplicationService {
                 .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
         if options.reconstruct_safe {
+            if !contains_burst {
+                return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+            }
             if let Some(items) = burst_items.as_mut() {
                 stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
             }
@@ -2932,6 +2935,9 @@ impl ApplicationService {
             .map_err(task_error)?;
             let contains_burst = burst_items.is_some();
             if options.reconstruct_safe {
+                if !contains_burst {
+                    return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+                }
                 if let Some(items) = burst_items.as_mut() {
                     stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
                 }
@@ -3034,6 +3040,9 @@ impl ApplicationService {
         .map_err(task_error)?;
         let contains_burst = burst_items.is_some();
         if options.reconstruct_safe {
+            if !contains_burst {
+                return Err(invalid("ESA .SAFE 重构仅适用于 Sentinel-1 SLC-BURST 产品"));
+            }
             if let Some(items) = burst_items.as_mut() {
                 stamp_s1_reconstruct_safe_metadata(items, options.enforce_esd_min_bursts);
             }
