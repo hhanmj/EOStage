@@ -43,6 +43,33 @@ impl Platform {
             Self::S1D => "Sentinel-1D",
         }
     }
+
+    pub fn lower_str(self) -> &'static str {
+        match self {
+            Self::S1A => "s1a",
+            Self::S1B => "s1b",
+            Self::S1C => "s1c",
+            Self::S1D => "s1d",
+        }
+    }
+
+    pub fn platform_number(self) -> &'static str {
+        match self {
+            Self::S1A => "A",
+            Self::S1B => "B",
+            Self::S1C => "C",
+            Self::S1D => "D",
+        }
+    }
+
+    pub fn nssdc_id(self) -> &'static str {
+        match self {
+            Self::S1A => "2014-016A",
+            Self::S1B => "2016-025A",
+            Self::S1C => "2024-235A",
+            Self::S1D => "2025-000A",
+        }
+    }
 }
 
 impl fmt::Display for Platform {
@@ -76,6 +103,14 @@ impl Subswath {
             Self::IW1 => "IW1",
             Self::IW2 => "IW2",
             Self::IW3 => "IW3",
+        }
+    }
+
+    pub fn lower_str(self) -> &'static str {
+        match self {
+            Self::IW1 => "iw1",
+            Self::IW2 => "iw2",
+            Self::IW3 => "iw3",
         }
     }
 }
@@ -115,6 +150,83 @@ impl Polarization {
             Self::HH => "HH",
             Self::HV => "HV",
         }
+    }
+
+    pub fn lower_str(self) -> &'static str {
+        match self {
+            Self::VV => "vv",
+            Self::VH => "vh",
+            Self::HH => "hh",
+            Self::HV => "hv",
+        }
+    }
+}
+
+/// ESA Sentinel-1 L1 SLC polarization class code synchronized between `.SAFE` name and `manifest.safe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PolarizationClass {
+    /// Dual-pol vertical (`VV` + `VH`).
+    SdV,
+    /// Single-pol vertical (`VV` or `VH` only).
+    SsV,
+    /// Dual-pol horizontal (`HH` + `HV`).
+    SdH,
+    /// Single-pol horizontal (`HH` or `HV` only).
+    SsH,
+}
+
+impl PolarizationClass {
+    /// Derives the ESA polarization class from the set of emitted polarizations.
+    pub fn from_polarizations<'a>(
+        pols: impl IntoIterator<Item = &'a Polarization>,
+    ) -> Result<Self, S1SafeError> {
+        let mut has_vv = false;
+        let mut has_vh = false;
+        let mut has_hh = false;
+        let mut has_hv = false;
+        for pol in pols {
+            match pol {
+                Polarization::VV => has_vv = true,
+                Polarization::VH => has_vh = true,
+                Polarization::HH => has_hh = true,
+                Polarization::HV => has_hv = true,
+            }
+        }
+        let has_v = has_vv || has_vh;
+        let has_h = has_hh || has_hv;
+        match (has_v, has_h) {
+            (false, false) => Err(S1SafeError::EmptyInput),
+            (true, true) => Err(S1SafeError::IncompatibleBurstGroup {
+                field: "polarization_class".to_string(),
+                expected: "homogeneous V-pol (VV/VH) or H-pol (HH/HV)".to_string(),
+                actual: "mixed V and H polarizations".to_string(),
+            }),
+            (true, false) => Ok(if has_vv && has_vh {
+                Self::SdV
+            } else {
+                Self::SsV
+            }),
+            (false, true) => Ok(if has_hh && has_hv {
+                Self::SdH
+            } else {
+                Self::SsH
+            }),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SdV => "1SDV",
+            Self::SsV => "1SSV",
+            Self::SdH => "1SDH",
+            Self::SsH => "1SSH",
+        }
+    }
+}
+
+impl fmt::Display for PolarizationClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -330,10 +442,37 @@ impl UtcTimestamp {
         (diff_micros as f64) / 1_000_000.0
     }
 
+    /// Adds a finite offset in seconds (rounded to nearest microsecond).
+    pub fn add_seconds(self, secs: f64) -> Result<Self, S1SafeError> {
+        if !secs.is_finite() {
+            return Err(S1SafeError::InvalidTimestamp {
+                raw: secs.to_string(),
+                reason: "timestamp offset seconds must be finite".to_string(),
+            });
+        }
+        let delta_f64 = (secs * 1_000_000.0).round();
+        if !delta_f64.is_finite() || delta_f64 < (i64::MIN as f64) || delta_f64 > (i64::MAX as f64)
+        {
+            return Err(S1SafeError::overflow("UtcTimestamp::add_seconds"));
+        }
+        let delta_micros = delta_f64 as i64;
+        let epoch_micros = self
+            .epoch_micros
+            .checked_add(delta_micros)
+            .ok_or_else(|| S1SafeError::overflow("UtcTimestamp::add_seconds"))?;
+        Ok(Self { epoch_micros })
+    }
+
     /// Formats as `YYYY-MM-DDTHH:MM:SS.ffffff`.
     pub fn format_iso_micros(self) -> String {
         let (y, m, d, hh, mm, ss, us) = self.to_ymdhms_micros();
         format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{us:06}")
+    }
+
+    /// Formats as compact uppercase UTC (`YYYYMMDDTHHMMSS`).
+    pub fn format_compact_utc(self) -> String {
+        let (y, m, d, hh, mm, ss, _) = self.to_ymdhms_micros();
+        format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}")
     }
 
     /// Formats as TIFF `DateTime` (`YYYY:MM:DD HH:MM:SS`).

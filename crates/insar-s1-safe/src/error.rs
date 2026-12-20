@@ -144,6 +144,12 @@ pub enum S1SafeError {
         tiff_width: u32,
         tiff_height: u32,
     },
+
+    #[error("destination SAFE directory already exists: '{path}'")]
+    OutputAlreadyExists { path: String },
+
+    #[error("SAFE verification failed: {reason}")]
+    VerificationFailed { reason: String },
 }
 
 impl S1SafeError {
@@ -157,6 +163,12 @@ impl S1SafeError {
     pub(crate) fn overflow(context: impl Into<String>) -> Self {
         Self::ArithmeticOverflow {
             context: context.into(),
+        }
+    }
+
+    pub(crate) fn verify_failed(reason: impl Into<String>) -> Self {
+        Self::VerificationFailed {
+            reason: reason.into(),
         }
     }
 }

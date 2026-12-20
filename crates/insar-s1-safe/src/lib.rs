@@ -1,15 +1,25 @@
 //! Pure-Rust Sentinel-1 `SLC-BURST` topology planner, SBAS common-stack aligner,
-//! and zero-seek streaming `CInt16` measurement TIFF reader/stitcher for ESA `.SAFE`
-//! reconstruction.
+//! zero-seek streaming `CInt16` measurement TIFF reader/stitcher, ESA PSD XML
+//! reconstructor, atomic `.SAFE` assembler, and independent fail-closed verifier.
 
+pub mod assemble;
 pub mod error;
+pub mod manifest;
 pub mod planner;
 pub mod sbas;
 pub mod stitch;
 pub mod tiff_io;
 pub mod types;
+pub mod verify;
+pub mod xml_reconstruct;
 
+pub use assemble::{assemble_safe_product, AssembleOptions, AssembleReport, AssembledStreamReport};
 pub use error::S1SafeError;
+pub use manifest::{
+    build_manifest_safe_bytes, build_map_overlay_kml_bytes, compute_product_footprint,
+    crc16_ccitt_false, format_safe_dir_name, format_stream_stem, validate_posix_relative_href,
+    FootprintCorners, ManifestFileEntry, ManifestSpec,
+};
 pub use planner::{
     parse_asf_burst_xml_file, parse_asf_burst_xml_reader, plan_burst_topology,
     suggest_esd_neighbor_bursts, validate_asset_pairs, BurstAssetPair, BurstMetadata, DedupReason,
@@ -34,6 +44,15 @@ pub use tiff_io::{
     MAX_TIFF_BUFFER_BYTES,
 };
 pub use types::{
-    BurstGroupKey, GeoPoint, ParsedBurstId, PassDirection, Platform, Polarization, Subswath,
-    UtcTimestamp,
+    BurstGroupKey, GeoPoint, ParsedBurstId, PassDirection, Platform, Polarization,
+    PolarizationClass, Subswath, UtcTimestamp,
+};
+pub use verify::{
+    verify_safe_directory, verify_safe_directory_with_expected_name, SafeVerificationReport,
+};
+pub use xml_reconstruct::{
+    parse_xml_file, parse_xml_str, precompute_stream_geogrid_and_timing, reconstruct_stream_xmls,
+    write_bytes_with_md5, write_xml_file_with_md5, ReconstructedStreamXmls, RemappedGeoGridPoint,
+    SourceIpfSoftware, SourceManifestHints, StreamXmlPaths, WrittenFileDigest, XmlChild,
+    XmlElement,
 };
