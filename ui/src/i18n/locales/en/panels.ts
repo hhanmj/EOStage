@@ -543,6 +543,7 @@ layerManagerGeodataMosaic: "Tile mosaic result",
     companionButtonTextMultiple: "Companion: {count} items",
     jumpToGacos: "Go to GACOS Batch Request",
     noCompanionSelected: "No companions selected (primary imagery only)",
+    autoAttachNotice: "Automatically included with primary imagery",
   },
   toolsPanel: {
     dataTab: "Data",

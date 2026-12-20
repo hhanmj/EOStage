@@ -540,6 +540,7 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     companionButtonTextMultiple: "同梱：{count} 項目",
     jumpToGacos: "GACOS 一括申請へ",
     noCompanionSelected: "同梱項目なし（主画像のみダウンロード）",
+    autoAttachNotice: "主画像のダウンロード時に自動で同梱",
   },
   toolsPanel: {
     dataTab: "データ",

@@ -375,7 +375,7 @@ export function CompanionDownloadPopover({
               <span className="truncate">
                 {hasActiveOrbit
                   ? t("panels.companionDownload.preciseOrbitDefaultNotice")
-                  : "下载主影像时自动同步附带"}
+                  : t("panels.companionDownload.autoAttachNotice")}
               </span>
             </>
           ) : (

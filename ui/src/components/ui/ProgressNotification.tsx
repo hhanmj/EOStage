@@ -93,8 +93,9 @@ export function ProgressNotificationHost({
   const [pausedCardIds, setPausedCardIds] = useState<Set<string>>(() => new Set());
   const [cancellingCardIds, setCancellingCardIds] = useState<Set<string>>(() => new Set());
   const [dragState, setDragState] = useState<{ id: string; startX: number; offsetX: number } | null>(null);
-  const cancellingCardIdsRef = useRef<Set<string>>(cancellingCardIds);
-  cancellingCardIdsRef.current = cancellingCardIds;
+  // Owned imperatively so rapid double-clicks within the same React render frame
+  // are rejected synchronously before React flushes cancellingCardIds state.
+  const cancellingCardIdsRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -767,6 +768,7 @@ export function ProgressNotificationHost({
   const handleCancelCard = useCallback(
     (cardId: string, onCancel: () => void | Promise<void>) => {
       if (cancellingCardIdsRef.current.has(cardId)) return;
+      cancellingCardIdsRef.current.add(cardId);
       pauseCardTimer(cardId);
       setCancellingCardIds((prev) => {
         if (prev.has(cardId)) return prev;
@@ -778,7 +780,8 @@ export function ProgressNotificationHost({
       try {
         pending = onCancel();
       } catch {
-        // Caller surfaces real error feedback; re-enable button below.
+        // Caller surfaces real error feedback; release guard and re-enable button.
+        cancellingCardIdsRef.current.delete(cardId);
         setCancellingCardIds((prev) => {
           if (!prev.has(cardId)) return prev;
           const copy = new Set(prev);
@@ -789,9 +792,10 @@ export function ProgressNotificationHost({
       }
       void Promise.resolve(pending)
         .catch(() => {
-          // Caller surfaces real error feedback; re-enable button below.
+          // Caller surfaces real error feedback; release guard and re-enable button.
         })
         .finally(() => {
+          cancellingCardIdsRef.current.delete(cardId);
           if (!mountedRef.current) return;
           setCancellingCardIds((prev) => {
             if (!prev.has(cardId)) return prev;

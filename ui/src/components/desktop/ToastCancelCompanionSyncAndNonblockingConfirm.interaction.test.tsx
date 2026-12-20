@@ -167,10 +167,26 @@ function installSarBridge(overrides?: {
   ) => Promise<{ task_id: string; revision: number; status: "queued"; created: boolean }>;
   onTaskAction?: (taskId: string, revision: number, action: string) => Promise<unknown>;
   initialQueue?: StoreTaskSummary[];
+  extraSources?: SourceDescriptor[];
+  onPlanGacos?: (outputDir: string, options: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onSubmitGacos?: (plan: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  workingAoi?: { west: number; south: number; east: number; north: number; crs: string };
+  workingGeometry?: Record<string, unknown>;
+  aoiDisplayName?: string;
 }) {
   const demCalls: Array<Record<string, unknown>> = [];
+  const gacosPlanCalls: Array<Record<string, unknown>> = [];
   const base = createWorkbenchTestDesktopShellBridge();
   const queue = overrides?.initialQueue ?? [];
+  const defaultAoi = overrides?.workingAoi ?? { west: 102.5, south: 23.0, east: 103.5, north: 24.0, crs: "EPSG:4326" };
+  const defaultGeometry = overrides?.workingGeometry ?? {
+    type: "Polygon",
+    coordinates: [[[102.5, 23.0], [103.5, 23.0], [103.5, 24.0], [102.5, 24.0], [102.5, 23.0]]],
+  };
+  const allSources = [sarSource(), ...(overrides?.extraSources ?? [])];
+  let currentAoi = defaultAoi;
+  let currentGeometry = defaultGeometry;
+  let currentAoiName = overrides?.aoiDisplayName ?? "Honghe AOI";
 
   registerTestDesktopShellBridge({
     ...base,
@@ -228,10 +244,10 @@ function installSarBridge(overrides?: {
       },
       getWorkingAoi: async () => ({
         source_kind: "drawn",
-        geometry: { type: "Polygon", coordinates: [] },
-        bbox: { west: 102.5, south: 23.0, east: 103.5, north: 24.0 },
+        geometry: currentGeometry,
+        bbox: currentAoi,
         crs: "EPSG:4326",
-        display_name: "Honghe AOI",
+        display_name: currentAoiName,
       }),
       getSarDownloadPolicySettings: async () => ({
         mode: "manual",
@@ -243,9 +259,35 @@ function installSarBridge(overrides?: {
         demCalls.push(req as unknown as Record<string, unknown>);
         return opticalTaskReceiptFixture(req, "dem-");
       },
+      gacosPlan: async (request) => {
+        const req = request as unknown as Record<string, unknown>;
+        gacosPlanCalls.push({ outputDir: req.output_dir, options: req });
+        if (overrides?.onPlanGacos) {
+          return overrides.onPlanGacos(String(req.output_dir ?? ""), req) as never;
+        }
+        return {
+          ok: true,
+          plan: { plan_fingerprint_sha256: "fp-test-1" },
+          report: { valid: true, has_errors: false, issues: [] },
+        } as never;
+      },
+      gacosSubmitRequest: async (request) => {
+        const req = request as unknown as Record<string, unknown>;
+        if (overrides?.onSubmitGacos) {
+          return overrides.onSubmitGacos(req) as never;
+        }
+        return {
+          ok: true,
+          task_id: "gacos-task-1",
+          submitted_count: 1,
+          request_groups: [{}],
+          manual_action_required: true,
+          message: "submitted",
+        } as never;
+      },
       unified: {
         ...base.application.unified,
-        listSources: async () => [sarSource()],
+        listSources: async () => allSources,
         sourceViews: async () => [sarView("batch-sar-1")],
         batchPage: async (batchId, revision, page, pageSize) => ({
           batch_id: batchId,
@@ -287,7 +329,15 @@ function installSarBridge(overrides?: {
     },
   });
 
-  return { demCalls };
+  return {
+    demCalls,
+    gacosPlanCalls,
+    setLiveAoi(nextBbox: typeof defaultAoi, nextGeometry: Record<string, unknown>, nextName: string) {
+      currentAoi = nextBbox;
+      currentGeometry = nextGeometry;
+      currentAoiName = nextName;
+    },
+  };
 }
 
 async function renderWorkbench() {
@@ -331,7 +381,15 @@ test("Fix 1a: ProgressNotificationHost cancel button shows pending state, ignore
     assert.equal(btn.textContent, "取消中…");
   });
 
-  // Double-click while in flight is ignored
+  // Double-click synchronously in the same render frame AND again after re-render: both ignored!
+  fireEvent.click(btn);
+  assert.equal(calls, 1);
+  await waitFor(() => {
+    assert.equal(btn.disabled, true);
+    assert.equal(btn.getAttribute("aria-busy"), "true");
+    assert.equal(btn.textContent, "取消中…");
+  });
+
   fireEvent.click(btn);
   assert.equal(calls, 1);
 
@@ -340,6 +398,10 @@ test("Fix 1a: ProgressNotificationHost cancel button shows pending state, ignore
     assert.equal(btn.disabled, false);
     assert.equal(btn.textContent, "取消");
   });
+
+  // After rejection settles, reentry guard is released so retry succeeds
+  fireEvent.click(btn);
+  assert.equal(calls, 2);
 
   // Localization check (en / ja)
   cleanup();
@@ -452,6 +514,26 @@ test("Fix 2a: CompanionDownloadPopover footer shows muted non-checkmark label wh
   fireEvent.click(view.getByTestId("checkbox-dem"));
   assert.ok(footer.querySelector("svg") !== null);
   assert.equal(footer.textContent, "下载主影像时自动同步附带");
+
+  // Round-1 Finding 3: DEM-only and GACOS-only footer text is localized in en / ja without CJK
+  cleanup();
+  setCurrentLocale("en");
+  const enView = render(<Harness />);
+  fireEvent.click(enView.getByTestId("checkbox-dem"));
+  assert.equal(
+    enView.getByTestId("companion-footer-status").textContent,
+    "Automatically included with primary imagery",
+  );
+  assert.equal(/[\u4e00-\u9fff]/.test(enView.getByTestId("companion-footer-status").textContent ?? ""), false);
+
+  cleanup();
+  setCurrentLocale("ja");
+  const jaView = render(<Harness />);
+  fireEvent.click(jaView.getByTestId("checkbox-gacos"));
+  assert.equal(
+    jaView.getByTestId("companion-footer-status").textContent,
+    "主画像のダウンロード時に自動で同梱",
+  );
 });
 
 test("Fix 2b: Popover and confirmation modal share one source of truth; Cancel leaves popover & localStorage untouched and never writes disjoint sourceKey keys", async () => {
@@ -552,4 +634,111 @@ test("Fix 3: Confirming Sentinel-1 download closes modal immediately before slow
   await waitFor(() => assert.equal(attempt, 2));
   resolveSecond({ task_id: "task-2", revision: 1, status: "queued", created: true });
   await waitFor(() => assert.equal(view.queryByTestId("prep-retry-btn"), null));
+});
+
+test("Round-1 Finding 1: Companion GACOS & DEM inputs stay frozen across mid-flight source/extent changes and Retry", async () => {
+  let attempt = 0;
+  let rejectFirst!: (err: Error) => void;
+  let resolveSecond!: (val: { task_id: string; revision: number; status: "queued"; created: boolean }) => void;
+
+  const frozenGeom = {
+    type: "Polygon",
+    coordinates: [[[102.5, 23.0], [103.5, 23.0], [103.5, 24.0], [102.5, 24.0], [102.5, 23.0]]],
+  };
+  const secondSource: SourceDescriptor = {
+    resource_id: "science.sentinel-2.l2a.v1",
+    group_id: "sentinel-2",
+    display_name_zh: "Sentinel-2 L2A",
+    family: "optical",
+    search_mode: "catalogue_intent",
+    filter_schema_id: "search.optical.sentinel-2.l2a.v1",
+    filter_schema_revision: 1,
+    result_cap: 100,
+    accounts: ["cdse"],
+    network_default: "direct",
+    availability: "available",
+    availability_reason_zh: null,
+  };
+
+  const { demCalls, gacosPlanCalls, setLiveAoi } = installSarBridge({
+    extraSources: [secondSource],
+    workingAoi: { west: 102.5, south: 23.0, east: 103.5, north: 24.0, crs: "EPSG:4326" },
+    workingGeometry: frozenGeom,
+    aoiDisplayName: "Original Honghe AOI",
+    onCreateTask: () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    },
+  });
+
+  const view = await renderWorkbench();
+  fireEvent.click(rowDownload(view, 1));
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByTestId("confirm-checkbox-gacos"));
+  fireEvent.click(within(dialog).getByTestId("confirm-checkbox-dem"));
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+
+  await waitFor(() => assert.equal(view.queryByRole("dialog", { name: "确认下载任务" }), null));
+  await waitFor(() => assert.equal(attempt, 1));
+
+  // Mutate live AOI/source state mid-flight before Retry runs!
+  setLiveAoi(
+    { west: 110.0, south: 35.0, east: 111.0, north: 36.0, crs: "EPSG:4326" },
+    {
+      type: "Polygon",
+      coordinates: [[[110.0, 35.0], [111.0, 35.0], [111.0, 36.0], [110.0, 36.0], [110.0, 35.0]]],
+    },
+    "Switched AOI",
+  );
+  // Close drawer, switch source in selector, then reopen drawer to retry
+  fireEvent.keyDown(window, { key: "Escape" });
+  const sourceSelect = view.getByTestId("manual-workbench").querySelector(
+    'select:has(option[value="science.sentinel-2.l2a.v1"])',
+  ) as HTMLSelectElement | null;
+  if (sourceSelect) {
+    fireEvent.change(sourceSelect, { target: { value: "science.sentinel-2.l2a.v1" } });
+  }
+
+  rejectFirst(new Error("临时网络错误"));
+  // Reopen download drawer if closed by Escape
+  let retryBtn = view.queryByTestId("prep-retry-btn");
+  if (!retryBtn) {
+    const downloadsToggle = view.queryAllByRole("button", { name: /下载中心|任务中心|下载队列/ })[0];
+    if (downloadsToggle) fireEvent.click(downloadsToggle);
+    retryBtn = await view.findByTestId("prep-retry-btn");
+  }
+  fireEvent.click(retryBtn);
+
+  await waitFor(() => assert.equal(attempt, 2));
+  resolveSecond({ task_id: "task-retry-2", revision: 1, status: "queued", created: true });
+
+  await waitFor(() => assert.equal(gacosPlanCalls.length, 1));
+  const gacosOpts = gacosPlanCalls[0].options as {
+    selected_scene_ids: string[];
+    aoi_name: string;
+    aoi_geojson: Record<string, unknown>;
+    scenes: Array<{ acquisition_datetime?: string }>;
+  };
+  assert.deepEqual(gacosOpts.selected_scene_ids, ["s1-item-1"]);
+  assert.equal(gacosOpts.aoi_name, "Original Honghe AOI");
+  assert.deepEqual(gacosOpts.aoi_geojson, frozenGeom);
+  assert.equal(gacosOpts.scenes[0]?.acquisition_datetime, "2026-10-31T03:26:01Z");
+
+  // DEM forwarded the ORIGINAL frozen Honghe bbox [102.5, 23.0, 103.5, 24.0] through Retry;
+  // because live getWorkingAoi() changed to [110, 35, 111, 36], startCompanionDemForExplicitBbox
+  // MUST fail closed with DEM_AOI_BBOX_STALE instead of silently downloading the wrong AOI!
+  await waitFor(() => {
+    assert.ok(
+      view.container.textContent?.includes("伴随 DEM 范围与当前研究区 AOI 不一致"),
+      "expected fail-closed DEM_AOI_BBOX_STALE notice proving frozen bbox was forwarded on Retry",
+    );
+  });
+  assert.equal(demCalls.length, 0, "DEM must never download the switched live AOI [110, 35, 111, 36]");
 });

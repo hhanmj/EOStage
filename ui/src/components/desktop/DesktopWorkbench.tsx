@@ -7964,9 +7964,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     includeDem,
     demConvertToWgs84Ellipsoid,
     demExportSarscape,
+    demExtentMode,
     demTargetAoi,
     demScenesSnapshot,
     includeGacos,
+    gacosExtentMode,
+    gacosScenesSnapshot,
+    gacosStudyAreaName,
+    gacosStudyAreaGeometry,
+    gacosStudyAreaBbox,
     scope,
     excludedItemIds,
     selectionDigest,
@@ -7987,9 +7993,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     includeDem?: boolean;
     demConvertToWgs84Ellipsoid?: boolean;
     demExportSarscape?: boolean;
+    demExtentMode?: CompanionState["extentMode"];
     demTargetAoi?: Bbox | null;
     demScenesSnapshot?: SceneRow[];
     includeGacos?: boolean;
+    gacosExtentMode?: CompanionState["extentMode"];
+    gacosScenesSnapshot?: SceneRow[];
+    gacosStudyAreaName?: string;
+    gacosStudyAreaGeometry?: Record<string, unknown> | null;
+    gacosStudyAreaBbox?: Bbox | null;
     scope: "row" | "checked" | "all_matching";
     excludedItemIds?: string[];
     selectionDigest?: string;
@@ -8015,6 +8027,39 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     const itemId = scope === "row" ? itemIds[0] : null;
     const currentResourceId =
       overrideResourceId ?? agentBatchEntry?.resourceId ?? activeResourceIdRef.current;
+    // Freeze ALL companion inputs synchronously before any await so switching
+    // source/scenes/AOI/extent mode mid-flight (or retrying later) always uses
+    // the exact inputs confirmed by the user.
+    const liveKnownScenes = [
+      ...scenesRef.current,
+      ...Array.from(checkedScenesRef.current.values()),
+    ];
+    const effectiveDemExtentMode = demExtentMode ?? companionStateRef.current.extentMode;
+    const effectiveDemTargetAoi =
+      demTargetAoi !== undefined
+        ? (demTargetAoi ? { ...demTargetAoi } : null)
+        : (workingAoi ? { ...workingAoi } : null);
+    const effectiveDemScenes = demScenesSnapshot ? [...demScenesSnapshot] : liveKnownScenes;
+    const effectiveDemWgs84 =
+      demConvertToWgs84Ellipsoid ??
+      companionStateRef.current.demConvertToWgs84Ellipsoid ??
+      true;
+    const effectiveDemSarscape =
+      demExportSarscape ??
+      companionStateRef.current.demExportSarscape ??
+      true;
+    const effectiveGacosExtentMode = gacosExtentMode ?? companionStateRef.current.extentMode;
+    const effectiveGacosScenes = gacosScenesSnapshot ? [...gacosScenesSnapshot] : liveKnownScenes;
+    const effectiveGacosStudyAreaName =
+      gacosStudyAreaName !== undefined ? gacosStudyAreaName : aoiLabel;
+    const effectiveGacosStudyAreaGeometry =
+      gacosStudyAreaGeometry !== undefined
+        ? (gacosStudyAreaGeometry ? structuredClone(gacosStudyAreaGeometry) : null)
+        : (workingGeometry ? structuredClone(workingGeometry) : null);
+    const effectiveGacosStudyAreaBbox =
+      gacosStudyAreaBbox !== undefined
+        ? (gacosStudyAreaBbox ? { ...gacosStudyAreaBbox } : null)
+        : (workingAoi ? { ...workingAoi } : null);
     const isHlsResource =
       currentResourceId === "science.hls.l30.v2" || currentResourceId === "science.hls.s30.v2";
     const isSentinel2L1c = currentResourceId === "science.sentinel-2.l1c.v1";
@@ -8088,9 +8133,17 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         layout,
         includePreciseOrbit,
         includeDem,
-        demConvertToWgs84Ellipsoid,
-        demExportSarscape,
+        demConvertToWgs84Ellipsoid: effectiveDemWgs84,
+        demExportSarscape: effectiveDemSarscape,
+        demExtentMode: effectiveDemExtentMode,
+        demTargetAoi: effectiveDemTargetAoi,
+        demScenesSnapshot: effectiveDemScenes,
         includeGacos,
+        gacosExtentMode: effectiveGacosExtentMode,
+        gacosScenesSnapshot: effectiveGacosScenes,
+        gacosStudyAreaName: effectiveGacosStudyAreaName,
+        gacosStudyAreaGeometry: effectiveGacosStudyAreaGeometry,
+        gacosStudyAreaBbox: effectiveGacosStudyAreaBbox,
         scope,
         excludedItemIds,
         selectionDigest,
@@ -8339,12 +8392,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       let notice = createTaskOutcomeNotice(taskRef);
       if (includeGacos === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
-        const allKnownScenes = [
-          ...scenesRef.current,
-          ...Array.from(checkedScenesRef.current.values()),
-        ];
         const gacosItemIds = scope === "all_matching"
-          ? scenesRef.current
+          ? effectiveGacosScenes
               .filter((s) => !excludedSet.has(s.scene_id))
               .map((s) => s.scene_id)
           : itemIds;
@@ -8352,11 +8401,11 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           outputRoot,
           batchId,
           itemIds: gacosItemIds,
-          scenes: allKnownScenes,
-          extentMode: companionStateRef.current.extentMode,
-          studyAreaName: aoiLabel,
-          studyAreaGeometry: workingGeometry,
-          studyAreaBbox: workingAoi,
+          scenes: effectiveGacosScenes,
+          extentMode: effectiveGacosExtentMode,
+          studyAreaName: effectiveGacosStudyAreaName,
+          studyAreaGeometry: effectiveGacosStudyAreaGeometry,
+          studyAreaBbox: effectiveGacosStudyAreaBbox,
         });
         if (gacosOutcome.ok) {
           if (notice) {
@@ -8394,17 +8443,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       }
       if (includeDem === true) {
         const excludedSet = new Set(excludedItemIds ?? []);
-        const allKnownScenes = demScenesSnapshot ?? [
-          ...scenesRef.current,
-          ...Array.from(checkedScenesRef.current.values()),
-        ];
         const targetIdSet = new Set(itemIds);
         const demScenes = scope === "all_matching"
-          ? allKnownScenes.filter((s) => !excludedSet.has(s.scene_id))
-          : allKnownScenes.filter((s) => targetIdSet.has(s.scene_id));
+          ? effectiveDemScenes.filter((s) => !excludedSet.has(s.scene_id))
+          : effectiveDemScenes.filter((s) => targetIdSet.has(s.scene_id));
         const demBbox = resolveAuxiliaryExtent(
-          companionStateRef.current.extentMode,
-          demTargetAoi !== undefined ? demTargetAoi : workingAoi,
+          effectiveDemExtentMode,
+          effectiveDemTargetAoi,
           demScenes
         );
         if (demBbox) {
@@ -8418,14 +8463,8 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               });
             },
             {
-              convertToWgs84Ellipsoid:
-                demConvertToWgs84Ellipsoid ??
-                companionStateRef.current.demConvertToWgs84Ellipsoid ??
-                true,
-              exportSarscape:
-                demExportSarscape ??
-                companionStateRef.current.demExportSarscape ??
-                true,
+              convertToWgs84Ellipsoid: effectiveDemWgs84,
+              exportSarscape: effectiveDemSarscape,
             },
           );
           if (demRes.ok && notice) {
@@ -8433,6 +8472,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               ...notice,
               text: translate("mapWorkbench.desktop.withCompanionDemSuffix", { base: notice.text }),
             };
+          } else if (!demRes.ok && !demRes.prompted && demRes.error) {
+            // Preserve the real DEM failure notice instead of letting the main
+            // task's neutral confirmation notice overwrite it below.
+            setTaskOutcomeNotice({
+              tone: "danger",
+              text: demRes.error,
+            });
+            setTaskWarning(demRes.error);
+            notice = null;
           }
         }
       }
@@ -14792,8 +14840,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : null;
             const frozenAoiBboxSnapshot =
               downloadConfirmationDraft?.frozenAoiBbox !== undefined
-                ? downloadConfirmationDraft.frozenAoiBbox
-                : workingAoi;
+                ? (downloadConfirmationDraft.frozenAoiBbox
+                    ? { ...downloadConfirmationDraft.frozenAoiBbox }
+                    : null)
+                : (workingAoi ? { ...workingAoi } : null);
+            const frozenAoiGeometrySnapshot =
+              downloadConfirmationDraft?.frozenAoiGeometry !== undefined
+                ? (downloadConfirmationDraft.frozenAoiGeometry
+                    ? structuredClone(downloadConfirmationDraft.frozenAoiGeometry)
+                    : null)
+                : (workingGeometry ? structuredClone(workingGeometry) : null);
+            const frozenAoiNameSnapshot = aoiLabel;
+            const frozenExtentModeSnapshot = companionStateRef.current.extentMode;
             const frozenScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
               ? [...downloadConfirmationDraft.frozenSelectedScenes]
               : [
@@ -14982,9 +15040,15 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   layout: confirmed.layout,
                   includePreciseOrbit,
                   includeGacos,
+                  gacosExtentMode: frozenExtentModeSnapshot,
+                  gacosScenesSnapshot: frozenScenesSnapshot,
+                  gacosStudyAreaName: frozenAoiNameSnapshot,
+                  gacosStudyAreaGeometry: frozenAoiGeometrySnapshot,
+                  gacosStudyAreaBbox: frozenAoiBboxSnapshot,
                   includeDem: confirmedIncludeDem === true,
                   demConvertToWgs84Ellipsoid: confirmedDemWgs84,
                   demExportSarscape: confirmedDemSarscape,
+                  demExtentMode: frozenExtentModeSnapshot,
                   demTargetAoi: frozenAoiBboxSnapshot,
                   demScenesSnapshot: frozenScenesSnapshot,
                   scope: confirmed.selectionScope === "all_matching"
