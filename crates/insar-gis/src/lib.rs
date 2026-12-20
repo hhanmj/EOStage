@@ -61,7 +61,8 @@ pub use runtime::{
     RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
 };
 pub use runtime_roots::{
-    has_any_runtime_component, resolve_lossless, runtime_id_matches_host,
+    has_any_runtime_component, probe_gis_runtime_libraries, probe_gis_runtime_loadable,
+    probe_gis_runtime_proj_library, resolve_lossless, runtime_id_matches_host,
     validate_and_select_grid_root, validate_gis_runtime_dir, validate_legacy_runtime_root,
     validate_vertical_grid_dir, validate_vertical_grid_model, RuntimeRootInputs,
     LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
@@ -963,7 +964,18 @@ impl LazyNativeGisEngine {
     }
 
     pub fn discover_product_for_coordinate_with(inputs: &RuntimeRootInputs) -> Self {
-        let Some((runtime_root, _)) = inputs.discover_gis_product_roots() else {
+        Self::discover_product_for_coordinate_with_probe(inputs, probe_gis_runtime_proj_library)
+    }
+
+    pub fn discover_product_for_coordinate_with_probe<F>(
+        inputs: &RuntimeRootInputs,
+        load_probe: F,
+    ) -> Self
+    where
+        F: FnMut(&Path, &NativeGisRuntimeIdentity) -> Result<(), String>,
+    {
+        let Some((runtime_root, _)) = inputs.discover_gis_product_roots_with_probe(load_probe)
+        else {
             return Self::unavailable();
         };
         Self::from_product_root_for_coordinate(runtime_root).unwrap_or_else(|_| Self::unavailable())
@@ -974,7 +986,16 @@ impl LazyNativeGisEngine {
     }
 
     pub fn discover_product_with(inputs: &RuntimeRootInputs) -> Self {
-        let Some((runtime_root, vertical_grid_root)) = inputs.discover_gis_product_roots() else {
+        Self::discover_product_with_probe(inputs, probe_gis_runtime_libraries)
+    }
+
+    pub fn discover_product_with_probe<F>(inputs: &RuntimeRootInputs, load_probe: F) -> Self
+    where
+        F: FnMut(&Path, &NativeGisRuntimeIdentity) -> Result<(), String>,
+    {
+        let Some((runtime_root, vertical_grid_root)) =
+            inputs.discover_gis_product_roots_with_probe(load_probe)
+        else {
             return Self::unavailable();
         };
         Self::from_product_roots(runtime_root, vertical_grid_root)
@@ -1563,7 +1584,7 @@ fn discovered_product_roots_with_candidates(
         user_root: user_data_root.map(Path::to_path_buf).unwrap_or_default(),
         legacy_roots: Vec::new(),
     }
-    .discover_gis_product_roots()
+    .discover_gis_product_roots_with_probe(|_, _| Ok(()))
 }
 
 fn discovered_product_roots_for_executable(

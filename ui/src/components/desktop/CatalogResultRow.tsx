@@ -66,6 +66,7 @@ export interface CatalogResultRowProps {
   hideDownload?: boolean;
   onToggleFailureExpand?: (id: string) => void;
   onSelectScene?: (id: string) => void;
+  onFocusScene?: (scene: SceneRow) => void;
   onHoverChange?: (id: string | null) => void;
   onToggleCheckScene?: (id: string) => void;
   onRowAction?: (id: string, action: RowAction) => void;
@@ -115,6 +116,7 @@ export function CatalogResultRow({
   hideDownload = false,
   onToggleFailureExpand,
   onSelectScene,
+  onFocusScene,
   onHoverChange,
   onToggleCheckScene,
   onRowAction,
@@ -253,6 +255,14 @@ export function CatalogResultRow({
       data-scene-id={scene.scene_id}
       title={displayTitle}
       onClick={() => onSelectScene?.(scene.scene_id)}
+      onDoubleClick={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('button, input, select, textarea, a, [role="button"], [role="checkbox"]')) {
+          return;
+        }
+        onSelectScene?.(scene.scene_id);
+        onFocusScene?.(scene);
+      }}
       onMouseEnter={() => onHoverChange?.(scene.scene_id)}
       onMouseLeave={() => onHoverChange?.(null)}
       onFocus={() => onHoverChange?.(scene.scene_id)}

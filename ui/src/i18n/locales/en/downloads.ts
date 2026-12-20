@@ -254,6 +254,8 @@ export const downloads: Messages["downloads"] = {
     rangeSubsetBadge: "Range Subset",
     stitchL2MosaicTooltip: "Cross-frame stitched",
     stitchRslcConcatTooltip: "Along-track stitched",
+    rateLimitCooldownIsro: "ISRO rate-limit cooldown (~{seconds}s)",
+    rateLimitCooldownGeneric: "Rate-limit cooldown (~{seconds}s)",
     subsetParamBand: "Band {value}",
     subsetParamPolarization: "Pol {value}",
     subsetParamLayers: "Layers {value}",

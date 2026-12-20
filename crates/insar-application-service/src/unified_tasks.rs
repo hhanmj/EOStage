@@ -270,6 +270,28 @@ fn companion_orbit_default_for_selection(
     contains_burst || companion_orbit_supported_count(selected_products) > 0
 }
 
+fn is_orbit_capability_unavailable(code: &str) -> bool {
+    matches!(
+        code,
+        "V3_STORE_READINESS_UNSUPPORTED" | "RESOURCE_REGISTRY_UNAVAILABLE"
+    )
+}
+
+fn companion_orbit_attach_warning(error: &ApplicationServiceError, explicit: bool) -> String {
+    let code = error.code();
+    if is_orbit_capability_unavailable(code) {
+        if explicit {
+            "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道".to_owned()
+        } else {
+            "精密轨道暂不可用，本次未附带".to_owned()
+        }
+    } else if explicit {
+        format!("精密轨道未能自动附带（{code}），请检查场景元数据或稍后重试")
+    } else {
+        format!("精密轨道暂未附带（{code}）")
+    }
+}
+
 /// Orbit scheduled-fetch S4: combine the account preflight warning and the
 /// orbit warning on one TaskRef (preflight first, joined with 「；」), so
 /// neither silently drops the other.
@@ -2467,7 +2489,7 @@ impl ApplicationService {
                 }
             }
         }
-        let task = self
+        let (task, reused_companion_exists) = self
             .with_business_runtime(|runtime| {
                 let mut store = runtime
                     .store
@@ -2481,26 +2503,19 @@ impl ApplicationService {
                     None => store.active_task_for_products(&batch_id, &item_ids)?,
                 };
                 if let Some(task) = existing {
-                    // Idempotent reuse (review finding 2): the first call
-                    // already created the companion or declined it. A reused
-                    // task never gains one, never errors on the orbit
-                    // options, and the ref names why no companion rides
-                    // along when none exists.
                     let companion_exists = store
                         .load_task(&format!("{}-orbit", task.snapshot.task_id))?
                         .is_some();
-                    let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
-                        Some("已复用现有任务，精密轨道未附带".to_owned())
-                    } else {
-                        None
-                    };
-                    return Ok(TaskRef {
-                        task_id: task.snapshot.task_id,
-                        revision: task.runtime.revision,
-                        status: task.runtime.status,
-                        created: false,
-                        warning: join_warnings(warning, reuse_orbit_warning),
-                    });
+                    return Ok((
+                        TaskRef {
+                            task_id: task.snapshot.task_id,
+                            revision: task.runtime.revision,
+                            status: task.runtime.status,
+                            created: false,
+                            warning,
+                        },
+                        companion_exists,
+                    ));
                 }
                 let mut request = StoreCreateTaskRequest {
                     task_id: format!("task-unified-{}", Uuid::new_v4()),
@@ -2565,17 +2580,43 @@ impl ApplicationService {
                     .as_ref()
                     .ok_or(ApplicationServiceError::BusinessRuntimeUnavailable)?
                     .wake();
-                Ok(TaskRef {
-                    task_id: task.snapshot.task_id.clone(),
-                    status: task.runtime.status,
-                    revision: task.runtime.revision,
-                    created: true,
-                    warning,
-                })
+                Ok((
+                    TaskRef {
+                        task_id: task.snapshot.task_id.clone(),
+                        status: task.runtime.status,
+                        revision: task.runtime.revision,
+                        created: true,
+                        warning,
+                    },
+                    false,
+                ))
             })
             .map_err(task_error)?;
         if !task.created {
-            return Ok(task);
+            let reuse_orbit_warning = if include_precise_orbit && !reused_companion_exists {
+                if options.include_precise_orbit == Some(true) && supported_count > 0 {
+                    match self.create_companion_orbit_task_with_policy(&task.task_id, true) {
+                        Ok(outcome) => (outcome.skipped_unsupported > 0).then(|| {
+                            format!("{} 景暂无法附带精密轨道", outcome.skipped_unsupported)
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "[unified_tasks] companion orbit attach on reuse skipped: code={}",
+                                error.code()
+                            );
+                            Some(companion_orbit_attach_warning(&error, true))
+                        }
+                    }
+                } else {
+                    Some("已复用现有任务，精密轨道未附带".to_owned())
+                }
+            } else {
+                None
+            };
+            return Ok(TaskRef {
+                warning: join_warnings(task.warning, reuse_orbit_warning),
+                ..task
+            });
         }
         // Orbit scheduled-fetch S4 (review finding 3): the companion builder
         // is the single source of truth. On the unified path it always skips
@@ -2604,14 +2645,10 @@ impl ApplicationService {
                             "[unified_tasks] companion orbit creation skipped: code={}",
                             error.code()
                         );
-                        if options.include_precise_orbit == Some(true) {
-                            Some(
-                                "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道"
-                                    .to_owned(),
-                            )
-                        } else {
-                            Some("精密轨道暂不可用，本次未附带".to_owned())
-                        }
+                        Some(companion_orbit_attach_warning(
+                            &error,
+                            options.include_precise_orbit == Some(true),
+                        ))
                     }
                 };
             return Ok(TaskRef {
@@ -2741,7 +2778,8 @@ impl ApplicationService {
                     contains_burst,
                 )
             });
-            let task = self
+            let supported_count = companion_orbit_supported_count(&evaluation.skipped_active_items);
+            let (task, companion_exists) = self
                 .with_business_runtime(|runtime| {
                     let store = runtime
                         .store
@@ -2761,20 +2799,42 @@ impl ApplicationService {
                     let companion_exists = store
                         .load_task(&format!("{}-orbit", task.snapshot.task_id))?
                         .is_some();
-                    let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
-                        Some("已复用现有任务，精密轨道未附带".to_owned())
-                    } else {
-                        None
-                    };
-                    Ok(TaskRef {
-                        task_id: task.snapshot.task_id,
-                        revision: task.runtime.revision,
-                        status: task.runtime.status,
-                        created: false,
-                        warning: reuse_orbit_warning,
-                    })
+                    Ok((
+                        TaskRef {
+                            task_id: task.snapshot.task_id,
+                            revision: task.runtime.revision,
+                            status: task.runtime.status,
+                            created: false,
+                            warning: None,
+                        },
+                        companion_exists,
+                    ))
                 })
                 .map_err(task_error)?;
+            let reuse_orbit_warning = if include_precise_orbit && !companion_exists {
+                if options.include_precise_orbit == Some(true) && supported_count > 0 {
+                    match self.create_companion_orbit_task_with_policy(&task.task_id, true) {
+                        Ok(outcome) => (outcome.skipped_unsupported > 0).then(|| {
+                            format!("{} 景暂无法附带精密轨道", outcome.skipped_unsupported)
+                        }),
+                        Err(error) => {
+                            eprintln!(
+                                "[unified_tasks] companion orbit attach on all-match reuse skipped: code={}",
+                                error.code()
+                            );
+                            Some(companion_orbit_attach_warning(&error, true))
+                        }
+                    }
+                } else {
+                    Some("已复用现有任务，精密轨道未附带".to_owned())
+                }
+            } else {
+                None
+            };
+            let task = TaskRef {
+                warning: reuse_orbit_warning,
+                ..task
+            };
             return Ok(BatchAllMatchTaskOutcome {
                 task,
                 batch_id,
@@ -2944,14 +3004,10 @@ impl ApplicationService {
                             "[unified_tasks] companion orbit creation skipped: code={}",
                             error.code()
                         );
-                        if options.include_precise_orbit == Some(true) {
-                            Some(
-                                "精密轨道下载能力当前不可用，请稍后重试，或在选项中关闭精密轨道"
-                                    .to_owned(),
-                            )
-                        } else {
-                            Some("精密轨道暂不可用，本次未附带".to_owned())
-                        }
+                        Some(companion_orbit_attach_warning(
+                            &error,
+                            options.include_precise_orbit == Some(true),
+                        ))
                     }
                 };
             TaskRef {

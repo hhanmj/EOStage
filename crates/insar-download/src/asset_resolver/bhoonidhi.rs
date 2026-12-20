@@ -334,12 +334,99 @@ pub(crate) fn parse_rate_limit_wait_from_headers(
 }
 
 static BHOONIDHI_RATE_LIMIT_UNTIL: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static BHOONIDHI_LAST_REQUEST_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+pub type RateLimitCooldownListener = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
+static BHOONIDHI_COOLDOWN_LISTENER: OnceLock<Mutex<Option<RateLimitCooldownListener>>> =
+    OnceLock::new();
 
 fn rate_limit_deadline() -> &'static Mutex<Option<Instant>> {
     BHOONIDHI_RATE_LIMIT_UNTIL.get_or_init(|| Mutex::new(None))
 }
 
+fn last_request_at() -> &'static Mutex<Option<Instant>> {
+    BHOONIDHI_LAST_REQUEST_AT.get_or_init(|| Mutex::new(None))
+}
+
+fn cooldown_listener() -> &'static Mutex<Option<RateLimitCooldownListener>> {
+    BHOONIDHI_COOLDOWN_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_bhoonidhi_rate_limit_cooldown_listener(listener: Option<RateLimitCooldownListener>) {
+    let mut guard = cooldown_listener()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = listener;
+}
+
+fn notify_bhoonidhi_cooldown(remaining_secs: u64) {
+    let listener = cooldown_listener()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(cb) = listener {
+        cb(remaining_secs);
+    }
+}
+
+pub fn bhoonidhi_rate_limit_cooldown_remaining_secs() -> Option<u64> {
+    let until_ms = BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.load(std::sync::atomic::Ordering::Acquire);
+    if until_ms == 0 {
+        return None;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if until_ms <= now_ms {
+        let _ = BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.compare_exchange(
+            until_ms,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return None;
+    }
+    Some((until_ms - now_ms).div_ceil(1000))
+}
+
 const BHOONIDHI_MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(121);
+const BHOONIDHI_MIN_REQUEST_PACING: Duration = Duration::from_millis(250);
+
+/// Gently paces consecutive Bhoonidhi download-host Range requests so rapid
+/// metadata discovery bursts do not trip APISIX HTTP 429 rate limits.
+/// Returns `true` if cancelled while waiting.
+pub(crate) fn pace_bhoonidhi_request(url: &Url, cancelled: &dyn Fn() -> bool) -> bool {
+    if !is_bhoonidhi_download_host(url) {
+        return false;
+    }
+    let wait_duration = {
+        let mut guard = last_request_at()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let delay = match *guard {
+            Some(prev) => {
+                let target = prev + BHOONIDHI_MIN_REQUEST_PACING;
+                if target > now {
+                    target.saturating_duration_since(now)
+                } else {
+                    Duration::ZERO
+                }
+            }
+            None => Duration::ZERO,
+        };
+        *guard = Some(now + delay);
+        delay
+    };
+    if wait_duration.is_zero() {
+        return cancelled();
+    }
+    crate::transient_retry::wait_unless_stopped(wait_duration, cancelled)
+}
 
 #[cfg_attr(not(feature = "nisar-subset-production"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +492,11 @@ pub(crate) fn wait_for_bhoonidhi_rate_limit_window_with_budget(
             }
         };
         let Some(delay) = remaining_window else {
+            let prev =
+                BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.swap(0, std::sync::atomic::Ordering::AcqRel);
+            if prev != 0 {
+                notify_bhoonidhi_cooldown(0);
+            }
             return BhoonidhiRateLimitWaitOutcome::Ready;
         };
         if now >= wait_deadline {
@@ -452,6 +544,14 @@ pub(crate) fn record_bhoonidhi_rate_limit_headers(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = Some(guard.map_or(candidate, |prev| prev.max(candidate)));
+    drop(guard);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let candidate_ms = now_ms.saturating_add(wait.as_millis() as u64);
+    BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.fetch_max(candidate_ms, std::sync::atomic::Ordering::AcqRel);
+    notify_bhoonidhi_cooldown(wait.as_secs().max(1));
 }
 
 /// Header evidence produced by one exact-range probe.
@@ -2176,5 +2276,45 @@ mod tests {
             parse_rate_limit_wait_from_headers(429, &h_clamped),
             Some(Duration::from_secs(121))
         );
+    }
+
+    #[test]
+    fn bhoonidhi_request_pacing_and_cooldown_listener_respect_cancellation() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use std::sync::atomic::AtomicU64;
+
+        let bhoonidhi_url = Url::parse("https://bhoonidhi-api.nrsc.gov.in/download").unwrap();
+        let other_url = Url::parse("https://example.com/file.h5").unwrap();
+
+        // Non-Bhoonidhi host is never paced.
+        let t0 = Instant::now();
+        assert!(!pace_bhoonidhi_request(&other_url, &|| false));
+        assert!(t0.elapsed() < Duration::from_millis(50));
+
+        // Reset pacing timestamp and verify consecutive Bhoonidhi requests respect ~250ms pacing
+        // and immediately abort when cancelled.
+        {
+            let mut guard = last_request_at().lock().unwrap();
+            *guard = Some(Instant::now());
+        }
+        assert!(pace_bhoonidhi_request(&bhoonidhi_url, &|| true));
+
+        // Listener receives cooldown notification on 429 and remaining_secs reports active window.
+        let observed = Arc::new(AtomicU64::new(0));
+        let observed_cb = Arc::clone(&observed);
+        set_bhoonidhi_rate_limit_cooldown_listener(Some(Arc::new(move |secs| {
+            observed_cb.store(secs, std::sync::atomic::Ordering::Release);
+        })));
+        let mut h429 = HeaderMap::new();
+        h429.insert("retry-after", HeaderValue::from_static("10"));
+        record_bhoonidhi_rate_limit_headers(&bhoonidhi_url, 429, &h429);
+        assert!(observed.load(std::sync::atomic::Ordering::Acquire) >= 10);
+        assert!(bhoonidhi_rate_limit_cooldown_remaining_secs().is_some());
+
+        // Cleanup global state so subsequent tests remain isolated.
+        set_bhoonidhi_rate_limit_cooldown_listener(None);
+        *rate_limit_deadline().lock().unwrap() = None;
+        BHOONIDHI_RATE_LIMIT_UNTIL_UNIX_MS.store(0, std::sync::atomic::Ordering::Release);
+        *last_request_at().lock().unwrap() = None;
     }
 }

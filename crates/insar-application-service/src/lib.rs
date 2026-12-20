@@ -62,6 +62,7 @@ static NETWORK_SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 mod ui_smoke_support;
 mod unified_search;
+pub use unified_sources::{RecordSourceViewBatchOutcome, RecordSourceViewBatchRequest};
 mod unified_sources;
 mod unified_tasks;
 pub use insar_core::UnifiedSearchRequest;
