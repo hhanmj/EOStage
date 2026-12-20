@@ -1095,6 +1095,7 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     let next = reduce_task_state(&state, &command)
         .map_err(|error| StoreError::invalid(format!("{}: {}", error.code, error.user_message)))?;
     let prev_status = runtime.status.clone();
+    let prev_completed_count = runtime.completed_item_ids.len();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -1143,14 +1144,16 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
             error_json
         ],
     )?;
-    if runtime.status != prev_status
+    let entered_terminal = runtime.status != prev_status
         && matches!(
             runtime.status,
             TaskLifecycleStatus::Completed
                 | TaskLifecycleStatus::Failed
                 | TaskLifecycleStatus::Cancelled
-        )
-    {
+        );
+    let burst_completion_changed = runtime.completed_item_ids.len() != prev_completed_count
+        && task_has_burst_card_summary(transaction, &runtime.task_id)?;
+    if entered_terminal || burst_completion_changed {
         crate::card_summary::refresh_task_card_summary_in_connection(
             transaction,
             &runtime.task_id,
@@ -1159,6 +1162,19 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
         )?;
     }
     Ok(runtime)
+}
+
+fn task_has_burst_card_summary(connection: &Connection, task_id: &str) -> Result<bool, StoreError> {
+    let flag: Option<i64> = connection
+        .query_row(
+            "SELECT json_extract(card_summary_json, '$.is_burst_task') \
+             FROM task_snapshots \
+             WHERE task_id = ?1 AND json_valid(card_summary_json)",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(flag == Some(1))
 }
 
 /// Item 49: the transaction body of `defer_scheduler_item_for_tail_retry`.

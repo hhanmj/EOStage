@@ -164,6 +164,8 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
       "nisar_product_types",
       "nisar_product_types_complete",
       "is_burst_task",
+      "burst_logical_count",
+      "burst_completed_count",
       "nisar_frequencies",
       "nisar_polarizations",
       "orbit_directions",
@@ -203,6 +205,14 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
   const nisarBandsComplete = optionalBool(rec.nisar_bands_complete);
   const nisarProductTypesComplete = optionalBool(rec.nisar_product_types_complete);
   const isBurstTask = optionalBool(rec.is_burst_task);
+  const burstLogicalCount =
+    rec.burst_logical_count === null || rec.burst_logical_count === undefined
+      ? null
+      : asNonNegInt(rec.burst_logical_count);
+  const burstCompletedCount =
+    rec.burst_completed_count === null || rec.burst_completed_count === undefined
+      ? null
+      : asNonNegInt(rec.burst_completed_count);
   const opticalHasFullProduct = optionalBool(rec.optical_has_full_product);
   const opticalIsBandDelivery = optionalBool(rec.optical_is_band_delivery);
   if (
@@ -210,6 +220,12 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
     nisarBandsComplete === undefined ||
     nisarProductTypesComplete === undefined ||
     isBurstTask === undefined ||
+    (rec.burst_logical_count !== null &&
+      rec.burst_logical_count !== undefined &&
+      burstLogicalCount === null) ||
+    (rec.burst_completed_count !== null &&
+      rec.burst_completed_count !== undefined &&
+      burstCompletedCount === null) ||
     opticalHasFullProduct === undefined ||
     opticalIsBandDelivery === undefined
   ) {
@@ -283,6 +299,8 @@ export function parseTaskCardSummaryV1(raw: unknown): TaskCardSummaryV1 | null |
     nisar_product_types: nisarProductTypes,
     nisar_product_types_complete: nisarProductTypesComplete,
     is_burst_task: isBurstTask,
+    burst_logical_count: burstLogicalCount,
+    burst_completed_count: burstCompletedCount,
     nisar_frequencies: nisarFrequencies,
     nisar_polarizations: nisarPolarizations,
     orbit_directions: orbitDirections,

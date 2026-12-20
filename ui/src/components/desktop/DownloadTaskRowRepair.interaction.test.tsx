@@ -1153,7 +1153,7 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
 
   const view = render(
     <I18nProvider>
-      <DownloadTaskRow task={parentTask} companions={[orbitCompanion]} />
+      <DownloadTaskRow task={orbitCompanion} independentOrbit />
     </I18nProvider>,
   );
   fireEvent.click(view.getByRole("button", { name: /展开/ }));
@@ -1167,7 +1167,7 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
   orbitRev = 2;
   view.rerender(
     <I18nProvider>
-      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 2 }]} />
+      <DownloadTaskRow task={{ ...orbitCompanion, revision: 2 }} independentOrbit />
     </I18nProvider>,
   );
   assert.ok(view.queryByText("AUX_POEORB") !== null);
@@ -1196,7 +1196,7 @@ test("Orbit companion ok=false refresh failure clears stale rows, surfaces error
   orbitRev = 3;
   view.rerender(
     <I18nProvider>
-      <DownloadTaskRow task={parentTask} companions={[{ ...orbitCompanion, revision: 3 }]} />
+      <DownloadTaskRow task={{ ...orbitCompanion, revision: 3 }} independentOrbit />
     </I18nProvider>,
   );
   await waitFor(() => {

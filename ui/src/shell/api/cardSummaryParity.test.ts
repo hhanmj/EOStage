@@ -27,6 +27,8 @@ function emptyCardSummary(overrides: Partial<TaskCardSummaryV1> = {}): TaskCardS
     nisar_product_types: vlist([]),
     nisar_product_types_complete: false,
     is_burst_task: false,
+    burst_logical_count: null,
+    burst_completed_count: null,
     nisar_frequencies: vlist([]),
     nisar_polarizations: vlist([]),
     orbit_directions: vlist([]),
@@ -444,6 +446,14 @@ test("parseTaskCardSummaryV1 validates valid payloads and rejects invalid schema
   assert.deepStrictEqual(parseTaskCardSummaryV1(valid), valid);
   assert.strictEqual(parseTaskCardSummaryV1({ ...valid, schema_version: 2 }), undefined);
   assert.strictEqual(parseTaskCardSummaryV1({ ...valid, unexpected: true }), undefined);
+  // Pre-fix legacy burst summary JSON omitting burst_logical_count/burst_completed_count must still parse cleanly
+  const legacyBurstParsed = parseTaskCardSummaryV1({ schema_version: 1, is_burst_task: true });
+  assert.ok(legacyBurstParsed);
+  assert.strictEqual(legacyBurstParsed?.is_burst_task, true);
+  assert.strictEqual(legacyBurstParsed?.burst_logical_count, null);
+  assert.strictEqual(legacyBurstParsed?.burst_completed_count, null);
+  assert.strictEqual(parseTaskCardSummaryV1({ ...valid, burst_logical_count: -1 }), undefined);
+  assert.strictEqual(parseTaskCardSummaryV1({ ...valid, burst_completed_count: 1.5 }), undefined);
 });
 
 test("parseTaskCardSummaryV1 measures string lengths by Unicode code points (accepts 130+ supplementary chars)", () => {

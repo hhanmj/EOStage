@@ -15,6 +15,10 @@ import { AdminBoundaryModal } from "../components/desktop/AdminBoundaryModal";
 import { DesktopDownloadDrawer } from "../components/desktop/DesktopDownloadDrawer";
 import { DesktopGuidedTour } from "../components/desktop/DesktopGuidedTour";
 import { TaskArtifactsVerificationPanel } from "../components/desktop/TaskArtifactsVerificationPanel";
+import { DownloadTaskRow } from "../components/desktop/DownloadTaskRow";
+import { DownloadFilterBar } from "../components/desktop/DownloadFilterBar";
+import { registerTestDesktopShellBridge } from "../lib/desktopShellBridge";
+import { createBrowserFixtureDesktopShellBridge } from "../lib/desktopShellBridgeFixture";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -286,4 +290,294 @@ test("PluginsAndSkillsPage renders Japanese UI without Simplified-Chinese leakag
   );
   assert.equal(localizedBundled.name, "Google Earth Engine (GEE) カタログ検索・クラウド計算ガイド");
   assert.equal(localizedBundled.sharedComponentNote, "ローカル導入 SKILL.md スキルパッケージ");
+});
+
+test("SLC-BURST and independent companion AUX_POEORB cards render logical counts, orbit rows, and zero zh-CN leakage in EN and JA", async () => {
+  const bIds = [
+    "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B001-BURST",
+    "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B002-BURST",
+    "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B003-BURST",
+  ];
+  const eofName = "S1A_OPER_AUX_POEORB_OPOD_20261221T080000_V20261130T225942_20261202T005942.EOF";
+  const burstPageItems = bIds.flatMap((burstId, idx) => [
+    {
+      ordinal: idx * 2,
+      item: {
+        item_id: `burst-${idx}-tiff`,
+        provider_id: "asf.catalog",
+        display_name: `${idx + 1}.tiff`,
+        acquisition_datetime: "2026-12-01T00:00:00Z",
+        footprint_geojson: null,
+        metadata: {
+          dataset: "SLC-BURST",
+          product_family: "BURST",
+          source_item_id: `ASF::SLC-BURST::${burstId}`,
+          asset_role: "primary",
+          asset_basename: `${idx + 1}.tiff`,
+          burst_asset_policy: "all",
+        },
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+      checked: true,
+      status: "completed" as const,
+      bytes_completed: 1_000,
+      total_bytes: 1_000,
+      source_total_bytes: 1_000,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: `/downloads/${burstId}/${idx + 1}.tiff`,
+      failure: null,
+      finished_at: "2026-12-01T01:00:00Z",
+      retryable: false,
+      local_reuse: null,
+      orbit_recheck: null,
+    },
+    {
+      ordinal: idx * 2 + 1,
+      item: {
+        item_id: `burst-${idx}-xml`,
+        provider_id: "asf.catalog",
+        display_name: `${idx + 1}.xml`,
+        acquisition_datetime: "2026-12-01T00:00:00Z",
+        footprint_geojson: null,
+        metadata: {
+          dataset: "SLC-BURST",
+          product_family: "BURST",
+          source_item_id: `ASF::SLC-BURST::${burstId}`,
+          asset_role: "metadata",
+          asset_basename: `${idx + 1}.xml`,
+          burst_asset_policy: "all",
+        },
+        payload: {},
+        asset_access: null,
+        execution_policy: null,
+      },
+      checked: true,
+      status: "completed" as const,
+      bytes_completed: 200,
+      total_bytes: 200,
+      source_total_bytes: 200,
+      bytes_per_second: 0,
+      attempt: 1,
+      destination: `/downloads/${burstId}/${idx + 1}.xml`,
+      failure: null,
+      finished_at: "2026-12-01T01:00:00Z",
+      retryable: false,
+      local_reuse: null,
+      orbit_recheck: null,
+    },
+  ]);
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...fixtureBridge,
+    kind: "tauri",
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req) => {
+        if (req.task_id === "burst-task-1") {
+          return {
+            ok: true,
+            page: {
+              task_id: "burst-task-1",
+              revision: req.expected_revision ?? 1,
+              page_index: 0,
+              page_size: 100,
+              total_count: 6,
+              source_total_bytes: 3_600,
+              network_bytes_received: 3_600,
+              items: burstPageItems,
+            },
+          };
+        }
+        return {
+          ok: true,
+          page: {
+            task_id: "orbit-comp-1",
+            revision: req.expected_revision ?? 1,
+            page_index: 0,
+            page_size: 100,
+            total_count: 1,
+            source_total_bytes: 4_096,
+            network_bytes_received: 4_096,
+            items: [
+              {
+                ordinal: 0,
+                item: {
+                  item_id: "orbit-item-1",
+                  provider_id: "sentinel1.orbit",
+                  display_name: eofName,
+                  acquisition_datetime: "2026-12-01T00:00:00Z",
+                  footprint_geojson: null,
+                  metadata: { orbit_type: "POEORB" },
+                  payload: {},
+                  asset_access: null,
+                  execution_policy: null,
+                },
+                checked: true,
+                status: "completed" as const,
+                bytes_completed: 4_096,
+                total_bytes: 4_096,
+                source_total_bytes: 4_096,
+                bytes_per_second: 0,
+                attempt: 1,
+                destination: `/downloads/Sentinel_Orbit/AUX_POEORB/${eofName}`,
+                failure: null,
+                finished_at: "2026-12-01T01:05:00Z",
+                retryable: false,
+                local_reuse: null,
+                orbit_recheck: null,
+              },
+            ],
+          },
+        };
+      },
+    } as never,
+  });
+
+  const burstTask: any = {
+    task_id: "burst-task-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    task_type: "sentinel1_slc_burst",
+    status: "completed",
+    done_bytes: 3_600,
+    total_bytes: 3_600,
+    items_count: 6,
+    completed_items_count: 6,
+    failed_items_count: 0,
+    items_unit: "files",
+    output_dir: "/downloads/burst",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T01:00:00Z",
+    card_summary: {
+      schema_version: 1,
+      is_burst_task: true,
+      burst_logical_count: 3,
+      burst_completed_count: 3,
+      sar_modes: { values: ["IW"], total_unique_count: 1 },
+      sar_subswaths: { values: ["IW1"], total_unique_count: 1 },
+      sar_polarizations: { values: ["VV"], total_unique_count: 1 },
+    },
+  };
+  const orbitTask: any = {
+    task_id: "orbit-comp-1",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 精密轨道",
+    provider: "CDSE",
+    source_provider_id: "orbit.sentinel-1.poeorb.v1",
+    dataset: "POEORB",
+    auxiliary_kind: "AUX_POEORB",
+    source_task_id: "burst-task-1",
+    status: "completed",
+    done_bytes: 4_096,
+    total_bytes: 4_096,
+    items_count: 1,
+    completed_items_count: 1,
+    failed_items_count: 0,
+    items_unit: "files",
+    output_dir: "/downloads/Sentinel_Orbit/AUX_POEORB",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T01:05:00Z",
+  };
+
+  for (const locale of ["en", "ja"] as const) {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+
+    // 1. Filter bar counts Sentinel-1 and companion precise orbit independently
+    const barView = render(
+      <I18nProvider>
+        <DownloadFilterBar
+          tasks={[burstTask, orbitTask]}
+          selectedType="all"
+          onSelectType={() => {}}
+          selectedStatus="all"
+          onSelectStatus={() => {}}
+        />
+      </I18nProvider>,
+    );
+    const barText = barView.container.textContent || "";
+    if (locale === "en") {
+      assert.ok(barText.includes("Precise Orbit"), `EN filter bar missing Precise Orbit: ${barText}`);
+      assert.match(barView.getByTestId("download-status-filter-all").textContent ?? "", /All.*2/);
+      assert.equal(/[\u4e00-\u9fff]/.test(barText), false, `EN filter bar leaked CJK: ${barText}`);
+    } else {
+      assert.ok(barText.includes("精密軌道"), `JA filter bar missing 精密軌道: ${barText}`);
+      assert.equal(/精密轨道|全部|已完成|失败/.test(barText), false, `JA filter bar leaked zh-CN: ${barText}`);
+    }
+    cleanup();
+
+    // 2. SLC-BURST card collapsed & expanded: logical 3/3 count + zero CJK/zh-CN leakage
+    const burstView = render(
+      <I18nProvider>
+        <DownloadTaskRow task={burstTask} compact={false} companions={[]} />
+      </I18nProvider>,
+    );
+    assert.equal(burstView.queryByTestId("task-companion-summary-pill"), null);
+    const burstCollapsed = burstView.container.textContent || "";
+    if (locale === "en") {
+      assert.ok(burstCollapsed.includes("3/3 scenes"), `Expected 3/3 scenes collapsed in EN, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("Created "), `Expected Created timestamp in EN, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("Finished "), `Expected Finished timestamp in EN, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("Directory "), `Expected Directory label in EN, got: ${burstCollapsed}`);
+      assert.equal(/[\u4e00-\u9fff]/.test(burstCollapsed), false, `EN burst card leaked CJK: ${burstCollapsed}`);
+    } else {
+      assert.ok(burstCollapsed.includes("3/3 シーン"), `Expected 3/3 シーン collapsed in JA, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("作成日時 "), `Expected 作成日時 in JA, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("完了日時 "), `Expected 完了日時 in JA, got: ${burstCollapsed}`);
+      assert.ok(burstCollapsed.includes("フォルダ "), `Expected フォルダ in JA, got: ${burstCollapsed}`);
+      assert.equal(/创建时间|结束时间|目录|伴随精轨|精密轨道|删除此记录|置顶/.test(burstCollapsed), false, `JA burst card leaked zh-CN: ${burstCollapsed}`);
+    }
+    fireEvent.click(burstView.getByRole("button", { name: locale === "en" ? /Expand/i : /展開/ }));
+    await waitFor(() => {
+      assert.ok(burstView.getAllByTestId("burst-pair-badge").length === 3);
+    });
+    const burstExpanded = burstView.container.textContent || "";
+    if (locale === "en") {
+      assert.ok(burstExpanded.includes("3/3 scenes"), `Expected 3/3 scenes expanded in EN, got: ${burstExpanded}`);
+      assert.equal(/[\u4e00-\u9fff]/.test(burstExpanded), false, `EN expanded burst card leaked CJK: ${burstExpanded}`);
+    } else {
+      assert.ok(burstExpanded.includes("3/3 シーン"), `Expected 3/3 シーン expanded in JA, got: ${burstExpanded}`);
+      assert.equal(/创建时间|结束时间|目录|伴随精轨|精密轨道|取消此景|暂停此景|重试此景/.test(burstExpanded), false, `JA expanded burst card leaked zh-CN: ${burstExpanded}`);
+    }
+    cleanup();
+
+    // 3. Independent companion AUX_POEORB card collapsed & expanded: clean title/badge, OrbitChildRow visible, zero leakage
+    const orbitView = render(
+      <I18nProvider>
+        <DownloadTaskRow task={orbitTask} compact={false} independentOrbit />
+      </I18nProvider>,
+    );
+    const orbitCollapsed = orbitView.container.textContent || "";
+    if (locale === "en") {
+      assert.ok(orbitCollapsed.includes("Sentinel-1 Precise Orbit"), `EN orbit title missing: ${orbitCollapsed}`);
+      assert.equal(orbitView.getAllByText(/^POEORB$/).length, 1);
+      assert.equal(/[\u4e00-\u9fff]/.test(orbitCollapsed), false, `EN orbit card leaked CJK: ${orbitCollapsed}`);
+    } else {
+      assert.ok(orbitCollapsed.includes("Sentinel-1 精密軌道"), `JA orbit title missing: ${orbitCollapsed}`);
+      assert.equal(orbitView.getAllByText(/^POEORB$/).length, 1);
+      assert.equal(/创建时间|结束时间|目录|伴随精轨|精密轨道|已下载/.test(orbitCollapsed), false, `JA orbit card leaked zh-CN: ${orbitCollapsed}`);
+    }
+    fireEvent.click(orbitView.getByRole("button", { name: locale === "en" ? /Expand/i : /展開/ }));
+    await waitFor(() => {
+      assert.ok(orbitView.queryByText("AUX_POEORB") !== null);
+    });
+    const orbitExpanded = orbitView.container.textContent || "";
+    assert.ok(orbitExpanded.includes(eofName), `Expanded independent orbit card must show EOF filename inline: ${orbitExpanded}`);
+    if (locale === "en") {
+      assert.ok(orbitExpanded.includes("Downloaded"), `EN orbit row status missing: ${orbitExpanded}`);
+      assert.equal(/[\u4e00-\u9fff]/.test(orbitExpanded), false, `EN expanded orbit card leaked CJK: ${orbitExpanded}`);
+    } else {
+      assert.ok(orbitExpanded.includes("ダウンロード済み"), `JA orbit row status missing: ${orbitExpanded}`);
+      assert.equal(/创建时间|结束时间|目录|伴随精轨|精密轨道|已下载|待补|检查/.test(orbitExpanded), false, `JA expanded orbit card leaked zh-CN: ${orbitExpanded}`);
+    }
+    cleanup();
+  }
 });

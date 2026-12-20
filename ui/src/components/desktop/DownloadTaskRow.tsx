@@ -38,7 +38,7 @@ import {
   taskOutputDir,
 } from "../../shell/api/taskLogic.ts";
 import {
-  companionStatusSummaryZh,
+  isOrbitTaskRecord,
   type OrbitRowAction,
 } from "../../shell/api/orbitChildRows.ts";
 import { orbitItemAction } from "../../shell/api/orbitItemAction.ts";
@@ -293,7 +293,9 @@ export function DownloadTaskRow({
   } | null>(null);
   const latestTaskRef = useRef(task);
   latestTaskRef.current = task;
-  const orbitTasks = independentOrbit ? [task] : companions;
+  const isOrbitTask = isOrbitTaskRecord(task);
+  const isIndependentOrbit = independentOrbit || isOrbitTask;
+  const orbitTasks = isIndependentOrbit ? [task] : companions;
   const { pages: orbitPages, retry: retryOrbitPage } = useOrbitTaskPages(expanded, orbitTasks);
   const [orbitAction, setOrbitAction] = useState<{ key: string; kind: OrbitRowAction } | null>(null);
   const [orbitActionErrors, setOrbitActionErrors] = useState<Record<string, string>>({});
@@ -302,13 +304,6 @@ export function DownloadTaskRow({
   useEffect(() => {
     setActionError(null);
   }, [task.status, task.revision, task.updated_at]);
-
-  const isOrbitTask =
-    task.auxiliary_kind === "AUX_POEORB" ||
-    task.auxiliary_kind === "AUX_RESORB" ||
-    task.source_provider_id === "orbit.sentinel-1.poeorb.v1" ||
-    task.dataset === "POEORB" ||
-    task.dataset === "RESORB";
   const hasCachedSingleScene =
     scenePage?.taskId === task.task_id &&
     scenePage.revision === task.revision &&
@@ -378,6 +373,7 @@ export function DownloadTaskRow({
   const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
     !hasMaterializedSummary &&
+    !isIndependentOrbit &&
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
@@ -394,7 +390,7 @@ export function DownloadTaskRow({
     !hasCachedSingleScene &&
     (!task.scene_items || task.scene_items.length === 0);
 
-  const needExpandedLoad = expanded && !hasCachedSingleScene;
+  const needExpandedLoad = expanded && !isIndependentOrbit && !hasCachedSingleScene;
   const isCurrentScenePageError =
     scenePageError?.taskId === task.task_id && scenePageError.revision === task.revision;
   const retryScenePage = () => {
@@ -540,6 +536,7 @@ export function DownloadTaskRow({
   useEffect(() => {
     if (
       !expanded ||
+      isIndependentOrbit ||
       !isActiveTaskForLiveRefresh ||
       !hasCachedSingleScene ||
       isCurrentScenePageError ||
@@ -789,32 +786,49 @@ export function DownloadTaskRow({
     }
   };
 
+  const renderOrbitItemRow = (companion: ApplicationTask, item: TaskSceneItem, pageRevision: number, indented: boolean) => {
+    const key = `orbit:${companion.task_id}:${item.item_id}`;
+    return (
+      <OrbitChildRow
+        key={key}
+        task={companion}
+        item={item}
+        sourcePaused={!isIndependentOrbit && task.status === "paused"}
+        indented={indented}
+        revisionChanged={pageRevision !== companion.revision}
+        action={orbitAction?.key === key ? orbitAction.kind : null}
+        error={orbitActionErrors[key] || null}
+        onAction={(target, targetItem, kind) => void runOrbitAction(target, targetItem, kind)}
+      />
+    );
+  };
+
   const orbitRowsForScene = (sceneId: string) => orbitTasks.flatMap((companion) => {
     const page = orbitPages[companion.task_id];
     if (!page || page.failed || page.taskId !== companion.task_id) return [];
     return page.items
       .filter((item) => item.scene_id === sceneId)
-      .map((item) => {
-        const key = `orbit:${companion.task_id}:${item.item_id}`;
-        return (
-          <OrbitChildRow
-            key={key}
-            task={companion}
-            item={item}
-            sourcePaused={task.status === "paused"}
-            indented={!independentOrbit}
-            revisionChanged={page.revision !== companion.revision}
-            action={orbitAction?.key === key ? orbitAction.kind : null}
-            error={orbitActionErrors[key] || null}
-            onAction={(target, targetItem, kind) => void runOrbitAction(target, targetItem, kind)}
-          />
-        );
-      });
+      .map((item) => renderOrbitItemRow(companion, item, page.revision, !isIndependentOrbit));
   });
+
+  const independentOrbitRows = () => {
+    const page = orbitPages[task.task_id];
+    if (page?.failed) return [];
+    if (page && page.taskId === task.task_id) {
+      return page.items.map((item) => renderOrbitItemRow(task, item, page.revision, false));
+    }
+    if (task.scene_items && task.scene_items.length > 0) {
+      return task.scene_items.map((item) => renderOrbitItemRow(task, item, task.revision, false));
+    }
+    return [];
+  };
 
   const orbitPageMessages = () => orbitTasks.map((companion) => {
     const page = orbitPages[companion.task_id];
     if (!page) {
+      if (isIndependentOrbit && companion.task_id === task.task_id && task.scene_items && task.scene_items.length > 0) {
+        return null;
+      }
       return <OrbitPageMessage key={companion.task_id} failed={false} onRetry={() => retryOrbitPage(companion.task_id)} />;
     }
     if (page.failed) {
@@ -877,12 +891,12 @@ export function DownloadTaskRow({
 
   const sceneCount =
     task.scene_items?.length || task.scene_ids?.length || task.items_count || 0;
-  const hasMultiScene = sceneCount >= 1 || orbitTasks.length > 0;
+  const hasMultiScene = sceneCount >= 1 || orbitTasks.length > 0 || isIndependentOrbit;
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const detailExpanded = !compact && (hasMultiScene ? expanded : detailsExpanded);
   const expandLabel = t(detailExpanded
-    ? (orbitTasks.length > 0 ? "downloads.row.collapseScenesAndCompanions" : "downloads.row.collapseScenes")
-    : (orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
+    ? (isIndependentOrbit ? "downloads.row.collapseScenes" : orbitTasks.length > 0 ? "downloads.row.collapseScenesAndCompanions" : "downloads.row.collapseScenes")
+    : (isIndependentOrbit ? "downloads.row.expandScenes" : orbitTasks.length > 0 ? "downloads.row.expandScenesAndCompanions" : "downloads.row.expandScenes"));
 
   const isGacosWebform = isGacosWebformTask(task);
   const isGacosSubmitted = isGacosSubmissionConfirmed(task);
@@ -1197,21 +1211,14 @@ export function DownloadTaskRow({
     metadata: currentNisarFirstItem?.metadata ?? null,
   });
   const dataType =
-    badgeMeta.label === "精密轨道 POEORB" && Boolean(task.source_task_id)
-      ? t("downloads.row.companionOrbitBadge")
-      : isGacosWebform && badgeMeta.label === displayTitle
-        ? t("downloads.row.gacosTypeBadge")
-        : badgeMeta.label;
-  const hasDuplicateOrbitTitle =
-    isOrbitTask &&
-    badgeMeta.label === "精密轨道 POEORB" &&
-    !task.source_task_id &&
-    (displayTitle.includes("POEORB") || displayTitle.includes("精密轨道"));
+    isGacosWebform && badgeMeta.label === displayTitle
+      ? t("downloads.row.gacosTypeBadge")
+      : badgeMeta.label;
   const showProductBadge = Boolean(
     dataType &&
       dataType !== "—" &&
       dataType !== displayTitle &&
-      !hasDuplicateOrbitTitle,
+      !(isOrbitTask && displayTitle.toUpperCase().includes(dataType.toUpperCase())),
   );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
@@ -1373,7 +1380,8 @@ export function DownloadTaskRow({
   if (
     task.dataset &&
     !shouldHideRedundantDatasetToken(task.dataset) &&
-    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST")
+    !(isBurstTask && task.dataset.trim().toUpperCase() === "SLC-BURST") &&
+    !(isOrbitTask && task.dataset.trim().toUpperCase() === badgeMeta.label.toUpperCase())
   ) {
     line2Parts.push({ text: task.dataset });
   }
@@ -1397,6 +1405,8 @@ export function DownloadTaskRow({
         rawSceneItems,
         groupedSceneItems: sceneItems,
         hiddenCount: currentScenePage?.hiddenCount ?? 0,
+        burstLogicalCount: task.card_summary?.burst_logical_count ?? null,
+        burstCompletedCount: task.card_summary?.burst_completed_count ?? null,
       });
       line2Parts.push({
         text:
@@ -1587,7 +1597,7 @@ export function DownloadTaskRow({
                   data-testid="task-priority-badge"
                   className="shrink-0 rounded-sp-sm bg-sp-warning-bg px-1.5 py-0.5 text-xs font-semibold text-sp-warning-text leading-tight"
                 >
-                  置顶
+                  {t("downloads.row.pinnedBadge")}
                 </span>
               )}
             </div>
@@ -1596,8 +1606,8 @@ export function DownloadTaskRow({
                 data-testid="task-header-timestamps"
                 className="shrink-0 whitespace-nowrap flex items-center gap-2 text-xs font-mono tabular-nums text-sp-text-muted"
               >
-                {createdAtLabel && <span>创建时间 {createdAtLabel}</span>}
-                {completedAtLabel && <span>结束时间 {completedAtLabel}</span>}
+                {createdAtLabel && <span>{t("downloads.row.createdAt", { time: createdAtLabel })}</span>}
+                {completedAtLabel && <span>{t("downloads.row.finishedAt", { time: completedAtLabel })}</span>}
               </div>
             )}
           </div>
@@ -1637,7 +1647,7 @@ export function DownloadTaskRow({
               className="h-[18px] leading-[18px] font-mono text-xs text-sp-text-secondary"
               title={singleSceneName}
             >
-              <MiddleTruncateText text={`影像: ${singleSceneName}`} className="w-full" title={singleSceneName} />
+              <MiddleTruncateText text={t("downloads.row.singleSceneLabel", { name: singleSceneName })} className="w-full" title={singleSceneName} />
             </div>
           ) : needSingleSceneAutoLoad && !isSingleSceneSettled ? (
             <div
@@ -1658,7 +1668,7 @@ export function DownloadTaskRow({
               className="text-xs font-mono text-sp-text-muted truncate"
               title={outputDir}
             >
-              目录 {outputDir}
+              {t("downloads.row.directoryLabel", { path: outputDir })}
             </div>
           )}
 
@@ -1678,24 +1688,6 @@ export function DownloadTaskRow({
               </React.Fragment>
             ))}
           </div>
-
-          {!compact && !independentOrbit && companions.length > 0 && !expanded && (
-            <div className="flex items-center">
-              <button
-                type="button"
-                data-testid="task-companion-summary-pill"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setExpanded(true);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-full border border-sp-line bg-sp-surface-muted px-2.5 py-0.5 text-xs text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors cursor-pointer"
-              >
-                <span>
-                  含 {companions.length} 项伴随精轨 · {companionStatusSummaryZh(companions)}
-                </span>
-              </button>
-            </div>
-          )}
 
           {/* 限流冷却提示行（如 ISRO Bhoonidhi HTTP 429 自动退避） */}
           {rateLimitCooldownLine && (
@@ -1735,7 +1727,7 @@ export function DownloadTaskRow({
               task.failure?.message_zh?.trim()
               || (firstFailureCode ? explainErrorCode(firstFailureCode) || firstFailureCode : "")
               || (typeof task.failed_items_count === "number" && task.failed_items_count > 0
-                ? `共 ${task.failed_items_count} 项下载失败，点击详情查看原因`
+                ? t("downloads.row.failedItemsSummary", { count: task.failed_items_count })
                 : "");
             const visibleError = stripInternalDiagnosticSuffix(directError || summaryError) || (directError || summaryError);
             const errorCode =
@@ -1817,12 +1809,8 @@ export function DownloadTaskRow({
                 type="button"
                 onClick={() => void runAction(onTogglePriority)}
                 aria-pressed={priority === "high"}
-                aria-label={priority === "high" ? "取消置顶" : "置顶任务"}
-                title={
-                  priority === "high"
-                    ? "已置顶（在执行队列中优先显示并优先调度；点击取消置顶）"
-                    : "置顶任务（在列表中置顶显示；暂停中的任务同时恢复并优先调度）"
-                }
+                aria-label={t(priority === "high" ? "downloads.row.unpinTaskAria" : "downloads.row.pinTaskAria")}
+                title={t(priority === "high" ? "downloads.row.unpinTaskTooltip" : "downloads.row.pinTaskTooltip")}
                 className={cn(
                   "sp-row-action-btn flex h-7 w-7 items-center justify-center rounded-sp-sm transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent",
                   priority === "high"
@@ -1928,8 +1916,8 @@ export function DownloadTaskRow({
               data-testid={`delete-history-task-${task.task_id}`}
               onClick={() => void runAction(onDeleteHistory)}
               className="sp-row-action-btn flex h-7 w-7 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text transition-colors duration-fast ease-sp cursor-pointer outline-none focus-visible:ring-1 focus-visible:ring-sp-accent"
-              aria-label="删除此记录"
-              title="删除此记录（仅移出历史列表，不会删除已下载的本地文件）"
+              aria-label={t("downloads.row.deleteHistoryRecordAria")}
+              title={t("downloads.row.deleteHistoryRecordTooltip")}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -1959,12 +1947,17 @@ export function DownloadTaskRow({
               </button>
             </div>
           )}
-          {isGacosWebform ? (
+          {isIndependentOrbit ? (
+            <>
+              {independentOrbitRows()}
+              {orbitPageMessages()}
+            </>
+          ) : isGacosWebform ? (
             <div
               data-testid="gacos-submitted-summary"
               className="rounded-sp-sm border border-sp-line bg-sp-surface px-2.5 py-2 text-xs text-sp-text-secondary leading-relaxed"
             >
-              已向 www.gacos.net 提交大气延迟申请，处理完成后结果将直接发送至您配置的接收邮箱。
+              {t("downloads.row.gacosSubmittedSummary")}
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
@@ -2093,8 +2086,8 @@ export function DownloadTaskRow({
                                     type="button"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(item, "pause")}
-                                    aria-label={`暂停 ${item.scene_id}`}
-                                    title="暂停此景下载"
+                                    aria-label={t("downloads.row.pauseSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.pauseSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-surface hover:text-sp-text disabled:opacity-50 cursor-pointer"
                                   >
                                     <Pause className="h-3 w-3" />
@@ -2105,8 +2098,8 @@ export function DownloadTaskRow({
                                     type="button"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(item, "resume")}
-                                    aria-label={`继续 ${item.scene_id}`}
-                                    title="继续此景下载"
+                                    aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.resumeSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
                                   >
                                     <Play className="h-3 w-3" />
@@ -2117,8 +2110,8 @@ export function DownloadTaskRow({
                                     type="button"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(item, "retry")}
-                                    aria-label={`重试 ${item.scene_id}`}
-                                    title="重试此景下载"
+                                    aria-label={t("downloads.row.retrySceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.retrySceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-warning-text hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
                                   >
                                     <RotateCcw className="h-3 w-3" />
@@ -2129,8 +2122,8 @@ export function DownloadTaskRow({
                                     type="button"
                                     disabled={itemBusyKey !== null}
                                     onClick={() => void runSceneItemAction(item, "cancel")}
-                                    aria-label={`取消 ${item.scene_id}`}
-                                    title="取消此景下载"
+                                    aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
+                                    title={t("downloads.row.cancelSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"
                                   >
                                     <X className="h-3 w-3" />

@@ -214,7 +214,8 @@ test("DownloadTaskRow avoids duplicate POEORB badge/unknown-size and shows accur
       onOpenDir={() => {}}
     />,
   );
-  assert.equal(orbitView.getAllByText(/精密轨道 POEORB/).length, 1);
+  assert.equal(orbitView.getAllByText(/Sentinel-1 精密轨道/).length, 1);
+  assert.equal(orbitView.getAllByText(/^POEORB$/).length, 1);
   assert.ok(orbitView.getByText(/0\/1 文件/));
   assert.ok(orbitView.queryByText(/大小未知/) === null);
   cleanup();

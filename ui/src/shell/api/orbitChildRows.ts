@@ -40,23 +40,29 @@ export function companionStatusSummaryZh(companions: ApplicationTask[]): string 
   return t("downloads.artifacts.companionPending");
 }
 
-/** 分组只使用 S4 投影身份；筛选和队列/历史分区在调用前完成。 */
+/** Every task (including companion precise orbit tasks) renders as its own independent top-level card. */
 export function groupOrbitCompanionTasks(tasks: ApplicationTask[]): OrbitTaskGroup[] {
-  const rows: OrbitTaskGroup[] = [];
-  const byTaskId = new Map<string, OrbitTaskGroup>();
-  for (const task of tasks) {
-    if (task.auxiliary_kind === ORBIT_AUXILIARY_KIND && task.source_task_id) continue;
-    const row = { task, companions: [] };
-    rows.push(row);
-    byTaskId.set(task.task_id, row);
-  }
-  for (const task of tasks) {
-    if (task.auxiliary_kind !== ORBIT_AUXILIARY_KIND || !task.source_task_id) continue;
-    const source = byTaskId.get(task.source_task_id);
-    if (source) source.companions.push(task);
-    else rows.push({ task, companions: [] });
-  }
-  return rows;
+  return tasks.map((task) => ({ task, companions: [] }));
+}
+
+export function isOrbitTaskRecord(
+  task: Pick<ApplicationTask, "auxiliary_kind" | "source_provider_id" | "dataset" | "task_type" | "provider">
+): boolean {
+  const auxLower = (task.auxiliary_kind ?? "").trim().toLowerCase();
+  const spLower = (task.source_provider_id ?? "").trim().toLowerCase();
+  const dsLower = (task.dataset ?? "").trim().toLowerCase();
+  const ttLower = (task.task_type ?? "").trim().toLowerCase();
+  const provLower = (task.provider ?? "").trim().toLowerCase();
+  return (
+    auxLower === "aux_poeorb" ||
+    auxLower === "aux_resorb" ||
+    spLower === "orbit.sentinel-1.poeorb.v1" ||
+    spLower === "sentinel1.orbit" ||
+    provLower === "sentinel1.orbit" ||
+    ttLower === "orbit" ||
+    dsLower === "poeorb" ||
+    dsLower === "resorb"
+  );
 }
 
 export function isOrbitCompanion(task: ApplicationTask): boolean {

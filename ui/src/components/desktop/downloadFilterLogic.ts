@@ -632,9 +632,13 @@ export function taskDataTypeKey(
     auxKindLower === "aux_resorb" ||
     taskType === "orbit" ||
     dataset.toLowerCase().includes("orbit") ||
-    name.includes("精密轨道")
+    dataset.toLowerCase() === "poeorb" ||
+    dataset.toLowerCase() === "resorb" ||
+    name.includes("精密轨道") ||
+    name.includes("精密軌道") ||
+    name.toLowerCase().includes("precise orbit")
   ) {
-    return "精密轨道 POEORB";
+    return "builtin:precise_orbit";
   }
 
   if (isNisarRadarTask(task)) {
@@ -865,6 +869,7 @@ export function taskDataTypeKey(
 
 export function taskDataTypeLabel(typeKey: string): string {
   if (typeKey === "builtin:dem_convert") return t("downloads.filter.dem");
+  if (typeKey === "builtin:precise_orbit") return t("downloads.filter.preciseOrbit");
   if (typeKey === "builtin:gem_active_faults") return t("downloads.filter.gemActiveFaults");
   if (typeKey === "builtin:other") return t("downloads.filter.other");
   return typeKey;
@@ -1204,6 +1209,8 @@ export function computeBurstDisplayCounts(input: {
   rawSceneItems: readonly TaskSceneItem[] | null | undefined;
   groupedSceneItems: readonly TaskSceneItem[] | null | undefined;
   hiddenCount: number;
+  burstLogicalCount?: number | null;
+  burstCompletedCount?: number | null;
 }): { done: number; total: number; unit: "scenes" | "files" } {
   const {
     itemsCount,
@@ -1215,6 +1222,8 @@ export function computeBurstDisplayCounts(input: {
     rawSceneItems,
     groupedSceneItems,
     hiddenCount,
+    burstLogicalCount,
+    burstCompletedCount,
   } = input;
   const fallbackDone =
     typeof completedItemsCount === "number"
@@ -1222,6 +1231,15 @@ export function computeBurstDisplayCounts(input: {
       : taskStatus === "completed"
         ? itemsCount
         : 0;
+  const hasLoadedFullPage =
+    isBurstTask &&
+    Boolean(
+      rawSceneItems &&
+        groupedSceneItems &&
+        rawSceneItems.length > 0 &&
+        rawSceneItems.length >= itemsCount &&
+        hiddenCount <= 0,
+    );
   const hasGroupedPairs =
     isBurstTask &&
     Boolean(
@@ -1230,20 +1248,41 @@ export function computeBurstDisplayCounts(input: {
         rawSceneItems.length > 0 &&
         groupedSceneItems.length < rawSceneItems.length,
     );
+  if (hasLoadedFullPage && hasGroupedPairs) {
+    return {
+      done: groupedSceneItems!.filter((item) => item.status === "completed").length,
+      total: groupedSceneItems!.length,
+      unit: "scenes",
+    };
+  }
+  if (isBurstTask && typeof burstLogicalCount === "number" && burstLogicalCount > 0) {
+    if (taskStatus === "completed") {
+      return {
+        done: burstLogicalCount,
+        total: burstLogicalCount,
+        unit: "scenes",
+      };
+    }
+    if (typeof burstCompletedCount === "number" && burstCompletedCount >= 0) {
+      return {
+        done: Math.min(burstCompletedCount, burstLogicalCount),
+        total: burstLogicalCount,
+        unit: "scenes",
+      };
+    }
+    if (hasLoadedFullPage) {
+      return {
+        done: groupedSceneItems!.filter((item) => item.status === "completed").length,
+        total: groupedSceneItems!.length,
+        unit: "scenes",
+      };
+    }
+  }
   if (!hasGroupedPairs) {
     return {
       done: fallbackDone,
       total: itemsCount,
       unit: itemsUnit === "files" || isOrbitTask ? "files" : "scenes",
-    };
-  }
-  const pageCoversFullTask =
-    rawSceneItems!.length >= itemsCount && hiddenCount <= 0;
-  if (pageCoversFullTask) {
-    return {
-      done: groupedSceneItems!.filter((item) => item.status === "completed").length,
-      total: groupedSceneItems!.length,
-      unit: "scenes",
     };
   }
   // Multi-page task: never clamp total to page-0 length and never estimate
@@ -1286,7 +1325,17 @@ export function taskProductBadgeMeta(
       modeLabel: null,
     };
   }
-  const baseLabel = taskDataTypeLabel(taskDataTypeKey(task));
+  const typeKey = taskDataTypeKey(task);
+  if (typeKey === "builtin:precise_orbit") {
+    const auxUpper = (task?.auxiliary_kind || "").trim().toUpperCase();
+    const dsUpper = (task?.dataset || "").trim().toUpperCase();
+    return {
+      label: auxUpper === "AUX_RESORB" || dsUpper === "RESORB" ? "RESORB" : "POEORB",
+      isSubset: false,
+      modeLabel: null,
+    };
+  }
+  const baseLabel = taskDataTypeLabel(typeKey);
   return {
     label: baseLabel,
     isSubset: false,
@@ -1422,6 +1471,9 @@ export function normalizeTaskDisplayName(
   }
   if (isSentinel1BurstTask(task, extraItems)) {
     return "Sentinel-1";
+  }
+  if (taskDataTypeKey(task) === "builtin:precise_orbit") {
+    return t("downloads.row.preciseOrbitTitle");
   }
   const rawName = (task?.name || "").trim();
   const fallbackDs = (task?.dataset || "").trim();
@@ -2887,6 +2939,7 @@ export function taskScienceParamSummary(
   if (
     auxLower === "aux_poeorb" ||
     auxLower === "aux_resorb" ||
+    typeKey === "builtin:precise_orbit" ||
     typeKey === "精密轨道 POEORB" ||
     spLower === "orbit.sentinel-1.poeorb.v1" ||
     spLower === "sentinel1.orbit" ||

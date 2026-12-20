@@ -2945,6 +2945,7 @@ fn create_task_in_transaction_with_candidates_authorized(
         task_type: card_task_type.as_deref(),
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
+        completed_item_ids: Some(&runtime.completed_item_ids),
         selected_products: &snapshot.candidates,
         query: &snapshot.query,
         operation: snapshot.operation.as_ref(),

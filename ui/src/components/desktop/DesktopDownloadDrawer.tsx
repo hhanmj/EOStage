@@ -125,7 +125,7 @@ import { useTaskEta } from "@/hooks/useLoadingPrimitives";
 import {
   effectiveGroupStatus,
   groupOrbitCompanionTasks,
-  isOrbitCompanion,
+  isOrbitTaskRecord,
   type OrbitTaskGroup,
 } from "@/shell/api/orbitChildRows";
 import { orbitItemAction } from "@/shell/api/orbitItemAction";
@@ -548,7 +548,7 @@ export function DesktopDownloadDrawer({
     }
   }, [open, allTasks, openFallback]);
 
-  // 先按伴随精轨归组，再按组代表状态分区为队列 vs 历史（与顶栏、筛选栏计数严格一致）
+  // Every task (including companion precise orbit tasks) renders independently across queue vs history.
   const groupedAllTasks = useMemo(() => groupOrbitCompanionTasks(allTasks), [allTasks]);
 
   const { queue, history } = useMemo(() => {
@@ -1249,15 +1249,16 @@ export function DesktopDownloadDrawer({
                         })()}
                       </div>
                     ))}
-                    {queueRows.map(({ task, companions }) => {
+                    {queueRows.map(({ task }) => {
                       const isHighPriority = prioritizedTaskIds.includes(task.task_id);
-                      const row = (
+                      return (
                         <DownloadTaskRow
+                          key={task.task_id}
                           task={task}
                           compact={!isPage}
                           canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                          companions={companions}
-                          independentOrbit={isOrbitCompanion(task)}
+                          companions={[]}
+                          independentOrbit={isOrbitTaskRecord(task)}
                           priority={isHighPriority ? "high" : "normal"}
                           onTogglePriority={isPage ? () => toggleTaskPriority(task.task_id) : undefined}
                           onPause={() => handlePause(task.task_id)}
@@ -1274,9 +1275,6 @@ export function DesktopDownloadDrawer({
                           onInstallRuntimeComponents={onInstallRuntimeComponents}
                         />
                       );
-                      return companions.length > 0 ? (
-                        <div key={task.task_id} role="group" aria-label={t("downloads.drawer.taskGroup", { name: task.name })}>{row}</div>
-                      ) : <React.Fragment key={task.task_id}>{row}</React.Fragment>;
                     })}
                   </div>
                 )}
@@ -1335,34 +1333,31 @@ export function DesktopDownloadDrawer({
                   )
                 ) : (
                   <div className="space-y-1">
-                    {historyRows.map(({ task, companions }) => {
-                      const row = (
-                        <DownloadTaskRow
-                          task={task}
-                          compact={!isPage}
-                          canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
-                          companions={companions}
-                          independentOrbit={isOrbitCompanion(task)}
-                          priority="normal"
-                          onTogglePriority={undefined}
-                          onPause={() => handlePause(task.task_id)}
-                          onResume={() => handleResume(task.task_id)}
-                          onRetry={() => handleRetry(task.task_id)}
-                          onRetryFallback={() => openFallback(task)}
-                          onViewDetails={() => setSelectedTaskDetail(task)}
-                          onOpenFolder={onOpenFolder}
-                          onCancel={() => handleCancel(task.task_id)}
-                          onDeleteHistory={isPage ? () => handleDeleteHistoryTask(task.task_id) : undefined}
-                          onItemAction={isPage ? handleItemAction : undefined}
-                          onOrbitAction={handleOrbitAction}
-                          onOrbitAnnouncement={setOrbitAnnouncement}
-                          onConfigureAccount={onConfigureAccount}
-                          onInstallRuntimeComponents={onInstallRuntimeComponents}
-                        />
-                      );
+                    {historyRows.map(({ task }) => {
                       return (
-                        <div key={task.task_id} id={`task-card-${task.task_id}`} data-task-status={task.status} role={companions.length > 0 ? "group" : undefined} aria-label={companions.length > 0 ? t("downloads.drawer.taskGroup", { name: task.name }) : undefined}>
-                          {row}
+                        <div key={task.task_id} id={`task-card-${task.task_id}`} data-task-status={task.status}>
+                          <DownloadTaskRow
+                            task={task}
+                            compact={!isPage}
+                            canRetryFallback={isTaskFallbackEligible(task, fallbackEligibility)}
+                            companions={[]}
+                            independentOrbit={isOrbitTaskRecord(task)}
+                            priority="normal"
+                            onTogglePriority={undefined}
+                            onPause={() => handlePause(task.task_id)}
+                            onResume={() => handleResume(task.task_id)}
+                            onRetry={() => handleRetry(task.task_id)}
+                            onRetryFallback={() => openFallback(task)}
+                            onViewDetails={() => setSelectedTaskDetail(task)}
+                            onOpenFolder={onOpenFolder}
+                            onCancel={() => handleCancel(task.task_id)}
+                            onDeleteHistory={isPage ? () => handleDeleteHistoryTask(task.task_id) : undefined}
+                            onItemAction={isPage ? handleItemAction : undefined}
+                            onOrbitAction={handleOrbitAction}
+                            onOrbitAnnouncement={setOrbitAnnouncement}
+                            onConfigureAccount={onConfigureAccount}
+                            onInstallRuntimeComponents={onInstallRuntimeComponents}
+                          />
                         </div>
                       );
                     })}

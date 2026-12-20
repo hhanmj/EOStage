@@ -88,7 +88,7 @@ export function humanTaskLabel(params: {
     taskType === "orbit" ||
     taskIdLower.endsWith("-orbit")
   ) {
-    datasetLabel = "精密轨道 POEORB";
+    datasetLabel = t("downloads.row.preciseOrbitTitle");
   } else if (providerLower === "gacos.webform" || taskIdLower.startsWith("gacos-request-")) {
     datasetLabel = "GACOS 大气延迟申请";
   } else if (providerLower === "gacos.manual-result" || taskIdLower.startsWith("gacos-result-")) {

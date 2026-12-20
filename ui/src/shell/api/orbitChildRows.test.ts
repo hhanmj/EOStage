@@ -59,7 +59,7 @@ function orbitItem(
   };
 }
 
-test("orbit grouping uses projected identity, preserves companion order and never counts children twice", () => {
+test("companion precise orbit tasks always stay independent top-level rows in input order", () => {
   const source = task("image", { items_count: 3, completed_items_count: 2, total_bytes: 300 });
   const first = companion("unrelated-prefix", "image");
   const second = companion("image-orbit-not-an-identity-key", "image");
@@ -67,17 +67,17 @@ test("orbit grouping uses projected identity, preserves companion order and neve
   const rows = groupOrbitCompanionTasks([first, source, second, idLookalike]);
 
   assert.deepEqual(rows.map(({ task: entry }) => entry.task_id), [
+    "unrelated-prefix",
     "image",
+    "image-orbit-not-an-identity-key",
     "image-orbit",
   ]);
-  assert.deepEqual(rows[0].companions.map((entry) => entry.task_id), [
-    "unrelated-prefix",
-    "image-orbit-not-an-identity-key",
-  ]);
-  assert.equal(rows[0].task, source);
-  assert.equal(rows[0].task.items_count, 3);
-  assert.equal(rows[0].task.total_bytes, 300);
-  assert.deepEqual(rows[1].companions, []);
+  for (const row of rows) {
+    assert.deepEqual(row.companions, []);
+  }
+  assert.equal(rows[1].task, source);
+  assert.equal(rows[1].task.items_count, 3);
+  assert.equal(rows[1].task.total_bytes, 300);
 });
 
 test("missing, archived or filtered sources leave orbit tasks as independent rows", () => {

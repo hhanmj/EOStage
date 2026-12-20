@@ -758,6 +758,7 @@ fn stitch_outcome_and_dem_deliverables_update_on_settlement_and_archive() {
         task_type: None,
         status: None,
         selected_item_ids: &["gacos-1".to_owned()],
+        completed_item_ids: Some(&[]),
         selected_products: &[atmo_item],
         query: &map(json!({ "utc_hour": 6, "dates": ["2026-10-03"] })),
         operation: None,
@@ -1138,6 +1139,7 @@ fn supplementary_plane_unicode_130_chars_serializes_within_bounds() {
         task_type: Some("sentinel1_slc"),
         status: None,
         selected_item_ids: &selected_ids,
+        completed_item_ids: Some(&[]),
         selected_products: &[item],
         query: &Map::new(),
         operation: None,
@@ -1458,4 +1460,94 @@ fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill
         )
         .unwrap();
     assert_eq!(populated_2, 36);
+}
+
+#[test]
+fn cold_restore_backfills_legacy_burst_card_summary_with_logical_counts() {
+    let db = TempDatabase::new("burst-legacy-backfill");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    let burst_ids = [
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B001-BURST",
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B002-BURST",
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B003-BURST",
+    ];
+    let mut candidates = Vec::new();
+    for (idx, bid) in burst_ids.iter().enumerate() {
+        candidates.push(make_item(
+            &format!("b-{idx}-tiff"),
+            "asf.catalog",
+            &format!("{}.tiff", idx + 1),
+            map(json!({
+                "dataset": "SLC-BURST",
+                "product_family": "BURST",
+                "source_item_id": format!("ASF::SLC-BURST::{bid}"),
+                "asset_role": "primary",
+                "asset_basename": format!("{}.tiff", idx + 1),
+                "burst_asset_policy": "all",
+            })),
+            Map::new(),
+        ));
+        candidates.push(make_item(
+            &format!("b-{idx}-xml"),
+            "asf.catalog",
+            &format!("{}.xml", idx + 1),
+            map(json!({
+                "dataset": "SLC-BURST",
+                "product_family": "BURST",
+                "source_item_id": format!("ASF::SLC-BURST::{bid}"),
+                "asset_role": "metadata",
+                "asset_basename": format!("{}.xml", idx + 1),
+                "burst_asset_policy": "all",
+            })),
+            Map::new(),
+        ));
+    }
+    seed_batch_and_create_task(
+        &mut store,
+        SeedTaskSpec {
+            task_id: "burst-legacy-backfill",
+            batch_id: "b-burst-legacy",
+            provider_id: "asf.catalog",
+            query: map(json!({ "dataset": "SLC-BURST" })),
+            candidates,
+            layout: DownloadLayout::Direct,
+            created_at: "2026-12-01T00:00:00Z",
+        },
+    );
+    drop(store);
+
+    // Simulate a pre-fix persisted card_summary_json omitting burst_logical_count/burst_completed_count
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute(
+            "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = 'burst-legacy-backfill'",
+            [r#"{"schema_version":1,"is_burst_task":true}"#],
+        )
+        .unwrap();
+    }
+
+    let cold = TaskStore::open(db.path()).unwrap();
+    let restored = cold.core_restore(true).unwrap();
+    let task = restored
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "burst-legacy-backfill")
+        .expect("restored burst task");
+    let cs = task.card_summary.as_ref().expect("backfilled card summary");
+    assert!(cs.is_burst_task);
+    assert_eq!(cs.burst_logical_count, Some(3));
+    assert_eq!(cs.burst_completed_count, Some(0));
+
+    // Confirm the backfilled summary was persisted to SQLite so next restart needs zero recompute
+    let conn = Connection::open(db.path()).unwrap();
+    let persisted: String = conn
+        .query_row(
+            "SELECT card_summary_json FROM task_snapshots WHERE task_id = 'burst-legacy-backfill'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed = parse_card_summary_json(&persisted).unwrap();
+    assert_eq!(parsed.burst_logical_count, Some(3));
+    assert_eq!(parsed.burst_completed_count, Some(0));
 }

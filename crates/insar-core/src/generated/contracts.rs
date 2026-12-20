@@ -2103,6 +2103,10 @@ pub struct TaskCardSummaryV1 {
     #[serde(default)]
     pub is_burst_task: bool,
     #[serde(default)]
+    pub burst_logical_count: Option<u64>,
+    #[serde(default)]
+    pub burst_completed_count: Option<u64>,
+    #[serde(default)]
     pub nisar_frequencies: Option<TaskCardSummaryValueList>,
     #[serde(default)]
     pub nisar_polarizations: Option<TaskCardSummaryValueList>,
@@ -2168,6 +2172,16 @@ impl TaskCardSummaryV1 {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", "nisar_product_types", error))?;
+        }
+        if let Some(value) = &self.burst_logical_count {
+            if *value < 0 as _ {
+                return Err("burst_logical_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.burst_completed_count {
+            if *value < 0 as _ {
+                return Err("burst_completed_count must be >= 0".to_string());
+            }
         }
         if let Some(value) = &self.nisar_frequencies {
             value
