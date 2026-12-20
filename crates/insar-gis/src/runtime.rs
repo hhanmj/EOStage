@@ -192,16 +192,23 @@ type CplSetThreadLocalConfigOptionFn = unsafe extern "C" fn(*const c_char, *cons
 /// Pure helper returning the mandatory in-process GDAL config options pinned
 /// before `GDALAllRegister()` so host QGIS/Homebrew env vars can never leak in.
 fn core_pinned_gdal_options() -> Vec<(&'static str, &'static str)> {
-    let mut opts = vec![
-        ("PROJ_NETWORK", "OFF"),
-        ("CPL_CURL_VERBOSE", "NO"),
-        ("GDAL_DRIVER_PATH", ""),
-    ];
     #[cfg(target_os = "macos")]
     {
-        opts.push(("CURL_CA_BUNDLE", MACOS_SYSTEM_CA_BUNDLE));
+        vec![
+            ("PROJ_NETWORK", "OFF"),
+            ("CPL_CURL_VERBOSE", "NO"),
+            ("GDAL_DRIVER_PATH", ""),
+            ("CURL_CA_BUNDLE", MACOS_SYSTEM_CA_BUNDLE),
+        ]
     }
-    opts
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            ("PROJ_NETWORK", "OFF"),
+            ("CPL_CURL_VERBOSE", "NO"),
+            ("GDAL_DRIVER_PATH", ""),
+        ]
+    }
 }
 
 pub(crate) struct ThreadLocalGdalConfigGuard {

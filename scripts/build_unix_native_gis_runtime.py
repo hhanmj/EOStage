@@ -220,7 +220,13 @@ def collect_unix_library_closure(
                 raise RuntimeError(
                     f"otool -L failed for {real_path}: {proc.stderr.strip() or proc.stdout.strip()}"
                 )
-            for dep in parse_otool_dependencies(proc.stdout, real_path):
+            dep_lines = proc.stdout.splitlines()
+            otool_deps_text = (
+                "\n".join([dep_lines[0], *dep_lines[2:]])
+                if len(dep_lines) >= 2
+                else proc.stdout
+            )
+            for dep in parse_otool_dependencies(otool_deps_text, real_path):
                 if is_macos_system_library(dep):
                     continue
                 resolved = resolve_macos_dependency_path(dep, real_path, search_dirs)
@@ -251,16 +257,28 @@ def collect_unix_library_closure(
                     )
                 queue.append((os.path.basename(soname), resolved.resolve()))
 
-    # Deduplicate canonical files: reject duplicate copies pointing to the same real binary
-    seen_real: dict[Path, str] = {}
-    for staged_name, real_path in sorted(staged.items()):
-        resolved = real_path.resolve()
-        if resolved in seen_real:
-            raise RuntimeError(
-                f"Duplicate library copies detected for {resolved}: "
-                f"{seen_real[resolved]} and {staged_name}"
-            )
-        seen_real[resolved] = staged_name
+    # On macOS, deduplicate aliases pointing to the same real binary (keeping
+    # root names like libgdal.dylib / libproj.dylib canonical) so only one
+    # physical copy is staged and rewrite_macos_loader_paths rewrites edges to
+    # `@loader_path/<canonical>`.
+    # On Linux, SONAME aliases (e.g. libproj.so.25) and dev links (libproj.so)
+    # legitimately resolve to the same target: preserve both dereferenced names
+    # so `ld.so` satisfies DT_NEEDED while manifest.json's library paths exist.
+    if os_tag == "macos":
+        canonical_for_real: dict[Path, str] = {
+            gdal_lib.resolve(): gdal_lib.name,
+            proj_lib.resolve(): proj_lib.name,
+        }
+        deduped: dict[str, Path] = {}
+        for staged_name, real_path in sorted(staged.items()):
+            resolved = real_path.resolve()
+            if resolved in canonical_for_real:
+                canonical_name = canonical_for_real[resolved]
+                deduped.setdefault(canonical_name, resolved)
+            else:
+                canonical_for_real[resolved] = staged_name
+                deduped[staged_name] = resolved
+        staged = deduped
 
     return staged, gdal_lib.name, proj_lib.name
 
@@ -288,6 +306,7 @@ def rewrite_macos_loader_paths(
     lib_dir: Path,
     staged_names: set[str],
     signing_identity: str = "-",
+    alias_to_canonical: dict[str, str] | None = None,
 ) -> None:
     install_name_tool = shutil.which("install_name_tool")
     codesign = shutil.which("codesign")
@@ -324,6 +343,8 @@ def rewrite_macos_loader_paths(
             if is_macos_system_library(dep):
                 continue
             dep_base = os.path.basename(dep)
+            if dep_base not in staged_names and alias_to_canonical:
+                dep_base = alias_to_canonical.get(dep_base, dep_base)
             if dep_base not in staged_names:
                 raise RuntimeError(
                     f"Unresolved non-system macOS dependency '{dep}' in staged library {lib_name}"
@@ -561,7 +582,17 @@ def stage_unix_native_gis_runtime(
         os.chmod(dest_file, 0o755)
 
     if resolved_os == "macos":
-        rewrite_macos_loader_paths(lib_out, set(closure.keys()))
+        alias_to_canonical: dict[str, str] = {}
+        for staged_name, real_src in closure.items():
+            resolved_src = real_src.resolve()
+            alias_to_canonical[staged_name] = staged_name
+            alias_to_canonical[resolved_src.name] = staged_name
+            for sibling in real_src.parent.iterdir():
+                if sibling.suffix == ".dylib" and sibling.resolve() == resolved_src:
+                    alias_to_canonical[sibling.name] = staged_name
+        rewrite_macos_loader_paths(
+            lib_out, set(closure.keys()), alias_to_canonical=alias_to_canonical
+        )
     elif resolved_os == "linux":
         rewrite_linux_rpaths(lib_out, set(closure.keys()))
 

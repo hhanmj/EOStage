@@ -10034,7 +10034,13 @@ where
         }
     }
 
-    // 3. Stage and apply with .old backup + self-check + rollback
+    // 3. Stage and apply under the install mutex so concurrent inspections or
+    // installs can never delete or collide with an active `.staging-*` dir.
+    let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let runtime_dir = root.join("runtime");
     std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("RUNTIME_DIR_CREATE_FAILED: {e}"))?;
     let staging_dir = runtime_dir.join(format!(
@@ -10069,11 +10075,6 @@ where
                 .to_string(),
         );
     }
-
-    let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let apply_res = match component_id {
         "vertical-grid-egm96" | "vertical-grid-egm2008" => install_vertical_grid_staged(
@@ -15883,6 +15884,80 @@ mod extension_hub_and_component_install_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let report = inspect_runtime_components_at(&root).expect("inspect must not deadlock");
         assert!(!report.components.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_staging_dir_is_preserved_during_inspection_and_recovery() {
+        let root = temp_test_root("active-staging-preserved");
+        let rt = root.join("runtime");
+        let active_staging = rt.join(".staging-native-gis-runtime-active");
+        let stale_staging = rt.join(".staging-native-gis-runtime-stale");
+        std::fs::create_dir_all(&active_staging).unwrap();
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        std::fs::write(active_staging.join("extracting.part"), b"in-flight").unwrap();
+        std::fs::write(stale_staging.join("orphan.part"), b"stale").unwrap();
+
+        // Simulate holding the install lock across ZIP extraction while a concurrent
+        // inspection runs: inspect must skip recovery and leave active_staging intact.
+        {
+            let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let report = inspect_runtime_components_at(&root)
+                .expect("concurrent inspect must succeed without deleting staging");
+            assert!(!report.components.is_empty());
+            assert!(
+                active_staging.join("extracting.part").is_file(),
+                "concurrent inspect must not delete active staging directory"
+            );
+
+            // Recovery invoked inside the install must preserve active_staging and clean stale_staging.
+            recover_interrupted_runtime_swaps_locked(&root, Some(&active_staging));
+            assert!(
+                active_staging.join("extracting.part").is_file(),
+                "in-install recovery must preserve its own active staging directory"
+            );
+            assert!(
+                !stale_staging.exists(),
+                "in-install recovery must still clean unrelated stale staging directories"
+            );
+        }
+
+        // Also confirm a concurrent thread calling recover_interrupted_runtime_swaps blocks
+        // until the lock is dropped rather than racing during extraction.
+        let root_clone = root.clone();
+        let active_clone = active_staging.clone();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let started_clone = std::sync::Arc::clone(&started);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = std::sync::Arc::clone(&completed);
+        let handle = {
+            let guard = RUNTIME_COMPONENT_INSTALL_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = std::thread::spawn(move || {
+                started_clone.wait();
+                recover_interrupted_runtime_swaps(&root_clone);
+                completed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                !completed.load(std::sync::atomic::Ordering::SeqCst),
+                "recover_interrupted_runtime_swaps must wait for install lock"
+            );
+            assert!(active_clone.join("extracting.part").is_file());
+            drop(guard);
+            h
+        };
+        handle.join().unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!active_staging.exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
