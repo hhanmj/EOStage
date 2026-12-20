@@ -75,6 +75,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt as _;
 
 #[tauri::command]
 pub fn ui_smoke_status(
@@ -11447,6 +11448,52 @@ pub async fn application_export_spatial_vector(
     .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
 }
 
+/// Native file dialog owned by the host: the chosen files are canonicalized,
+/// restricted to safe non-executable extensions, and recorded in the host's
+/// user-picked list so later preview/open commands may read them.
+#[tauri::command]
+pub async fn application_pick_local_files(
+    window: tauri::WebviewWindow,
+    title: Option<String>,
+    filters: Option<Vec<String>>,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let mut builder = app.dialog().file();
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        builder = builder.set_title(title);
+    }
+    if let Some(filters) = filters {
+        for filter in filters {
+            if let Some((name, extensions)) =
+                crate::local_file_actions::parse_dialog_filter(&filter)
+            {
+                let refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
+                builder = builder.add_filter(name, &refs);
+            }
+        }
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || builder.blocking_pick_files())
+        .await
+        .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?;
+    let host = app.state::<crate::agent::AgentHostState>();
+    let mut paths = Vec::new();
+    for file in picked.into_iter().flatten() {
+        let Ok(path_buf) = file.into_path() else {
+            continue;
+        };
+        let raw = path_buf.to_string_lossy().to_string();
+        match crate::local_file_actions::canonicalize_user_picked_file(&raw) {
+            Ok(canonical) => {
+                host.note_user_picked_file(canonical.clone());
+                paths.push(canonical.to_string_lossy().to_string());
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(serde_json::json!({ "ok": true, "paths": paths }))
+}
+
 #[tauri::command]
 pub async fn application_read_local_file_preview(
     window: tauri::WebviewWindow,
@@ -11457,7 +11504,12 @@ pub async fn application_read_local_file_preview(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
-    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let approved_exports = {
+        let host = app.state::<crate::agent::AgentHostState>();
+        let mut files = host.exported_files();
+        files.extend(host.user_picked_files());
+        files
+    };
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         true,
@@ -11483,6 +11535,48 @@ pub async fn application_read_local_file_preview(
 }
 
 #[tauri::command]
+pub async fn application_read_local_file_image(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_exports = {
+        let host = app.state::<crate::agent::AgentHostState>();
+        let mut files = host.exported_files();
+        files.extend(host.user_picked_files());
+        files
+    };
+    // `for_open = true` restricts the extension to SAFE_OPEN_EXTENSIONS and the
+    // sensitive-path rules; the image reader re-checks extension + magic bytes.
+    let resolved = crate::local_file_actions::validate_local_file_action_target(
+        &path,
+        true,
+        default_root.as_deref(),
+        &approved_exports,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    let preview = tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::read_local_file_image_preview(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_LOCAL_FILE_PREVIEW_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
+        "mime_type": preview.mime_type,
+        "data_base64": preview.data_base64,
+        "size_bytes": preview.size_bytes,
+    }))
+}
+
+#[tauri::command]
 pub async fn application_open_local_file(
     window: tauri::WebviewWindow,
     path: String,
@@ -11492,7 +11586,12 @@ pub async fn application_open_local_file(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
-    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let approved_exports = {
+        let host = app.state::<crate::agent::AgentHostState>();
+        let mut files = host.exported_files();
+        files.extend(host.user_picked_files());
+        files
+    };
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         true,
@@ -11521,7 +11620,12 @@ pub async fn application_reveal_local_file(
     let default_root = crate::agent::default_agent_export_root(
         &app.state::<crate::application::ApplicationServiceState>(),
     );
-    let approved_exports = app.state::<crate::agent::AgentHostState>().exported_files();
+    let approved_exports = {
+        let host = app.state::<crate::agent::AgentHostState>();
+        let mut files = host.exported_files();
+        files.extend(host.user_picked_files());
+        files
+    };
     let resolved = crate::local_file_actions::validate_local_file_action_target(
         &path,
         false,

@@ -2014,6 +2014,9 @@ export type DesktopApplicationBridge = {
   ): Promise<DesktopSarDownloadPolicySettings | DesktopApplicationError>;
   openExternalUrl?(url: string): Promise<DesktopOpenExternalUrlResult>;
   readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  /** Host-owned native file picker; returned paths are authorized for preview/open. */
+  pickLocalFiles?(title?: string, filters?: string[]): Promise<DesktopPickResult>;
+  readLocalFileImage?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(

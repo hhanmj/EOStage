@@ -63,6 +63,7 @@ import {
   pickOpenFiles,
   getCredentialStatus,
 } from "@/lib/bridge";
+import { notifyMapResizeSettledNextFrame } from "@/lib/deferredMapResize";
 import { VectorFeaturePickerModal } from "./VectorFeaturePickerModal";
 import { importVectorPreview, previewVectorFromHtml5Files, previewVectorFromNativePaths, useNativeVectorDropTarget, vectorImportErrorMessage, VECTOR_FILE_DIALOG_FILTERS } from "@/lib/vectorDropImport";
 import {
@@ -290,11 +291,36 @@ import {
   stopAllSummary,
 } from "@/shell/api/stopAllLogic";
 import type {
+  AgentExportCard,
   AgentStopAllResult,
   AgentModelSelection,
   AgentQuestionAnswer,
   AgentToolRoundPayload,
 } from "@/lib/generated/v3-contracts";
+import {
+  addWorkspaceTab,
+  closeWorkspaceTab,
+  defaultTitleForKind,
+  normalizeTabKind,
+  resolveActiveExtraTabId,
+  resolveOpenPanelTab,
+  resolvePersistedExtraTabs,
+  serializeWorkspaceTabs,
+  updateWorkspaceTab,
+  WORKSPACE_TABS_STORAGE_KEY,
+  type WorkspaceTab,
+  type WorkspaceTabKind,
+} from "@/shell/api/workspaceTabs";
+import {
+  WorkspaceBrowserPanel,
+  WorkspaceFilesPanel,
+  WorkspaceTabStarter,
+} from "./WorkspaceExtraTabPanels";
+import { MapFrameStatusBar } from "./MapFrameStatusBar";
+import {
+  resolveMapFrameStatus,
+  type MapFrameView,
+} from "@/shell/api/mapFrame";
 import {
   createFixtureEvents__fixture,
   createFixtureSessions__fixture,
@@ -735,6 +761,17 @@ export function DesktopAgentWorkbench({
 
   const [panelRequested, setPanelRequested] = useState<boolean>(false);
   const [panelIntent, setPanelIntent] = useState<PanelOpenIntent>(null);
+  // 地图框视图（2D 平面 / 3D 地球）：父级未受控时由地图框自己维护，保证顶栏切换条与 WorkbenchMap 一致。
+  const [localGlobeMode, setLocalGlobeMode] = useState<boolean>(false);
+  const effectiveGlobeMode = mapGlobeMode ?? localGlobeMode;
+  const handleMapFrameGlobeChange = useCallback(
+    (enabled: boolean) => {
+      if (enabled && drawActive) onDrawActiveChange?.(false);
+      setLocalGlobeMode(enabled);
+      onMapGlobeModeChange?.(enabled);
+    },
+    [drawActive, onDrawActiveChange, onMapGlobeModeChange],
+  );
 
   const [panelTransitionSource, setPanelTransitionSource] = useState<PanelTransitionSource>("button");
   const [panelClosingAnim, setPanelClosingAnim] = useState(false);
@@ -1059,6 +1096,28 @@ export function DesktopAgentWorkbench({
     }
     return "map";
   });
+  // 附加标签页（通用 Agent 工作区：文件 / 浏览器）：叠加在核心三页签之上，可关闭、可持久化。
+  const [extraTabs, setExtraTabs] = useState<WorkspaceTab[]>(() => {
+    try {
+      if (typeof window === "undefined" || !window.localStorage) return [];
+      const raw = window.localStorage.getItem(WORKSPACE_TABS_STORAGE_KEY);
+      return raw ? resolvePersistedExtraTabs(JSON.parse(raw)) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [activeExtraTabId, setActiveExtraTabId] = useState<string | null>(null);
+  const [workspaceStarterOpen, setWorkspaceStarterOpen] = useState(false);
+  const saveExtraTabs = useCallback((next: WorkspaceTab[]) => {
+    setExtraTabs(next);
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, serializeWorkspaceTabs(next));
+      }
+    } catch {
+      // persistence is best-effort
+    }
+  }, []);
 
   const [hydratedBatchScenes, setHydratedBatchScenes] = useState<SceneRow[]>([]);
   const [hydratedBatchTotalCount, setHydratedBatchTotalCount] = useState<number | null>(null);
@@ -1223,6 +1282,8 @@ export function DesktopAgentWorkbench({
 
   const openSplitPanel = useCallback(
     (tab: PanelTab = "map") => {
+      setActiveExtraTabId(null);
+      setWorkspaceStarterOpen(false);
       if (tab === "results") {
         setPanelTab("map");
         setDockMode("full");
@@ -1239,11 +1300,101 @@ export function DesktopAgentWorkbench({
       if (tab === "map" || tab === "results") {
         onViewOnMap?.();
       }
+      notifyMapResizeSettledNextFrame();
     },
     [dockMode, onPanelOpenChange, onViewOnMap]
   );
 
+  // 附加标签页操作：新建、切换、关闭、更新。
+  const updateExtraTab = useCallback((id: string, patch: { title?: string; path?: string | null; url?: string | null; sourceId?: string | null }) => {
+    setExtraTabs((prev) => {
+      const next = updateWorkspaceTab(prev, id, patch);
+      try {
+        if (typeof window !== "undefined" && window.localStorage) {
+          window.localStorage.setItem(WORKSPACE_TABS_STORAGE_KEY, serializeWorkspaceTabs(next));
+        }
+      } catch {
+        // persistence is best-effort
+      }
+      return next;
+    });
+  }, []);
+
+  const openExtraTab = useCallback(
+    (
+      kind: WorkspaceTabKind,
+      options?: { title?: string; path?: string | null; url?: string | null; sourceId?: string | null },
+    ) => {
+      setWorkspaceStarterOpen(false);
+      // 同一类标签已激活时直接复用，不重复创建。
+      const activeExisting = activeExtraTabId
+        ? extraTabs.find((tab) => tab.id === activeExtraTabId && tab.kind === kind)
+        : undefined;
+      if (activeExisting) {
+        if (options && Object.keys(options).length > 0) {
+          updateExtraTab(activeExisting.id, {
+            ...(options.title ? { title: options.title } : {}),
+            ...(options.path !== undefined ? { path: options.path } : {}),
+            ...(options.url !== undefined ? { url: options.url } : {}),
+            ...(options.sourceId !== undefined ? { sourceId: options.sourceId } : {}),
+          });
+        } else {
+          setActiveExtraTabId(activeExisting.id);
+        }
+        return;
+      }
+      const added = addWorkspaceTab(
+        extraTabs,
+        kind,
+        options?.title ?? defaultTitleForKind(kind),
+        { path: options?.path ?? null, url: options?.url ?? null, sourceId: options?.sourceId ?? null },
+      );
+      if (added.rejected || !added.tab) {
+        setActionError(t("agent.workspaceTabs.limitReached"));
+        setWorkspaceStarterOpen(true);
+        return;
+      }
+      saveExtraTabs(added.tabs);
+      setActiveExtraTabId(added.tab.id);
+      setPanelIntent("map-view");
+      setPanelRequested(true);
+      onPanelOpenChange?.(true);
+    },
+    [activeExtraTabId, extraTabs, onPanelOpenChange, saveExtraTabs, t, updateExtraTab],
+  );
+
+  const selectExtraTab = useCallback((id: string) => {
+    setWorkspaceStarterOpen(false);
+    setActiveExtraTabId(resolveActiveExtraTabId(extraTabs, id));
+  }, [extraTabs]);
+
+  const closeExtraTab = useCallback((id: string) => {
+    const result = closeWorkspaceTab(extraTabs, id, activeExtraTabId);
+    if (!result.closed) return;
+    saveExtraTabs(result.tabs);
+    setActiveExtraTabId(result.activeId);
+    if (result.activeId === null) notifyMapResizeSettledNextFrame();
+  }, [activeExtraTabId, extraTabs, saveExtraTabs]);
+
+  const selectCoreTab = useCallback((nextTab: PanelTab) => {
+    setWorkspaceStarterOpen(false);
+    setActiveExtraTabId(null);
+    if (nextTab === "results") {
+      setPanelTab("map");
+      setDockMode("full");
+    } else if (nextTab === "map") {
+      setPanelTab("map");
+      setDockMode((prev) => (prev === "full" ? "split" : prev));
+    } else {
+      setPanelTab(nextTab);
+    }
+    notifyMapResizeSettledNextFrame();
+  }, []);
+
   const handleDrawRectAction = useCallback(() => {
+    setActiveExtraTabId(null);
+    setWorkspaceStarterOpen(false);
+    notifyMapResizeSettledNextFrame();
     setPanelTab("map");
     setPanelIntent("rect-draw");
     setPanelRequested(true);
@@ -1447,9 +1598,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
         const action = String(payload.action || "");
         if (action === "open_panel") {
           const rawTab = String(payload.tab || "map");
-          const nextTab: PanelTab =
-            rawTab === "results" ? "results" : rawTab === "task" || rawTab === "tasks" ? "task" : "map";
-          openSplitPanel(nextTab);
+          const target = resolveOpenPanelTab(rawTab);
+          if (target === "files" || target === "browser") {
+            openExtraTab(target);
+          } else {
+            openSplitPanel(target);
+          }
         } else if (action === "aoi_changed") {
           openSplitPanel("map");
           void onSyncWorkingAoi?.();
@@ -1549,6 +1703,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onMapLayerChange,
     onSelectScene,
     onSyncWorkingAoi,
+    openExtraTab,
     openSplitPanel,
     setMapPreviewEnabled,
     sourceId,
@@ -3424,6 +3579,52 @@ function saveStoredSessionDraft(key: string, value: string): void {
     () => exportedFilesByFinalReply(classifiedItems),
     [classifiedItems],
   );
+  const allExportedFiles = useMemo<AgentExportCard[]>(() => {
+    const files: AgentExportCard[] = [];
+    for (const group of exportedFilesByReplyIndex.values()) files.push(...group);
+    return files;
+  }, [exportedFilesByReplyIndex]);
+  // 会话里经 web_search / web_fetch 核验过的网页来源（浏览器页签的「最近打开」）。
+  const sessionWebSources = useMemo(() => {
+    const seen = new Set<string>();
+    const sources: Array<{
+      source_id: string;
+      url: string;
+      domain: string;
+      title: string;
+      snippet?: string;
+      provider: string;
+      fetched?: boolean;
+      cited?: boolean;
+    }> = [];
+    const push = (list: unknown) => {
+      if (!Array.isArray(list)) return;
+      for (const raw of list) {
+        if (!raw || typeof raw !== "object") continue;
+        const rec = raw as Record<string, unknown>;
+        const url = typeof rec.url === "string" ? rec.url.trim() : "";
+        if (!url || seen.has(url)) continue;
+        seen.add(url);
+        sources.push({
+          source_id: typeof rec.source_id === "string" ? rec.source_id : "",
+          url,
+          domain: typeof rec.domain === "string" ? rec.domain : url,
+          title: typeof rec.title === "string" ? rec.title : url,
+          provider: typeof rec.provider === "string" ? rec.provider : "web",
+          fetched: rec.fetched === true,
+          cited: rec.cited === true,
+        });
+      }
+    };
+    for (const item of classifiedItems) {
+      if (item.kind === "tool_group") {
+        for (const round of item.rounds) push(round.web_sources);
+      } else if (item.kind === "conclusion") {
+        push(item.web_sources);
+      }
+    }
+    return sources;
+  }, [classifiedItems]);
 
   // 记录所有已被 confirm_card 或 plan_card 消费的 plan_id，防止 progress_card 产生冗余「状态：执行中/已完成」行
   const allConfirmPlanIds = useMemo(() => {
@@ -3535,6 +3736,34 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
     return labels;
   }, [events, sourceNames, effectiveBatchCollection.batches, t]);
+  // 地图框顶栏的检索结果/状态摘要：2D/3D 视图、数据集胶囊、景数与工作台同步上下文。
+  const mapFrameStatus = useMemo(
+    () =>
+      resolveMapFrameStatus({
+        view: effectiveGlobeMode ? "3d" : "2d",
+        aoiLabel: aoiLabel ?? null,
+        hasAoi: Boolean(workbenchAoi),
+        scenesShown: effectiveScenes.length,
+        totalCount: effectiveBatchTotalCount ?? null,
+        batches: effectiveBatchCollection.batches,
+        activeFilter: effectiveBatchCollection.activeFilter,
+        activeBatchId: effectiveActiveBatchId,
+        activeResourceId: effectiveActiveResourceId,
+        shortNameForBatch: (batch) => resolveAgentBatchShortName(batch, sourceNames),
+      }),
+    [
+      effectiveGlobeMode,
+      aoiLabel,
+      workbenchAoi,
+      effectiveScenes.length,
+      effectiveBatchTotalCount,
+      effectiveBatchCollection.batches,
+      effectiveBatchCollection.activeFilter,
+      effectiveActiveBatchId,
+      effectiveActiveResourceId,
+      sourceNames,
+    ],
+  );
   const lastTerminalIdxByRunId = useMemo(() => {
     const map = new Map<string, number>();
     for (let i = 0; i < classifiedItems.length; i++) {
@@ -5161,6 +5390,10 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   const renderSidePanel = () => {
     if (!isPanelOpen) return null;
+    const activeExtraTab = activeExtraTabId
+      ? extraTabs.find((tab) => tab.id === activeExtraTabId) ?? null
+      : null;
+    const extraTabActive = activeExtraTab !== null || workspaceStarterOpen;
     const isVisuallyCollapsed = panelMode === "docked" && (dragPanelCollapsed || panelClosingAnim);
     const panelMotionMode =
       panelMode !== "docked"
@@ -5195,17 +5428,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
         >
           <AdaptivePanelPillNavbar
             panelTab={panelTab === "map" && dockMode === "full" ? "results" : panelTab}
-            onSelectTab={(nextTab) => {
-              if (nextTab === "results") {
-                setPanelTab("map");
-                setDockMode("full");
-              } else if (nextTab === "map") {
-                setPanelTab("map");
-                setDockMode((prev) => (prev === "full" ? "split" : prev));
-              } else {
-                setPanelTab(nextTab);
-              }
-            }}
+            onSelectTab={selectCoreTab}
+            inactive={extraTabActive}
             mapLabel={t("agent.workbench.map")}
             resultsLabel={t("agent.workbench.resultsList", {
               count:
@@ -5216,6 +5440,73 @@ function saveStoredSessionDraft(key: string, value: string): void {
             taskTitle={t("agent.workbench.tasksTitle", { count: agentTasks.length })}
             taskLabel={t("agent.workbench.workAndResults", { count: sessionTaskCount })}
           />
+
+          {extraTabs.length > 0 && (
+            <div
+              className="flex min-w-0 shrink items-center gap-0.5 overflow-x-auto"
+              data-testid="agent-extra-tab-strip"
+            >
+              {extraTabs.map((tab) => {
+                const active = activeExtraTabId === tab.id;
+                return (
+                  <span
+                    key={tab.id}
+                    data-testid={`agent-extra-tab-${tab.id}`}
+                    data-active={active ? "true" : "false"}
+                    className={cn(
+                      "inline-flex h-6 shrink-0 items-center gap-0.5 rounded-full border pl-2 pr-1 text-xs",
+                      active
+                        ? "border-sp-accent/40 bg-sp-accent/10 text-sp-text"
+                        : "border-transparent text-sp-text-secondary hover:bg-sp-hover"
+                    )}
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-testid={`agent-extra-tab-open-${tab.id}`}
+                      title={tab.title}
+                      onClick={() => selectExtraTab(tab.id)}
+                      className="max-w-[9rem] cursor-pointer truncate"
+                    >
+                      {tab.title}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`agent-extra-tab-close-${tab.id}`}
+                      aria-label={t("agent.workspaceTabs.closeTab", { name: tab.title })}
+                      title={t("agent.workspaceTabs.closeTab", { name: tab.title })}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        closeExtraTab(tab.id);
+                      }}
+                      className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:bg-black/10 dark:hover:bg-white/15 cursor-pointer"
+                    >
+                      <X className="h-2.5 w-2.5" aria-hidden="true" />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+          <button
+            type="button"
+            data-testid="agent-workspace-new-tab"
+            aria-label={t("agent.workspaceTabs.newTab")}
+            title={t("agent.workspaceTabs.newTab")}
+            onClick={() => {
+              const wasShowingMap = !workspaceStarterOpen && activeExtraTabId === null;
+              setWorkspaceStarterOpen((open) => !open);
+              setActiveExtraTabId(null);
+              if (!wasShowingMap) notifyMapResizeSettledNextFrame();
+            }}
+            className={cn(
+              "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sp-text-secondary hover:bg-black/[0.06] dark:hover:bg-white/10 hover:text-sp-text cursor-pointer",
+              workspaceStarterOpen && "bg-black/[0.06] dark:bg-white/10 text-sp-text"
+            )}
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
 
           {panelMode === "docked" ? (
             <button
@@ -5246,13 +5537,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
           data-testid="eo-session-pane-well"
           className={cn(
             "sp-side-panel-content flex-1 min-h-0 flex flex-col overflow-hidden",
-            panelTab !== "map" && "mx-2 mb-2 mt-14 eo-inset-well"
+            (panelTab !== "map" || extraTabActive) && "mx-2 mb-2 mt-14 eo-inset-well"
           )}
         >
           {panelTab === "map" && (
             <div
               ref={splitContainerColumnRef}
-              className="flex flex-1 min-h-0 flex-col w-full overflow-hidden"
+              data-testid="agent-map-tab-body"
+              className={cn(
+                "flex flex-1 min-h-0 flex-col w-full overflow-hidden",
+                extraTabActive && "hidden"
+              )}
             >
               <div
                 className={cn(
@@ -5262,6 +5557,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
               >
                 <WorkbenchMap
                   key={`agent-map:${activeSessionId || "draft"}:${newChatNonce}`}
+                  isVisible={!extraTabActive}
                   declutter
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
@@ -5328,8 +5624,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                   layerKey={mapLayerKey}
                   onLayerChange={onMapLayerChange || (() => {})}
                   globeToggleEnabled
-                  globeMode={mapGlobeMode}
-                  onGlobeModeChange={onMapGlobeModeChange}
+                  globeMode={effectiveGlobeMode}
+                  onGlobeModeChange={handleMapFrameGlobeChange}
                   terrainEnabled={mapTerrainEnabled}
                   onTerrainEnabledChange={onMapTerrainEnabledChange}
                   placeLabelMode={mapPlaceLabelMode}
@@ -5417,6 +5713,14 @@ function saveStoredSessionDraft(key: string, value: string): void {
                       )}
                     </>
                   }
+                />
+
+                {/* 地图框顶栏联动条：2D 平面 / 3D 地球视图切换、数据集胶囊（与结果清单/检索状态联动）、景数与 AOI 摘要 */}
+                <MapFrameStatusBar
+                  status={mapFrameStatus}
+                  aoiLabel={aoiLabel ?? null}
+                  onViewChange={(view: MapFrameView) => handleMapFrameGlobeChange(view === "3d")}
+                  onSelectDataset={(filter) => handleSelectDatasetFilter(filter)}
                 />
 
                 {/* 地图底部统一数据坞收拢胶囊（点击展开同屏/全屏数据坞） */}
@@ -5679,7 +5983,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             </div>
           )}
 
-          {panelTab === "results" && (
+          {panelTab === "results" && !extraTabActive && (
             <div className="flex flex-col flex-1 min-h-0 w-full overflow-hidden rounded-lg bg-sp-card border border-sp-line">
               {effectiveScenes.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center p-6">
@@ -5748,7 +6052,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
             </div>
           )}
 
-          {panelTab === "task" && (
+          {panelTab === "task" && !extraTabActive && (
             <div className="flex flex-col flex-1 min-h-0 w-full overflow-hidden rounded-lg bg-sp-card border border-sp-line">
               {effectiveBatchCollection.batches.length > 0 && (
                 <div
@@ -5805,6 +6109,58 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 work={sessionWork}
                 tasks={agentTasks}
                 onOpenTask={onOpenDownloadCenter ? (taskId) => onOpenDownloadCenter(taskId) : undefined}
+              />
+            </div>
+          )}
+
+          {activeExtraTab && (
+            <div
+              data-testid={`agent-extra-tab-panel-${activeExtraTab.id}`}
+              className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-sp-line bg-sp-card p-3"
+            >
+              <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+                <span className="truncate text-xs font-semibold text-sp-text">{activeExtraTab.title}</span>
+                <button
+                  type="button"
+                  data-testid={`agent-extra-tab-panel-close-${activeExtraTab.id}`}
+                  aria-label={t("agent.workspaceTabs.closeTab", { name: activeExtraTab.title })}
+                  onClick={() => closeExtraTab(activeExtraTab.id)}
+                  className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+              {activeExtraTab.kind === "files" ? (
+                <WorkspaceFilesPanel
+                  tab={activeExtraTab}
+                  exportedFiles={allExportedFiles}
+                  onTabChange={(patch) => updateExtraTab(activeExtraTab.id, patch)}
+                />
+              ) : (
+                <WorkspaceBrowserPanel
+                  tab={activeExtraTab}
+                  sources={sessionWebSources}
+                  onTabChange={(patch) => updateExtraTab(activeExtraTab.id, patch)}
+                />
+              )}
+            </div>
+          )}
+
+          {workspaceStarterOpen && !activeExtraTab && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              <WorkspaceTabStarter
+                recentFiles={allExportedFiles}
+                onOpenKind={(kind) => openExtraTab(kind)}
+                onOpenFile={(path) =>
+                  openExtraTab("files", {
+                    path,
+                    title: path.replace(/\\/g, "/").split("/").pop() || path,
+                  })
+                }
+                onDismiss={() => {
+                  setWorkspaceStarterOpen(false);
+                  notifyMapResizeSettledNextFrame();
+                }}
               />
             </div>
           )}
@@ -7450,6 +7806,8 @@ interface AdaptivePanelPillNavbarProps {
   resultsLabel: string;
   taskTitle: string;
   taskLabel: string;
+  /** True while a non-core (extra) workspace tab is active: de-emphasize without changing tab semantics. */
+  inactive?: boolean;
 }
 
 function AdaptivePanelPillNavbar({
@@ -7459,6 +7817,7 @@ function AdaptivePanelPillNavbar({
   resultsLabel,
   taskTitle,
   taskLabel,
+  inactive = false,
 }: AdaptivePanelPillNavbarProps) {
   const [hoveredTab, setHoveredTab] = useState<PanelTab | null>(null);
   const [focusedTab, setFocusedTab] = useState<PanelTab | null>(null);
@@ -7575,7 +7934,11 @@ function AdaptivePanelPillNavbar({
       role="tablist"
       data-testid="agent-adaptive-pill-nav"
       data-active-tab={panelTab}
-      className="sp-adaptive-pill-nav shrink-0 whitespace-nowrap"
+      data-inactive={inactive ? "true" : "false"}
+      className={cn(
+        "sp-adaptive-pill-nav shrink-0 whitespace-nowrap",
+        inactive && "opacity-50"
+      )}
       onMouseLeave={() => setHoveredTab(null)}
     >
       <div

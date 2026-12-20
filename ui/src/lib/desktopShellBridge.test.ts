@@ -3051,3 +3051,62 @@ test("Tauri raster probe availability uses the named native command", async () =
     args: { request: { source: "fixture" } },
   }]);
 });
+
+test("Tauri host picker and image preview use the named native commands and validate payloads", async () => {
+  const calls: Array<[string, Record<string, unknown> | undefined]> = [];
+  let payload: unknown = { ok: true, paths: ["/tmp/picked/a.png", "/tmp/picked/b.md"] };
+  const dependencies: TauriBridgeDependencies = {
+    invoke: async (command, args) => {
+      calls.push([command, args]);
+      return payload;
+    },
+    getCurrentWindow: () => ({
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      innerSize: async () => ({ width: 100, height: 100 }),
+      startResizeDragging: async () => undefined,
+    }),
+    open: async () => null,
+  };
+  const bridge = createTauriDesktopShellBridge(dependencies, "tauri://localhost/", false);
+
+  const picked = await bridge.application.pickLocalFiles!("Choose file", ["png (*.png)"]);
+  assert.deepEqual(picked, {
+    ok: true,
+    path: "/tmp/picked/a.png",
+    paths: ["/tmp/picked/a.png", "/tmp/picked/b.md"],
+  });
+  assert.deepEqual(calls[0], [
+    "application_pick_local_files",
+    { title: "Choose file", filters: ["png (*.png)"] },
+  ]);
+
+  payload = { ok: true, paths: [42] };
+  const malformedPick = await bridge.application.pickLocalFiles!();
+  assert.equal(malformedPick.ok, false);
+
+  payload = {
+    ok: true,
+    path: "/tmp/picked/a.png",
+    mime_type: "image/png",
+    data_base64: "iVBORw0KGgo=",
+    size_bytes: 8,
+  };
+  const image = await bridge.application.readLocalFileImage!("/tmp/picked/a.png");
+  assert.deepEqual(image, {
+    ok: true,
+    path: "/tmp/picked/a.png",
+    mime_type: "image/png",
+    data_base64: "iVBORw0KGgo=",
+    size_bytes: 8,
+  });
+  assert.deepEqual(calls[2], ["application_read_local_file_image", { path: "/tmp/picked/a.png" }]);
+
+  payload = { ok: true, path: "/tmp/picked/a.png", mime_type: "image/svg+xml", data_base64: "PHN2Zy8+", size_bytes: 6 };
+  const badMime = await bridge.application.readLocalFileImage!("/tmp/picked/a.png");
+  assert.equal(badMime.ok, false);
+  payload = { ok: true, path: "/tmp/picked/a.png", mime_type: "image/png", data_base64: "not base64!", size_bytes: 8 };
+  const badBase64 = await bridge.application.readLocalFileImage!("/tmp/picked/a.png");
+  assert.equal(badBase64.ok, false);
+});

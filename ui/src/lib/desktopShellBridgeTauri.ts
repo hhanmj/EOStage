@@ -686,6 +686,8 @@ type ApplicationCommand =
   | "application_open_download_task_output"
   | "application_export_download_task_manifest_csv"
   | "application_open_external_url"
+  | "application_pick_local_files"
+  | "application_read_local_file_image"
   | "application_open_local_file"
   | "application_reveal_local_file"
   | "application_update_workbench_selection"
@@ -3487,6 +3489,28 @@ export function createTauriDesktopShellBridge(
     }
   };
 
+  const pickLocalFiles = async (title?: string, filters?: string[]) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_pick_local_files", {
+          title: title ?? null,
+          filters: filters ?? null,
+        }),
+      );
+      if (
+        record?.ok !== true ||
+        !Array.isArray(record.paths) ||
+        !record.paths.every((item: unknown) => typeof item === "string")
+      ) {
+        return { ok: false, path: "", paths: [], error: "File picker failed", code: "GUI003" };
+      }
+      const paths = record.paths as string[];
+      return { ok: true as const, path: paths[0] ?? "", paths };
+    } catch (error) {
+      return pickFailed();
+    }
+  };
+
   const readLocalFilePreview = async (path: string) => {
     try {
       const record = asRecord(
@@ -3507,6 +3531,36 @@ export function createTauriDesktopShellBridge(
         path: record.path,
         content: record.content,
         truncated: record.truncated === true,
+        size_bytes: record.size_bytes,
+      };
+    } catch (error) {
+      return applicationFailed(error);
+    }
+  };
+
+  const readLocalFileImage = async (path: string) => {
+    try {
+      const record = asRecord(
+        await dependencies.invoke("application_read_local_file_image", { path }),
+      );
+      if (
+        record?.ok !== true ||
+        typeof record.path !== "string" ||
+        typeof record.mime_type !== "string" ||
+        typeof record.data_base64 !== "string" ||
+        !/^image\/(?:png|jpeg|webp|gif|bmp)$/.test(record.mime_type) ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(record.data_base64) ||
+        typeof record.size_bytes !== "number" ||
+        !Number.isFinite(record.size_bytes) ||
+        record.size_bytes < 0
+      ) {
+        return applicationFailed();
+      }
+      return {
+        ok: true as const,
+        path: record.path,
+        mime_type: record.mime_type,
+        data_base64: record.data_base64,
         size_bytes: record.size_bytes,
       };
     } catch (error) {
@@ -4598,7 +4652,9 @@ export function createTauriDesktopShellBridge(
       getSarDownloadPolicySettings,
       saveSarDownloadPolicySettings,
       openExternalUrl,
+      pickLocalFiles,
       readLocalFilePreview,
+      readLocalFileImage,
       openLocalFile,
       revealLocalFile,
       standaloneDem,

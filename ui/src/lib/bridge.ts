@@ -4009,6 +4009,27 @@ export async function openPath(path: string): Promise<SimpleOk> {
   return { ok: true, path };
 }
 
+/**
+ * Native file dialog owned by the host. On the Tauri desktop the picked paths
+ * become authorized preview/open targets; elsewhere falls back to the dialog bridge.
+ */
+export async function pickHostLocalFiles(
+  title = "",
+  filters: string[] = [],
+): Promise<PickResult> {
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.pickLocalFiles;
+    if (typeof route === "function") {
+      return route(title, filters);
+    }
+  }
+  try {
+    return await pickOpenFiles(title, filters);
+  } catch (error) {
+    return { ok: false, path: "", paths: [], error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 /** Read a bounded, read-only preview of an authorized exported text file. */
 export async function previewLocalFile(path: string): Promise<LocalFilePreviewResult> {
   const trimmed = path.trim();
@@ -4038,6 +4059,47 @@ export async function previewLocalFile(path: string): Promise<LocalFilePreviewRe
     return applicationError(result);
   }
   return { ok: false, error: "仅桌面端支持预览本机文件", code: "GUI003" };
+}
+
+export type LocalImagePreviewResult =
+  | {
+      ok: true;
+      path: string;
+      mime_type: string;
+      data_base64: string;
+      size_bytes: number;
+    }
+  | ApiError;
+
+/** Read a bounded, read-only image preview of an authorized local file as base64. */
+export async function previewLocalImage(path: string): Promise<LocalImagePreviewResult> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "File path is required", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.readLocalFileImage;
+    if (!route) return demProtocolError("read_local_file_image");
+    const result = await route(trimmed);
+    const record = recordValue(result);
+    if (
+      record?.ok === true &&
+      typeof record.path === "string" &&
+      typeof record.mime_type === "string" &&
+      typeof record.data_base64 === "string" &&
+      typeof record.size_bytes === "number" &&
+      Number.isFinite(record.size_bytes) &&
+      record.size_bytes >= 0
+    ) {
+      return {
+        ok: true,
+        path: record.path,
+        mime_type: record.mime_type,
+        data_base64: record.data_base64,
+        size_bytes: record.size_bytes,
+      };
+    }
+    return applicationError(result);
+  }
+  return { ok: false, error: "Local file preview is only available in the desktop app", code: "GUI003" };
 }
 
 /** Open an exported local file with the operating system default app. */
