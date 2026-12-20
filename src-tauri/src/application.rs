@@ -10055,6 +10055,11 @@ where
     let _ = std::fs::remove_dir_all(&staging_dir);
     std::fs::create_dir_all(&staging_dir).map_err(|e| format!("STAGING_DIR_CREATE_FAILED: {e}"))?;
 
+    // Crash recovery: restore orphaned .old / .old-* backup and prune stale
+    // .staging-* dirs while preserving this install's active staging directory,
+    // even if extraction or platform validation fails below.
+    recover_interrupted_runtime_swaps_locked(root, Some(&staging_dir));
+
     let is_zip = bytes.starts_with(b"PK\x03\x04");
     if is_zip {
         if let Err(err) = extract_zip_safely(&bytes, &staging_dir) {
@@ -10629,10 +10634,6 @@ where
         "rustgis-cli" => root.join("runtime/rustgis-cli.old"),
         _ => root.join("runtime/compat-worker.old"),
     };
-
-    // Crash recovery: restore orphaned .old / .old-* backup and prune stale
-    // .staging-* dirs while preserving the active staging directory for this install.
-    recover_interrupted_runtime_swaps_locked(root, Some(staging_dir));
 
     let prepared_source_dir = if is_zip {
         unwrap_single_subdir(staging_dir)
@@ -15735,20 +15736,25 @@ mod extension_hub_and_component_install_tests {
         std::fs::create_dir_all(&old_gis).unwrap();
         std::fs::write(old_gis.join("recovered.marker"), b"prev").unwrap();
 
+        let (fake_lib_rel, fake_lib_bytes): (&str, &[u8]) = if cfg!(target_os = "windows") {
+            ("bin/gdal.dll", b"MZBAD")
+        } else if cfg!(target_os = "macos") {
+            ("lib/libgdal.dylib", b"\xcf\xfa\xed\xfeBAD")
+        } else {
+            ("lib/libgdal.so", b"\x7fELFBAD")
+        };
+
         let fake_zip = root.join("bad.zip");
         {
             let f = std::fs::File::create(&fake_zip).unwrap();
             let mut z = zip::ZipWriter::new(f);
-            z.start_file(
-                "lib/libgdal.dylib",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            z.write_all(b"\xcf\xfa\xed\xfeBAD").unwrap();
+            z.start_file(fake_lib_rel, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(fake_lib_bytes).unwrap();
             z.finish().unwrap();
         }
         let sha = format!("{:x}", Sha256::digest(std::fs::read(&fake_zip).unwrap()));
-        let _ = install_runtime_component_at_with_probe(
+        let err = install_runtime_component_at_with_probe(
             &root,
             &RuntimeComponentInstallRequest {
                 component_id: "native-gis-runtime".to_string(),
@@ -15756,7 +15762,9 @@ mod extension_hub_and_component_install_tests {
                 expected_sha256: Some(sha),
             },
             |_| Err("probe failed".to_string()),
-        );
+        )
+        .unwrap_err();
+        assert!(err.contains("probe failed"), "unexpected error: {err}");
         // Crash recovery must have restored runtime/gis from runtime/gis.old before probing!
         assert_eq!(
             std::fs::read(root.join("runtime/gis/recovered.marker")).unwrap(),
