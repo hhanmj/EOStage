@@ -1845,6 +1845,7 @@ struct LiveNetworkPolicy {
 #[derive(Clone)]
 pub struct SchedulerStopToken {
     stopping: Arc<AtomicBool>,
+    fast_drop: Arc<AtomicBool>,
     sender: Sender<Message>,
 }
 
@@ -1853,12 +1854,22 @@ impl SchedulerStopToken {
         self.stopping.store(true, Ordering::SeqCst);
         let _ = self.sender.send(Message::Shutdown);
     }
+
+    /// Marks the scheduler for fast bounded teardown (`100ms`) inside `Drop`
+    /// after an interactive shutdown timeout has already expired, and signals
+    /// stop. Normal drops without this flag wait up to `2s` so healthy
+    /// coordinators finish cleanly and release SQLite handles.
+    pub fn signal_fast_drop(&self) {
+        self.fast_drop.store(true, Ordering::SeqCst);
+        self.signal_stop();
+    }
 }
 
 pub struct DownloadScheduler {
     sender: Sender<Message>,
     coordinator: Option<JoinHandle<()>>,
     coordinator_stopping: Arc<AtomicBool>,
+    coordinator_fast_drop: Arc<AtomicBool>,
     coordinator_done: Arc<(Mutex<bool>, Condvar)>,
     dem_limits: Arc<AtomicU64>,
     worker: Arc<dyn DownloadWorker>,
@@ -2218,6 +2229,7 @@ impl DownloadScheduler {
         let scheduler_worker = Arc::clone(&worker);
         let coordinator_stopping = Arc::new(AtomicBool::new(false));
         let worker_coordinator_stopping = Arc::clone(&coordinator_stopping);
+        let coordinator_fast_drop = Arc::new(AtomicBool::new(false));
         let coordinator_done = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_coordinator_done = Arc::clone(&coordinator_done);
         let dem_limits = Arc::new(AtomicU64::new(limits.packed()));
@@ -2261,6 +2273,7 @@ impl DownloadScheduler {
             sender,
             coordinator: Some(coordinator),
             coordinator_stopping,
+            coordinator_fast_drop,
             coordinator_done,
             dem_limits,
             worker: scheduler_worker,
@@ -2271,6 +2284,7 @@ impl DownloadScheduler {
     pub fn stop_token(&self) -> SchedulerStopToken {
         SchedulerStopToken {
             stopping: Arc::clone(&self.coordinator_stopping),
+            fast_drop: Arc::clone(&self.coordinator_fast_drop),
             sender: self.sender.clone(),
         }
     }
@@ -2329,11 +2343,21 @@ impl DownloadScheduler {
     }
 }
 
+const DEFAULT_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const FAST_DROP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(100);
+
 impl Drop for DownloadScheduler {
     fn drop(&mut self) {
-        // Never block indefinitely inside Drop (for example during UI-thread
-        // StateManager teardown after a timed-out shutdown_with_timeout).
-        let _ = self.stop_with_timeout(Duration::from_millis(100));
+        // Never block indefinitely inside Drop. After an interactive shutdown
+        // timeout has already expired (`signal_fast_drop`), bail out within
+        // 100ms so UI-thread teardown never stalls. Normal drops wait up to 2s
+        // so healthy coordinators exit cleanly and release SQLite handles.
+        let timeout = if self.coordinator_fast_drop.load(Ordering::Acquire) {
+            FAST_DROP_SHUTDOWN_TIMEOUT
+        } else {
+            DEFAULT_DROP_SHUTDOWN_TIMEOUT
+        };
+        let _ = self.stop_with_timeout(timeout);
     }
 }
 
@@ -5681,12 +5705,14 @@ mod tests {
             "stop_token must cancel worker independently of runtime mutex"
         );
 
+        // Timed-out shutdown paths mark fast_drop so Drop exits within ~100ms.
+        token.signal_fast_drop();
         let drop_start = Instant::now();
         drop(scheduler);
         let drop_elapsed = drop_start.elapsed();
         assert!(
             drop_elapsed < Duration::from_millis(500),
-            "Drop on wedged DownloadScheduler must be bounded ({drop_elapsed:?})"
+            "fast Drop on wedged DownloadScheduler must be bounded ({drop_elapsed:?})"
         );
 
         {
@@ -5695,6 +5721,143 @@ mod tests {
             cv.notify_all();
         }
         let _ = std::fs::remove_file(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn normal_drop_waits_past_fast_budget_without_detaching() {
+        struct DelayedCancelWorker {
+            started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            exited: Arc<AtomicBool>,
+        }
+        impl DownloadWorker for DelayedCancelWorker {
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(DownloadItemProgress),
+            ) -> DownloadItemResult {
+                if let Some(tx) = self.started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !control.is_cancelled() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                // Exceed the 100ms fast-drop timeout so normal Drop must use
+                // its bounded 2s budget and wait cleanly instead of detaching.
+                thread::sleep(Duration::from_millis(200));
+                self.exited.store(true, Ordering::SeqCst);
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Interrupted,
+                    destination: work.task.output_root.join("item-1"),
+                    bytes_written: 0,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: "2026-10-01T00:00:02Z".to_owned(),
+                }
+            }
+        }
+
+        let db = std::env::temp_dir().join(format!(
+            "insar-normal-drop-{}-{}.sqlite3",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = std::env::temp_dir().join(format!(
+            "insar-normal-drop-out-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut store = TaskStore::open(&db).expect("open store");
+        let item = insar_core::SnapshotItem {
+            item_id: "item-1".to_owned(),
+            provider_id: "test.provider".to_owned(),
+            display_name: "item-1".to_owned(),
+            acquisition_datetime: None,
+            footprint_geojson: None,
+            metadata: serde_json::Map::new(),
+            payload: serde_json::Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        };
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "b1".to_owned(),
+                    provider_id: "test.provider".to_owned(),
+                    created_at: "2026-10-01T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates: vec![item],
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "b1".to_owned(),
+                    checked_item_ids: vec!["item-1".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+        store
+            .create_task(&insar_core::StoreCreateTaskRequest {
+                task_id: "t1".to_owned(),
+                batch_id: "b1".to_owned(),
+                selected_item_ids: vec!["item-1".to_owned()],
+                checked_item_ids: vec!["item-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.clone(),
+                layout: insar_core::DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-10-01T00:00:01Z".to_owned(),
+            })
+            .expect("create task");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker = Arc::new(DelayedCancelWorker {
+            started: Mutex::new(Some(started_tx)),
+            exited: Arc::clone(&exited),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::new(Mutex::new(store)),
+            worker,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker started");
+        let done = Arc::clone(&scheduler.coordinator_done);
+
+        let drop_start = Instant::now();
+        drop(scheduler);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "normal Drop must wait for worker exit instead of detaching after 100ms ({drop_elapsed:?})"
+        );
+        assert!(
+            *done.0.lock().unwrap(),
+            "normal Drop must wait for coordinator completion ({drop_elapsed:?})"
+        );
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "normal Drop must stay within the 2s bounded budget ({drop_elapsed:?})"
+        );
+        std::fs::remove_file(&db).expect("remove db immediately after clean Drop");
         let _ = std::fs::remove_dir_all(root);
     }
 }

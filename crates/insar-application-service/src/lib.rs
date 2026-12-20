@@ -13006,12 +13006,12 @@ impl ApplicationService {
         self.shutting_down.store(true, Ordering::SeqCst);
         // Signal the scheduler coordinator independently of `self.runtime` so
         // a slow IPC holding the runtime mutex never delays stopping downloads.
-        if let Some(token) = self
+        let stop_token = self
             .scheduler_stop
             .try_lock()
             .ok()
-            .and_then(|guard| guard.clone())
-        {
+            .and_then(|guard| guard.clone());
+        if let Some(token) = &stop_token {
             token.signal_stop();
         }
         let deadline = std::time::Instant::now() + timeout;
@@ -13023,6 +13023,16 @@ impl ApplicationService {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
+                        if let Some(token) = &stop_token {
+                            token.signal_fast_drop();
+                        } else if let Some(token) = self
+                            .scheduler_stop
+                            .try_lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                        {
+                            token.signal_fast_drop();
+                        }
                         eprintln!(
                             "application runtime lock timed out during shutdown after {}ms; detaching",
                             timeout.as_millis()

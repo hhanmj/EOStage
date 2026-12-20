@@ -32,6 +32,14 @@ pub struct VolumeSpace {
 pub trait FreeSpaceProbe: Send + Sync {
     fn volume_space(&self, path: &Path) -> Option<VolumeSpace>;
 
+    /// Resolves the canonical mount root for `path` (for example a Windows
+    /// NTFS directory mount point, drive root, or UNC share) after a successful
+    /// `volume_space` measurement. Non-system/test probes default to `None` so
+    /// synthetic UNC paths never trigger OS network calls.
+    fn resolve_mount_root(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// How long a completed measurement stays fresh before being re-probed.
     /// Real system probes default to a longer window (`10s`) so a slow store
     /// scan never re-expires measurements every pass; fast in-process test
@@ -54,6 +62,11 @@ impl FreeSpaceProbe for SystemFreeSpaceProbe {
             .filter(|candidate| !candidate.as_os_str().is_empty())
             .find(|candidate| candidate.is_dir())?;
         platform_volume_space(existing)
+    }
+
+    #[cfg(windows)]
+    fn resolve_mount_root(&self, path: &Path) -> Option<PathBuf> {
+        resolve_volume_mount_root(path)
     }
 }
 
@@ -314,11 +327,6 @@ fn resolve_volume_mount_root(path: &Path) -> Option<PathBuf> {
     Some(normalize_path_lexical_str(&resolved.to_string_lossy()))
 }
 
-#[cfg(not(windows))]
-fn resolve_volume_mount_root(_path: &Path) -> Option<PathBuf> {
-    None
-}
-
 const MAX_RESOLVED_MOUNT_ROOTS: usize = 1024;
 /// Global cap on concurrently blocked background probe threads across all
 /// uncached/cold volume paths so an offline hung drive cannot spawn unbounded
@@ -361,15 +369,16 @@ pub const DEFAULT_TIMEOUT_BACKOFF_FOR: Duration = Duration::from_secs(30);
 /// wedged SMB/network mount can never spawn unbounded threads or stall retries.
 ///
 /// Fast-path lookups NEVER perform filesystem syscalls; mount-root resolution
-/// (`GetVolumePathNameW`) runs strictly inside the bounded probe worker thread
-/// and populates `resolved_mount_roots` for subsequent deduplication/fan-out.
+/// runs strictly inside the bounded probe worker thread via
+/// `FreeSpaceProbe::resolve_mount_root` only after `volume_space` succeeds,
+/// populating `resolved_mount_roots` for subsequent deduplication/fan-out.
 pub struct SingleFlightFreeSpaceRunner {
     slots: Mutex<HashMap<PathBuf, Arc<InFlightVolumeProbe>>>,
     resolved_mount_roots: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     inflight_probes: Arc<std::sync::atomic::AtomicUsize>,
     timeout_backoff: Duration,
     #[cfg(test)]
-    mount_resolver: fn(&Path) -> Option<PathBuf>,
+    mount_resolver: Option<fn(&Path) -> Option<PathBuf>>,
 }
 
 fn shared_inflight_probe_counter() -> Arc<std::sync::atomic::AtomicUsize> {
@@ -385,7 +394,7 @@ impl Default for SingleFlightFreeSpaceRunner {
             inflight_probes: shared_inflight_probe_counter(),
             timeout_backoff: DEFAULT_TIMEOUT_BACKOFF_FOR,
             #[cfg(test)]
-            mount_resolver: resolve_volume_mount_root,
+            mount_resolver: None,
         }
     }
 }
@@ -465,23 +474,32 @@ impl SingleFlightFreeSpaceRunner {
             let permit = InFlightProbePermit(Arc::clone(&self.inflight_probes));
             #[cfg(test)]
             let mount_resolver = self.mount_resolver;
-            #[cfg(not(test))]
-            let mount_resolver = resolve_volume_mount_root;
             let spawned = thread::Builder::new()
                 .name("insar-disk-probe".to_owned())
                 .spawn(move || {
                     let _permit = permit;
-                    let resolved_root =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            mount_resolver(&worker_path)
-                        }))
-                        .ok()
-                        .flatten();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         probe.volume_space(&worker_path)
                     }))
                     .ok()
                     .flatten();
+                    // Resolve the mount root only after `volume_space` succeeds
+                    // so unreachable/unknown volumes never pay a redundant OS
+                    // mount-root lookup (e.g. Win32 GetVolumePathNameW on a
+                    // synthetic or offline UNC path).
+                    let resolved_root = if result.is_some() {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            #[cfg(test)]
+                            if let Some(resolver) = mount_resolver {
+                                return resolver(&worker_path);
+                            }
+                            probe.resolve_mount_root(&worker_path)
+                        }))
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
                     let mut state = worker_slot
                         .state
                         .lock()
@@ -1036,7 +1054,7 @@ mod tests {
     ) -> SingleFlightFreeSpaceRunner {
         SingleFlightFreeSpaceRunner {
             inflight_probes: Arc::new(AtomicUsize::new(0)),
-            mount_resolver,
+            mount_resolver: Some(mount_resolver),
             ..SingleFlightFreeSpaceRunner::default()
         }
     }
@@ -1362,7 +1380,7 @@ mod tests {
             }),
         });
         let mut guard = isolated_guard(probe.clone(), Arc::new(|_| {}), Duration::from_millis(500));
-        guard.runner.mount_resolver = fake_resolver;
+        guard.runner.mount_resolver = Some(fake_resolver);
 
         let mount_path = Path::new("/tmp/eostage-ntfs/mounts/sar_50tb");
         let host_path = Path::new("/tmp/eostage-ntfs/temp");
@@ -1640,5 +1658,65 @@ mod tests {
             }))
         );
         assert_eq!(fast_probe.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_volume_space_skips_mount_root_resolution() {
+        struct RecordingProbe {
+            space_calls: AtomicUsize,
+            mount_calls: AtomicUsize,
+            space: Option<VolumeSpace>,
+        }
+        impl FreeSpaceProbe for RecordingProbe {
+            fn volume_space(&self, _path: &Path) -> Option<VolumeSpace> {
+                self.space_calls.fetch_add(1, Ordering::SeqCst);
+                self.space
+            }
+            fn resolve_mount_root(&self, _path: &Path) -> Option<PathBuf> {
+                self.mount_calls.fetch_add(1, Ordering::SeqCst);
+                Some(PathBuf::from(r"Z:\"))
+            }
+        }
+
+        let runner = SingleFlightFreeSpaceRunner {
+            inflight_probes: Arc::new(AtomicUsize::new(0)),
+            ..SingleFlightFreeSpaceRunner::default()
+        };
+        let unknown_probe = Arc::new(RecordingProbe {
+            space_calls: AtomicUsize::new(0),
+            mount_calls: AtomicUsize::new(0),
+            space: None,
+        });
+        assert_eq!(
+            runner.measure(
+                unknown_probe.clone(),
+                Path::new(r"\\server\share"),
+                Duration::from_millis(200),
+                &AtomicBool::new(false),
+            ),
+            BoundedProbeOutcome::Completed(None)
+        );
+        assert_eq!(unknown_probe.space_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(unknown_probe.mount_calls.load(Ordering::SeqCst), 0);
+
+        let ok_probe = Arc::new(RecordingProbe {
+            space_calls: AtomicUsize::new(0),
+            mount_calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 10 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        assert!(matches!(
+            runner.measure(
+                ok_probe.clone(),
+                Path::new(r"\\server\share"),
+                Duration::from_millis(200),
+                &AtomicBool::new(false),
+            ),
+            BoundedProbeOutcome::Completed(Some(_))
+        ));
+        assert_eq!(ok_probe.space_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ok_probe.mount_calls.load(Ordering::SeqCst), 1);
     }
 }
