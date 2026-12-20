@@ -30,6 +30,7 @@ import type {
   OrbitRecheckInfo as GeneratedOrbitRecheckInfo,
   DownloadFailure as GeneratedDownloadFailure,
   TaskOverviewOperation as GeneratedTaskOverviewOperation,
+  TaskCardSummaryV1,
 } from "../../lib/generated/v3-contracts.ts";
 import type { AccountSessionStatus as BridgeAccountSessionStatus } from "../../lib/accountSessions.ts";
 
@@ -218,6 +219,7 @@ export interface StoreTaskSummary {
    * 普通任务与旧数据为 null。
    */
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
 }
 
 export interface StoreTaskHistoryCursor {
@@ -437,6 +439,7 @@ export interface ApplicationTask {
   pause_reason?: TaskPauseReason | null;
   source_task_id?: string | null;
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
 }
 
 export type TaskItemAction =

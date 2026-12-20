@@ -171,6 +171,8 @@ pub struct StoreTaskSummary {
     /// keeps its grouping identity in history.
     #[serde(default)]
     pub auxiliary_kind: Option<String>,
+    #[serde(default)]
+    pub card_summary: Option<insar_core::TaskCardSummaryV1>,
     pub actionable: bool,
 }
 
@@ -499,6 +501,25 @@ pub struct StoreWorkbenchPage {
     pub items: Vec<StoreWorkbenchPageItem>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedTaskSnapshotHeader {
+    pub(crate) batch_id: String,
+    pub(crate) provider_id: String,
+    pub(crate) created_at: String,
+    pub(crate) output_root: PathBuf,
+    pub(crate) layout: DownloadLayout,
+    pub(crate) dataset_id: Option<String>,
+    pub(crate) task_type: Option<String>,
+    pub(crate) delivery_requested_count: Option<usize>,
+    pub(crate) delivery_rejected_count: Option<usize>,
+    pub(crate) operation: Option<insar_core::TaskOperationDescriptor>,
+    pub(crate) item_source_sizes: HashMap<String, Option<u64>>,
+    pub(crate) legacy_candidate_ids: Option<HashSet<String>>,
+    pub(crate) card_summary_raw: Option<String>,
+    pub(crate) card_summary: Option<insar_core::TaskCardSummaryV1>,
+    pub(crate) card_summary_attempted: bool,
+}
+
 #[derive(Debug)]
 struct TaskRow {
     task_id: String,
@@ -508,6 +529,23 @@ struct TaskRow {
     output_root: PathBuf,
     layout: Option<DownloadLayout>,
     snapshot_json: String,
+    card_summary_json: Option<String>,
+    runtime_status: Option<String>,
+    runtime_revision: Option<i64>,
+    runtime_updated_at: Option<String>,
+    runtime_json: Option<String>,
+    membership_additions: Option<Vec<SnapshotItem>>,
+}
+
+#[derive(Debug)]
+struct TaskHeaderRow {
+    task_id: String,
+    batch_id: String,
+    provider_id: String,
+    created_at: String,
+    output_root: PathBuf,
+    layout: Option<DownloadLayout>,
+    card_summary_json: Option<String>,
     runtime_status: Option<String>,
     runtime_revision: Option<i64>,
     runtime_updated_at: Option<String>,
@@ -763,8 +801,8 @@ impl TaskStore {
 
         let mut tasks = Vec::new();
         let mut legacy_task_warnings = Vec::new();
-        for row in load_task_rows(&self.connection, include_terminal)? {
-            match project_task(row) {
+        for row in load_task_header_rows(&self.connection, include_terminal)? {
+            match self.project_task_header_with_cache(row)? {
                 TaskProjection::Compatible(summary) => tasks.push(*summary),
                 TaskProjection::Degraded(warning) => legacy_task_warnings.push(warning),
             }
@@ -1146,7 +1184,12 @@ impl TaskStore {
                     CASE
                         WHEN lower(h.dataset_id) IN ('nisar', 'sar.nisar.l.rslc.provisional.v1', 'sar.nisar.l.rslc.validated.v1', 'sar.nisar.s.ssar.rslc.v1') THEN
                             CASE
-                                WHEN EXISTS(
+                                WHEN h.card_summary_json IS NOT NULL AND json_valid(h.card_summary_json) THEN
+                                    CASE
+                                        WHEN json_extract(h.card_summary_json, '$.is_nisar_subset') = 1 THEN 'nisar_subset'
+                                        ELSE 'nisar_complete'
+                                    END
+                                WHEN json_valid(s.snapshot_json) AND EXISTS(
                                     SELECT 1
                                     FROM json_each(s.snapshot_json, '$.selected_products') AS selected
                                     WHERE json_extract(selected.value, '$.metadata.delivery_kind') = 'remote_derived_subset_v2'
@@ -1160,11 +1203,12 @@ impl TaskStore {
                         THEN 'AUX_POEORB'
                         ELSE NULL
                     END AS auxiliary_kind,
-                    json_extract(s.snapshot_json, '$.operation.payload.source_task_id') AS source_task_id,
-                    json_extract(s.snapshot_json, '$.operation.payload.provider') AS source_provider,
-                    json_extract(s.snapshot_json, '$.operation.payload.bbox') AS operation_bbox,
-                    json_extract(s.snapshot_json, '$.operation.payload.aoi_bbox_wgs84') AS aoi_bbox_wgs84,
-                    json_extract(s.snapshot_json, '$.operation.payload.processing_windows') AS processing_windows
+                    CASE WHEN json_valid(s.snapshot_json) THEN json_extract(s.snapshot_json, '$.operation.payload.source_task_id') END AS source_task_id,
+                    CASE WHEN json_valid(s.snapshot_json) THEN json_extract(s.snapshot_json, '$.operation.payload.provider') END AS source_provider,
+                    CASE WHEN json_valid(s.snapshot_json) THEN json_extract(s.snapshot_json, '$.operation.payload.bbox') END AS operation_bbox,
+                    CASE WHEN json_valid(s.snapshot_json) THEN json_extract(s.snapshot_json, '$.operation.payload.aoi_bbox_wgs84') END AS aoi_bbox_wgs84,
+                    CASE WHEN json_valid(s.snapshot_json) THEN json_extract(s.snapshot_json, '$.operation.payload.processing_windows') END AS processing_windows,
+                    h.card_summary_json
              FROM task_history_summary h
              LEFT JOIN task_snapshots s ON s.task_id = h.task_id
              LEFT JOIN task_runtime r ON r.task_id = h.task_id
@@ -1193,6 +1237,11 @@ impl TaskStore {
         let has_more = items.len() > request.page_size as usize;
         items.truncate(request.page_size as usize);
         keys.truncate(request.page_size as usize);
+        for item in &mut items {
+            if item.task.card_summary.is_none() {
+                self.backfill_history_card_summary_row(&mut item.task)?;
+            }
+        }
         let task_ids: Vec<String> = items.iter().map(|item| item.task.task_id.clone()).collect();
         let telemetry_by_task = load_task_telemetries(&self.connection, &task_ids)?;
         for item in &mut items {
@@ -2937,20 +2986,20 @@ pub(crate) fn actionable_task_summary(
     }))
 }
 
-fn load_task_rows(
+fn load_task_header_rows(
     connection: &Connection,
     include_terminal: bool,
-) -> Result<Vec<TaskRow>, StoreError> {
+) -> Result<Vec<TaskHeaderRow>, StoreError> {
     let sql = if include_terminal {
         "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
-                s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json \
+                s.card_summary_json, r.status, r.revision, r.updated_at, r.state_json \
          FROM task_snapshots s \
          LEFT JOIN task_runtime r ON r.task_id = s.task_id \
          LEFT JOIN task_tombstones d ON d.task_id = s.task_id \
          WHERE d.task_id IS NULL ORDER BY s.created_at, s.task_id"
     } else {
         "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
-                s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json \
+                s.card_summary_json, r.status, r.revision, r.updated_at, r.state_json \
          FROM task_snapshots s \
          LEFT JOIN task_runtime r ON r.task_id = s.task_id \
          LEFT JOIN task_history h ON h.task_id = s.task_id \
@@ -2958,7 +3007,7 @@ fn load_task_rows(
          WHERE h.task_id IS NULL AND d.task_id IS NULL ORDER BY s.created_at, s.task_id"
     };
     let mut statement = connection.prepare(sql)?;
-    let rows = statement.query_map([], task_row_from_sql)?;
+    let rows = statement.query_map([], task_header_row_from_sql)?;
     let mut rows = rows
         .collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)?;
@@ -2975,6 +3024,24 @@ fn load_task_rows(
     Ok(rows)
 }
 
+fn task_header_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskHeaderRow> {
+    let layout = parse_download_layout(&row.get::<_, String>(5)?);
+    Ok(TaskHeaderRow {
+        task_id: row.get(0)?,
+        batch_id: row.get(1)?,
+        provider_id: row.get(2)?,
+        created_at: row.get(3)?,
+        output_root: PathBuf::from(row.get::<_, String>(4)?),
+        layout,
+        card_summary_json: row.get(6)?,
+        runtime_status: row.get(7)?,
+        runtime_revision: row.get(8)?,
+        runtime_updated_at: row.get(9)?,
+        runtime_json: row.get(10)?,
+        membership_additions: Some(Vec::new()),
+    })
+}
+
 fn load_one_task_row(
     connection: &Connection,
     task_id: &str,
@@ -2982,7 +3049,7 @@ fn load_one_task_row(
     let mut row = connection
         .query_row(
             "SELECT s.task_id, s.batch_id, s.provider_id, s.created_at, s.output_root, s.layout, \
-                    s.snapshot_json, r.status, r.revision, r.updated_at, r.state_json \
+                    s.snapshot_json, s.card_summary_json, r.status, r.revision, r.updated_at, r.state_json \
              FROM task_snapshots s LEFT JOIN task_runtime r ON r.task_id = s.task_id \
              WHERE s.task_id = ?1",
             [task_id],
@@ -3010,10 +3077,11 @@ fn task_row_from_sql(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         output_root: PathBuf::from(row.get::<_, String>(4)?),
         layout,
         snapshot_json: row.get(6)?,
-        runtime_status: row.get(7)?,
-        runtime_revision: row.get(8)?,
-        runtime_updated_at: row.get(9)?,
-        runtime_json: row.get(10)?,
+        card_summary_json: row.get(7)?,
+        runtime_status: row.get(8)?,
+        runtime_revision: row.get(9)?,
+        runtime_updated_at: row.get(10)?,
+        runtime_json: row.get(11)?,
         membership_additions: Some(Vec::new()),
     })
 }
@@ -3083,6 +3151,10 @@ fn history_summary_from_sql(
         }),
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
+    let card_summary_raw: Option<String> = row.get(35)?;
+    let card_summary = card_summary_raw
+        .as_deref()
+        .and_then(|raw| crate::parse_card_summary_json(raw).ok());
     Ok((
         StoreTaskHistoryCursor {
             archived_at_epoch_ms,
@@ -3134,6 +3206,7 @@ fn history_summary_from_sql(
             operation,
             source_task_id,
             auxiliary_kind,
+            card_summary,
             actionable: true,
         },
     ))
@@ -3147,6 +3220,648 @@ pub(crate) fn parse_download_layout(value: &str) -> Option<DownloadLayout> {
         "sar_dataset_processing" => Some(DownloadLayout::SarDatasetProcessing),
         _ => None,
     }
+}
+
+pub(crate) fn resolve_snapshot_dataset_id(
+    snapshot: &insar_core::FrozenTaskSnapshot,
+) -> Option<String> {
+    task_dataset_id_with_operation(
+        &snapshot.query,
+        &snapshot.candidates,
+        snapshot.operation.as_ref(),
+    )
+}
+
+pub(crate) fn resolve_snapshot_task_type(
+    dataset_id: Option<&str>,
+    products: &[SnapshotItem],
+) -> Option<String> {
+    task_type_for(dataset_id, products)
+}
+
+impl TaskStore {
+    fn project_task_header_with_cache(
+        &self,
+        row: TaskHeaderRow,
+    ) -> Result<TaskProjection, StoreError> {
+        let cached = {
+            let guard = self
+                .snapshot_header_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&row.task_id).cloned()
+        };
+        if let Some(mut cached) = cached {
+            if cached.batch_id == row.batch_id
+                && cached.provider_id == row.provider_id
+                && cached.created_at == row.created_at
+                && cached.output_root == row.output_root
+                && row.layout.as_ref() == Some(&cached.layout)
+                && row
+                    .membership_additions
+                    .as_deref()
+                    .is_some_and(|a| a.is_empty())
+            {
+                let mut resolved_summary: Option<Option<insar_core::TaskCardSummaryV1>> =
+                    if cached.card_summary_raw == row.card_summary_json {
+                        if cached.card_summary.is_some()
+                            || (self.read_only && cached.card_summary_attempted)
+                        {
+                            Some(cached.card_summary.clone())
+                        } else {
+                            None
+                        }
+                    } else if let Some(raw) = row.card_summary_json.as_deref() {
+                        if let Ok(parsed) = crate::parse_card_summary_json(raw) {
+                            cached.card_summary_raw = row.card_summary_json.clone();
+                            cached.card_summary = Some(parsed.clone());
+                            cached.card_summary_attempted = true;
+                            let mut guard = self
+                                .snapshot_header_cache
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.insert(row.task_id.clone(), cached.clone());
+                            Some(Some(parsed))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                if let Some(card_summary) = resolved_summary.take() {
+                    let stored_status = row
+                        .runtime_status
+                        .as_deref()
+                        .and_then(parse_lifecycle_status);
+                    let runtime = match validate_cached_header_and_runtime(&row, &cached) {
+                        Ok(runtime) => runtime,
+                        Err(reason) => {
+                            return Ok(TaskProjection::Degraded(LegacyTaskRestoreWarning {
+                                task_id: row.task_id,
+                                provider_id: row.provider_id,
+                                created_at: row.created_at,
+                                status: stored_status,
+                                reason_code: reason,
+                                compatibility_status: LegacyTaskCompatibilityStatus::Unavailable,
+                            }));
+                        }
+                    };
+                    let source_total_bytes =
+                        runtime.selected_item_ids.iter().try_fold(0_u64, |acc, id| {
+                            let size = cached.item_source_sizes.get(id).copied().flatten()?;
+                            acc.checked_add(size)
+                        });
+                    return Ok(compatible_summary(
+                        TaskRow {
+                            task_id: row.task_id,
+                            batch_id: row.batch_id,
+                            provider_id: row.provider_id,
+                            created_at: row.created_at,
+                            output_root: row.output_root,
+                            layout: row.layout,
+                            snapshot_json: String::new(),
+                            card_summary_json: row.card_summary_json,
+                            runtime_status: row.runtime_status,
+                            runtime_revision: row.runtime_revision,
+                            runtime_updated_at: row.runtime_updated_at,
+                            runtime_json: row.runtime_json,
+                            membership_additions: row.membership_additions,
+                        },
+                        runtime,
+                        CompatibleTaskSummaryFields {
+                            dataset_id: cached.dataset_id,
+                            task_type: cached.task_type,
+                            delivery_requested_count: cached.delivery_requested_count,
+                            delivery_rejected_count: cached.delivery_rejected_count,
+                            source_total_bytes,
+                            output_root: cached.output_root,
+                            layout: cached.layout,
+                            operation: cached.operation,
+                            card_summary,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let snapshot_json = self
+            .connection
+            .query_row(
+                "SELECT snapshot_json FROM task_snapshots WHERE task_id = ?1",
+                [&row.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        self.record_snapshot_parse();
+        let full_row = TaskRow {
+            task_id: row.task_id,
+            batch_id: row.batch_id,
+            provider_id: row.provider_id,
+            created_at: row.created_at,
+            output_root: row.output_root,
+            layout: row.layout,
+            snapshot_json,
+            card_summary_json: row.card_summary_json,
+            runtime_status: row.runtime_status,
+            runtime_revision: row.runtime_revision,
+            runtime_updated_at: row.runtime_updated_at,
+            runtime_json: row.runtime_json,
+            membership_additions: row.membership_additions,
+        };
+        self.project_task_cold_and_populate_cache(full_row)
+    }
+
+    fn project_task_cold_and_populate_cache(
+        &self,
+        mut row: TaskRow,
+    ) -> Result<TaskProjection, StoreError> {
+        let stored_status = row
+            .runtime_status
+            .as_deref()
+            .and_then(parse_lifecycle_status);
+        let decoded = match decode_any_snapshot(&row.snapshot_json) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                let reason = if error.code() == "V3_STORE_UNSUPPORTED_SNAPSHOT_VERSION" {
+                    LegacyTaskRestoreReasonCode::UnsupportedPersistenceVersion
+                } else {
+                    LegacyTaskRestoreReasonCode::MalformedSnapshot
+                };
+                return Ok(unavailable(&row, stored_status, reason));
+            }
+        };
+
+        let existing_card_summary = row
+            .card_summary_json
+            .as_deref()
+            .and_then(|raw| crate::parse_card_summary_json(raw).ok());
+
+        let (projection, maybe_cached) = match decoded {
+            StoredTaskSnapshot::CompactV2(snapshot) => {
+                let stored_snapshot = StoredTaskSnapshot::CompactV2(snapshot.clone());
+                let runtime = match validate_task_and_runtime(&row, &stored_snapshot) {
+                    Ok(runtime) => runtime,
+                    Err(reason) => return Ok(unavailable(&row, stored_status, reason)),
+                };
+                if snapshot.selected_products.is_empty() {
+                    return Ok(unavailable(
+                        &row,
+                        stored_status,
+                        LegacyTaskRestoreReasonCode::AmbiguousLegacyEvidence,
+                    ));
+                }
+                if has_missing_legacy_display_fields(&snapshot) {
+                    if exact_sentinel1_slc_legacy_predicate(&row, &snapshot) {
+                        return Ok(TaskProjection::Degraded(LegacyTaskRestoreWarning {
+                            task_id: row.task_id,
+                            provider_id: row.provider_id,
+                            created_at: row.created_at,
+                            status: Some(runtime.status),
+                            reason_code:
+                                LegacyTaskRestoreReasonCode::Sentinel1SlcDisplayFieldsAdapted,
+                            compatibility_status: LegacyTaskCompatibilityStatus::AdaptedReadOnly,
+                        }));
+                    }
+                    return Ok(unavailable(
+                        &row,
+                        stored_status,
+                        LegacyTaskRestoreReasonCode::AmbiguousLegacyEvidence,
+                    ));
+                }
+
+                let dataset_id = task_dataset_id_with_operation(
+                    &snapshot.query,
+                    &snapshot.selected_products,
+                    snapshot.operation.as_ref(),
+                );
+                let task_type = task_type_for(dataset_id.as_deref(), &snapshot.selected_products);
+                let (delivery_requested_count, delivery_rejected_count) =
+                    delivery_admission_counts(&snapshot.query, runtime.selected_item_ids.len());
+                let hydrated = row.membership_additions.as_deref().and_then(|additions| {
+                    hydrate_task_snapshot_for_runtime(stored_snapshot, additions, &runtime).ok()
+                });
+                let item_source_sizes: HashMap<String, Option<u64>> = hydrated
+                    .as_ref()
+                    .map(|h| {
+                        h.candidates
+                            .iter()
+                            .map(|item| (item.item_id.clone(), frozen_item_total_bytes(item)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let source_total_bytes = hydrated.as_ref().and_then(|h| {
+                    frozen_selected_source_total_bytes(&h.candidates, &runtime.selected_item_ids)
+                });
+
+                let mut card_summary_raw = row.card_summary_json.clone();
+                let card_summary = if let Some(existing) = existing_card_summary {
+                    Some(existing)
+                } else {
+                    let computed = match hydrated.as_ref() {
+                        Some(h) => {
+                            let dests = crate::card_summary::load_task_destinations_map(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            let dems = crate::dem_deliverables::load_task_dem_deliverables(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            let events = crate::card_summary::load_task_synthesis_events(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            Some(crate::compute_task_card_summary(
+                                &crate::TaskCardSummaryContext {
+                                    task_id: &row.task_id,
+                                    batch_id: &h.batch_id,
+                                    provider_id: &h.provider_id,
+                                    dataset_id: dataset_id.as_deref(),
+                                    task_type: task_type.as_deref(),
+                                    status: Some(&runtime.status),
+                                    selected_item_ids: &runtime.selected_item_ids,
+                                    selected_products: &h.candidates,
+                                    query: &h.query,
+                                    operation: h.operation.as_ref(),
+                                    destinations_by_item: &dests,
+                                    dem_deliverables_by_item: &dems,
+                                    synthesis_events: &events,
+                                },
+                            ))
+                        }
+                        None => None,
+                    };
+                    if let Some(ref summary_val) = computed {
+                        if !self.read_only {
+                            if let Ok(json) = crate::serialize_card_summary_json(summary_val) {
+                                self.connection.execute(
+                                    "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = ?2",
+                                    params![json, row.task_id],
+                                )?;
+                                card_summary_raw = Some(json.clone());
+                                row.card_summary_json = Some(json);
+                            }
+                        }
+                    }
+                    computed
+                };
+
+                let cache_entry = (row
+                    .membership_additions
+                    .as_deref()
+                    .is_some_and(|a| a.is_empty()))
+                .then(|| CachedTaskSnapshotHeader {
+                    batch_id: row.batch_id.clone(),
+                    provider_id: row.provider_id.clone(),
+                    created_at: row.created_at.clone(),
+                    output_root: snapshot.output_root.clone(),
+                    layout: snapshot.layout.clone(),
+                    dataset_id: dataset_id.clone(),
+                    task_type: task_type.clone(),
+                    delivery_requested_count,
+                    delivery_rejected_count,
+                    operation: snapshot.operation.clone(),
+                    item_source_sizes,
+                    legacy_candidate_ids: None,
+                    card_summary_raw,
+                    card_summary: card_summary.clone(),
+                    card_summary_attempted: true,
+                });
+                (
+                    compatible_summary(
+                        row,
+                        runtime,
+                        CompatibleTaskSummaryFields {
+                            dataset_id,
+                            task_type,
+                            delivery_requested_count,
+                            delivery_rejected_count,
+                            source_total_bytes,
+                            output_root: snapshot.output_root,
+                            layout: snapshot.layout,
+                            operation: snapshot.operation,
+                            card_summary,
+                        },
+                    ),
+                    cache_entry,
+                )
+            }
+            StoredTaskSnapshot::LegacyV2(snapshot) => {
+                let stored_snapshot = StoredTaskSnapshot::LegacyV2(snapshot.clone());
+                let runtime = match validate_task_and_runtime(&row, &stored_snapshot) {
+                    Ok(runtime) => runtime,
+                    Err(reason) => return Ok(unavailable(&row, stored_status, reason)),
+                };
+                let candidate_ids: HashSet<String> = snapshot
+                    .candidates
+                    .iter()
+                    .map(|item| item.item_id.clone())
+                    .collect();
+                if snapshot.candidates.is_empty()
+                    || candidate_ids.len() != snapshot.candidates.len()
+                    || runtime
+                        .selected_item_ids
+                        .iter()
+                        .any(|item_id| !candidate_ids.contains(item_id.as_str()))
+                    || runtime
+                        .checked_item_ids
+                        .iter()
+                        .any(|item_id| !candidate_ids.contains(item_id.as_str()))
+                {
+                    return Ok(unavailable(
+                        &row,
+                        stored_status,
+                        LegacyTaskRestoreReasonCode::AmbiguousLegacyEvidence,
+                    ));
+                }
+                let dataset_id = task_dataset_id_with_operation(
+                    &snapshot.query,
+                    &snapshot.candidates,
+                    snapshot.operation.as_ref(),
+                );
+                let task_type = task_type_for(dataset_id.as_deref(), &snapshot.candidates);
+                let (delivery_requested_count, delivery_rejected_count) =
+                    delivery_admission_counts(&snapshot.query, runtime.selected_item_ids.len());
+                let hydrated = row.membership_additions.as_deref().and_then(|additions| {
+                    hydrate_task_snapshot_for_runtime(stored_snapshot, additions, &runtime).ok()
+                });
+                let item_source_sizes: HashMap<String, Option<u64>> = hydrated
+                    .as_ref()
+                    .map(|h| {
+                        h.candidates
+                            .iter()
+                            .map(|item| (item.item_id.clone(), frozen_item_total_bytes(item)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let source_total_bytes = hydrated.as_ref().and_then(|h| {
+                    frozen_selected_source_total_bytes(&h.candidates, &runtime.selected_item_ids)
+                });
+
+                let mut card_summary_raw = row.card_summary_json.clone();
+                let card_summary = if let Some(existing) = existing_card_summary {
+                    Some(existing)
+                } else {
+                    let computed = match hydrated.as_ref() {
+                        Some(h) => {
+                            let dests = crate::card_summary::load_task_destinations_map(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            let dems = crate::dem_deliverables::load_task_dem_deliverables(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            let events = crate::card_summary::load_task_synthesis_events(
+                                &self.connection,
+                                &row.task_id,
+                            )?;
+                            Some(crate::compute_task_card_summary(
+                                &crate::TaskCardSummaryContext {
+                                    task_id: &row.task_id,
+                                    batch_id: &h.batch_id,
+                                    provider_id: &h.provider_id,
+                                    dataset_id: dataset_id.as_deref(),
+                                    task_type: task_type.as_deref(),
+                                    status: Some(&runtime.status),
+                                    selected_item_ids: &runtime.selected_item_ids,
+                                    selected_products: &h.candidates,
+                                    query: &h.query,
+                                    operation: h.operation.as_ref(),
+                                    destinations_by_item: &dests,
+                                    dem_deliverables_by_item: &dems,
+                                    synthesis_events: &events,
+                                },
+                            ))
+                        }
+                        None => None,
+                    };
+                    if let Some(ref summary_val) = computed {
+                        if !self.read_only {
+                            if let Ok(json) = crate::serialize_card_summary_json(summary_val) {
+                                self.connection.execute(
+                                    "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = ?2",
+                                    params![json, row.task_id],
+                                )?;
+                                card_summary_raw = Some(json.clone());
+                                row.card_summary_json = Some(json);
+                            }
+                        }
+                    }
+                    computed
+                };
+
+                let cache_entry = (row
+                    .membership_additions
+                    .as_deref()
+                    .is_some_and(|a| a.is_empty()))
+                .then(|| CachedTaskSnapshotHeader {
+                    batch_id: row.batch_id.clone(),
+                    provider_id: row.provider_id.clone(),
+                    created_at: row.created_at.clone(),
+                    output_root: snapshot.output_root.clone(),
+                    layout: snapshot.layout.clone(),
+                    dataset_id: dataset_id.clone(),
+                    task_type: task_type.clone(),
+                    delivery_requested_count,
+                    delivery_rejected_count,
+                    operation: snapshot.operation.clone(),
+                    item_source_sizes,
+                    legacy_candidate_ids: Some(candidate_ids),
+                    card_summary_raw,
+                    card_summary: card_summary.clone(),
+                    card_summary_attempted: true,
+                });
+                (
+                    compatible_summary(
+                        row,
+                        runtime,
+                        CompatibleTaskSummaryFields {
+                            dataset_id,
+                            task_type,
+                            delivery_requested_count,
+                            delivery_rejected_count,
+                            source_total_bytes,
+                            output_root: snapshot.output_root,
+                            layout: snapshot.layout,
+                            operation: snapshot.operation,
+                            card_summary,
+                        },
+                    ),
+                    cache_entry,
+                )
+            }
+            StoredTaskSnapshot::V3(_) => {
+                return Ok(unavailable(
+                    &row,
+                    stored_status,
+                    LegacyTaskRestoreReasonCode::UnsupportedPersistenceVersion,
+                ));
+            }
+        };
+
+        if let (TaskProjection::Compatible(summary), Some(entry)) = (&projection, maybe_cached) {
+            let mut guard = self
+                .snapshot_header_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(summary.task_id.clone(), entry);
+        }
+        Ok(projection)
+    }
+
+    fn backfill_history_card_summary_row(
+        &self,
+        summary: &mut StoreTaskSummary,
+    ) -> Result<(), StoreError> {
+        let row: Option<(String, Option<String>)> = self
+            .connection
+            .query_row(
+                "SELECT s.snapshot_json, r.state_json \
+                 FROM task_snapshots s \
+                 LEFT JOIN task_runtime r ON r.task_id = s.task_id \
+                 WHERE s.task_id = ?1",
+                [&summary.task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let computed = if let Some((snapshot_json, state_json_opt)) = row {
+            self.record_snapshot_parse();
+            if let Some(state_json) = state_json_opt {
+                if let Ok(runtime) = serde_json::from_str::<TaskRuntimeSnapshot>(&state_json) {
+                    crate::card_summary::compute_card_summary_from_snapshot_and_db(
+                        &self.connection,
+                        &summary.task_id,
+                        &snapshot_json,
+                        &runtime,
+                        summary.dataset_id.as_deref(),
+                        summary.task_type.as_deref(),
+                    )?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let record_json: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT record_json FROM task_history WHERE task_id = ?1",
+                    [&summary.task_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(raw_record) = record_json {
+                self.record_snapshot_parse();
+                if let Ok(StoredTaskSnapshot::LegacyV2(snap)) = decode_any_snapshot(&raw_record) {
+                    let selected_ids: Vec<String> = snap
+                        .candidates
+                        .iter()
+                        .map(|item| item.item_id.clone())
+                        .collect();
+                    let dests = crate::card_summary::load_task_destinations_map(
+                        &self.connection,
+                        &summary.task_id,
+                    )?;
+                    let dems = crate::dem_deliverables::load_task_dem_deliverables(
+                        &self.connection,
+                        &summary.task_id,
+                    )?;
+                    let events = crate::card_summary::load_task_synthesis_events(
+                        &self.connection,
+                        &summary.task_id,
+                    )?;
+                    Some(crate::compute_task_card_summary(
+                        &crate::TaskCardSummaryContext {
+                            task_id: &summary.task_id,
+                            batch_id: &snap.batch_id,
+                            provider_id: &snap.provider_id,
+                            dataset_id: summary.dataset_id.as_deref(),
+                            task_type: summary.task_type.as_deref(),
+                            status: Some(&summary.status),
+                            selected_item_ids: &selected_ids,
+                            selected_products: &snap.candidates,
+                            query: &snap.query,
+                            operation: snap.operation.as_ref(),
+                            destinations_by_item: &dests,
+                            dem_deliverables_by_item: &dems,
+                            synthesis_events: &events,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(card_summary) = computed {
+            if !self.read_only {
+                if let Ok(json) = crate::serialize_card_summary_json(&card_summary) {
+                    self.connection.execute(
+                        "UPDATE task_history_summary SET card_summary_json = ?1 WHERE task_id = ?2",
+                        params![json, summary.task_id],
+                    )?;
+                    let _ = self.connection.execute(
+                        "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = ?2",
+                        params![json, summary.task_id],
+                    )?;
+                }
+            }
+            summary.card_summary = Some(card_summary);
+        }
+        Ok(())
+    }
+}
+
+fn validate_cached_header_and_runtime(
+    row: &TaskHeaderRow,
+    cached: &CachedTaskSnapshotHeader,
+) -> Result<TaskRuntimeSnapshot, LegacyTaskRestoreReasonCode> {
+    let Some(runtime_json) = row.runtime_json.as_deref() else {
+        return Err(LegacyTaskRestoreReasonCode::MissingOrInvalidRuntime);
+    };
+    let runtime = match serde_json::from_str::<TaskRuntimeSnapshot>(runtime_json) {
+        Ok(runtime) if runtime.validate().is_ok() => runtime,
+        _ => return Err(LegacyTaskRestoreReasonCode::MissingOrInvalidRuntime),
+    };
+    let runtime_envelope_matches = runtime.task_id == row.task_id
+        && row.runtime_status.as_deref() == Some(lifecycle_status_name(&runtime.status))
+        && row
+            .runtime_revision
+            .and_then(|value| u64::try_from(value).ok())
+            == Some(runtime.revision)
+        && row.runtime_updated_at.as_deref() == Some(runtime.updated_at.as_str());
+    if !runtime_envelope_matches {
+        return Err(LegacyTaskRestoreReasonCode::RuntimeEnvelopeMismatch);
+    }
+    if validate_runtime_lifecycle_partition(&runtime).is_err() {
+        return Err(LegacyTaskRestoreReasonCode::AmbiguousLegacyEvidence);
+    }
+    if let Some(candidate_ids) = cached.legacy_candidate_ids.as_ref() {
+        let selected: HashSet<&str> = runtime
+            .selected_item_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let checked: HashSet<&str> = runtime
+            .checked_item_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if candidate_ids.is_empty()
+            || selected.is_empty()
+            || !selected.is_subset(&candidate_ids.iter().map(String::as_str).collect())
+            || !checked.is_subset(&selected)
+        {
+            return Err(LegacyTaskRestoreReasonCode::AmbiguousLegacyEvidence);
+        }
+    }
+    Ok(runtime)
 }
 
 fn project_task(row: TaskRow) -> TaskProjection {
@@ -3572,6 +4287,10 @@ fn project_compact_task(
         .and_then(|hydrated| {
             frozen_selected_source_total_bytes(&hydrated.candidates, &runtime.selected_item_ids)
         });
+    let card_summary = row
+        .card_summary_json
+        .as_deref()
+        .and_then(|raw| crate::parse_card_summary_json(raw).ok());
     compatible_summary(
         row,
         runtime,
@@ -3584,6 +4303,7 @@ fn project_compact_task(
             output_root: snapshot.output_root,
             layout: snapshot.layout,
             operation: snapshot.operation,
+            card_summary,
         },
     )
 }
@@ -3637,6 +4357,10 @@ fn project_legacy_v2_task(
         .and_then(|hydrated| {
             frozen_selected_source_total_bytes(&hydrated.candidates, &runtime.selected_item_ids)
         });
+    let card_summary = row
+        .card_summary_json
+        .as_deref()
+        .and_then(|raw| crate::parse_card_summary_json(raw).ok());
     compatible_summary(
         row,
         runtime,
@@ -3649,6 +4373,7 @@ fn project_legacy_v2_task(
             output_root: snapshot.output_root,
             layout: snapshot.layout,
             operation: snapshot.operation,
+            card_summary,
         },
     )
 }
@@ -3720,6 +4445,7 @@ struct CompatibleTaskSummaryFields {
     output_root: PathBuf,
     layout: DownloadLayout,
     operation: Option<insar_core::TaskOperationDescriptor>,
+    card_summary: Option<insar_core::TaskCardSummaryV1>,
 }
 
 fn compatible_summary(
@@ -3736,6 +4462,7 @@ fn compatible_summary(
         output_root,
         layout,
         operation,
+        card_summary,
     } = fields;
     let (active_count, paused_count) = if runtime.task_paused {
         (
@@ -3813,6 +4540,7 @@ fn compatible_summary(
         }),
         source_task_id,
         auxiliary_kind,
+        card_summary,
         actionable: true,
     }))
 }
@@ -4937,7 +5665,8 @@ mod telemetry_query_tests {
             )
             .unwrap();
         store.connection.execute(
-            "INSERT INTO task_snapshots VALUES (?1, ?2, 'asf.nasa.earthdata', '2026-10-15T00:00:00Z', 'test-output', 'direct', '{}')",
+            "INSERT INTO task_snapshots(task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json) \
+             VALUES (?1, ?2, 'asf.nasa.earthdata', '2026-10-15T00:00:00Z', 'test-output', 'direct', '{}')",
             params![task_id, batch_id],
         ).unwrap();
         store
@@ -5074,7 +5803,8 @@ mod telemetry_query_tests {
             [],
         ).unwrap();
         store.connection.execute(
-            "INSERT INTO task_snapshots VALUES ('task', 'batch', 'asf.sentinel1', '2026-09-25T00:00:00Z', 'test-output', 'direct', ?1)",
+            "INSERT INTO task_snapshots(task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json) \
+             VALUES ('task', 'batch', 'asf.sentinel1', '2026-09-25T00:00:00Z', 'test-output', 'direct', ?1)",
             [&snapshot],
         ).unwrap();
         store

@@ -672,6 +672,7 @@ fn execution_policy_round_trips_in_existing_snapshot_json_without_schema_change(
             "output_root",
             "layout",
             "snapshot_json",
+            "card_summary_json",
         ]
     );
 }

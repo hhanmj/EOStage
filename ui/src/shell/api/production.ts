@@ -429,6 +429,7 @@ export function mapStoreTaskSummaryToApplicationTask(summary: StoreTaskSummary):
     ...(typeof summary.output_root === "string" ? { output_dir: summary.output_root } : {}),
     source_task_id: summary.source_task_id ?? null,
     auxiliary_kind: summary.auxiliary_kind ?? null,
+    ...(summary.card_summary !== undefined ? { card_summary: summary.card_summary } : {}),
   };
 }
 

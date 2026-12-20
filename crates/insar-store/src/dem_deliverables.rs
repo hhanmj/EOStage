@@ -211,7 +211,14 @@ impl TaskStore {
                 payload.to_string()
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(())
     }
 }

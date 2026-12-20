@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::StoreError;
 
-pub const STORE_SCHEMA_VERSION: i64 = 44;
+pub const STORE_SCHEMA_VERSION: i64 = 45;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SCHEMA_V1: &str = r#"
@@ -653,6 +653,104 @@ BEGIN
 END;
 "#;
 
+const SCHEMA_V45_SNAPSHOT_FREEZE_AND_CARD_SUMMARY: &str = r#"
+DROP TRIGGER IF EXISTS task_snapshots_are_frozen;
+
+CREATE TRIGGER task_snapshots_are_frozen
+BEFORE UPDATE ON task_snapshots
+WHEN NOT (
+    OLD.task_id = NEW.task_id
+    AND OLD.batch_id = NEW.batch_id
+    AND OLD.provider_id = NEW.provider_id
+    AND OLD.created_at = NEW.created_at
+    AND OLD.output_root = NEW.output_root
+    AND OLD.layout = NEW.layout
+    AND (
+        (
+            OLD.snapshot_json = NEW.snapshot_json
+            AND (
+                NEW.card_summary_json IS NULL
+                OR (
+                    length(CAST(NEW.card_summary_json AS BLOB)) <= 4096
+                    AND json_valid(NEW.card_summary_json)
+                    AND json_type(NEW.card_summary_json, '$') = 'object'
+                )
+            )
+        )
+        OR (
+            OLD.card_summary_json IS NEW.card_summary_json
+            AND json_valid(OLD.snapshot_json)
+            AND json_valid(NEW.snapshot_json)
+            AND json_extract(OLD.snapshot_json, '$.persistence_version') = 2
+            AND json_extract(NEW.snapshot_json, '$.persistence_version') = 2
+            AND json_array_length(json_extract(OLD.snapshot_json, '$.selected_products')) =
+                json_array_length(json_extract(NEW.snapshot_json, '$.selected_products'))
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM json_each(OLD.snapshot_json, '$.selected_products') AS old_item
+                    JOIN json_each(NEW.snapshot_json, '$.selected_products') AS new_item
+                        ON old_item.key = new_item.key
+                    WHERE json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_prepared_intent_v2_envelope'
+                    ) = 'object'
+                    AND json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_plan_v2_envelope'
+                    ) IS NULL
+                    AND json_type(
+                        new_item.value,
+                        '$.metadata.nisar_subset_plan_v2_envelope'
+                    ) = 'object'
+                    AND json_remove(
+                        OLD.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].metadata.nisar_subset_plan_v2_envelope'
+                    ) = json_remove(
+                        NEW.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].metadata.nisar_subset_plan_v2_envelope'
+                    )
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM json_each(OLD.snapshot_json, '$.selected_products') AS old_item
+                    JOIN json_each(NEW.snapshot_json, '$.selected_products') AS new_item
+                        ON old_item.key = new_item.key
+                    WHERE json_type(
+                        old_item.value,
+                        '$.metadata.nisar_subset_prepared_intent_v2_envelope'
+                    ) = 'object'
+                    AND json_type(old_item.value, '$.asset_access') = 'object'
+                    AND json_type(new_item.value, '$.asset_access') = 'object'
+                    AND COALESCE(
+                        json_type(old_item.value, '$.asset_access.expected_size_bytes'),
+                        'null'
+                    ) = 'null'
+                    AND json_type(
+                        new_item.value,
+                        '$.asset_access.expected_size_bytes'
+                    ) = 'integer'
+                    AND json_extract(
+                        new_item.value,
+                        '$.asset_access.expected_size_bytes'
+                    ) > 0
+                    AND json_remove(
+                        OLD.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].asset_access.expected_size_bytes'
+                    ) = json_remove(
+                        NEW.snapshot_json,
+                        '$.selected_products[' || old_item.key || '].asset_access.expected_size_bytes'
+                    )
+                )
+            )
+        )
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'frozen task snapshot cannot be updated');
+END;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreHealth {
     pub schema_version: i64,
@@ -665,6 +763,7 @@ pub struct StoreHealth {
 #[derive(Debug)]
 pub struct TaskStore {
     pub(crate) connection: Connection,
+    pub(crate) read_only: bool,
     /// #22 B slice 3(b): largest single read batch used by the streaming
     /// seal so far. Test-only evidence that the seal's in-memory candidate
     /// buffer stays bounded; never read by production paths.
@@ -673,6 +772,10 @@ pub struct TaskStore {
     /// decoded the whole snapshot blob. Test-only evidence that the seal
     /// stays streaming; never read by production paths.
     pub(crate) seal_blob_decode_count: std::sync::Mutex<u64>,
+    pub(crate) snapshot_header_cache: std::sync::Mutex<
+        std::collections::HashMap<String, crate::core_restore::CachedTaskSnapshotHeader>,
+    >,
+    pub(crate) snapshot_parse_count: std::sync::Mutex<u64>,
 }
 
 impl TaskStore {
@@ -731,8 +834,11 @@ impl TaskStore {
         verify_source_receipt_schema(&connection)?;
         Ok(Self {
             connection,
+            read_only: true,
             seal_read_batch_cursor: std::sync::Mutex::new(0),
             seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
         })
     }
 
@@ -799,9 +905,46 @@ impl TaskStore {
         verify_source_receipt_schema(&connection)?;
         Ok(Self {
             connection,
+            read_only: false,
             seal_read_batch_cursor: std::sync::Mutex::new(0),
             seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
         })
+    }
+
+    /// Number of full `snapshot_json` decodes executed by this `TaskStore` instance
+    /// during `core_restore` / history card summary backfill.
+    pub fn snapshot_parse_count(&self) -> u64 {
+        *self
+            .snapshot_parse_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn record_snapshot_parse(&self) {
+        let mut guard = self
+            .snapshot_parse_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = guard.saturating_add(1);
+    }
+
+    pub(crate) fn invalidate_snapshot_header_cache(&self, task_id: &str) {
+        let mut guard = self
+            .snapshot_header_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(task_id);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_snapshot_header_cache(&self) {
+        let mut guard = self
+            .snapshot_header_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clear();
     }
 
     pub fn health(&self) -> Result<StoreHealth, StoreError> {
@@ -1269,6 +1412,22 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             transaction.execute_batch(crate::batch_progress::SCHEMA_V44_SQL)?;
         }
         transaction.pragma_update(None, "user_version", 44)?;
+    }
+    if current_version < 45 {
+        // Materialized task card summary: nullable bounded JSON summary columns on
+        // active snapshots and archived history summaries, added in <1ms via ALTER
+        // TABLE without scanning or rewriting existing task blobs on startup.
+        if !column_exists(&transaction, "task_snapshots", "card_summary_json")? {
+            transaction
+                .execute_batch("ALTER TABLE task_snapshots ADD COLUMN card_summary_json TEXT;")?;
+        }
+        if !column_exists(&transaction, "task_history_summary", "card_summary_json")? {
+            transaction.execute_batch(
+                "ALTER TABLE task_history_summary ADD COLUMN card_summary_json TEXT;",
+            )?;
+        }
+        transaction.execute_batch(SCHEMA_V45_SNAPSHOT_FREEZE_AND_CARD_SUMMARY)?;
+        transaction.pragma_update(None, "user_version", 45)?;
     }
     verify_source_receipt_schema(&transaction)?;
     transaction.commit()?;

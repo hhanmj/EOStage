@@ -1556,7 +1556,14 @@ impl TaskStore {
                 payload,
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         self.load_task_record(&request.task_id)?
             .ok_or(StoreError::NotFound)
     }
@@ -1721,7 +1728,14 @@ impl TaskStore {
                 payload,
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         self.load_task_record(&request.task_id)?
             .ok_or(StoreError::NotFound)
     }
@@ -2918,10 +2932,31 @@ fn create_task_in_transaction_with_candidates_authorized(
         .as_str()
         .expect("generated layout serializes as a string")
         .to_string();
+    let card_dataset_id = crate::core_restore::resolve_snapshot_dataset_id(&snapshot);
+    let card_task_type = crate::core_restore::resolve_snapshot_task_type(
+        card_dataset_id.as_deref(),
+        &snapshot.candidates,
+    );
+    let card_summary = crate::compute_task_card_summary(&crate::TaskCardSummaryContext {
+        task_id: &snapshot.task_id,
+        batch_id: &snapshot.batch_id,
+        provider_id: &snapshot.provider_id,
+        dataset_id: card_dataset_id.as_deref(),
+        task_type: card_task_type.as_deref(),
+        status: Some(&runtime.status),
+        selected_item_ids: &runtime.selected_item_ids,
+        selected_products: &snapshot.candidates,
+        query: &snapshot.query,
+        operation: snapshot.operation.as_ref(),
+        destinations_by_item: &HashMap::new(),
+        dem_deliverables_by_item: &HashMap::new(),
+        synthesis_events: &[],
+    });
+    let card_summary_json = crate::serialize_card_summary_json(&card_summary)?;
     transaction.execute(
         "INSERT INTO task_snapshots( \
-            task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            task_id, batch_id, provider_id, created_at, output_root, layout, snapshot_json, card_summary_json \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             snapshot.task_id,
             snapshot.batch_id,
@@ -2929,7 +2964,8 @@ fn create_task_in_transaction_with_candidates_authorized(
             snapshot.created_at,
             snapshot.output_root.to_string_lossy(),
             layout,
-            snapshot_json
+            snapshot_json,
+            card_summary_json
         ],
     )?;
     transaction.execute(
@@ -4882,7 +4918,14 @@ impl TaskStore {
                 .checked_add(affected)
                 .ok_or_else(|| StoreError::invalid("updated destination count overflow"))?;
         }
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
         Ok(updated)
     }
 
@@ -5004,6 +5047,7 @@ impl TaskStore {
             Some(total_bytes),
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
         Ok(Some(runtime.revision))
     }
 

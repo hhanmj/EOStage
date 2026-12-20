@@ -5,7 +5,8 @@ import type {
   DesktopWorkbenchPageSnapshot,
 } from "./desktopShellBridge.ts";
 import type { Bbox } from "./bridge.ts";
-import type { OrbitRecheckInfo } from "./generated/v3-contracts.ts";
+import type { OrbitRecheckInfo, TaskCardSummaryV1 } from "./generated/v3-contracts.ts";
+import { parseTaskCardSummaryV1 } from "./taskCardSummaryParser.ts";
 import type { WrappedAoiEnvelope } from "./antimeridian.ts";
 import { canonicalDemIdentityTimestamp } from "./demIdentityTimestamp.ts";
 import { parseCanonicalGeometry, parseRenderGeometry } from "./geojsonGeometry.ts";
@@ -170,6 +171,7 @@ export type CoreTaskSummaryProjection = {
   operation: CoreTaskOperationProjection | null;
   source_task_id?: string | null;
   auxiliary_kind?: string | null;
+  card_summary?: TaskCardSummaryV1 | null;
   actionable: boolean;
 };
 
@@ -799,7 +801,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
       "task_id", "batch_id", "provider_id", "dataset_id", "concurrency", "task_type", "created_at", "status", "revision", "updated_at",
       "selected_count", "delivery_requested_count", "delivery_rejected_count", "checked_count", "active_count", "paused_count", "queued_count",
       "completed_count", "failed_count", "skipped_count", "cancelled_count", "output_root",
-      "terminal_bytes", "active_bytes", "other_bytes", "transferred_bytes", "total_bytes", "source_total_bytes", "bytes_per_second", "transfer_active_millis", "network_bytes_received", "reusable_verified_bytes", "reused_verified_bytes", "active_item", "active_progress", "failure_codes", "local_scan", "layout", "operation", "source_task_id", "auxiliary_kind", "actionable",
+      "terminal_bytes", "active_bytes", "other_bytes", "transferred_bytes", "total_bytes", "source_total_bytes", "bytes_per_second", "transfer_active_millis", "network_bytes_received", "reusable_verified_bytes", "reused_verified_bytes", "active_item", "active_progress", "failure_codes", "local_scan", "layout", "operation", "source_task_id", "auxiliary_kind", "card_summary", "actionable",
     ])
   ) return null;
 
@@ -827,6 +829,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
   const operation = parseTaskOperation(source.operation);
   const sourceTaskId = source.source_task_id == null ? null : string(source.source_task_id);
   const auxiliaryKind = source.auxiliary_kind == null ? null : string(source.auxiliary_kind);
+  const cardSummary = source.card_summary === undefined ? null : parseTaskCardSummaryV1(source.card_summary);
   const terminalBytes = safeInteger(source.terminal_bytes);
   const activeBytes = safeInteger(source.active_bytes);
   const otherBytes = safeInteger(source.other_bytes);
@@ -877,6 +880,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
     !outputRoot || !layout || actionable === null || operation === undefined ||
     source.source_task_id != null && sourceTaskId === null ||
     source.auxiliary_kind != null && auxiliaryKind === null ||
+    source.card_summary !== undefined && cardSummary === undefined ||
     terminalBytes === null ||
     activeBytes === null || otherBytes === null || transferredBytes === null || expectedTransferred === null ||
     !Number.isSafeInteger(expectedTransferred) || transferredBytes !== expectedTransferred ||
@@ -951,6 +955,7 @@ export function parseCoreTaskSummary(value: unknown): CoreTaskSummaryProjection 
     operation,
     ...(source.source_task_id !== undefined ? { source_task_id: sourceTaskId } : {}),
     ...(source.auxiliary_kind !== undefined ? { auxiliary_kind: auxiliaryKind } : {}),
+    ...(source.card_summary !== undefined ? { card_summary: cardSummary } : {}),
     actionable,
   };
 }

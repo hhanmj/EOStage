@@ -975,8 +975,11 @@ mod tests {
         }
         TaskStore {
             connection,
+            read_only: false,
             seal_read_batch_cursor: std::sync::Mutex::new(0),
             seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
         }
     }
 
