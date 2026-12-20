@@ -67,7 +67,7 @@ impl Platform {
             Self::S1A => "2014-016A",
             Self::S1B => "2016-025A",
             Self::S1C => "2024-235A",
-            Self::S1D => "2025-000A",
+            Self::S1D => "2025-251A",
         }
     }
 }

@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use insar_s1_safe::{
-    assemble_safe_product, crc16_ccitt_false, parse_asf_burst_xml_file, parse_xml_file,
-    plan_burst_topology, verify_safe_directory, AssembleOptions, MeasurementTiffSpec,
-    MeasurementTiffWriter, PlannerOptions, Platform, Polarization, PolarizationClass, S1SafeError,
-    Subswath, TiffReader, UtcTimestamp, XmlBurstSelector,
+    assemble_safe_product, crc16_ccitt_false, format_safe_dir_name, format_stream_stem,
+    parse_asf_burst_xml_file, parse_xml_file, plan_burst_topology, verify_safe_directory,
+    AssembleOptions, MeasurementTiffSpec, MeasurementTiffWriter, PlannerOptions, Platform,
+    Polarization, PolarizationClass, S1SafeError, Subswath, TiffReader, UtcTimestamp,
+    XmlBurstSelector, MAX_MISSION_DATA_TAKE_ID,
 };
 use md5::{Digest, Md5};
 
@@ -1055,6 +1056,836 @@ fn fail_closed_verifier_detects_all_tamper_scenarios() {
             "unexpected error: {err}"
         );
     }
+
+    // Tamper 6: Break Measurement Data Unit dmdID linkage in manifest.safe
+    {
+        let dir = copy_safe("t6_bad_dmd");
+        let mpath = dir.join("manifest.safe");
+        let orig = fs::read_to_string(&mpath).unwrap();
+        let mutated = orig.replacen(
+            "s1Level1Product_iw1_vv_001Annotation",
+            "missingAnnotation",
+            1,
+        );
+        fs::write(&mpath, mutated).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject broken Measurement dmdID");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
+    // Tamper 7: Wrong unitType on mapOverlay
+    {
+        let dir = copy_safe("t7_bad_mapoverlay");
+        let mpath = dir.join("manifest.safe");
+        let orig = fs::read_to_string(&mpath).unwrap();
+        let mutated = orig.replacen(
+            "unitType=\"Metadata Unit\" textInfo=\"Map Overlay KML\"",
+            "unitType=\"Measurement Data Unit\" textInfo=\"Map Overlay KML\"",
+            1,
+        );
+        fs::write(&mpath, mutated).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject mapOverlay unitType tamper");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
+    // Tamper 8: Mismatch adsHeader/imageNumber in calibration XML
+    {
+        let dir = copy_safe("t8_bad_img_num");
+        let cal_path = dir.join(&report.streams[0].calibration_xml_href[2..]);
+        let old_bytes = fs::read(&cal_path).unwrap();
+        let old_size = old_bytes.len();
+        let old_md5 = md5_hex_bytes(&old_bytes);
+        let mutated = String::from_utf8(old_bytes).unwrap().replacen(
+            "<imageNumber>001</imageNumber>",
+            "<imageNumber>009</imageNumber>",
+            1,
+        );
+        fs::write(&cal_path, mutated.as_bytes()).unwrap();
+        let new_md5 = md5_hex_bytes(mutated.as_bytes());
+        let mpath = dir.join("manifest.safe");
+        let m_str = fs::read_to_string(&mpath)
+            .unwrap()
+            .replace(
+                &format!("size=\"{old_size}\""),
+                &format!("size=\"{}\"", mutated.len()),
+            )
+            .replace(&old_md5, &new_md5);
+        fs::write(&mpath, m_str).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject imageNumber mismatch");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
+    // Tamper 9: Non-rectangular geolocationGrid (pixel 0 -> 1 on first point)
+    {
+        let dir = copy_safe("t9_nonrect_geo");
+        let prod_path = dir.join(&report.streams[0].product_xml_href[2..]);
+        let old_bytes = fs::read(&prod_path).unwrap();
+        let old_size = old_bytes.len();
+        let old_md5 = md5_hex_bytes(&old_bytes);
+        let mutated = String::from_utf8(old_bytes).unwrap().replacen(
+            "<pixel>0</pixel>",
+            "<pixel>1</pixel>",
+            1,
+        );
+        fs::write(&prod_path, mutated.as_bytes()).unwrap();
+        let new_md5 = md5_hex_bytes(mutated.as_bytes());
+        let mpath = dir.join("manifest.safe");
+        let m_str = fs::read_to_string(&mpath)
+            .unwrap()
+            .replace(
+                &format!("size=\"{old_size}\""),
+                &format!("size=\"{}\"", mutated.len()),
+            )
+            .replace(&old_md5, &new_md5);
+        fs::write(&mpath, m_str).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject non-rectangular geogrid");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
+    // Tamper 10: Hex/decimal missionDataTakeId mismatch between .SAFE dir and manifest.safe
+    {
+        let dir = copy_safe("t10_dt_mismatch");
+        let mpath = dir.join("manifest.safe");
+        let orig = fs::read_to_string(&mpath).unwrap();
+        let mutated = orig.replacen(
+            "<s1sarl1:missionDataTakeID>91234</s1sarl1:missionDataTakeID>",
+            "<s1sarl1:missionDataTakeID>91235</s1sarl1:missionDataTakeID>",
+            1,
+        );
+        fs::write(&mpath, mutated).unwrap();
+        let dir = resync_crc_dir(&dir);
+        let err = verify_safe_directory(&dir).expect_err("must reject missionDataTakeId mismatch");
+        assert!(matches!(err, S1SafeError::VerificationFailed { .. }));
+    }
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[derive(Clone, Copy)]
+enum AsfContentWrapperMode {
+    /// `<tag source_filename="..."><swath>..</swath><polarisation>..</polarisation><content><adsHeader>..</content></tag>`
+    ContentDirectPayload,
+    /// `<tag source_filename="..."><swath>..</swath><polarisation>..</polarisation><content><tag><adsHeader>..</tag></content></tag>`
+    ContentNestedTag,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_real_asf_content_wrapped_xml(
+    wrapper_mode: AsfContentWrapperMode,
+    platform: Platform,
+    ipf_version: &str,
+    nssdc_override: Option<&str>,
+    subswaths_and_pols: &[(Subswath, Polarization)],
+    orbit: u32,
+    datatake: u32,
+    lines_per_burst: u32,
+    samples_per_burst: u32,
+    slant_range_time: f64,
+    range_sampling_rate: f64,
+    burst_specs: &[(u32, &str, f64)],
+    terrain_height_times: &[(&str, f64)],
+    include_rfi: bool,
+    source_frame_name: &str,
+) -> String {
+    let mut metadata_inner = String::new();
+    let az_interval = 0.002_055_556f64;
+
+    let wrap_section = |tag: &str, sw: Subswath, pol: Polarization, payload: &str| -> String {
+        let content_body = match wrapper_mode {
+            AsfContentWrapperMode::ContentDirectPayload => payload.to_string(),
+            AsfContentWrapperMode::ContentNestedTag => format!("<{tag}>{payload}</{tag}>"),
+        };
+        format!(
+            "<{tag} source_filename=\"{source_frame_name}\">\
+             <swath>{sw}</swath>\
+             <polarisation>{pol}</polarisation>\
+             <content>{content_body}</content>\
+             </{tag}>"
+        )
+    };
+
+    for &(sw, pol) in subswaths_and_pols {
+        let first_az = UtcTimestamp::parse(burst_specs[0].1).unwrap();
+        let last_az = UtcTimestamp::parse(burst_specs.last().unwrap().1).unwrap();
+        let stop_ts = last_az
+            .add_seconds(f64::from(lines_per_burst - 1) * az_interval)
+            .unwrap();
+        let start_iso = first_az.format_iso_micros();
+        let stop_iso = stop_ts.format_iso_micros();
+
+        let mut orbit_xml = String::new();
+        for off in [-30.0, 0.0, 30.0] {
+            let t = first_az.add_seconds(off).unwrap().format_iso_micros();
+            orbit_xml.push_str(&format!(
+                "<orbit><time>{t}</time><frame>Earth Fixed</frame><position><x>1000.0</x><y>2000.0</y><z>3000.0</z></position><velocity><x>1.0</x><y>2.0</y><z>3.0</z></velocity></orbit>"
+            ));
+        }
+        let mut th_xml = String::new();
+        for &(th_t, th_val) in terrain_height_times {
+            th_xml.push_str(&format!(
+                "<terrainHeight><azimuthTime>{th_t}</azimuthTime><value>{th_val:.3}</value></terrainHeight>"
+            ));
+        }
+
+        let mut bursts_xml = String::new();
+        for (bi, &(rel_id, az_s, anx)) in burst_specs.iter().enumerate() {
+            let fvs = vec!["1"; lines_per_burst as usize].join(" ");
+            let lvs = vec![(samples_per_burst - 2).to_string(); lines_per_burst as usize].join(" ");
+            let byte_off =
+                (bi as u64) * u64::from(lines_per_burst) * u64::from(samples_per_burst) * 4;
+            bursts_xml.push_str(&format!(
+                "<burst>\
+                 <azimuthTime>{az_s}</azimuthTime>\
+                 <azimuthAnxTime>{anx:.12e}</azimuthAnxTime>\
+                 <sensingTime>{az_s}</sensingTime>\
+                 <byteOffset>{byte_off}</byteOffset>\
+                 <firstValidSample count=\"{lines_per_burst}\">{fvs}</firstValidSample>\
+                 <lastValidSample count=\"{lines_per_burst}\">{lvs}</lastValidSample>\
+                 <burstId absolute=\"{}\">{rel_id}</burstId>\
+                 </burst>",
+                200_000_000u64 + u64::from(rel_id)
+            ));
+        }
+
+        let sw_lon_offset = match sw {
+            Subswath::IW1 => 0.0,
+            Subswath::IW2 => 0.8,
+            Subswath::IW3 => 1.6,
+        };
+        let mut geo_xml = String::new();
+        let num_bursts = burst_specs.len();
+        for edge in 0..=num_bursts {
+            let line = (edge as u32) * lines_per_burst;
+            let edge_az = first_az
+                .add_seconds(f64::from(line) * az_interval)
+                .unwrap()
+                .format_iso_micros();
+            let lat = 35.0 + (edge as f64) * 0.10;
+            for &px in &[0u32, samples_per_burst - 1] {
+                let lon = 120.0
+                    + sw_lon_offset
+                    + (f64::from(px) / f64::from(samples_per_burst - 1)) * 0.7;
+                let srt = slant_range_time + f64::from(px) / range_sampling_rate;
+                geo_xml.push_str(&format!(
+                    "<geolocationGridPoint>\
+                     <azimuthTime>{edge_az}</azimuthTime>\
+                     <slantRangeTime>{srt:.10e}</slantRangeTime>\
+                     <line>{line}</line>\
+                     <pixel>{px}</pixel>\
+                     <latitude>{lat:.6}</latitude>\
+                     <longitude>{lon:.6}</longitude>\
+                     <height>15.0</height>\
+                     <incidenceAngle>33.0</incidenceAngle>\
+                     <elevationAngle>29.0</elevationAngle>\
+                     </geolocationGridPoint>"
+                ));
+            }
+        }
+        let total_lines = (num_bursts as u32) * lines_per_burst;
+        let prod_payload = format!(
+            "<adsHeader>\
+               <missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation>\
+               <mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+               <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber><missionDataTakeId>{datatake}</missionDataTakeId><imageNumber>009</imageNumber>\
+             </adsHeader>\
+             <generalAnnotation>\
+               <productInformation>\
+                 <pass>Ascending</pass><timelinessCategory>Fast-24h</timelinessCategory><platformHeading>12.0</platformHeading>\
+                 <projection>Slant Range</projection><rangeSamplingRate>{range_sampling_rate:.10e}</rangeSamplingRate>\
+                 <radarFrequency>5.405000454334350e+09</radarFrequency><azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>\
+               </productInformation>\
+               <orbitList count=\"3\">{orbit_xml}</orbitList>\
+               <terrainHeightList count=\"{}\">{th_xml}</terrainHeightList>\
+             </generalAnnotation>\
+             <imageAnnotation>\
+               <imageInformation>\
+                 <productFirstLineUtcTime>{start_iso}</productFirstLineUtcTime>\
+                 <productLastLineUtcTime>{stop_iso}</productLastLineUtcTime>\
+                 <ascendingNodeTime>2025-08-01T00:00:00.000000</ascendingNodeTime>\
+                 <anchorTime>{start_iso}</anchorTime>\
+                 <productComposition>Slice</productComposition><sliceNumber>1</sliceNumber>\
+                 <sliceList count=\"0\"/><sliceProductFlag>true</sliceProductFlag>\
+                 <slantRangeTime>{slant_range_time:.10e}</slantRangeTime>\
+                 <pixelValue>Complex</pixelValue><outputPixels>16 bit Signed Integer</outputPixels>\
+                 <rangePixelSpacing>2.329562e+00</rangePixelSpacing><azimuthPixelSpacing>1.395125e+01</azimuthPixelSpacing>\
+                 <azimuthTimeInterval>{az_interval:.12e}</azimuthTimeInterval>\
+                 <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>\
+                 <numberOfSamples>{samples_per_burst}</numberOfSamples><numberOfLines>{total_lines}</numberOfLines>\
+                 <imageStatistics><outputDataMean><re>0.0</re><im>0.0</im></outputDataMean><outputDataStdDev><re>0.0</re><im>0.0</im></outputDataStdDev></imageStatistics>\
+               </imageInformation>\
+             </imageAnnotation>\
+             <swathTiming>\
+               <linesPerBurst>{lines_per_burst}</linesPerBurst>\
+               <samplesPerBurst>{samples_per_burst}</samplesPerBurst>\
+               <burstList count=\"{num_bursts}\">{bursts_xml}</burstList>\
+             </swathTiming>\
+             <geolocationGrid><geolocationGridPointList count=\"{}\">{geo_xml}</geolocationGridPointList></geolocationGrid>",
+            terrain_height_times.len(),
+            (num_bursts + 1) * 2
+        );
+        metadata_inner.push_str(&wrap_section("product", sw, pol, &prod_payload));
+
+        let mut cal_vecs = String::new();
+        let mut nrv = String::new();
+        let mut az_lines = Vec::new();
+        let mut az_luts = Vec::new();
+        for edge in 0..=num_bursts {
+            let line = (edge as u32) * lines_per_burst;
+            let px_last = samples_per_burst - 1;
+            cal_vecs.push_str(&format!(
+                "<calibrationVector><azimuthTime>{start_iso}</azimuthTime><line>{line}</line>\
+                 <pixel count=\"2\">0 {px_last}</pixel>\
+                 <sigmaNought count=\"2\">1.2 1.8</sigmaNought>\
+                 <betaNought count=\"2\">2.2 2.8</betaNought>\
+                 <gamma count=\"2\">3.2 3.8</gamma>\
+                 <dn count=\"2\">4.2 4.8</dn></calibrationVector>"
+            ));
+            nrv.push_str(&format!(
+                "<noiseRangeVector><azimuthTime>{start_iso}</azimuthTime><line>{line}</line>\
+                 <pixel count=\"2\">0 {px_last}</pixel>\
+                 <noiseRangeLut count=\"2\">1.5e+02 2.5e+02</noiseRangeLut></noiseRangeVector>"
+            ));
+            az_lines.push(line.to_string());
+            az_luts.push("1.000".to_string());
+        }
+        let cal_payload = format!(
+            "<adsHeader>\
+               <missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation>\
+               <mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+               <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber><missionDataTakeId>{datatake}</missionDataTakeId><imageNumber>009</imageNumber>\
+             </adsHeader>\
+             <calibrationInformation><absoluteCalibrationConstant>1.0</absoluteCalibrationConstant></calibrationInformation>\
+             <calibrationVectorList count=\"{}\">{cal_vecs}</calibrationVectorList>",
+            num_bursts + 1
+        );
+        metadata_inner.push_str(&wrap_section("calibration", sw, pol, &cal_payload));
+
+        let noise_payload = format!(
+            "<adsHeader>\
+               <missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation>\
+               <mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+               <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber><missionDataTakeId>{datatake}</missionDataTakeId><imageNumber>009</imageNumber>\
+             </adsHeader>\
+             <noiseRangeVectorList count=\"{}\">{nrv}</noiseRangeVectorList>\
+             <noiseAzimuthVectorList count=\"1\"><noiseAzimuthVector><swath>{sw}</swath>\
+               <firstAzimuthLine>0</firstAzimuthLine><firstRangeSample>0</firstRangeSample>\
+               <lastAzimuthLine>{}</lastAzimuthLine><lastRangeSample>{}</lastRangeSample>\
+               <line count=\"{}\">{}</line><noiseAzimuthLut count=\"{}\">{}</noiseAzimuthLut>\
+             </noiseAzimuthVector></noiseAzimuthVectorList>",
+            num_bursts + 1,
+            total_lines - 1,
+            samples_per_burst - 1,
+            az_lines.len(),
+            az_lines.join(" "),
+            az_luts.len(),
+            az_luts.join(" "),
+        );
+        metadata_inner.push_str(&wrap_section("noise", sw, pol, &noise_payload));
+
+        if include_rfi {
+            let mut rfi_reports = String::new();
+            for &(_, az_s, _) in burst_specs {
+                rfi_reports.push_str(&format!(
+                    "<rfiBurstReport><swath>{sw}</swath><azimuthTime>{az_s}</azimuthTime><inBandOutBandPowerRatio>0.01</inBandOutBandPowerRatio></rfiBurstReport>"
+                ));
+            }
+            let rfi_payload = format!(
+                "<adsHeader>\
+                   <missionId>{platform}</missionId><productType>SLC</productType><polarisation>{pol}</polarisation>\
+                   <mode>IW</mode><swath>{sw}</swath><startTime>{start_iso}</startTime><stopTime>{stop_iso}</stopTime>\
+                   <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber><missionDataTakeId>{datatake}</missionDataTakeId><imageNumber>009</imageNumber>\
+                 </adsHeader>\
+                 <rfiMitigationApplied>Never</rfiMitigationApplied>\
+                 <rfiBurstReportList count=\"{num_bursts}\">{rfi_reports}</rfiBurstReportList>"
+            );
+            metadata_inner.push_str(&wrap_section("rfi", sw, pol, &rfi_payload));
+        }
+    }
+
+    let platform_meta = if let Some(nssdc) = nssdc_override {
+        format!(
+            "<metadataObject ID=\"platform\"><metadataWrap><xmlData>\
+             <safe:platform><safe:nssdcIdentifier>{nssdc}</safe:nssdcIdentifier></safe:platform>\
+             </xmlData></metadataWrap></metadataObject>"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <burst>\
+           <manifest>\
+             <metadataSection>\
+               <metadataObject ID=\"processing\"><metadataWrap><xmlData>\
+                 <safe:processing name=\"SLC Post Processing\"><safe:facility name=\"ASF\">\
+                   <safe:software name=\"Sentinel-1 IPF\" version=\"{ipf_version}\"/>\
+                 </safe:facility></safe:processing>\
+               </xmlData></metadataWrap></metadataObject>\
+               {platform_meta}\
+             </metadataSection>\
+           </manifest>\
+           <metadata>{metadata_inner}</metadata>\
+         </burst>"
+    )
+}
+
+#[test]
+fn real_asf_content_wrappers_hex_datatake_canonical_manifest_and_image_numbers() {
+    let work = make_temp_dir("real_asf_content_wrappers");
+    let out_parent = work.join("out");
+    let rsr = 64_345_238.125_714_29_f64;
+    let datatake: u32 = 447_139; // 0x06D2A3
+
+    // Fail-closed 24-bit missionDataTakeId boundary check.
+    let ts = UtcTimestamp::parse("2025-08-01T00:05:00.000000").unwrap();
+    assert!(format_safe_dir_name(
+        Platform::S1A,
+        PolarizationClass::SdV,
+        ts,
+        ts,
+        50000,
+        MAX_MISSION_DATA_TAKE_ID + 1,
+        0x1234,
+    )
+    .is_err());
+    assert!(format_stream_stem(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        ts,
+        ts,
+        50000,
+        MAX_MISSION_DATA_TAKE_ID + 1,
+        1,
+    )
+    .is_err());
+
+    let pairs = [
+        (Subswath::IW1, Polarization::VV),
+        (Subswath::IW1, Polarization::VH),
+        (Subswath::IW2, Polarization::VV),
+        (Subswath::IW2, Polarization::VH),
+    ];
+
+    // Frame 1: real ASF `<tag><swath>..<polarisation>..<content><adsHeader>..</content></tag>`
+    let xml1_path = work.join("asf_frame1.xml");
+    let xml1 = build_real_asf_content_wrapped_xml(
+        AsfContentWrapperMode::ContentDirectPayload,
+        Platform::S1A,
+        "003.71",
+        None,
+        &pairs,
+        52000,
+        datatake,
+        8,
+        8,
+        0.005,
+        rsr,
+        &[(501, "2025-08-01T00:05:00.000000", 300.0)],
+        &[
+            ("2025-08-01T00:04:58.000000", 100.0),
+            ("2025-08-01T00:05:01.000000", 110.0),
+        ],
+        true,
+        "ASF_SRC_FRAME_1",
+    );
+    fs::write(&xml1_path, xml1).unwrap();
+
+    // Frame 2: `<tag><swath>..<polarisation>..<content><tag><adsHeader>..</tag></content></tag>`
+    let xml2_path = work.join("asf_frame2.xml");
+    let xml2 = build_real_asf_content_wrapped_xml(
+        AsfContentWrapperMode::ContentNestedTag,
+        Platform::S1A,
+        "003.71",
+        None,
+        &pairs,
+        52000,
+        datatake,
+        8,
+        8,
+        0.005,
+        rsr,
+        &[(502, "2025-08-01T00:05:02.758000", 302.758)],
+        &[
+            ("2025-08-01T00:05:01.000000", 110.0), // duplicate across frame boundary
+            ("2025-08-01T00:05:04.000000", 125.0),
+        ],
+        true,
+        "ASF_SRC_FRAME_2",
+    );
+    fs::write(&xml2_path, xml2).unwrap();
+
+    let mut all_bursts = Vec::new();
+    for (idx, &(sw, pol)) in pairs.iter().enumerate() {
+        let t1 = work.join(format!("b501_{sw}_{pol}.tiff"));
+        let t2 = work.join(format!("b502_{sw}_{pol}.tiff"));
+        write_synthetic_cint16_tiff(&t1, 8, 8, 10 + (idx as i16) * 5);
+        write_synthetic_cint16_tiff(&t2, 8, 8, 30 + (idx as i16) * 5);
+
+        all_bursts.push(
+            parse_asf_burst_xml_file(
+                &xml1_path,
+                &t1,
+                &XmlBurstSelector {
+                    subswath: Some(sw),
+                    polarization: Some(pol),
+                    relative_burst_id: Some(501),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        all_bursts.push(
+            parse_asf_burst_xml_file(
+                &xml2_path,
+                &t2,
+                &XmlBurstSelector {
+                    subswath: Some(sw),
+                    polarization: Some(pol),
+                    relative_burst_id: Some(502),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+    }
+
+    let plan = plan_burst_topology(all_bursts, &PlannerOptions::default()).unwrap();
+    let report = assemble_safe_product(&plan, &out_parent, &AssembleOptions::default()).unwrap();
+
+    // Hex missionDataTakeId in .SAFE dir (`_06D2A3_`) and lowercase in stream stems (`-06d2a3-`).
+    assert!(
+        report.safe_dir_name.contains("_06D2A3_"),
+        "unexpected SAFE dir name: {}",
+        report.safe_dir_name
+    );
+    assert_eq!(report.streams.len(), 4);
+
+    let manifest_str = fs::read_to_string(report.safe_dir.join("manifest.safe")).unwrap();
+    assert!(manifest_str.contains("xmlns:gx=\"http://www.google.com/kml/ext/2.2\""));
+    assert!(manifest_str.contains("<s1sarl1:missionDataTakeID>447139</s1sarl1:missionDataTakeID>"));
+    assert!(manifest_str
+        .contains("<s1:ascendingNodeTime>2025-08-01T00:00:00.000000</s1:ascendingNodeTime>"));
+    for canonical_rep in [
+        "s1Level1MeasurementSchema",
+        "s1Level1ProductSchema",
+        "s1Level1CalibrationSchema",
+        "s1Level1NoiseSchema",
+        "s1Level1RfiSchema",
+        "s1Level1MapOverlaySchema",
+    ] {
+        assert!(
+            manifest_str.contains(canonical_rep),
+            "missing canonical repID {canonical_rep}"
+        );
+    }
+    assert!(manifest_str.contains(
+        "unitType=\"Metadata Unit\" textInfo=\"Map Overlay KML\" repID=\"s1Level1MapOverlaySchema\""
+    ));
+
+    for (idx, stream) in report.streams.iter().enumerate() {
+        let expected_img = format!("{:03}", idx + 1);
+        assert!(stream.measurement_href.contains("-06d2a3-"));
+        assert!(stream
+            .measurement_href
+            .ends_with(&format!("-{expected_img}.tiff")));
+
+        for href in [
+            stream.product_xml_href.as_str(),
+            stream.calibration_xml_href.as_str(),
+            stream.noise_xml_href.as_str(),
+            stream.rfi_xml_href.as_deref().unwrap(),
+        ] {
+            let xml_raw = fs::read_to_string(report.safe_dir.join(&href[2..])).unwrap();
+            assert!(
+                !xml_raw.contains("<content>"),
+                "{href} leaked ASF <content> wrapper"
+            );
+            assert!(
+                !xml_raw.contains("source_filename"),
+                "{href} leaked ASF source_filename"
+            );
+            let parsed = parse_xml_file(&report.safe_dir.join(&href[2..])).unwrap();
+            assert!(
+                parsed.child("swath").is_none(),
+                "{href} leaked ASF <swath> sibling"
+            );
+            assert!(
+                parsed.child("polarisation").is_none(),
+                "{href} leaked ASF <polarisation> sibling"
+            );
+            let hdr = parsed.child("adsHeader").unwrap();
+            assert_eq!(
+                hdr.child_text("missionDataTakeId").as_deref(),
+                Some("447139")
+            );
+            assert_eq!(
+                hdr.child_text("imageNumber").as_deref(),
+                Some(expected_img.as_str())
+            );
+        }
+
+        // Verify cross-frame merged & deduplicated terrainHeightList (3 distinct timestamps)
+        let prod = parse_xml_file(&report.safe_dir.join(&stream.product_xml_href[2..])).unwrap();
+        let th_list = prod
+            .child("generalAnnotation")
+            .unwrap()
+            .child("terrainHeightList")
+            .unwrap();
+        assert_eq!(th_list.attr("count"), Some("3"));
+        assert_eq!(th_list.children_named("terrainHeight").count(), 3);
+    }
+
+    let verified = verify_safe_directory(&report.safe_dir).unwrap();
+    assert_eq!(verified.verified_stream_count, 4);
+
+    let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn rectangular_geogrid_bottom_extrapolation_range_lut_extension_and_s1d_nssdc() {
+    let work = make_temp_dir("rect_geo_lut_s1d");
+    let rsr = 64_345_238.125_714_29_f64;
+
+    // Burst 0: L_orig=10, S_orig=8, shifted +2 samples (left-padded by 2 -> S_b=10, L_b=10)
+    // Burst 1 (FINAL burst): L_orig=8 (< L_b=10!), S_orig=6, delta_s=0 (right-padded by 4 & bottom-padded by 2!)
+    let xml0_path = work.join("s1d_b0.xml");
+    let xml0 = build_real_asf_content_wrapped_xml(
+        AsfContentWrapperMode::ContentDirectPayload,
+        Platform::S1D,
+        "003.90",
+        None, // test default S1D NSSDC "2025-251A"
+        &[(Subswath::IW1, Polarization::VV)],
+        1500,
+        0x01_2345,
+        10,
+        8,
+        0.005 + 2.0 / rsr,
+        rsr,
+        &[(601, "2025-11-10T06:00:00.000000", 500.0)],
+        &[("2025-11-10T06:00:00.000000", 50.0)],
+        false,
+        "S1D_F0",
+    );
+    fs::write(&xml0_path, xml0).unwrap();
+
+    let xml1_path = work.join("s1d_b1.xml");
+    let xml1 = build_real_asf_content_wrapped_xml(
+        AsfContentWrapperMode::ContentDirectPayload,
+        Platform::S1D,
+        "003.90",
+        None,
+        &[(Subswath::IW1, Polarization::VV)],
+        1500,
+        0x01_2345,
+        8,
+        6,
+        0.005,
+        rsr,
+        &[(602, "2025-11-10T06:00:02.758000", 502.758)],
+        &[("2025-11-10T06:00:02.758000", 55.0)],
+        false,
+        "S1D_F1",
+    );
+    fs::write(&xml1_path, xml1).unwrap();
+
+    let t0 = work.join("b601.tiff");
+    let t1 = work.join("b602.tiff");
+    write_synthetic_cint16_tiff(&t0, 8, 10, 15);
+    write_synthetic_cint16_tiff(&t1, 6, 8, 25);
+
+    let b0 = parse_asf_burst_xml_file(
+        &xml0_path,
+        &t0,
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW1),
+            polarization: Some(Polarization::VV),
+            relative_burst_id: Some(601),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b1 = parse_asf_burst_xml_file(
+        &xml1_path,
+        &t1,
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW1),
+            polarization: Some(Polarization::VV),
+            relative_burst_id: Some(602),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let plan = plan_burst_topology(vec![b0, b1], &PlannerOptions::default()).unwrap();
+    let report = assemble_safe_product(
+        &plan,
+        &work.join("out_default"),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+
+    // Sentinel-1D default NSSDC/COSPAR ID must be "2025-251A"
+    let manifest_default = fs::read_to_string(report.safe_dir.join("manifest.safe")).unwrap();
+    assert!(manifest_default.contains("<safe:nssdcIdentifier>2025-251A</safe:nssdcIdentifier>"));
+
+    // Inspect rectangular (N+1) x M geolocationGrid (lines 0, 10, 20; pixels 0..=9; identical columns)
+    let prod_xml = parse_xml_file(
+        &report
+            .safe_dir
+            .join(&report.streams[0].product_xml_href[2..]),
+    )
+    .unwrap();
+    let geo_pts: Vec<_> = prod_xml
+        .child("geolocationGrid")
+        .unwrap()
+        .child("geolocationGridPointList")
+        .unwrap()
+        .children_named("geolocationGridPoint")
+        .collect();
+    let mut row0_px = Vec::new();
+    let mut row10_px = Vec::new();
+    let mut row20_px = Vec::new();
+    let mut row10_lat0 = None;
+    let mut row20_lat0 = None;
+    let mut row20_az = None;
+    let mut row10_az = None;
+    let mut row20_srts = Vec::new();
+    for pt in &geo_pts {
+        let line: u64 = pt.child_text("line").unwrap().parse().unwrap();
+        let px: u64 = pt.child_text("pixel").unwrap().parse().unwrap();
+        let lat: f64 = pt.child_text("latitude").unwrap().parse().unwrap();
+        let srt: f64 = pt.child_text("slantRangeTime").unwrap().parse().unwrap();
+        let az = UtcTimestamp::parse(&pt.child_text("azimuthTime").unwrap()).unwrap();
+        match line {
+            0 => row0_px.push(px),
+            10 => {
+                row10_px.push(px);
+                if px == 0 {
+                    row10_lat0 = Some(lat);
+                    row10_az = Some(az);
+                }
+            }
+            20 => {
+                row20_px.push(px);
+                row20_srts.push(srt);
+                if px == 0 {
+                    row20_lat0 = Some(lat);
+                    row20_az = Some(az);
+                }
+            }
+            other => panic!("unexpected geolocationGrid line {other}"),
+        }
+    }
+    assert_eq!(row0_px, row10_px);
+    assert_eq!(row10_px, row20_px);
+    assert_eq!(*row0_px.first().unwrap(), 0);
+    assert_eq!(*row0_px.last().unwrap(), 9);
+    // Bottom row extrapolated from L_orig=8 to L_b=10: lat(20) = 35.0 + 0.10 * (10/8) = 35.125 > 35.10
+    assert!(row20_lat0.unwrap() > row10_lat0.unwrap() + 0.12);
+    assert!(row20_az.unwrap() > row10_az.unwrap());
+    assert!(row20_srts.last().unwrap() > row20_srts.first().unwrap());
+
+    // Calibration & noise range <pixel> vectors must cover 0..=9 (clamped on left/right padded bursts)
+    let cal_xml = parse_xml_file(
+        &report
+            .safe_dir
+            .join(&report.streams[0].calibration_xml_href[2..]),
+    )
+    .unwrap();
+    for cv in cal_xml
+        .child("calibrationVectorList")
+        .unwrap()
+        .children_named("calibrationVector")
+    {
+        let px: Vec<u64> = cv
+            .child_text("pixel")
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(*px.first().unwrap(), 0);
+        assert_eq!(*px.last().unwrap(), 9);
+        let sig_len = cv
+            .child_text("sigmaNought")
+            .unwrap()
+            .split_whitespace()
+            .count();
+        assert_eq!(sig_len, px.len());
+        assert_eq!(
+            cv.child("pixel").unwrap().attr("count"),
+            Some(px.len().to_string().as_str())
+        );
+    }
+    let noise_xml =
+        parse_xml_file(&report.safe_dir.join(&report.streams[0].noise_xml_href[2..])).unwrap();
+    for nv in noise_xml
+        .child("noiseRangeVectorList")
+        .unwrap()
+        .children_named("noiseRangeVector")
+    {
+        let px: Vec<u64> = nv
+            .child_text("pixel")
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(*px.first().unwrap(), 0);
+        assert_eq!(*px.last().unwrap(), 9);
+        let lut_len = nv
+            .child_text("noiseRangeLut")
+            .unwrap()
+            .split_whitespace()
+            .count();
+        assert_eq!(lut_len, px.len());
+    }
+
+    // Now verify source <safe:nssdcIdentifier> preservation when present in source <manifest>
+    let xml_src_nssdc_path = work.join("s1d_src_nssdc.xml");
+    let xml_src_nssdc = build_real_asf_content_wrapped_xml(
+        AsfContentWrapperMode::ContentDirectPayload,
+        Platform::S1D,
+        "003.90",
+        Some("2025-251A-SRC"),
+        &[(Subswath::IW1, Polarization::VV)],
+        1500,
+        0x01_2345,
+        8,
+        8,
+        0.005,
+        rsr,
+        &[(610, "2025-11-10T06:00:00.000000", 500.0)],
+        &[("2025-11-10T06:00:00.000000", 50.0)],
+        false,
+        "S1D_SRC_NSSDC",
+    );
+    fs::write(&xml_src_nssdc_path, xml_src_nssdc).unwrap();
+    let t_nssdc = work.join("b610.tiff");
+    write_synthetic_cint16_tiff(&t_nssdc, 8, 8, 35);
+    let b_nssdc = parse_asf_burst_xml_file(
+        &xml_src_nssdc_path,
+        &t_nssdc,
+        &XmlBurstSelector {
+            subswath: Some(Subswath::IW1),
+            polarization: Some(Polarization::VV),
+            relative_burst_id: Some(610),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan_nssdc = plan_burst_topology(vec![b_nssdc], &PlannerOptions::default()).unwrap();
+    let report_nssdc = assemble_safe_product(
+        &plan_nssdc,
+        &work.join("out_src_nssdc"),
+        &AssembleOptions::default(),
+    )
+    .unwrap();
+    let manifest_nssdc = fs::read_to_string(report_nssdc.safe_dir.join("manifest.safe")).unwrap();
+    assert!(manifest_nssdc.contains("<safe:nssdcIdentifier>2025-251A-SRC</safe:nssdcIdentifier>"));
 
     let _ = fs::remove_dir_all(&work);
 }

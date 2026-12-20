@@ -7,7 +7,7 @@ use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
 use crate::error::S1SafeError;
-use crate::manifest::{crc16_ccitt_false, validate_posix_relative_href};
+use crate::manifest::{crc16_ccitt_false, validate_posix_relative_href, MAX_MISSION_DATA_TAKE_ID};
 use crate::tiff_io::TiffReader;
 use crate::types::UtcTimestamp;
 use crate::xml_reconstruct::{encode_lower_hex, parse_xml_file, parse_xml_str, XmlElement};
@@ -19,6 +19,12 @@ pub struct SafeVerificationReport {
     pub manifest_crc16: u16,
     pub verified_file_count: usize,
     pub verified_stream_count: usize,
+}
+
+struct DataObjectInfo {
+    href: String,
+    mime_type: String,
+    rep_id: Option<String>,
 }
 
 /// Independently re-opens a `.SAFE` directory from disk and verifies CRC-16, manifest
@@ -49,8 +55,8 @@ pub fn verify_safe_directory_with_expected_name(
         )));
     }
 
-    // 1. Validate `.SAFE` directory name CRC-16/CCITT-FALSE suffix against manifest.safe bytes.
-    let expected_crc = parse_safe_dir_crc16(expected_safe_dir_name)?;
+    // 1. Validate `.SAFE` directory name hex missionDataTakeId & CRC-16/CCITT-FALSE suffix.
+    let (dir_datatake_id, expected_crc) = parse_safe_dir_name_fields(expected_safe_dir_name)?;
     let manifest_path = safe_dir.join("manifest.safe");
     let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| {
         S1SafeError::verify_failed(format!(
@@ -71,15 +77,80 @@ pub fn verify_safe_directory_with_expected_name(
     let manifest_xml = parse_xml_str(manifest_str, "manifest.safe")
         .map_err(|e| S1SafeError::verify_failed(format!("invalid manifest.safe XML: {e}")))?;
 
+    // Verify required KML extension namespace on <xfdu:XFDU>.
+    if manifest_xml.attr("xmlns:gx") != Some("http://www.google.com/kml/ext/2.2") {
+        return Err(S1SafeError::verify_failed(
+            "manifest.safe <xfdu:XFDU> missing xmlns:gx='http://www.google.com/kml/ext/2.2'",
+        ));
+    }
+
+    // Cross-check decimal <s1sarl1:missionDataTakeID> against .SAFE directory 6-hex field.
+    let manifest_dt_raw = manifest_xml
+        .find_descendant("missionDataTakeID")
+        .map(|el| el.text_content())
+        .ok_or_else(|| {
+            S1SafeError::verify_failed("manifest.safe missing <s1sarl1:missionDataTakeID>")
+        })?;
+    let manifest_dt: u32 = manifest_dt_raw.parse().map_err(|_| {
+        S1SafeError::verify_failed(format!(
+            "manifest.safe <missionDataTakeID> '{manifest_dt_raw}' is not valid decimal"
+        ))
+    })?;
+    if manifest_dt > MAX_MISSION_DATA_TAKE_ID {
+        return Err(S1SafeError::verify_failed(format!(
+            "manifest.safe <missionDataTakeID> {manifest_dt} exceeds 24-bit ESA PSD limit"
+        )));
+    }
+    if manifest_dt != dir_datatake_id {
+        return Err(S1SafeError::verify_failed(format!(
+            "missionDataTakeID mismatch: .SAFE directory hex decodes to {dir_datatake_id} (0x{dir_datatake_id:06X}), manifest.safe declares {manifest_dt}"
+        )));
+    }
+
     // Verify 4-corner footprint in manifest.safe.
     verify_manifest_footprint(&manifest_xml)?;
 
-    // 2. Verify informationPackageMap <-> dataObjectSection 1-to-1 consistency and every file's href/size/MD5.
+    // Collect metadataSection REP schemas and per-annotation DMD pointers.
+    let meta_section = manifest_xml
+        .child("metadataSection")
+        .ok_or_else(|| S1SafeError::verify_failed("manifest.safe missing <metadataSection>"))?;
+    let mut rep_ids: BTreeSet<String> = BTreeSet::new();
+    let mut annotation_dmds: BTreeMap<String, String> = BTreeMap::new();
+    for mobj in meta_section.children_named("metadataObject") {
+        let Some(id) = mobj.attr("ID") else {
+            continue;
+        };
+        match mobj.attr("category") {
+            Some("REP") => {
+                rep_ids.insert(id.to_string());
+            }
+            Some("DMD") if mobj.attr("classification") == Some("DESCRIPTION") => {
+                if let Some(ptr) = mobj.child("dataObjectPointer") {
+                    let target_id = ptr.attr("dataObjectID").ok_or_else(|| {
+                        S1SafeError::verify_failed(format!(
+                            "<metadataObject ID='{id}'> <dataObjectPointer> missing dataObjectID"
+                        ))
+                    })?;
+                    if annotation_dmds
+                        .insert(id.to_string(), target_id.to_string())
+                        .is_some()
+                    {
+                        return Err(S1SafeError::verify_failed(format!(
+                            "duplicate annotation DMD <metadataObject ID='{id}'> in manifest.safe"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Verify dataObjectSection and every file's href/size/MD5.
     let data_section = manifest_xml
         .child("dataObjectSection")
         .ok_or_else(|| S1SafeError::verify_failed("manifest.safe missing <dataObjectSection>"))?;
 
-    let mut data_objects: BTreeMap<String, String> = BTreeMap::new();
+    let mut data_objects: BTreeMap<String, DataObjectInfo> = BTreeMap::new();
     let mut href_set: BTreeSet<String> = BTreeSet::new();
     let mut measurement_hrefs: Vec<String> = Vec::new();
 
@@ -87,9 +158,25 @@ pub fn verify_safe_directory_with_expected_name(
         let obj_id = dobj
             .attr("ID")
             .ok_or_else(|| S1SafeError::verify_failed("<dataObject> missing ID attribute"))?;
+        let rep_id = dobj.attr("repID").map(str::to_string);
+        if let Some(ref rid) = rep_id {
+            if !rep_ids.contains(rid) {
+                return Err(S1SafeError::verify_failed(format!(
+                    "<dataObject ID='{obj_id}'> references undefined repID '{rid}'"
+                )));
+            }
+        }
         let bs = dobj.child("byteStream").ok_or_else(|| {
             S1SafeError::verify_failed(format!("<dataObject ID='{obj_id}'> missing <byteStream>"))
         })?;
+        let mime_type = bs
+            .attr("mimeType")
+            .ok_or_else(|| {
+                S1SafeError::verify_failed(format!(
+                    "<dataObject ID='{obj_id}'> missing <byteStream @mimeType>"
+                ))
+            })?
+            .to_string();
         let declared_size = bs
             .attr("size")
             .and_then(|s| s.parse::<u64>().ok())
@@ -149,7 +236,14 @@ pub fn verify_safe_directory_with_expected_name(
         }
 
         if data_objects
-            .insert(obj_id.to_string(), href.to_string())
+            .insert(
+                obj_id.to_string(),
+                DataObjectInfo {
+                    href: href.to_string(),
+                    mime_type,
+                    rep_id,
+                },
+            )
             .is_some()
         {
             return Err(S1SafeError::verify_failed(format!(
@@ -168,24 +262,152 @@ pub fn verify_safe_directory_with_expected_name(
         ));
     }
 
-    // Verify informationPackageMap references match dataObjectSection 1-to-1.
+    // Verify all annotation DMD pointers resolve to real data objects.
+    for (dmd_id, target_obj_id) in &annotation_dmds {
+        if !data_objects.contains_key(target_obj_id) {
+            return Err(S1SafeError::verify_failed(format!(
+                "annotation DMD '{dmd_id}' points to unknown dataObjectID '{target_obj_id}'"
+            )));
+        }
+    }
+
+    // Verify informationPackageMap references match dataObjectSection 1-to-1,
+    // enforce canonical unitType / repID / mimeType, and collect Measurement Data Unit dmdID linkage.
     let ipm = manifest_xml.child("informationPackageMap").ok_or_else(|| {
         S1SafeError::verify_failed("manifest.safe missing <informationPackageMap>")
     })?;
-    let mut ptr_nodes = Vec::new();
-    ipm.collect_subtrees("dataObjectPointer", &mut ptr_nodes);
+    let root_cu = ipm.child("contentUnit").ok_or_else(|| {
+        S1SafeError::verify_failed("manifest.safe <informationPackageMap> missing root contentUnit")
+    })?;
+
     let mut referenced_ids: BTreeSet<String> = BTreeSet::new();
-    for ptr in ptr_nodes {
-        let id = ptr.attr("dataObjectID").ok_or_else(|| {
+    let mut measurement_dmd_hrefs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    for cu in root_cu.children_named("contentUnit") {
+        let ptr = cu.child("dataObjectPointer").ok_or_else(|| {
+            S1SafeError::verify_failed("child <contentUnit> missing <dataObjectPointer>")
+        })?;
+        let obj_id = ptr.attr("dataObjectID").ok_or_else(|| {
             S1SafeError::verify_failed("<dataObjectPointer> missing dataObjectID")
         })?;
-        if !data_objects.contains_key(id) {
+        let info = data_objects.get(obj_id).ok_or_else(|| {
+            S1SafeError::verify_failed(format!(
+                "dangling dataObjectPointer '{obj_id}' in informationPackageMap"
+            ))
+        })?;
+        if !referenced_ids.insert(obj_id.to_string()) {
             return Err(S1SafeError::verify_failed(format!(
-                "dangling dataObjectPointer '{id}' in informationPackageMap"
+                "duplicate dataObjectPointer '{obj_id}' in informationPackageMap"
             )));
         }
-        referenced_ids.insert(id.to_string());
+
+        let unit_type = cu.attr("unitType").unwrap_or("");
+        let cu_rep_id = cu.attr("repID");
+        if cu_rep_id != info.rep_id.as_deref() {
+            return Err(S1SafeError::verify_failed(format!(
+                "repID mismatch for '{obj_id}': contentUnit has {:?}, dataObject has {:?}",
+                cu_rep_id, info.rep_id
+            )));
+        }
+        if let Some(rid) = cu_rep_id {
+            if !rep_ids.contains(rid) {
+                return Err(S1SafeError::verify_failed(format!(
+                    "contentUnit for '{obj_id}' references undefined repID '{rid}'"
+                )));
+            }
+        }
+
+        let rel = &info.href[2..];
+        let (expected_unit_type, expected_rep_id, expected_mime) =
+            if rel.starts_with("measurement/") && rel.ends_with(".tiff") {
+                (
+                    "Measurement Data Unit",
+                    "s1Level1MeasurementSchema",
+                    Some("application/octet-stream"),
+                )
+            } else if rel.starts_with("annotation/calibration/calibration-") {
+                (
+                    "Metadata Unit",
+                    "s1Level1CalibrationSchema",
+                    Some("text/xml"),
+                )
+            } else if rel.starts_with("annotation/calibration/noise-") {
+                ("Metadata Unit", "s1Level1NoiseSchema", Some("text/xml"))
+            } else if rel.starts_with("annotation/rfi/rfi-") {
+                ("Metadata Unit", "s1Level1RfiSchema", Some("text/xml"))
+            } else if rel.starts_with("annotation/") && rel.ends_with(".xml") {
+                ("Metadata Unit", "s1Level1ProductSchema", Some("text/xml"))
+            } else if rel == "preview/map-overlay.kml" {
+                (
+                    "Metadata Unit",
+                    "s1Level1MapOverlaySchema",
+                    Some("text/xml"),
+                )
+            } else {
+                return Err(S1SafeError::verify_failed(format!(
+                    "unexpected file path '{}' in manifest.safe",
+                    info.href
+                )));
+            };
+
+        if unit_type != expected_unit_type {
+            return Err(S1SafeError::verify_failed(format!(
+                "contentUnit for '{}' has unitType '{unit_type}', expected '{expected_unit_type}'",
+                info.href
+            )));
+        }
+        if cu_rep_id != Some(expected_rep_id) {
+            return Err(S1SafeError::verify_failed(format!(
+                "contentUnit for '{}' has repID {:?}, expected '{expected_rep_id}'",
+                info.href, cu_rep_id
+            )));
+        }
+        if let Some(exp_mime) = expected_mime {
+            if info.mime_type != exp_mime {
+                return Err(S1SafeError::verify_failed(format!(
+                    "dataObject for '{}' has mimeType '{}', expected '{exp_mime}'",
+                    info.href, info.mime_type
+                )));
+            }
+        }
+
+        if expected_unit_type == "Measurement Data Unit" {
+            let dmd_raw = cu.attr("dmdID").ok_or_else(|| {
+                S1SafeError::verify_failed(format!(
+                    "Measurement Data Unit '{}' missing required dmdID attribute",
+                    info.href
+                ))
+            })?;
+            let mut linked_hrefs = BTreeSet::new();
+            for dmd_id in dmd_raw.split_whitespace() {
+                let target_obj_id = annotation_dmds.get(dmd_id).ok_or_else(|| {
+                    S1SafeError::verify_failed(format!(
+                        "Measurement Data Unit '{}' references unknown annotation DMD '{dmd_id}'",
+                        info.href
+                    ))
+                })?;
+                let target_info = data_objects.get(target_obj_id).ok_or_else(|| {
+                    S1SafeError::verify_failed(format!(
+                        "annotation DMD '{dmd_id}' points to missing dataObject '{target_obj_id}'"
+                    ))
+                })?;
+                linked_hrefs.insert(target_info.href.clone());
+            }
+            if linked_hrefs.is_empty() {
+                return Err(S1SafeError::verify_failed(format!(
+                    "Measurement Data Unit '{}' has empty dmdID attribute",
+                    info.href
+                )));
+            }
+            measurement_dmd_hrefs.insert(info.href.clone(), linked_hrefs);
+        } else if cu.attr("dmdID").is_some() {
+            return Err(S1SafeError::verify_failed(format!(
+                "Metadata Unit '{}' must not carry a dmdID attribute",
+                info.href
+            )));
+        }
     }
+
     if referenced_ids.len() != data_objects.len() {
         return Err(S1SafeError::verify_failed(format!(
             "informationPackageMap references {} data objects, but dataObjectSection has {}",
@@ -209,6 +431,14 @@ pub fn verify_safe_directory_with_expected_name(
             .ok_or_else(|| {
                 S1SafeError::verify_failed(format!("invalid measurement href '{meas_href}'"))
             })?;
+
+        let (stem_datatake_id, expected_img_num) = parse_stream_stem_fields(stem)?;
+        if stem_datatake_id != dir_datatake_id {
+            return Err(S1SafeError::verify_failed(format!(
+                "stream stem '{stem}' hex missionDataTakeId ({stem_datatake_id}) mismatches .SAFE directory ({dir_datatake_id})"
+            )));
+        }
+        let expected_img_num_str = format!("{expected_img_num:03}");
 
         let tiff_path = safe_dir.join(meas_rel);
         let reader = TiffReader::open(&tiff_path).map_err(|e| {
@@ -246,6 +476,24 @@ pub fn verify_safe_directory_with_expected_name(
             }
         }
 
+        let has_rfi = href_set.contains(&rfi_href);
+        let mut expected_linked =
+            BTreeSet::from([prod_href.clone(), cal_href.clone(), noise_href.clone()]);
+        if has_rfi {
+            expected_linked.insert(rfi_href.clone());
+        }
+        let actual_linked = measurement_dmd_hrefs.get(meas_href).ok_or_else(|| {
+            S1SafeError::verify_failed(format!(
+                "Measurement Data Unit '{meas_href}' missing annotation DMD linkage"
+            ))
+        })?;
+        if actual_linked != &expected_linked {
+            return Err(S1SafeError::verify_failed(format!(
+                "Measurement Data Unit '{meas_href}' dmdID linkage {:?} does not match sibling annotations {:?}",
+                actual_linked, expected_linked
+            )));
+        }
+
         let prod_xml = parse_xml_file(&safe_dir.join(&prod_href[2..])).map_err(|e| {
             S1SafeError::verify_failed(format!("failed to parse '{prod_href}': {e}"))
         })?;
@@ -256,17 +504,44 @@ pub fn verify_safe_directory_with_expected_name(
             S1SafeError::verify_failed(format!("failed to parse '{noise_href}': {e}"))
         })?;
 
-        let (prod_start, prod_stop) =
-            verify_product_xml_and_tiff(&prod_xml, &prod_href, tiff_meta)?;
-        verify_sibling_ads_times(&cal_xml, &cal_href, &prod_start, &prod_stop)?;
-        verify_sibling_ads_times(&noise_xml, &noise_href, &prod_start, &prod_stop)?;
-        verify_calibration_xml(&cal_xml, &cal_href)?;
+        let (prod_start, prod_stop, s_b) = verify_product_xml_and_tiff(
+            &prod_xml,
+            &prod_href,
+            tiff_meta,
+            dir_datatake_id,
+            &expected_img_num_str,
+        )?;
+        verify_sibling_ads_header(
+            &cal_xml,
+            &cal_href,
+            &prod_start,
+            &prod_stop,
+            dir_datatake_id,
+            &expected_img_num_str,
+        )?;
+        verify_sibling_ads_header(
+            &noise_xml,
+            &noise_href,
+            &prod_start,
+            &prod_stop,
+            dir_datatake_id,
+            &expected_img_num_str,
+        )?;
+        verify_calibration_xml(&cal_xml, &cal_href, s_b)?;
+        verify_noise_xml(&noise_xml, &noise_href, s_b)?;
 
-        if href_set.contains(&rfi_href) {
+        if has_rfi {
             let rfi_xml = parse_xml_file(&safe_dir.join(&rfi_href[2..])).map_err(|e| {
                 S1SafeError::verify_failed(format!("failed to parse '{rfi_href}': {e}"))
             })?;
-            verify_sibling_ads_times(&rfi_xml, &rfi_href, &prod_start, &prod_stop)?;
+            verify_sibling_ads_header(
+                &rfi_xml,
+                &rfi_href,
+                &prod_start,
+                &prod_stop,
+                dir_datatake_id,
+                &expected_img_num_str,
+            )?;
         }
     }
 
@@ -278,11 +553,11 @@ pub fn verify_safe_directory_with_expected_name(
     })
 }
 
-fn parse_safe_dir_crc16(name: &str) -> Result<u16, S1SafeError> {
+fn parse_safe_dir_name_fields(name: &str) -> Result<(u32, u16), S1SafeError> {
     let stem = name.strip_suffix(".SAFE").ok_or_else(|| {
         S1SafeError::verify_failed(format!("SAFE directory '{name}' must end with '.SAFE'"))
     })?;
-    let (_, crc_hex) = stem.rsplit_once('_').ok_or_else(|| {
+    let (prefix, crc_hex) = stem.rsplit_once('_').ok_or_else(|| {
         S1SafeError::verify_failed(format!(
             "SAFE directory '{name}' missing '_XXXX.SAFE' suffix"
         ))
@@ -292,11 +567,69 @@ fn parse_safe_dir_crc16(name: &str) -> Result<u16, S1SafeError> {
             "SAFE directory '{name}' has invalid 4-hex CRC16 suffix '{crc_hex}'"
         )));
     }
-    u16::from_str_radix(crc_hex, 16).map_err(|_| {
+    let crc = u16::from_str_radix(crc_hex, 16).map_err(|_| {
         S1SafeError::verify_failed(format!(
             "SAFE directory '{name}' CRC16 suffix '{crc_hex}' is not valid hex"
         ))
-    })
+    })?;
+
+    let (_, dt_hex) = prefix.rsplit_once('_').ok_or_else(|| {
+        S1SafeError::verify_failed(format!(
+            "SAFE directory '{name}' missing '_XXXXXX' missionDataTakeId hex field"
+        ))
+    })?;
+    if dt_hex.len() != 6
+        || !dt_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+    {
+        return Err(S1SafeError::verify_failed(format!(
+            "SAFE directory '{name}' missionDataTakeId '{dt_hex}' must be 6 uppercase hex digits"
+        )));
+    }
+    let datatake = u32::from_str_radix(dt_hex, 16).map_err(|_| {
+        S1SafeError::verify_failed(format!(
+            "SAFE directory '{name}' missionDataTakeId '{dt_hex}' is not valid hex"
+        ))
+    })?;
+    Ok((datatake, crc))
+}
+
+fn parse_stream_stem_fields(stem: &str) -> Result<(u32, u16), S1SafeError> {
+    let (prefix, img_str) = stem.rsplit_once('-').ok_or_else(|| {
+        S1SafeError::verify_failed(format!("stream stem '{stem}' missing '-nnn' imageNumber"))
+    })?;
+    if img_str.len() != 3 || !img_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(S1SafeError::verify_failed(format!(
+            "stream stem '{stem}' imageNumber '{img_str}' must be 3 decimal digits"
+        )));
+    }
+    let img_num: u16 = img_str.parse().map_err(|_| {
+        S1SafeError::verify_failed(format!(
+            "stream stem '{stem}' invalid imageNumber '{img_str}'"
+        ))
+    })?;
+
+    let (_, dt_hex) = prefix.rsplit_once('-').ok_or_else(|| {
+        S1SafeError::verify_failed(format!(
+            "stream stem '{stem}' missing '-xxxxxx' missionDataTakeId hex field"
+        ))
+    })?;
+    if dt_hex.len() != 6
+        || !dt_hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(S1SafeError::verify_failed(format!(
+            "stream stem '{stem}' missionDataTakeId '{dt_hex}' must be 6 lowercase hex digits"
+        )));
+    }
+    let datatake = u32::from_str_radix(dt_hex, 16).map_err(|_| {
+        S1SafeError::verify_failed(format!(
+            "stream stem '{stem}' missionDataTakeId '{dt_hex}' is not valid hex"
+        ))
+    })?;
+    Ok((datatake, img_num))
 }
 
 fn compute_file_size_and_md5(path: &Path) -> Result<(u64, String), S1SafeError> {
@@ -352,11 +685,43 @@ fn verify_manifest_footprint(manifest_xml: &XmlElement) -> Result<(), S1SafeErro
     Ok(())
 }
 
+fn verify_ads_header_identity(
+    hdr: &XmlElement,
+    href: &str,
+    expected_datatake_id: u32,
+    expected_img_num: &str,
+) -> Result<(), S1SafeError> {
+    let dt_raw = hdr.child_text("missionDataTakeId").ok_or_else(|| {
+        S1SafeError::verify_failed(format!("{href}: missing adsHeader/missionDataTakeId"))
+    })?;
+    let dt: u32 = dt_raw.parse().map_err(|_| {
+        S1SafeError::verify_failed(format!(
+            "{href}: adsHeader/missionDataTakeId '{dt_raw}' is not valid decimal"
+        ))
+    })?;
+    if dt != expected_datatake_id {
+        return Err(S1SafeError::verify_failed(format!(
+            "{href}: adsHeader/missionDataTakeId {dt} mismatches .SAFE/stem ({expected_datatake_id})"
+        )));
+    }
+    let img_num = hdr.child_text("imageNumber").ok_or_else(|| {
+        S1SafeError::verify_failed(format!("{href}: missing adsHeader/imageNumber"))
+    })?;
+    if img_num != expected_img_num {
+        return Err(S1SafeError::verify_failed(format!(
+            "{href}: adsHeader/imageNumber '{img_num}' mismatches filename stem '{expected_img_num}'"
+        )));
+    }
+    Ok(())
+}
+
 fn verify_product_xml_and_tiff(
     prod: &XmlElement,
     href: &str,
     tiff_meta: &crate::tiff_io::TiffMetadata,
-) -> Result<(String, String), S1SafeError> {
+    expected_datatake_id: u32,
+    expected_img_num: &str,
+) -> Result<(String, String, u32), S1SafeError> {
     let hdr = prod
         .child("adsHeader")
         .ok_or_else(|| S1SafeError::verify_failed(format!("{href}: missing <adsHeader>")))?;
@@ -366,6 +731,7 @@ fn verify_product_xml_and_tiff(
     let stop_time = hdr
         .child_text("stopTime")
         .ok_or_else(|| S1SafeError::verify_failed(format!("{href}: missing adsHeader/stopTime")))?;
+    verify_ads_header_identity(hdr, href, expected_datatake_id, expected_img_num)?;
 
     let img_info = prod
         .child("imageAnnotation")
@@ -393,6 +759,11 @@ fn verify_product_xml_and_tiff(
         .child_text("samplesPerBurst")
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| S1SafeError::verify_failed(format!("{href}: invalid samplesPerBurst")))?;
+    if s_b < 2 {
+        return Err(S1SafeError::verify_failed(format!(
+            "{href}: samplesPerBurst={s_b} must be >= 2"
+        )));
+    }
 
     let burst_list = st
         .child("burstList")
@@ -471,7 +842,8 @@ fn verify_product_xml_and_tiff(
         )?;
     }
 
-    // Verify geolocationGridPointList has strictly (N + 1) lines and sorted (line ASC, pixel ASC).
+    // Verify geolocationGridPointList is strictly rectangular (N + 1) x M with pixel[0]==0,
+    // pixel[M-1]==S_b-1, identical column vector across all rows, and exact line indices k*L_b.
     let geo_list = prod
         .child("geolocationGrid")
         .and_then(|gg| gg.child("geolocationGridPointList"))
@@ -493,9 +865,9 @@ fn verify_product_xml_and_tiff(
             geo_pts.len()
         )));
     }
-    let mut distinct_lines: BTreeSet<u64> = BTreeSet::new();
+    let mut rows: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut prev_key: Option<(u64, u64)> = None;
-    for pt in geo_pts {
+    for pt in &geo_pts {
         let line = pt
             .child_text("line")
             .and_then(|s| s.parse::<u64>().ok())
@@ -506,6 +878,25 @@ fn verify_product_xml_and_tiff(
             .ok_or_else(|| {
                 S1SafeError::verify_failed(format!("{href}: invalid geo point pixel"))
             })?;
+        let az_raw = pt.child_text("azimuthTime").ok_or_else(|| {
+            S1SafeError::verify_failed(format!("{href}: geo point missing azimuthTime"))
+        })?;
+        UtcTimestamp::parse(&az_raw).map_err(|e| {
+            S1SafeError::verify_failed(format!(
+                "{href}: invalid geo point azimuthTime '{az_raw}': {e}"
+            ))
+        })?;
+        let srt = pt
+            .child_text("slantRangeTime")
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or_else(|| {
+                S1SafeError::verify_failed(format!("{href}: invalid geo point slantRangeTime"))
+            })?;
+        if !srt.is_finite() {
+            return Err(S1SafeError::verify_failed(format!(
+                "{href}: non-finite geo point slantRangeTime"
+            )));
+        }
         if let Some(prev) = prev_key {
             if (line, pixel) <= prev {
                 return Err(S1SafeError::verify_failed(format!(
@@ -515,17 +906,60 @@ fn verify_product_xml_and_tiff(
             }
         }
         prev_key = Some((line, pixel));
-        distinct_lines.insert(line);
+        rows.entry(line).or_default().push(pixel);
     }
-    let expected_geo_lines = bursts.len() + 1;
-    if distinct_lines.len() != expected_geo_lines {
+
+    let expected_geo_lines: Vec<u64> = (0..=bursts.len())
+        .map(|k| (k as u64) * u64::from(l_b))
+        .collect();
+    let actual_geo_lines: Vec<u64> = rows.keys().copied().collect();
+    if actual_geo_lines != expected_geo_lines {
         return Err(S1SafeError::verify_failed(format!(
-            "{href}: geolocationGrid has {} distinct lines, expected N+1={expected_geo_lines}",
-            distinct_lines.len()
+            "{href}: geolocationGrid lines {:?} != expected {:?}",
+            actual_geo_lines, expected_geo_lines
         )));
     }
 
-    Ok((start_time, stop_time))
+    let expected_last_px = u64::from(s_b - 1);
+    let mut reference_cols: Option<&[u64]> = None;
+    for (line, cols) in &rows {
+        if cols.len() < 2 {
+            return Err(S1SafeError::verify_failed(format!(
+                "{href}: geolocationGrid row line={line} has fewer than 2 columns"
+            )));
+        }
+        if cols[0] != 0 || cols[cols.len() - 1] != expected_last_px {
+            return Err(S1SafeError::verify_failed(format!(
+                "{href}: geolocationGrid row line={line} pixel span [{}..={}] must cover [0..={expected_last_px}]",
+                cols[0],
+                cols[cols.len() - 1]
+            )));
+        }
+        if let Some(ref_cols) = reference_cols {
+            if cols.as_slice() != ref_cols {
+                return Err(S1SafeError::verify_failed(format!(
+                    "{href}: non-rectangular geolocationGrid at line={line}: columns {:?} != {:?}",
+                    cols, ref_cols
+                )));
+            }
+        } else {
+            reference_cols = Some(cols.as_slice());
+        }
+    }
+
+    if let Some(tiepoints) = &tiff_meta.model_tiepoints {
+        let expected_tp_len = geo_pts.len() * 6;
+        if tiepoints.len() != expected_tp_len {
+            return Err(S1SafeError::verify_failed(format!(
+                "{href}: TIFF ModelTiepointTag has {} values, expected {} (6 * {} geolocationGrid points)",
+                tiepoints.len(),
+                expected_tp_len,
+                geo_pts.len()
+            )));
+        }
+    }
+
+    Ok((start_time, stop_time, s_b))
 }
 
 fn verify_strictly_monotonic_timestamps(
@@ -573,11 +1007,13 @@ fn verify_strictly_monotonic_timestamps(
     Ok(())
 }
 
-fn verify_sibling_ads_times(
+fn verify_sibling_ads_header(
     xml: &XmlElement,
     href: &str,
     expected_start: &str,
     expected_stop: &str,
+    expected_datatake_id: u32,
+    expected_img_num: &str,
 ) -> Result<(), S1SafeError> {
     let hdr = xml
         .child("adsHeader")
@@ -589,10 +1025,91 @@ fn verify_sibling_ads_times(
             "{href}: adsHeader startTime/stopTime ({start}..{stop}) mismatches product ({expected_start}..{expected_stop})"
         )));
     }
+    verify_ads_header_identity(hdr, href, expected_datatake_id, expected_img_num)?;
     Ok(())
 }
 
-fn verify_calibration_xml(cal: &XmlElement, href: &str) -> Result<(), S1SafeError> {
+fn verify_pixel_vector_coverage(
+    item: &XmlElement,
+    context: &str,
+    samples_per_burst: u32,
+    lut_tags: &[&str],
+) -> Result<(), S1SafeError> {
+    let px_el = item
+        .child("pixel")
+        .ok_or_else(|| S1SafeError::verify_failed(format!("{context}: missing <pixel>")))?;
+    let pixels: Vec<u64> = px_el
+        .text_content()
+        .split_whitespace()
+        .map(|tok| {
+            tok.parse::<u64>().map_err(|_| {
+                S1SafeError::verify_failed(format!("{context}: invalid pixel value '{tok}'"))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if pixels.is_empty() {
+        return Err(S1SafeError::verify_failed(format!(
+            "{context}: empty <pixel> vector"
+        )));
+    }
+    if let Some(cnt_s) = px_el.attr("count") {
+        let cnt = cnt_s.parse::<usize>().map_err(|_| {
+            S1SafeError::verify_failed(format!("{context}: invalid pixel/@count '{cnt_s}'"))
+        })?;
+        if cnt != pixels.len() {
+            return Err(S1SafeError::verify_failed(format!(
+                "{context}: pixel/@count={cnt} != actual {}",
+                pixels.len()
+            )));
+        }
+    }
+    let expected_last = u64::from(samples_per_burst.saturating_sub(1));
+    if pixels[0] != 0 || pixels[pixels.len() - 1] != expected_last {
+        return Err(S1SafeError::verify_failed(format!(
+            "{context}: <pixel> span [{}..={}] must cover [0..={expected_last}]",
+            pixels[0],
+            pixels[pixels.len() - 1]
+        )));
+    }
+    for win in pixels.windows(2) {
+        if win[1] <= win[0] {
+            return Err(S1SafeError::verify_failed(format!(
+                "{context}: <pixel> vector is not strictly increasing ({} -> {})",
+                win[0], win[1]
+            )));
+        }
+    }
+    for &lut_tag in lut_tags {
+        if let Some(lut_el) = item.child(lut_tag) {
+            let vals_len = lut_el.text_content().split_whitespace().count();
+            if vals_len != pixels.len() {
+                return Err(S1SafeError::verify_failed(format!(
+                    "{context}: <{lut_tag}> length {vals_len} != <pixel> length {}",
+                    pixels.len()
+                )));
+            }
+            if let Some(cnt_s) = lut_el.attr("count") {
+                let cnt = cnt_s.parse::<usize>().map_err(|_| {
+                    S1SafeError::verify_failed(format!(
+                        "{context}: invalid {lut_tag}/@count '{cnt_s}'"
+                    ))
+                })?;
+                if cnt != vals_len {
+                    return Err(S1SafeError::verify_failed(format!(
+                        "{context}: {lut_tag}/@count={cnt} != actual {vals_len}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_calibration_xml(
+    cal: &XmlElement,
+    href: &str,
+    samples_per_burst: u32,
+) -> Result<(), S1SafeError> {
     let list = cal.child("calibrationVectorList").ok_or_else(|| {
         S1SafeError::verify_failed(format!("{href}: missing <calibrationVectorList>"))
     })?;
@@ -609,7 +1126,7 @@ fn verify_calibration_xml(cal: &XmlElement, href: &str) -> Result<(), S1SafeErro
         }
     }
     let mut prev_line: Option<u64> = None;
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
         let line = item
             .child_text("line")
             .and_then(|s| s.parse::<u64>().ok())
@@ -624,6 +1141,69 @@ fn verify_calibration_xml(cal: &XmlElement, href: &str) -> Result<(), S1SafeErro
             }
         }
         prev_line = Some(line);
+        verify_pixel_vector_coverage(
+            item,
+            &format!("{href}/calibrationVector[{idx}]"),
+            samples_per_burst,
+            &["sigmaNought", "betaNought", "gamma", "dn"],
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_noise_xml(
+    noise: &XmlElement,
+    href: &str,
+    samples_per_burst: u32,
+) -> Result<(), S1SafeError> {
+    let mut found_range_list = false;
+    for (list_tag, item_tag, lut_tag) in [
+        ("noiseVectorList", "noiseVector", "noiseLut"),
+        ("noiseRangeVectorList", "noiseRangeVector", "noiseRangeLut"),
+    ] {
+        if let Some(list) = noise.child(list_tag) {
+            found_range_list = true;
+            let items: Vec<&XmlElement> = list.children_named(item_tag).collect();
+            if let Some(cnt_s) = list.attr("count") {
+                let cnt = cnt_s.parse::<usize>().map_err(|_| {
+                    S1SafeError::verify_failed(format!("{href}: invalid {list_tag}/@count"))
+                })?;
+                if cnt != items.len() {
+                    return Err(S1SafeError::verify_failed(format!(
+                        "{href}: {list_tag} @count={cnt} != actual {}",
+                        items.len()
+                    )));
+                }
+            }
+            let mut prev_line: Option<u64> = None;
+            for (idx, item) in items.iter().enumerate() {
+                let line = item
+                    .child_text("line")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        S1SafeError::verify_failed(format!("{href}: {item_tag} missing <line>"))
+                    })?;
+                if let Some(prev) = prev_line {
+                    if line <= prev {
+                        return Err(S1SafeError::verify_failed(format!(
+                            "{href}: {list_tag} non-monotonic or duplicate line {prev} -> {line}"
+                        )));
+                    }
+                }
+                prev_line = Some(line);
+                verify_pixel_vector_coverage(
+                    item,
+                    &format!("{href}/{item_tag}[{idx}]"),
+                    samples_per_burst,
+                    &[lut_tag],
+                )?;
+            }
+        }
+    }
+    if !found_range_list {
+        return Err(S1SafeError::verify_failed(format!(
+            "{href}: missing <noiseVectorList> or <noiseRangeVectorList>"
+        )));
     }
     Ok(())
 }

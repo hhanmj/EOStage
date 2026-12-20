@@ -18,7 +18,7 @@ pub use error::S1SafeError;
 pub use manifest::{
     build_manifest_safe_bytes, build_map_overlay_kml_bytes, compute_product_footprint,
     crc16_ccitt_false, format_safe_dir_name, format_stream_stem, validate_posix_relative_href,
-    FootprintCorners, ManifestFileEntry, ManifestSpec,
+    FootprintCorners, ManifestFileEntry, ManifestSpec, MAX_MISSION_DATA_TAKE_ID,
 };
 pub use planner::{
     parse_asf_burst_xml_file, parse_asf_burst_xml_reader, plan_burst_topology,

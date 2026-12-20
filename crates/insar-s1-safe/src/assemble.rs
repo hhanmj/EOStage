@@ -10,6 +10,7 @@ use crate::error::S1SafeError;
 use crate::manifest::{
     build_manifest_safe_bytes, build_map_overlay_kml_bytes, compute_product_footprint,
     crc16_ccitt_false, format_safe_dir_name, format_stream_stem, ManifestFileEntry, ManifestSpec,
+    MAX_MISSION_DATA_TAKE_ID,
 };
 use crate::planner::{PlannedSwathGroup, TopologyPlan};
 use crate::stitch::{compute_stitched_grid, stitch_bursts_to_tiff, StitchOptions};
@@ -87,6 +88,15 @@ pub fn assemble_safe_product(
     let first_burst = first_group.bursts.first().ok_or(S1SafeError::EmptyInput)?;
     let platform = first_group.group_key.platform;
     let mission_data_take_id = first_group.group_key.mission_data_take_id;
+    if mission_data_take_id > MAX_MISSION_DATA_TAKE_ID {
+        return Err(S1SafeError::InvalidBurstParameter {
+            field: "mission_data_take_id".to_string(),
+            value: mission_data_take_id.to_string(),
+            reason: format!(
+                "exceeds ESA PSD 24-bit limit 0x{MAX_MISSION_DATA_TAKE_ID:06X} ({MAX_MISSION_DATA_TAKE_ID})"
+            ),
+        });
+    }
     let pass_direction = first_burst.metadata.pass_direction;
 
     let mut min_orbit = u32::MAX;
@@ -205,9 +215,11 @@ fn assemble_inside_staging(
     let mut product_start: Option<UtcTimestamp> = None;
     let mut product_stop: Option<UtcTimestamp> = None;
     let mut ipf_software: Option<SourceIpfSoftware> = None;
+    let mut nssdc_identifier: Option<String> = None;
     let mut relative_orbit_start: Option<u32> = None;
     let mut relative_orbit_stop: Option<u32> = None;
     let mut cycle_number: Option<u32> = None;
+    let ascending_node_time = ordered_groups.first().map(|g| g.anchor_ascending_node_time);
 
     for (idx, group) in ordered_groups.iter().enumerate() {
         let img_num = u16::try_from(idx + 1).map_err(|_| S1SafeError::overflow("image number"))?;
@@ -236,7 +248,7 @@ fn assemble_inside_staging(
             group.group_key.absolute_orbit,
             mission_data_take_id,
             img_num,
-        );
+        )?;
 
         let meas_rel = format!("measurement/{stem}.tiff");
         let prod_rel = format!("annotation/{stem}.xml");
@@ -255,7 +267,7 @@ fn assemble_inside_staging(
         let stitch_report =
             stitch_bursts_to_tiff(&burst_metas, &staging_dir.join(&meas_rel), &stitch_opts)?;
 
-        // Reconstruct sibling XMLs with exact byteOffset[k] & Welford imageStatistics.
+        // Reconstruct sibling XMLs with exact byteOffset[k], imageNumber & Welford imageStatistics.
         let xml_paths = StreamXmlPaths {
             product_xml: staging_dir.join(&prod_rel),
             calibration_xml: staging_dir.join(&cal_rel),
@@ -266,11 +278,15 @@ fn assemble_inside_staging(
             group,
             &stitch_report.grid,
             stitch_report.image_statistics,
+            img_num,
             &xml_paths,
         )?;
 
         if ipf_software.is_none() {
             ipf_software = recon.manifest_hints.ipf_software.clone();
+        }
+        if nssdc_identifier.is_none() {
+            nssdc_identifier = recon.manifest_hints.nssdc_identifier.clone();
         }
         if relative_orbit_start.is_none() {
             relative_orbit_start = recon
@@ -292,8 +308,25 @@ fn assemble_inside_staging(
         let cal_href = format!("./{cal_rel}");
         let noise_href = format!("./{noise_rel}");
 
+        let meas_obj_id = format!("s1Level1Measurement_{sw_tag}_{pol_tag}_{img_num:03}");
+        let prod_obj_id = format!("s1Level1Product_{sw_tag}_{pol_tag}_{img_num:03}");
+        let cal_obj_id = format!("s1Level1Calibration_{sw_tag}_{pol_tag}_{img_num:03}");
+        let noise_obj_id = format!("s1Level1Noise_{sw_tag}_{pol_tag}_{img_num:03}");
+        let rfi_obj_id = format!("s1Level1Rfi_{sw_tag}_{pol_tag}_{img_num:03}");
+
+        let prod_dmd_id = format!("{prod_obj_id}Annotation");
+        let noise_dmd_id = format!("{noise_obj_id}Annotation");
+        let cal_dmd_id = format!("{cal_obj_id}Annotation");
+        let rfi_dmd_id = format!("{rfi_obj_id}Annotation");
+
+        let mut meas_dmd_ids = vec![prod_dmd_id.clone(), noise_dmd_id.clone()];
+        if recon.rfi.is_some() {
+            meas_dmd_ids.push(rfi_dmd_id.clone());
+        }
+        meas_dmd_ids.push(cal_dmd_id.clone());
+
         manifest_files.push(ManifestFileEntry {
-            object_id: format!("s1Level1MeasurementSchema_{sw_tag}_{pol_tag}_{img_num:03}"),
+            object_id: meas_obj_id,
             mime_type: "application/octet-stream".to_string(),
             href: meas_href.clone(),
             size_bytes: stitch_report.file_size_bytes,
@@ -303,10 +336,12 @@ fn assemble_inside_staging(
                 "SLC Measurement Data ({} {})",
                 group.group_key.subswath, group.group_key.polarization
             ),
-            rep_id: Some("s1Level1MeasurementRep".to_string()),
+            rep_id: Some("s1Level1MeasurementSchema".to_string()),
+            dmd_ids: meas_dmd_ids,
+            annotation_dmd_id: None,
         });
         manifest_files.push(ManifestFileEntry {
-            object_id: format!("s1Level1ProductSchema_{sw_tag}_{pol_tag}_{img_num:03}"),
+            object_id: prod_obj_id,
             mime_type: "text/xml".to_string(),
             href: prod_href.clone(),
             size_bytes: recon.product.size_bytes,
@@ -316,10 +351,12 @@ fn assemble_inside_staging(
                 "Product Annotation ({} {})",
                 group.group_key.subswath, group.group_key.polarization
             ),
-            rep_id: Some("s1Level1ProductRep".to_string()),
+            rep_id: Some("s1Level1ProductSchema".to_string()),
+            dmd_ids: Vec::new(),
+            annotation_dmd_id: Some(prod_dmd_id),
         });
         manifest_files.push(ManifestFileEntry {
-            object_id: format!("s1Level1CalibrationSchema_{sw_tag}_{pol_tag}_{img_num:03}"),
+            object_id: cal_obj_id,
             mime_type: "text/xml".to_string(),
             href: cal_href.clone(),
             size_bytes: recon.calibration.size_bytes,
@@ -329,10 +366,12 @@ fn assemble_inside_staging(
                 "Calibration Annotation ({} {})",
                 group.group_key.subswath, group.group_key.polarization
             ),
-            rep_id: Some("s1Level1CalibrationRep".to_string()),
+            rep_id: Some("s1Level1CalibrationSchema".to_string()),
+            dmd_ids: Vec::new(),
+            annotation_dmd_id: Some(cal_dmd_id),
         });
         manifest_files.push(ManifestFileEntry {
-            object_id: format!("s1Level1NoiseSchema_{sw_tag}_{pol_tag}_{img_num:03}"),
+            object_id: noise_obj_id,
             mime_type: "text/xml".to_string(),
             href: noise_href.clone(),
             size_bytes: recon.noise.size_bytes,
@@ -342,13 +381,15 @@ fn assemble_inside_staging(
                 "Noise Annotation ({} {})",
                 group.group_key.subswath, group.group_key.polarization
             ),
-            rep_id: Some("s1Level1NoiseRep".to_string()),
+            rep_id: Some("s1Level1NoiseSchema".to_string()),
+            dmd_ids: Vec::new(),
+            annotation_dmd_id: Some(noise_dmd_id),
         });
 
         let rfi_href = if let Some(rfi_digest) = &recon.rfi {
             let h = format!("./{rfi_rel}");
             manifest_files.push(ManifestFileEntry {
-                object_id: format!("s1Level1RfiSchema_{sw_tag}_{pol_tag}_{img_num:03}"),
+                object_id: rfi_obj_id,
                 mime_type: "text/xml".to_string(),
                 href: h.clone(),
                 size_bytes: rfi_digest.size_bytes,
@@ -358,7 +399,9 @@ fn assemble_inside_staging(
                     "RFI Annotation ({} {})",
                     group.group_key.subswath, group.group_key.polarization
                 ),
-                rep_id: Some("s1Level1RfiRep".to_string()),
+                rep_id: Some("s1Level1RfiSchema".to_string()),
+                dmd_ids: Vec::new(),
+                annotation_dmd_id: Some(rfi_dmd_id),
             });
             Some(h)
         } else {
@@ -402,13 +445,15 @@ fn assemble_inside_staging(
         write_bytes_with_md5(&staging_dir.join("preview/map-overlay.kml"), &kml_bytes)?;
     manifest_files.push(ManifestFileEntry {
         object_id: "mapOverlay".to_string(),
-        mime_type: "application/vnd.google-earth.kml+xml".to_string(),
+        mime_type: "text/xml".to_string(),
         href: "./preview/map-overlay.kml".to_string(),
         size_bytes: kml_digest.size_bytes,
         md5_hex: kml_digest.md5_hex,
-        unit_type: "Measurement Data Unit".to_string(),
+        unit_type: "Metadata Unit".to_string(),
         text_info: "Map Overlay KML".to_string(),
-        rep_id: Some("mapOverlayRep".to_string()),
+        rep_id: Some("s1Level1MapOverlaySchema".to_string()),
+        dmd_ids: Vec::new(),
+        annotation_dmd_id: None,
     });
 
     let resolved_ipf = ipf_software.unwrap_or_else(|| SourceIpfSoftware {
@@ -418,12 +463,14 @@ fn assemble_inside_staging(
 
     let manifest_spec = ManifestSpec {
         platform,
+        nssdc_identifier,
         polarization_class,
         emitted_subswaths,
         emitted_polarizations,
         pass_direction,
         start_time,
         stop_time,
+        ascending_node_time,
         absolute_orbit_start,
         absolute_orbit_stop,
         relative_orbit_start,
@@ -448,7 +495,7 @@ fn assemble_inside_staging(
         absolute_orbit_start,
         mission_data_take_id,
         crc16,
-    );
+    )?;
     let final_safe_dir = output_parent_dir.join(&safe_dir_name);
 
     // Refuse to overwrite an existing .SAFE directory.

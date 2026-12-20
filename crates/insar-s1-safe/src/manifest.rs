@@ -26,7 +26,24 @@ pub fn crc16_ccitt_false(data: &[u8]) -> u16 {
     crc
 }
 
-/// Formats the canonical ESA Sentinel-1 `.SAFE` directory name with exact CRC-16 suffix.
+/// ESA Sentinel-1 PSD 24-bit maximum `missionDataTakeId` (6-digit hex `FFFFFF`).
+pub const MAX_MISSION_DATA_TAKE_ID: u32 = 0xFF_FFFF;
+
+fn validate_mission_data_take_id(mission_data_take_id: u32) -> Result<(), S1SafeError> {
+    if mission_data_take_id > MAX_MISSION_DATA_TAKE_ID {
+        return Err(S1SafeError::InvalidBurstParameter {
+            field: "mission_data_take_id".to_string(),
+            value: mission_data_take_id.to_string(),
+            reason: format!(
+                "exceeds ESA PSD 24-bit limit 0x{MAX_MISSION_DATA_TAKE_ID:06X} ({MAX_MISSION_DATA_TAKE_ID})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Formats the canonical ESA Sentinel-1 `.SAFE` directory name with 6-digit uppercase hex
+/// `missionDataTakeId` and exact CRC-16/CCITT-FALSE suffix.
 pub fn format_safe_dir_name(
     platform: Platform,
     polarization_class: PolarizationClass,
@@ -35,9 +52,10 @@ pub fn format_safe_dir_name(
     absolute_orbit: u32,
     mission_data_take_id: u32,
     crc16: u16,
-) -> String {
-    format!(
-        "{}_IW_SLC__{}_{}_{}_{:06}_{:06}_{:04X}.SAFE",
+) -> Result<String, S1SafeError> {
+    validate_mission_data_take_id(mission_data_take_id)?;
+    Ok(format!(
+        "{}_IW_SLC__{}_{}_{}_{:06}_{:06X}_{:04X}.SAFE",
         platform.as_str(),
         polarization_class.as_str(),
         start_time.format_compact_utc(),
@@ -45,10 +63,11 @@ pub fn format_safe_dir_name(
         absolute_orbit,
         mission_data_take_id,
         crc16
-    )
+    ))
 }
 
-/// Formats the canonical lowercase stem shared by a stream's measurement TIFF and annotation XMLs.
+/// Formats the canonical lowercase stem shared by a stream's measurement TIFF and annotation XMLs,
+/// using 6-digit lowercase hex `missionDataTakeId`.
 #[allow(clippy::too_many_arguments)]
 pub fn format_stream_stem(
     platform: Platform,
@@ -59,9 +78,10 @@ pub fn format_stream_stem(
     absolute_orbit: u32,
     mission_data_take_id: u32,
     image_number: u16,
-) -> String {
-    format!(
-        "{}-{}-slc-{}-{}-{}-{:06}-{:06}-{:03}",
+) -> Result<String, S1SafeError> {
+    validate_mission_data_take_id(mission_data_take_id)?;
+    Ok(format!(
+        "{}-{}-slc-{}-{}-{}-{:06}-{:06x}-{:03}",
         platform.lower_str(),
         subswath.lower_str(),
         polarization.lower_str(),
@@ -70,7 +90,7 @@ pub fn format_stream_stem(
         absolute_orbit,
         mission_data_take_id,
         image_number
-    )
+    ))
 }
 
 /// True 4-corner geographic footprint ordered clockwise/counter-clockwise per ESA PSD:
@@ -232,18 +252,24 @@ pub struct ManifestFileEntry {
     pub unit_type: String,
     pub text_info: String,
     pub rep_id: Option<String>,
+    /// Per-unit `dmdID` references (carried on `Measurement Data Unit`s; empty on `Metadata Unit`s).
+    pub dmd_ids: Vec<String>,
+    /// Optional DMD `<metadataObject ID="...">` emitted in `<metadataSection>` pointing to `object_id`.
+    pub annotation_dmd_id: Option<String>,
 }
 
 /// Complete specification for generating `manifest.safe`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestSpec {
     pub platform: Platform,
+    pub nssdc_identifier: Option<String>,
     pub polarization_class: PolarizationClass,
     pub emitted_subswaths: BTreeSet<Subswath>,
     pub emitted_polarizations: BTreeSet<Polarization>,
     pub pass_direction: PassDirection,
     pub start_time: UtcTimestamp,
     pub stop_time: UtcTimestamp,
+    pub ascending_node_time: Option<UtcTimestamp>,
     pub absolute_orbit_start: u32,
     pub absolute_orbit_stop: u32,
     pub relative_orbit_start: Option<u32>,
@@ -292,6 +318,8 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
         return Err(S1SafeError::EmptyInput);
     }
 
+    validate_mission_data_take_id(spec.mission_data_take_id)?;
+
     // Validate polarization class synchronization before emitting XML.
     let expected_class = PolarizationClass::from_polarizations(spec.emitted_polarizations.iter())?;
     if expected_class != spec.polarization_class {
@@ -334,6 +362,7 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
         "http://www.esa.int/safe/sentinel-1.0/sentinel-1/sar/level-1",
     );
     xfdu.set_attr("xmlns:gml", "http://www.opengis.net/gml");
+    xfdu.set_attr("xmlns:gx", "http://www.google.com/kml/ext/2.2");
 
     let common_dmd = "acquisitionPeriod platform measurementOrbitReference measurementFrameSet generalProductInformation";
 
@@ -349,7 +378,9 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
         let mut cu = XmlElement::new("xfdu:contentUnit");
         cu.set_attr("unitType", &entry.unit_type);
         cu.set_attr("textInfo", &entry.text_info);
-        cu.set_attr("dmdID", common_dmd);
+        if !entry.dmd_ids.is_empty() {
+            cu.set_attr("dmdID", entry.dmd_ids.join(" "));
+        }
         if let Some(rep_id) = &entry.rep_id {
             cu.set_attr("repID", rep_id);
         }
@@ -380,6 +411,7 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
     // 2c. platform (swaths pruned to ONLY emitted subswaths)
     meta_section.push_child(build_platform_metadata_object(
         spec.platform,
+        spec.nssdc_identifier.as_deref(),
         &spec.emitted_subswaths,
     ));
 
@@ -395,7 +427,21 @@ pub fn build_manifest_safe_bytes(spec: &ManifestSpec) -> Result<Vec<u8>, S1SafeE
     // 2f. measurementFrameSet (4-corner GML footprint)
     meta_section.push_child(build_frame_set_metadata_object(&spec.footprint));
 
-    // 2g. Representation metadata objects referenced by repID (zero dangling IDs)
+    // 2g. Per-annotation DMD entries linking Measurement Data Units to their sibling XMLs
+    for entry in &spec.files {
+        if let Some(dmd_id) = &entry.annotation_dmd_id {
+            let mut dmd_obj = XmlElement::new("metadataObject");
+            dmd_obj.set_attr("ID", dmd_id);
+            dmd_obj.set_attr("classification", "DESCRIPTION");
+            dmd_obj.set_attr("category", "DMD");
+            let mut ptr = XmlElement::new("dataObjectPointer");
+            ptr.set_attr("dataObjectID", &entry.object_id);
+            dmd_obj.push_child(ptr);
+            meta_section.push_child(dmd_obj);
+        }
+    }
+
+    // 2h. Representation metadata objects referenced by repID (zero dangling IDs)
     let mut emitted_rep_ids: BTreeSet<&str> = BTreeSet::new();
     for entry in &spec.files {
         if let Some(rep_id) = entry.rep_id.as_deref() {
@@ -518,10 +564,14 @@ fn build_acquisition_period_metadata_object(
 
 fn build_platform_metadata_object(
     platform: Platform,
+    nssdc_identifier: Option<&str>,
     emitted_subswaths: &BTreeSet<Subswath>,
 ) -> XmlElement {
     let mut plat = XmlElement::new("safe:platform");
-    plat.set_child_text("safe:nssdcIdentifier", platform.nssdc_id());
+    plat.set_child_text(
+        "safe:nssdcIdentifier",
+        nssdc_identifier.unwrap_or_else(|| platform.nssdc_id()),
+    );
     plat.set_child_text("safe:familyName", "SENTINEL-1");
     plat.set_child_text("safe:number", platform.platform_number());
 
@@ -607,6 +657,9 @@ fn build_orbit_reference_metadata_object(spec: &ManifestSpec) -> XmlElement {
     let mut ext = XmlElement::new("safe:extension");
     let mut props = XmlElement::new("s1:orbitProperties");
     props.set_child_text("s1:pass", spec.pass_direction.as_str().to_ascii_uppercase());
+    if let Some(anx_time) = spec.ascending_node_time {
+        props.set_child_text("s1:ascendingNodeTime", anx_time.format_iso_micros());
+    }
     ext.push_child(props);
     orb.push_child(ext);
 

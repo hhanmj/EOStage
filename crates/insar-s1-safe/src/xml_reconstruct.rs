@@ -397,6 +397,7 @@ pub struct SourceIpfSoftware {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceManifestHints {
     pub ipf_software: Option<SourceIpfSoftware>,
+    pub nssdc_identifier: Option<String>,
     pub relative_orbit_start: Option<u32>,
     pub relative_orbit_stop: Option<u32>,
     pub cycle_number: Option<u32>,
@@ -446,7 +447,7 @@ struct ResolvedBurstSource {
     orig_lines_per_burst: u32,
 }
 
-/// Pre-computes stream timing (`start_time`, `stop_time`), remapped `(N + 1)`-line
+/// Pre-computes stream timing (`start_time`, `stop_time`), remapped rectangular `(N + 1) x M`
 /// `geolocationGrid` points, and TIFF `ModelTiepointTag (33922)` values before stitching.
 pub fn precompute_stream_geogrid_and_timing(
     group: &PlannedSwathGroup,
@@ -469,7 +470,7 @@ pub fn precompute_stream_geogrid_and_timing(
         .azimuth_time
         .add_seconds(f64::from(grid.lines_per_burst.saturating_sub(1)) * az_interval)?;
 
-    let (_, geo_points) = remap_geolocation_grid(group, &sources, grid)?;
+    let (_, geo_points) = remap_geolocation_grid(group, &sources, grid, az_interval)?;
     let mut tiepoints = Vec::with_capacity(geo_points.len() * 6);
     for pt in &geo_points {
         tiepoints.push(pt.pixel as f64);
@@ -489,6 +490,7 @@ pub fn reconstruct_stream_xmls(
     group: &PlannedSwathGroup,
     grid: &StitchedGridLayout,
     image_statistics: ImageStatistics,
+    image_number: u16,
     paths: &StreamXmlPaths,
 ) -> Result<ReconstructedStreamXmls, S1SafeError> {
     if group.bursts.is_empty() {
@@ -519,13 +521,13 @@ pub fn reconstruct_stream_xmls(
     // Strip ASF wrapper attributes like source_filename on root <product>.
     product_el.attrs.retain(|(k, _)| k != "source_filename");
 
-    sync_ads_header(&mut product_el, group, &start_iso, &stop_iso);
+    sync_ads_header(&mut product_el, group, &start_iso, &stop_iso, image_number);
 
     // Remap 1: swathTiming/burstList
     remap_swath_timing(&mut product_el, group, &sources, grid)?;
 
     // Remap 2: geolocationGrid/geolocationGridPointList
-    let (geo_list_el, geo_points) = remap_geolocation_grid(group, &sources, grid)?;
+    let (geo_list_el, geo_points) = remap_geolocation_grid(group, &sources, grid, az_interval)?;
     if let Some(geo_grid) = product_el.child_mut("geolocationGrid") {
         replace_or_insert_child(geo_grid, "geolocationGridPointList", geo_list_el);
     } else {
@@ -545,25 +547,33 @@ pub fn reconstruct_stream_xmls(
     )?;
     update_burst_weighted_platform_heading(&mut product_el, &sources);
 
-    // Remap 5: orbitList, attitudeList, dcEstimateList, azimuthFmRateList, antennaPatternList
+    // Remap 5: orbitList, attitudeList, terrainHeightList, dcEstimateList, azimuthFmRateList, antennaPatternList
     merge_general_annotation_lists(&mut product_el, &sources, start_time, stop_time)?;
     merge_doppler_and_antenna_lists(&mut product_el, &sources, start_time, stop_time)?;
 
     let product_digest = write_xml_file_with_md5(&paths.product_xml, &product_el)?;
 
     // 2. Reconstruct <calibration> XML (Remap 4)
-    let cal_el = reconstruct_calibration_xml(group, &sources, grid, &start_iso, &stop_iso)?;
+    let cal_el =
+        reconstruct_calibration_xml(group, &sources, grid, &start_iso, &stop_iso, image_number)?;
     let calibration_digest = write_xml_file_with_md5(&paths.calibration_xml, &cal_el)?;
 
     // 3. Reconstruct <noise> XML (Remap 4: both pre-IPF-2.90 and IPF >= 2.90)
-    let noise_el = reconstruct_noise_xml(group, &sources, grid, &start_iso, &stop_iso)?;
+    let noise_el =
+        reconstruct_noise_xml(group, &sources, grid, &start_iso, &stop_iso, image_number)?;
     let noise_digest = write_xml_file_with_md5(&paths.noise_xml, &noise_el)?;
 
     // 4. Reconstruct conditional <rfi> XML (ONLY when <rfi> exists in source XML!)
     let has_rfi = sources.iter().any(|s| s.rfi.is_some());
     let rfi_digest = if has_rfi {
         let rfi_el = reconstruct_rfi_xml(
-            group, &sources, &start_iso, &stop_iso, start_time, stop_time,
+            group,
+            &sources,
+            &start_iso,
+            &stop_iso,
+            image_number,
+            start_time,
+            stop_time,
         )?;
         Some(write_xml_file_with_md5(&paths.rfi_xml, &rfi_el)?)
     } else {
@@ -602,14 +612,15 @@ fn load_stream_sources(group: &PlannedSwathGroup) -> Result<Vec<ResolvedBurstSou
         let sw = group.group_key.subswath;
         let pol = group.group_key.polarization;
 
-        let product = select_matching_subtree(doc, "product", sw, pol, xml_path)?
-            .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
-                field: format!("product[{sw}/{pol}] in '{}'", xml_path.display()),
-            })?
-            .clone();
-        let calibration = select_matching_subtree(doc, "calibration", sw, pol, xml_path)?.cloned();
-        let noise = select_matching_subtree(doc, "noise", sw, pol, xml_path)?.cloned();
-        let rfi = select_matching_subtree(doc, "rfi", sw, pol, xml_path)?.cloned();
+        let product =
+            select_matching_subtree(doc, "product", sw, pol, xml_path)?.ok_or_else(|| {
+                S1SafeError::MissingRequiredMetadata {
+                    field: format!("product[{sw}/{pol}] in '{}'", xml_path.display()),
+                }
+            })?;
+        let calibration = select_matching_subtree(doc, "calibration", sw, pol, xml_path)?;
+        let noise = select_matching_subtree(doc, "noise", sw, pol, xml_path)?;
+        let rfi = select_matching_subtree(doc, "rfi", sw, pol, xml_path)?;
 
         let (orig_burst_index, orig_lines_per_burst) =
             locate_burst_in_product(&product, &pb.metadata, xml_path)?;
@@ -628,23 +639,47 @@ fn load_stream_sources(group: &PlannedSwathGroup) -> Result<Vec<ResolvedBurstSou
     Ok(resolved)
 }
 
-fn select_matching_subtree<'a>(
-    doc: &'a XmlElement,
+/// Unwraps real ASF `<content>` wrappers on `<product>`, `<calibration>`, `<noise>`, `<rfi>`.
+///
+/// Supports all three layouts:
+/// - `<tag><adsHeader>...</adsHeader>...</tag>`
+/// - `<tag><swath>...</swath><polarisation>...</polarisation><content><adsHeader>...</adsHeader>...</content></tag>`
+/// - `<tag><content><tag><adsHeader>...</adsHeader>...</tag></content></tag>`
+fn unwrap_esa_payload<'a>(el: &'a XmlElement, tag_name: &str) -> Option<&'a XmlElement> {
+    if el.child("adsHeader").is_some() {
+        return Some(el);
+    }
+    if let Some(content) = el.child("content") {
+        if content.child("adsHeader").is_some() {
+            return Some(content);
+        }
+        if let Some(inner) = content.child(tag_name) {
+            if inner.child("adsHeader").is_some() {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+fn select_matching_subtree(
+    doc: &XmlElement,
     tag_name: &str,
     want_sw: Subswath,
     want_pol: Polarization,
     xml_path: &Path,
-) -> Result<Option<&'a XmlElement>, S1SafeError> {
+) -> Result<Option<XmlElement>, S1SafeError> {
     let mut candidates = Vec::new();
     doc.collect_subtrees(tag_name, &mut candidates);
     if candidates.is_empty() {
         return Ok(None);
     }
 
-    let mut matched: Vec<&'a XmlElement> = candidates
+    let mut matched: Vec<&XmlElement> = candidates
         .into_iter()
-        .filter(|el| {
-            let Some(hdr) = el.child("adsHeader") else {
+        .filter_map(|el| unwrap_esa_payload(el, tag_name))
+        .filter(|payload| {
+            let Some(hdr) = payload.child("adsHeader") else {
                 return false;
             };
             let sw_ok = hdr
@@ -671,7 +706,21 @@ fn select_matching_subtree<'a>(
             ),
         });
     }
-    Ok(matched.pop())
+
+    let payload = matched.pop().unwrap();
+    // Construct a clean ESA root containing ONLY inner ESA payload children
+    // (stripping ASF <swath>, <polarisation>, <content>, and attributes like source_filename).
+    let mut clean = XmlElement::new(tag_name);
+    for child in &payload.children {
+        if let XmlChild::Element(sub) = child {
+            let ln = sub.local_name();
+            if ln == "swath" || ln == "polarisation" || ln == "content" {
+                continue;
+            }
+        }
+        clean.children.push(child.clone());
+    }
+    Ok(Some(clean))
 }
 
 fn locate_burst_in_product(
@@ -770,6 +819,13 @@ fn extract_manifest_hints(doc: &XmlElement) -> SourceManifestHints {
         }
     }
 
+    if let Some(nssdc) = manifest.find_descendant("nssdcIdentifier") {
+        let val = nssdc.text_content();
+        if !val.is_empty() {
+            hints.nssdc_identifier = Some(val);
+        }
+    }
+
     let mut rel_nodes = Vec::new();
     manifest.collect_subtrees("relativeOrbitNumber", &mut rel_nodes);
     for rn in rel_nodes {
@@ -796,6 +852,9 @@ fn merge_manifest_hints(sources: &[ResolvedBurstSource]) -> SourceManifestHints 
     for src in sources {
         if out.ipf_software.is_none() {
             out.ipf_software = src.manifest_hints.ipf_software.clone();
+        }
+        if out.nssdc_identifier.is_none() {
+            out.nssdc_identifier = src.manifest_hints.nssdc_identifier.clone();
         }
         if out.relative_orbit_start.is_none() {
             out.relative_orbit_start = src.manifest_hints.relative_orbit_start;
@@ -840,6 +899,7 @@ fn sync_ads_header(
     group: &PlannedSwathGroup,
     start_iso: &str,
     stop_iso: &str,
+    image_number: u16,
 ) {
     let hdr = if let Some(h) = root.child_mut("adsHeader") {
         h
@@ -863,6 +923,7 @@ fn sync_ads_header(
         "missionDataTakeId",
         group.group_key.mission_data_take_id.to_string(),
     );
+    hdr.set_child_text("imageNumber", format!("{image_number:03}"));
 }
 
 /// Mandatory Remapping 1: `swathTiming/burstList`.
@@ -961,17 +1022,280 @@ fn remap_valid_sample_array(
     Ok(vals)
 }
 
-/// Mandatory Remapping 2: `geolocationGrid/geolocationGridPointList`.
+#[derive(Debug, Clone)]
+struct GeoGridSample {
+    pixel: u64,
+    az_time: UtcTimestamp,
+    sr_time: f64,
+    latitude: f64,
+    longitude: f64,
+    height: f64,
+    incidence_angle: Option<f64>,
+    elevation_angle: Option<f64>,
+}
+
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + t * (b - a)
+}
+
+fn lerp_longitude_deg(lon0: f64, lon1: f64, t: f64) -> f64 {
+    let dlon = (lon1 - lon0 + 540.0).rem_euclid(360.0) - 180.0;
+    let raw = lon0 + t * dlon;
+    if (-180.0..=180.0).contains(&raw) {
+        raw
+    } else {
+        (raw + 180.0).rem_euclid(360.0) - 180.0
+    }
+}
+
+fn lerp_opt_f64(a: Option<f64>, b: Option<f64>, t: f64) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(lerp_f64(x, y, t)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn parse_geo_row_samples(
+    points: &[&XmlElement],
+    want_line: u64,
+    delta_samples_left: u64,
+    fallback_az_time: UtcTimestamp,
+    t_r_min: f64,
+    range_sampling_rate: f64,
+) -> Result<Vec<GeoGridSample>, S1SafeError> {
+    let mut row_map: BTreeMap<u64, GeoGridSample> = BTreeMap::new();
+    for &pt in points {
+        let Some(line) = pt.child_text("line").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if line != want_line {
+            continue;
+        }
+        let Some(old_px) = pt.child_text("pixel").and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let new_px = old_px + delta_samples_left;
+        let lat = pt
+            .child_text("latitude")
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
+                field: "geolocationGridPoint/latitude".to_string(),
+            })?;
+        let lon = pt
+            .child_text("longitude")
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
+                field: "geolocationGridPoint/longitude".to_string(),
+            })?;
+        let height = pt
+            .child_text("height")
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let az_time = pt
+            .child_text("azimuthTime")
+            .and_then(|s| UtcTimestamp::parse(&s).ok())
+            .unwrap_or(fallback_az_time);
+        let sr_time = pt
+            .child_text("slantRangeTime")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| t_r_min + (new_px as f64) / range_sampling_rate);
+        let incidence_angle = pt
+            .child_text("incidenceAngle")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let elevation_angle = pt
+            .child_text("elevationAngle")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+
+        row_map.insert(
+            new_px,
+            GeoGridSample {
+                pixel: new_px,
+                az_time,
+                sr_time,
+                latitude: lat,
+                longitude: lon,
+                height,
+                incidence_angle,
+                elevation_angle,
+            },
+        );
+    }
+    Ok(row_map.into_values().collect())
+}
+
+fn resample_geo_row_onto_pixels(
+    src_row: &[GeoGridSample],
+    target_pixels: &[u64],
+    t_r_min: f64,
+    range_sampling_rate: f64,
+) -> Result<Vec<GeoGridSample>, S1SafeError> {
+    if src_row.is_empty() {
+        return Err(S1SafeError::MissingRequiredMetadata {
+            field: "geolocationGrid/geolocationGridPointList".to_string(),
+        });
+    }
+    let mut out = Vec::with_capacity(target_pixels.len());
+    for &target_px in target_pixels {
+        if src_row.len() == 1 {
+            let p0 = &src_row[0];
+            out.push(GeoGridSample {
+                pixel: target_px,
+                az_time: p0.az_time,
+                sr_time: t_r_min + (target_px as f64) / range_sampling_rate,
+                latitude: p0.latitude,
+                longitude: p0.longitude,
+                height: p0.height,
+                incidence_angle: p0.incidence_angle,
+                elevation_angle: p0.elevation_angle,
+            });
+            continue;
+        }
+
+        let (i0, i1) = if target_px <= src_row[0].pixel {
+            (0, 1)
+        } else if target_px >= src_row[src_row.len() - 1].pixel {
+            (src_row.len() - 2, src_row.len() - 1)
+        } else {
+            let mut idx = 0usize;
+            while idx + 2 < src_row.len() && src_row[idx + 1].pixel < target_px {
+                idx += 1;
+            }
+            (idx, idx + 1)
+        };
+
+        let p0 = &src_row[i0];
+        let p1 = &src_row[i1];
+        let dx = (p1.pixel as f64) - (p0.pixel as f64);
+        let t = if dx.abs() > 0.0 {
+            ((target_px as f64) - (p0.pixel as f64)) / dx
+        } else {
+            0.0
+        };
+
+        let az_dt = p1.az_time.seconds_since(p0.az_time);
+        let az_time = if az_dt.abs() > 1e-12 {
+            p0.az_time.add_seconds(t * az_dt)?
+        } else {
+            p0.az_time
+        };
+
+        // Update slantRangeTime cleanly: linearly interpolate/extrapolate when source has a real
+        // range gradient; otherwise compute exact stitched grid slantRangeTime from t_r_min + px/fs.
+        let sr_time = if (p1.sr_time - p0.sr_time).abs() > 1e-15 {
+            lerp_f64(p0.sr_time, p1.sr_time, t)
+        } else {
+            t_r_min + (target_px as f64) / range_sampling_rate
+        };
+
+        out.push(GeoGridSample {
+            pixel: target_px,
+            az_time,
+            sr_time,
+            latitude: lerp_f64(p0.latitude, p1.latitude, t),
+            longitude: lerp_longitude_deg(p0.longitude, p1.longitude, t),
+            height: lerp_f64(p0.height, p1.height, t),
+            incidence_angle: lerp_opt_f64(p0.incidence_angle, p1.incidence_angle, t),
+            elevation_angle: lerp_opt_f64(p0.elevation_angle, p1.elevation_angle, t),
+        });
+    }
+    Ok(out)
+}
+
+fn build_shared_target_pixels(raw_rows: &[Vec<GeoGridSample>], samples_per_burst: u32) -> Vec<u64> {
+    let max_px = u64::from(samples_per_burst.saturating_sub(1));
+    if max_px == 0 {
+        return vec![0];
+    }
+
+    // Preserve exact original pixel columns when every row already shares an identical
+    // zero-origin column vector ending at samples_per_burst - 1.
+    if let Some(first) = raw_rows.first() {
+        let first_cols: Vec<u64> = first.iter().map(|p| p.pixel).collect();
+        if first_cols.first() == Some(&0)
+            && first_cols.last() == Some(&max_px)
+            && raw_rows.iter().all(|row| {
+                row.len() == first_cols.len()
+                    && row
+                        .iter()
+                        .zip(first_cols.iter())
+                        .all(|(p, &c)| p.pixel == c)
+            })
+        {
+            return first_cols;
+        }
+    }
+
+    let max_cols = raw_rows.iter().map(Vec::len).max().unwrap_or(2);
+    let m = max_cols.clamp(2, (max_px as usize).saturating_add(1));
+    let denom = (m - 1) as u64;
+    let mut cols = Vec::with_capacity(m);
+    for j in 0..m {
+        let px = if j + 1 == m {
+            max_px
+        } else {
+            ((j as u64) * max_px + denom / 2) / denom
+        };
+        if cols.last() != Some(&px) {
+            cols.push(px);
+        }
+    }
+    if cols.first() != Some(&0) {
+        cols.insert(0, 0);
+    }
+    if cols.last() != Some(&max_px) {
+        cols.push(max_px);
+    }
+    cols
+}
+
+fn geo_sample_to_xml(line: u64, sample: &GeoGridSample) -> XmlElement {
+    let mut el = XmlElement::new("geolocationGridPoint");
+    el.set_child_text("azimuthTime", sample.az_time.format_iso_micros());
+    el.set_child_text("slantRangeTime", format!("{:.15e}", sample.sr_time));
+    el.set_child_text("line", line.to_string());
+    el.set_child_text("pixel", sample.pixel.to_string());
+    el.set_child_text("latitude", format!("{:.15e}", sample.latitude));
+    el.set_child_text("longitude", format!("{:.15e}", sample.longitude));
+    el.set_child_text("height", format!("{:.15e}", sample.height));
+    if let Some(inc) = sample.incidence_angle {
+        el.set_child_text("incidenceAngle", format!("{inc:.15e}"));
+    }
+    if let Some(elev) = sample.elevation_angle {
+        el.set_child_text("elevationAngle", format!("{elev:.15e}"));
+    }
+    el
+}
+
+/// Mandatory Remapping 2: rectangular zero-origin `(N + 1) x M` `geolocationGrid/geolocationGridPointList`.
 fn remap_geolocation_grid(
     group: &PlannedSwathGroup,
     sources: &[ResolvedBurstSource],
     grid: &StitchedGridLayout,
+    az_interval: f64,
 ) -> Result<(XmlElement, Vec<RemappedGeoGridPoint>), S1SafeError> {
     let n = group.bursts.len();
     let l_b = u64::from(grid.lines_per_burst);
-    let mut deduped: BTreeMap<(u64, u64), (XmlElement, RemappedGeoGridPoint)> = BTreeMap::new();
+    let t_r_min = group
+        .bursts
+        .iter()
+        .map(|b| b.metadata.slant_range_time)
+        .fold(f64::INFINITY, f64::min);
+    let range_sampling_rate = group.bursts[0].metadata.range_sampling_rate;
 
-    for (k, (src, slot)) in sources.iter().zip(grid.slots.iter()).enumerate() {
+    // Collect raw source rows: top edge for every burst k = 0..N, plus bottom edge for k = N - 1.
+    let mut raw_rows: Vec<(u64, Vec<GeoGridSample>)> = Vec::with_capacity(n + 1);
+    for (k, ((pb, src), slot)) in group
+        .bursts
+        .iter()
+        .zip(sources.iter())
+        .zip(grid.slots.iter())
+        .enumerate()
+    {
         let l_orig = u64::from(src.orig_lines_per_burst);
         let src_top = (src.orig_burst_index as u64) * l_orig;
         let src_bot = ((src.orig_burst_index as u64) + 1) * l_orig;
@@ -986,77 +1310,106 @@ fn remap_geolocation_grid(
             .map(|list| list.children_named("geolocationGridPoint").collect())
             .unwrap_or_default();
 
-        // Top edge for every burst k = 0..N, plus bottom edge for final burst k = N - 1.
-        // This guarantees strictly (N + 1) lines (0, L_b, ..., N * L_b) with no cross-frame seam duplicates.
-        let want_edges: Vec<(u64, u64)> = if k + 1 == n {
-            vec![(src_top, new_top), (src_bot, new_bot)]
-        } else {
-            vec![(src_top, new_top)]
-        };
+        let top_samples = parse_geo_row_samples(
+            &points,
+            src_top,
+            delta_s,
+            pb.metadata.azimuth_time,
+            t_r_min,
+            range_sampling_rate,
+        )?;
+        if top_samples.is_empty() {
+            return Err(S1SafeError::MissingRequiredMetadata {
+                field: format!("geolocationGridPointList row for burst {k} top line {src_top}"),
+            });
+        }
+        raw_rows.push((new_top, top_samples));
 
-        for (src_line, dst_line) in want_edges {
-            for pt in &points {
-                let Some(line) = pt.child_text("line").and_then(|s| s.parse::<u64>().ok()) else {
-                    continue;
-                };
-                if line != src_line {
-                    continue;
-                }
-                let Some(old_px) = pt.child_text("pixel").and_then(|s| s.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let new_px = old_px + delta_s;
-                let lat = pt
-                    .child_text("latitude")
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
-                        field: "geolocationGridPoint/latitude".to_string(),
-                    })?;
-                let lon = pt
-                    .child_text("longitude")
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .ok_or_else(|| S1SafeError::MissingRequiredMetadata {
-                        field: "geolocationGridPoint/longitude".to_string(),
-                    })?;
-                let height = pt
-                    .child_text("height")
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(0.0);
-
-                let mut cloned = (*pt).clone();
-                cloned.set_child_text("line", dst_line.to_string());
-                cloned.set_child_text("pixel", new_px.to_string());
-
-                deduped.insert(
-                    (dst_line, new_px),
-                    (
-                        cloned,
-                        RemappedGeoGridPoint {
-                            line: dst_line,
-                            pixel: new_px,
-                            latitude: lat,
-                            longitude: lon,
-                            height,
-                        },
+        if k + 1 == n {
+            let fallback_bot_az = pb
+                .metadata
+                .azimuth_time
+                .add_seconds(f64::from(src.orig_lines_per_burst) * az_interval)?;
+            let bot_samples = parse_geo_row_samples(
+                &points,
+                src_bot,
+                delta_s,
+                fallback_bot_az,
+                t_r_min,
+                range_sampling_rate,
+            )?;
+            if bot_samples.is_empty() {
+                return Err(S1SafeError::MissingRequiredMetadata {
+                    field: format!(
+                        "geolocationGridPointList row for final burst bottom line {src_bot}"
                     ),
-                );
+                });
             }
+            raw_rows.push((new_bot, bot_samples));
         }
     }
 
-    if deduped.is_empty() {
-        return Err(S1SafeError::MissingRequiredMetadata {
-            field: "geolocationGrid/geolocationGridPointList".to_string(),
-        });
+    let raw_only: Vec<Vec<GeoGridSample>> = raw_rows.iter().map(|(_, r)| r.clone()).collect();
+    let target_pixels = build_shared_target_pixels(&raw_only, grid.samples_per_burst);
+
+    // Resample every row onto the shared rectangular zero-origin pixel vector `0..=S_b-1`.
+    let mut resampled_rows: Vec<(u64, Vec<GeoGridSample>)> = Vec::with_capacity(raw_rows.len());
+    for (dst_line, src_row) in &raw_rows {
+        let resampled =
+            resample_geo_row_onto_pixels(src_row, &target_pixels, t_r_min, range_sampling_rate)?;
+        resampled_rows.push((*dst_line, resampled));
     }
 
+    // When the final burst has orig_lines_per_burst < lines_per_burst (or !=), linearly
+    // extrapolate the bottom row (N * L_b) along azimuth from the final burst's top/bottom edges.
+    let last_src = sources.last().ok_or(S1SafeError::EmptyInput)?;
+    if last_src.orig_lines_per_burst != grid.lines_per_burst && resampled_rows.len() >= 2 {
+        let top_idx = resampled_rows.len() - 2;
+        let bot_idx = resampled_rows.len() - 1;
+        let t_az = f64::from(grid.lines_per_burst) / f64::from(last_src.orig_lines_per_burst);
+        let top_row = resampled_rows[top_idx].1.clone();
+        let bot_orig_row = resampled_rows[bot_idx].1.clone();
+
+        let mut extrap_row = Vec::with_capacity(target_pixels.len());
+        for (p_top, p_bot) in top_row.iter().zip(bot_orig_row.iter()) {
+            let dt = p_bot.az_time.seconds_since(p_top.az_time);
+            let az_time = if dt.abs() > 1e-9 {
+                p_top.az_time.add_seconds(t_az * dt)?
+            } else {
+                p_top
+                    .az_time
+                    .add_seconds(f64::from(grid.lines_per_burst) * az_interval)?
+            };
+            extrap_row.push(GeoGridSample {
+                pixel: p_top.pixel,
+                az_time,
+                sr_time: lerp_f64(p_top.sr_time, p_bot.sr_time, t_az),
+                latitude: lerp_f64(p_top.latitude, p_bot.latitude, t_az),
+                longitude: lerp_longitude_deg(p_top.longitude, p_bot.longitude, t_az),
+                height: lerp_f64(p_top.height, p_bot.height, t_az),
+                incidence_angle: lerp_opt_f64(p_top.incidence_angle, p_bot.incidence_angle, t_az),
+                elevation_angle: lerp_opt_f64(p_top.elevation_angle, p_bot.elevation_angle, t_az),
+            });
+        }
+        resampled_rows[bot_idx].1 = extrap_row;
+    }
+
+    let total_points = resampled_rows.len() * target_pixels.len();
     let mut list_el = XmlElement::new("geolocationGridPointList");
-    list_el.set_attr("count", deduped.len().to_string());
-    let mut out_points = Vec::with_capacity(deduped.len());
-    for (_, (el, pt)) in deduped {
-        list_el.push_child(el);
-        out_points.push(pt);
+    list_el.set_attr("count", total_points.to_string());
+    let mut out_points = Vec::with_capacity(total_points);
+
+    for (dst_line, row) in resampled_rows {
+        for sample in row {
+            list_el.push_child(geo_sample_to_xml(dst_line, &sample));
+            out_points.push(RemappedGeoGridPoint {
+                line: dst_line,
+                pixel: sample.pixel,
+                latitude: sample.latitude,
+                longitude: sample.longitude,
+                height: sample.height,
+            });
+        }
     }
 
     Ok((list_el, out_points))
@@ -1200,6 +1553,22 @@ fn merge_general_annotation_lists(
         replace_or_insert_child(ga, "attitudeList", list);
     }
 
+    // terrainHeightList (under generalAnnotation)
+    let terrain_list = merge_timestamped_list(
+        sources
+            .iter()
+            .filter_map(|s| s.product.child("generalAnnotation"))
+            .filter_map(|g| g.child("terrainHeightList")),
+        "terrainHeightList",
+        "terrainHeight",
+        "azimuthTime",
+        win_start,
+        win_stop,
+    )?;
+    if let Some(list) = terrain_list {
+        replace_or_insert_child(ga, "terrainHeightList", list);
+    }
+
     // azimuthFmRateList (under generalAnnotation)
     let aux_start = start_time
         .epoch_micros()
@@ -1331,6 +1700,7 @@ fn reconstruct_calibration_xml(
     grid: &StitchedGridLayout,
     start_iso: &str,
     stop_iso: &str,
+    image_number: u16,
 ) -> Result<XmlElement, S1SafeError> {
     let base = sources
         .iter()
@@ -1341,7 +1711,7 @@ fn reconstruct_calibration_xml(
 
     let mut cal_el = base.clone();
     cal_el.attrs.retain(|(k, _)| k != "source_filename");
-    sync_ads_header(&mut cal_el, group, start_iso, stop_iso);
+    sync_ads_header(&mut cal_el, group, start_iso, stop_iso, image_number);
 
     let vec_list = remap_line_indexed_vector_list(
         sources.iter().zip(grid.slots.iter()).map(|(s, slot)| {
@@ -1355,7 +1725,9 @@ fn reconstruct_calibration_xml(
         }),
         "calibrationVectorList",
         "calibrationVector",
+        &["sigmaNought", "betaNought", "gamma", "dn"],
         grid.lines_per_burst,
+        grid.samples_per_burst,
         grid.total_lines,
     )?;
 
@@ -1371,6 +1743,7 @@ fn reconstruct_noise_xml(
     grid: &StitchedGridLayout,
     start_iso: &str,
     stop_iso: &str,
+    image_number: u16,
 ) -> Result<XmlElement, S1SafeError> {
     let base = sources
         .iter()
@@ -1381,7 +1754,7 @@ fn reconstruct_noise_xml(
 
     let mut noise_el = base.clone();
     noise_el.attrs.retain(|(k, _)| k != "source_filename");
-    sync_ads_header(&mut noise_el, group, start_iso, stop_iso);
+    sync_ads_header(&mut noise_el, group, start_iso, stop_iso, image_number);
 
     let has_legacy = sources.iter().any(|s| {
         s.noise
@@ -1413,7 +1786,9 @@ fn reconstruct_noise_xml(
             }),
             "noiseVectorList",
             "noiseVector",
+            &["noiseLut"],
             grid.lines_per_burst,
+            grid.samples_per_burst,
             grid.total_lines,
         )?;
         replace_or_insert_child(&mut noise_el, "noiseVectorList", legacy_list);
@@ -1432,7 +1807,9 @@ fn reconstruct_noise_xml(
             }),
             "noiseRangeVectorList",
             "noiseRangeVector",
+            &["noiseRangeLut"],
             grid.lines_per_burst,
+            grid.samples_per_burst,
             grid.total_lines,
         )?;
         replace_or_insert_child(&mut noise_el, "noiseRangeVectorList", range_list);
@@ -1452,6 +1829,7 @@ fn reconstruct_noise_xml(
     Ok(noise_el)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remap_line_indexed_vector_list<'a>(
     entries: impl Iterator<
         Item = (
@@ -1462,11 +1840,14 @@ fn remap_line_indexed_vector_list<'a>(
     >,
     list_tag: &str,
     item_tag: &str,
+    lut_tags: &[&str],
     lines_per_burst: u32,
+    samples_per_burst: u32,
     total_lines: u32,
 ) -> Result<XmlElement, S1SafeError> {
     let l_b = i64::from(lines_per_burst);
     let max_line = i64::from(total_lines);
+    let max_px = u64::from(samples_per_burst.saturating_sub(1));
     let mut deduped: BTreeMap<u64, XmlElement> = BTreeMap::new();
 
     for (k, (src, slot, maybe_list)) in entries.enumerate() {
@@ -1497,7 +1878,20 @@ fn remap_line_indexed_vector_list<'a>(
             let mut cloned = vec_el.clone();
             cloned.set_child_text("line", new_line_u64.to_string());
             if let Some(px_el) = cloned.child_mut("pixel") {
-                let shifted_px = shift_pixel_list(&px_el.text_content(), slot.delta_samples_left)?;
+                let mut shifted_px =
+                    shift_pixel_list(&px_el.text_content(), slot.delta_samples_left)?;
+                let mut prepended = false;
+                let mut appended = false;
+                if !shifted_px.is_empty() && samples_per_burst > 0 {
+                    if shifted_px[0] > 0 {
+                        shifted_px.insert(0, 0);
+                        prepended = true;
+                    }
+                    if *shifted_px.last().unwrap() < max_px {
+                        shifted_px.push(max_px);
+                        appended = true;
+                    }
+                }
                 px_el.set_attr("count", shifted_px.len().to_string());
                 px_el.set_text(
                     shifted_px
@@ -1506,6 +1900,30 @@ fn remap_line_indexed_vector_list<'a>(
                         .collect::<Vec<_>>()
                         .join(" "),
                 );
+
+                if prepended || appended {
+                    for &lut_tag in lut_tags {
+                        if let Some(lut_el) = cloned.child_mut(lut_tag) {
+                            let mut vals: Vec<String> = lut_el
+                                .text_content()
+                                .split_whitespace()
+                                .map(str::to_string)
+                                .collect();
+                            if !vals.is_empty() {
+                                if prepended {
+                                    let first = vals[0].clone();
+                                    vals.insert(0, first);
+                                }
+                                if appended {
+                                    let last = vals.last().unwrap().clone();
+                                    vals.push(last);
+                                }
+                                lut_el.set_attr("count", vals.len().to_string());
+                                lut_el.set_text(vals.join(" "));
+                            }
+                        }
+                    }
+                }
             }
 
             // Later burst takes canonical ownership of exact seam line, strictly deduplicated.
@@ -1640,6 +2058,7 @@ fn reconstruct_rfi_xml(
     sources: &[ResolvedBurstSource],
     start_iso: &str,
     stop_iso: &str,
+    image_number: u16,
     start_time: UtcTimestamp,
     stop_time: UtcTimestamp,
 ) -> Result<XmlElement, S1SafeError> {
@@ -1651,7 +2070,7 @@ fn reconstruct_rfi_xml(
 
     let mut rfi_el = base.clone();
     rfi_el.attrs.retain(|(k, _)| k != "source_filename");
-    sync_ads_header(&mut rfi_el, group, start_iso, stop_iso);
+    sync_ads_header(&mut rfi_el, group, start_iso, stop_iso, image_number);
 
     // Filter <rfiBurstReportList> to selected burst azimuth times (within ±1.0s).
     let selected_az_times: Vec<UtcTimestamp> = group
