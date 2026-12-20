@@ -248,3 +248,49 @@ test("NisarMultiLevelSubsetModal forwards currentDir to pickDirectory and suppor
     clearTestDesktopShellBridge();
   }
 });
+
+test("DownloadDestinationConfirmation syncs untouched prefill on hydration update without clobbering manual edit", async () => {
+  const changedDirs: string[] = [];
+  const { rerender } = render(
+    <DownloadDestinationConfirmation
+      draft={makeDraft("/data/settings-default")}
+      defaultOutputRoot="/data/settings-default"
+      chooseDirectory={async () => null}
+      onOutputRootChange={(dir) => { changedDirs.push(dir); }}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+
+  const input = screen.getByLabelText("目的目录") as HTMLInputElement;
+  assert.equal(input.value, "/data/settings-default");
+
+  // Hydration resolves with last_output_dir while dialog is untouched -> updates cleanly.
+  rerender(
+    <DownloadDestinationConfirmation
+      draft={makeDraft("/data/hydrated-last")}
+      defaultOutputRoot="/data/settings-default"
+      chooseDirectory={async () => null}
+      onOutputRootChange={(dir) => { changedDirs.push(dir); }}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+  await waitFor(() => assert.equal(input.value, "/data/hydrated-last"));
+  assert.ok(changedDirs.includes("/data/hydrated-last"));
+
+  // Once the user edits the field, a later prefill update MUST NOT overwrite their edit.
+  fireEvent.change(input, { target: { value: "/data/user-typed" } });
+  rerender(
+    <DownloadDestinationConfirmation
+      draft={makeDraft("/data/late-hydration")}
+      defaultOutputRoot="/data/settings-default"
+      chooseDirectory={async () => null}
+      onOutputRootChange={(dir) => { changedDirs.push(dir); }}
+      onCancel={() => {}}
+      onConfirm={async () => {}}
+    />,
+  );
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(input.value, "/data/user-typed");
+});

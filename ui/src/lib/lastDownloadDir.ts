@@ -6,13 +6,17 @@ export const LAST_DOWNLOAD_DIR_STORAGE_KEY = "eostage.lastDownloadDir.v1";
 type LastDownloadDirListener = (dir: string) => void;
 
 /**
- * In-memory state tracking whether the backend `desktop_ui_prefs.v1.json` has
- * already validated the saved directory on disk. When hydration completes and
- * reports `null` (unset, unmounted, or deleted folder), or when a persist call
- * fails/rejects, stale `localStorage` is rolled back/cleared so modals fall
- * back cleanly to Settings `default_output_root`.
+ * In-memory state tracking:
+ * - `lastValidatedDir`: ONLY the last directory confirmed by the backend
+ *   (via hydration or successful `set`) — or set synchronously on non-desktop
+ *   hosts that have no backend setter. Never holds an unvalidated optimistic
+ *   candidate, so overlapping failed saves and rejected retries always roll
+ *   back to the last validated directory (or `""`).
+ * - `pendingOptimisticDir`: temporary in-flight candidate while the latest
+ *   backend save is pending.
  */
-let hydratedDirOverride: string | null = null;
+let lastValidatedDir: string | null = null;
+let pendingOptimisticDir: string | null = null;
 let hydrationEpoch = 0;
 let rejectedDesktopWriteDirs = new Set<string>();
 const changeListeners = new Set<LastDownloadDirListener>();
@@ -101,17 +105,15 @@ export function normalizeOutputDirForCompare(rawPath?: string | null): string {
  * rather than risking a stale/unmounted `localStorage` path on startup.
  */
 export function readLastDownloadDir(): string {
-  if (hydratedDirOverride !== null) {
-    const clean = nonTemporaryOutputDir(hydratedDirOverride);
-    if (!clean) return "";
-    return rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(clean))
-      ? ""
-      : clean;
-  }
-  if (hasDesktopDirGetter()) {
-    return "";
-  }
-  const clean = nonTemporaryOutputDir(safeReadStorage());
+  const candidate =
+    pendingOptimisticDir !== null
+      ? pendingOptimisticDir
+      : lastValidatedDir !== null
+        ? lastValidatedDir
+        : hasDesktopDirGetter()
+          ? ""
+          : safeReadStorage();
+  const clean = nonTemporaryOutputDir(candidate);
   if (!clean) return "";
   return rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(clean))
     ? ""
@@ -120,15 +122,16 @@ export function readLastDownloadDir(): string {
 
 /**
  * Persist a confirmed non-temporary download directory synchronously into
- * `localStorage` and memory. Temporary or blank paths are ignored without
- * clearing the existing remembered directory.
+ * `localStorage` and memory (as validated on non-desktop hosts / tests).
+ * Temporary or blank paths are ignored without clearing the existing value.
  */
 export function writeLastDownloadDir(rawDir?: string | null): string {
   const clean = nonTemporaryOutputDir(rawDir);
   if (!clean) return "";
   hydrationEpoch += 1;
   rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
-  hydratedDirOverride = clean;
+  lastValidatedDir = clean;
+  pendingOptimisticDir = null;
   safeWriteStorage(clean);
   notifyListeners(clean);
   return clean;
@@ -139,8 +142,9 @@ export function writeLastDownloadDir(rawDir?: string | null): string {
  * zero-flash modal prefill) and `desktop_ui_prefs.v1.json` (durable across
  * WebView origin resets and validated/canonicalized against disk on backend).
  *
- * If the backend rejects or fails to persist the path, rolls back memory and
- * `localStorage` so the rejected path is never left cached.
+ * Only `lastValidatedDir` is ever restored on failure/rejection, so:
+ * - overlapping failed saves (A fails, B fails) never resurrect rejected A;
+ * - a rejected retry of a stale path clears `localStorage` instead of keeping it.
  *
  * Never modifies Settings `default_output_root` or Agent security roots.
  */
@@ -151,26 +155,23 @@ export function rememberLastDownloadDir(
   const clean = nonTemporaryOutputDir(rawDir);
   if (!clean) return "";
 
-  const prevOverride = hydratedDirOverride;
-  const prevStorage = safeReadStorage();
-  const prevEffective =
-    prevOverride !== null
-      ? nonTemporaryOutputDir(prevOverride)
-      : hasDesktopDirGetter()
-        ? ""
-        : nonTemporaryOutputDir(prevStorage);
-
   const hasWriter =
     typeof persistDesktop === "function" || hasDesktopDirSetter();
   const writeEpoch = ++hydrationEpoch;
-  rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
-  hydratedDirOverride = clean;
-  safeWriteStorage(clean);
-  notifyListeners(clean);
 
   if (!hasWriter) {
+    rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
+    lastValidatedDir = clean;
+    pendingOptimisticDir = null;
+    safeWriteStorage(clean);
+    notifyListeners(clean);
     return clean;
   }
+
+  rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(clean));
+  pendingOptimisticDir = clean;
+  safeWriteStorage(clean);
+  notifyListeners(clean);
 
   const writer =
     persistDesktop ??
@@ -179,12 +180,18 @@ export function rememberLastDownloadDir(
       return typeof fn === "function" ? fn(path) : Promise.resolve(path);
     });
 
-  const rollbackToPrevious = () => {
+  const rollbackToValidated = () => {
     if (hydrationEpoch !== writeEpoch) return;
     rejectedDesktopWriteDirs.add(normalizeOutputDirForCompare(clean));
-    hydratedDirOverride = prevEffective;
-    safeWriteStorage(prevEffective);
-    notifyListeners(prevEffective);
+    pendingOptimisticDir = null;
+    const safeValidated =
+      lastValidatedDir !== null &&
+      !rejectedDesktopWriteDirs.has(normalizeOutputDirForCompare(lastValidatedDir))
+        ? nonTemporaryOutputDir(lastValidatedDir)
+        : "";
+    lastValidatedDir = safeValidated;
+    safeWriteStorage(safeValidated);
+    notifyListeners(safeValidated);
   };
 
   void writer(clean)
@@ -193,22 +200,29 @@ export function rememberLastDownloadDir(
       if (typeof result === "string") {
         const canonical = nonTemporaryOutputDir(result);
         if (canonical) {
-          hydratedDirOverride = canonical;
+          pendingOptimisticDir = null;
+          lastValidatedDir = canonical;
+          rejectedDesktopWriteDirs.delete(normalizeOutputDirForCompare(canonical));
           safeWriteStorage(canonical);
           if (canonical !== clean) {
             notifyListeners(canonical);
           }
           return;
         }
-        rollbackToPrevious();
+        rollbackToValidated();
         return;
       }
       if (result === null) {
-        rollbackToPrevious();
+        rollbackToValidated();
+        return;
       }
+      // Undefined / opaque success response: promote clean candidate as validated.
+      pendingOptimisticDir = null;
+      lastValidatedDir = clean;
+      safeWriteStorage(clean);
     })
     .catch(() => {
-      rollbackToPrevious();
+      rollbackToValidated();
     });
 
   return clean;
@@ -240,7 +254,8 @@ export async function hydrateLastDownloadDirFromDesktop(
       return readLastDownloadDir();
     }
     const clean = nonTemporaryOutputDir(raw);
-    hydratedDirOverride = clean;
+    pendingOptimisticDir = null;
+    lastValidatedDir = clean;
     safeWriteStorage(clean);
     notifyListeners(clean);
     return clean;
@@ -249,7 +264,8 @@ export async function hydrateLastDownloadDirFromDesktop(
     if (hydrationEpoch !== startEpoch) {
       return readLastDownloadDir();
     }
-    hydratedDirOverride = "";
+    pendingOptimisticDir = null;
+    lastValidatedDir = "";
     safeWriteStorage("");
     notifyListeners("");
     return "";
@@ -296,7 +312,8 @@ export function shouldShowResetToDefaultDir(
 }
 
 export function resetLastDownloadDirCacheForTests(): void {
-  hydratedDirOverride = null;
+  lastValidatedDir = null;
+  pendingOptimisticDir = null;
   hydrationEpoch = 0;
   rejectedDesktopWriteDirs = new Set();
   changeListeners.clear();

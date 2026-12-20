@@ -217,8 +217,19 @@ pub fn set_active_resource_id(
     Ok(normalized)
 }
 
+fn strip_windows_verbatim_prefix_normalized(norm: &str) -> String {
+    if let Some(rest) = norm.strip_prefix("//?/unc/") {
+        format!("//{rest}")
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        rest.to_owned()
+    } else {
+        norm.to_owned()
+    }
+}
+
 fn is_temporary_system_download_path(raw: &str) -> bool {
-    let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let raw_norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let norm = strip_windows_verbatim_prefix_normalized(&raw_norm);
     norm == "/tmp"
         || norm.starts_with("/tmp/")
         || norm == "/private/tmp"
@@ -625,5 +636,24 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn lexical_temp_check_strips_windows_verbatim_prefixes() {
+        assert!(is_temporary_system_download_path(r"\\?\C:\Windows\Temp"));
+        assert!(is_temporary_system_download_path(
+            r"\\?\C:\Windows\Temp\nested"
+        ));
+        let verbatim_local_temp = [
+            r"\\?\C:", "Users", "example", "AppData", "Local", "Temp", "sub",
+        ]
+        .join(r"\");
+        assert!(is_temporary_system_download_path(&verbatim_local_temp));
+        let unc_temp = [
+            r"\\?\UNC", "server", "share", "AppData", "Local", "Temp", "sub",
+        ]
+        .join(r"\");
+        assert!(is_temporary_system_download_path(&unc_temp));
+        assert!(!is_temporary_system_download_path(r"\\?\D:\EOStage\Data"));
     }
 }

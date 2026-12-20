@@ -263,3 +263,121 @@ test("TaskSourceBatchPanel does not persist last_output_dir when successor creat
   });
   assert.equal(readLastDownloadDir(), "/data/previous-good");
 });
+
+test("TaskSourceBatchPanel resets task-scoped edited successor directory when switching taskId", async () => {
+  const seenDefaultPaths: Array<string | undefined> = [];
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    ready: async () => true,
+    application: {
+      taskSourceBatchPage: async (req: { task_id: string }) => ({
+        ok: true,
+        page: {
+          task_id: req.task_id,
+          task_revision: 3,
+          task_status: "completed",
+          source_batch_id: `batch-${req.task_id}`,
+          page_index: 0,
+          page_size: 24,
+          total_count: 2,
+          items: [
+            {
+              ordinal: 0,
+              item: {
+                item_id: `${req.task_id}-scene-1`,
+                provider_id: "asf.catalog",
+                display_name: "S1A_SCENE_1",
+                acquisition_datetime: "2020-01-01T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { dataset: "SENTINEL-1" },
+                payload: {},
+              },
+              belongs_to_task: true,
+              task_status: "completed",
+              checked: true,
+              bytes_completed: 100,
+              total_bytes: 100,
+              bytes_per_second: 0,
+              failure: null,
+            },
+            {
+              ordinal: 1,
+              item: {
+                item_id: `${req.task_id}-scene-2`,
+                provider_id: "asf.catalog",
+                display_name: "S1A_SCENE_2",
+                acquisition_datetime: "2020-01-02T00:00:00Z",
+                footprint_geojson: null,
+                metadata: { dataset: "SENTINEL-1" },
+                payload: {},
+              },
+              belongs_to_task: false,
+              task_status: null,
+              checked: false,
+              bytes_completed: 0,
+              total_bytes: null,
+              bytes_per_second: 0,
+              failure: null,
+            },
+          ],
+        },
+      }),
+    } as never,
+    window: {} as never,
+    dialog: {
+      pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
+      pickDirectory: async (_title?: string, defaultPath?: string) => {
+        seenDefaultPaths.push(defaultPath);
+        return { ok: true, path: "" };
+      },
+    },
+  });
+
+  const { rerender } = render(
+    <TaskSourceBatchPanel
+      taskId="task-A"
+      taskStatus="completed"
+      taskCategory="scene_download"
+      taskType="sentinel1_slc"
+      datasetLabel="SENTINEL-1"
+      sourceProviderId="asf.catalog"
+      outputDir="/data/task-A-dir"
+      defaultOutputRoot="/data/settings-default"
+      newTaskPolicyReady={true}
+      newTaskConcurrency={2}
+      newTaskDownloadLayout="direct"
+    />,
+  );
+
+  // Edit directory inside Task A's successor confirmation dialog.
+  const dialogA = await openSuccessorModal();
+  const inputA = within(dialogA).getByLabelText("目的目录") as HTMLInputElement;
+  assert.equal(inputA.value, "/data/task-A-dir");
+  fireEvent.change(inputA, { target: { value: "/data/task-A-edited" } });
+  assert.equal(inputA.value, "/data/task-A-edited");
+
+  // Switch panel to Task B while Task A's edited value is active.
+  rerender(
+    <TaskSourceBatchPanel
+      taskId="task-B"
+      taskStatus="completed"
+      taskCategory="scene_download"
+      taskType="sentinel1_slc"
+      datasetLabel="SENTINEL-1"
+      sourceProviderId="asf.catalog"
+      outputDir="/data/task-B-dir"
+      defaultOutputRoot="/data/settings-default"
+      newTaskPolicyReady={true}
+      newTaskConcurrency={2}
+      newTaskDownloadLayout="direct"
+    />,
+  );
+
+  await waitFor(() => assert.ok(screen.getByText("batch-task-B", { exact: false })));
+  const dialogB = await openSuccessorModal();
+  const inputB = within(dialogB).getByLabelText("目的目录") as HTMLInputElement;
+  assert.equal(inputB.value, "/data/task-B-dir");
+  fireEvent.click(within(dialogB).getByRole("button", { name: "选择目录" }));
+  await waitFor(() => assert.deepEqual(seenDefaultPaths, ["/data/task-B-dir"]));
+});

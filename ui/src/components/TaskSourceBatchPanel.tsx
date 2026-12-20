@@ -248,6 +248,7 @@ export function TaskSourceBatchPanel({
     setMutationBusy(false);
     setMutationNotice(null);
     setMutationError(null);
+    setSuccessorOutputDir(null);
     setSuccessorConfirmation(null);
     setHistoricalPreview(null);
     sourceGeneration.current += 1;

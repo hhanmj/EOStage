@@ -300,6 +300,25 @@ export function DownloadDestinationConfirmation({
     draft,
     beginDownloadDestinationConfirmation,
   );
+  const userEditedOutputRootRef = useRef(false);
+  const prevDraftPrefillRef = useRef(draft.destinationPrefill);
+  const prevDraftIdentityRef = useRef(draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(","));
+  useEffect(() => {
+    const nextIdentity = draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(",");
+    if (prevDraftIdentityRef.current !== nextIdentity) {
+      prevDraftIdentityRef.current = nextIdentity;
+      userEditedOutputRootRef.current = false;
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      return;
+    }
+    if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      if (!userEditedOutputRootRef.current && state.status === "reviewing") {
+        dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
+        onOutputRootChange?.(draft.destinationPrefill);
+      }
+    }
+  }, [draft.destinationPrefill, draft.sourceBatchId, draft.sourceBatchRevision, draft.selectedProductIds, state.status, onOutputRootChange]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -531,6 +550,7 @@ export function DownloadDestinationConfirmation({
         ? { type: "directory_selected", outputRoot }
         : { type: "directory_selection_cancelled" });
       if (outputRoot) {
+        userEditedOutputRootRef.current = true;
         onOutputRootChange?.(outputRoot);
       }
     } catch (cause) {
@@ -755,6 +775,7 @@ export function DownloadDestinationConfirmation({
                 title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
                 onClick={() => {
                   const next = defaultOutputRoot.trim();
+                  userEditedOutputRootRef.current = true;
                   dispatch({ type: "output_root_changed", outputRoot: next });
                   onOutputRootChange?.(next);
                 }}
@@ -770,6 +791,7 @@ export function DownloadDestinationConfirmation({
               value={state.outputRoot}
               onChange={(event) => {
                 const next = event.target.value;
+                userEditedOutputRootRef.current = true;
                 dispatch({ type: "output_root_changed", outputRoot: next });
                 onOutputRootChange?.(next);
               }}

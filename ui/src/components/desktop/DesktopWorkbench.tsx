@@ -3741,23 +3741,27 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         nonTemporaryOutputDir(sarDownloadPolicyRef.current?.default_output_root) ||
         nonTemporaryOutputDir(storageRootPathRef.current);
       const nextResolved = freshLastDir || fallbackDefault;
+      const matchesUntouchedPrefill = (currentDir: string) =>
+        !currentDir ||
+        currentDir === prevLastDir ||
+        (Boolean(freshLastDir) && Boolean(fallbackDefault) && currentDir === fallbackDefault);
       setNisarMultiLevelModalSession((current) =>
-        current && (current.outputRoot === prevLastDir || !current.outputRoot)
+        current && matchesUntouchedPrefill(current.outputRoot)
           ? { ...current, outputRoot: nextResolved }
           : current,
       );
       setOpticalAoiClipSession((current) =>
-        current && (current.outputRoot === prevLastDir || !current.outputRoot)
+        current && matchesUntouchedPrefill(current.outputRoot)
           ? { ...current, outputRoot: nextResolved }
           : current,
       );
       setDownloadConfirmationDraft((current) =>
-        current && (current.destinationPrefill === prevLastDir || !current.destinationPrefill)
+        current && matchesUntouchedPrefill(current.destinationPrefill)
           ? { ...current, destinationPrefill: nextResolved }
           : current,
       );
       setLandsatDownloadRequest((current) =>
-        current && (current.outputRoot === prevLastDir || !current.outputRoot)
+        current && matchesUntouchedPrefill(current.outputRoot)
           ? { ...current, outputRoot: nextResolved }
           : current,
       );

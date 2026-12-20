@@ -311,3 +311,46 @@ test("rememberLastDownloadDir rolls back localStorage on backend rejection or nu
     env.restore();
   }
 });
+
+test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir and rejected same-path retry clears localStorage", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  try {
+    // Case (a): overlapping failed saves A and B must restore lastValidatedDir, never rejected A
+    const validated = await hydrateLastDownloadDirFromDesktop(async () => "/data/validated-root");
+    assert.equal(validated, "/data/validated-root");
+    seenNotifications.length = 0;
+
+    let rejectA!: (err: Error) => void;
+    let rejectB!: (err: Error) => void;
+    rememberLastDownloadDir(
+      "/data/bad-A",
+      () => new Promise((_res, rej) => { rejectA = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/data/bad-B",
+      () => new Promise((_res, rej) => { rejectB = rej; }),
+    );
+    rejectA(new Error("A failed"));
+    rejectB(new Error("B failed"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "/data/validated-root");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/validated-root");
+
+    // Case (b): rejected retry of a stale localStorage path clears localStorage instead of keeping it
+    resetLastDownloadDirCacheForTests();
+    env.store.set(LAST_DOWNLOAD_DIR_STORAGE_KEY, "/data/stale-retry");
+    rememberLastDownloadDir("/data/stale-retry", async () => {
+      throw new Error("still invalid");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+  } finally {
+    unsubscribe();
+    env.restore();
+  }
+});
