@@ -406,11 +406,70 @@ fn insert_history_summary(
         [],
         |row| row.get(0),
     )?;
+    let has_card_summary_json: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_history_summary') WHERE name='card_summary_json')",
+        [],
+        |row| row.get(0),
+    )?;
     let has_dataset_id: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_history_summary') WHERE name='dataset_id')",
         [],
         |row| row.get(0),
     )?;
+    if has_card_summary_json && has_dataset_id {
+        let card_summary_json = summary
+            .card_summary
+            .as_ref()
+            .map(crate::serialize_card_summary_json)
+            .transpose()?;
+        connection.execute(
+            "INSERT INTO task_history_summary(
+                task_id, archived_at, archived_at_epoch_ms, batch_id, provider_id, created_at,
+                output_root, layout, status, revision, updated_at, selected_count, checked_count,
+                active_count, paused_count, queued_count, completed_count, failed_count,
+                skipped_count, cancelled_count, operation_id, operation_kind, operation_phase,
+                operation_region_id, approved_worker_operation, transfer_active_millis, dataset_id,
+                card_summary_json
+             ) VALUES (
+                ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28
+             )",
+            params![
+                summary.task_id,
+                prepared.archived_at,
+                prepared.archived_at_epoch_ms,
+                summary.batch_id,
+                summary.provider_id,
+                summary.created_at,
+                prepared.output_root,
+                layout_name(&summary.layout),
+                lifecycle_status_name(&summary.status),
+                i64::try_from(summary.revision)
+                    .map_err(|_| StoreError::invalid("task history revision overflow"))?,
+                summary.updated_at,
+                prepared.counts[0],
+                prepared.counts[1],
+                prepared.counts[2],
+                prepared.counts[3],
+                prepared.counts[4],
+                prepared.counts[5],
+                prepared.counts[6],
+                prepared.counts[7],
+                prepared.counts[8],
+                operation.map(|value| value.operation_id.as_str()),
+                operation.map(|value| value.kind.as_str()),
+                operation.map(|value| value.phase.as_str()),
+                operation.map(|value| value.region_id.as_str()),
+                operation.map(|value| value.approved_worker_operation.as_str()),
+                i64::try_from(summary.transfer_active_millis).map_err(|_| {
+                    StoreError::invalid("task history transfer active milliseconds overflow")
+                })?,
+                summary.dataset_id.as_deref(),
+                card_summary_json,
+            ],
+        )?;
+        return Ok(());
+    }
     if has_dataset_id {
         connection.execute(
             "INSERT INTO task_history_summary(
@@ -750,6 +809,14 @@ impl TaskStore {
              VALUES (?1, ?2, ?3, ?4)",
             params![request.task_id, canonical_archived_at, layout, record_json],
         )?;
+        if let Some(refreshed) = crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &request.task_id,
+            summary.dataset_id.as_deref(),
+            summary.task_type.as_deref(),
+        )? {
+            summary.card_summary = Some(refreshed);
+        }
         let prepared = prepare_history_summary(&summary, &canonical_archived_at)?;
         insert_history_summary(&transaction, &summary, &prepared)?;
         if let Some(authority) = prepare_dem_source_authority(&task)? {
@@ -757,6 +824,7 @@ impl TaskStore {
         }
         clear_task_pin_in_transaction(&transaction, &request.task_id)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(StoredHistory {
             archived_at: canonical_archived_at,
             task,
@@ -838,6 +906,7 @@ impl TaskStore {
             )?;
         }
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(())
     }
 

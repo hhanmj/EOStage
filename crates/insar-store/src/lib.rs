@@ -9,6 +9,7 @@ mod batch_dataset;
 mod batch_page;
 mod batch_progress;
 mod cache_maintenance;
+pub mod card_summary;
 mod core_restore;
 mod dem_deliverables;
 mod download;
@@ -50,6 +51,11 @@ pub use batch_progress::{partial_search_stats, StoreBatchProgress, PROGRESSIVE_P
 pub use cache_maintenance::{
     StoreCacheClearOutcome, StoreDisposableCacheStats, SEARCH_CACHE_DEFAULT_TTL_SECONDS,
     SEARCH_CACHE_MAX_BYTES, SEARCH_CACHE_MAX_ENTRIES,
+};
+pub use card_summary::{
+    compute_task_card_summary, contains_cloud_cover_token, parse_card_summary_json,
+    serialize_card_summary_json, CardSummarySynthesisEvent, TaskCardSummaryContext,
+    CARD_SUMMARY_MAX_JSON_BYTES,
 };
 pub use core_restore::{
     LegacyTaskCompatibilityStatus, LegacyTaskRestoreReasonCode, LegacyTaskRestoreWarning,

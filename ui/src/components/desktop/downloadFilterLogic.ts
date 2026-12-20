@@ -1,5 +1,10 @@
 import { t } from "../../i18n/index.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
+import type {
+  TaskCardSummaryStitchOutcome,
+  TaskCardSummaryV1,
+  TaskCardSummaryValueList,
+} from "../../lib/generated/v3-contracts.ts";
 import type { TaskLifecycleStatus, TaskSceneItem } from "../../shell/api/types.ts";
 
 export type NisarRadarBand = "L-Band" | "S-Band";
@@ -45,6 +50,7 @@ export interface NisarTaskClassificationInput {
   items_count?: number | null;
   items_unit?: string | null;
   frozen_search_params?: object | null;
+  card_summary?: TaskCardSummaryV1 | null;
   scene_ids?: readonly string[] | null;
   scene_items?: readonly NisarHierarchyItemInput[] | null;
   items?: readonly NisarHierarchyItemInput[] | null;
@@ -347,6 +353,69 @@ export function nisarTaskHierarchyMeta(
 ): NisarTaskHierarchyMeta | null {
   if (!isNisarRadarTask(task)) return null;
   const safeTask = task!;
+  if (safeTask.card_summary) {
+    const cs = safeTask.card_summary;
+    const isSubset =
+      cs.is_nisar_subset ||
+      isNisarSubsetTaskIndicators(safeTask, [
+        ...(Array.isArray(extraItems) ? extraItems : extraItems ? [extraItems as NisarHierarchyItemInput] : []),
+        ...(safeTask.items ?? []),
+        ...(safeTask.scene_items ?? []),
+      ]);
+    const authoritativeBand =
+      detectNisarBandInText(safeTask.dataset, false) ??
+      detectNisarBandInText(safeTask.source_provider_id, false) ??
+      detectNisarBandInText(safeTask.name, false) ??
+      detectNisarBandInText(safeTask.data_channel, true) ??
+      detectNisarBandInText(safeTask.provider, true) ??
+      detectNisarBandInText(safeTask.source_provider_id, true);
+    const authoritativeLevel =
+      detectNisarProductTypeInText(safeTask.dataset) ??
+      detectNisarProductTypeInText(safeTask.source_provider_id);
+
+    const bandSet = new Set<NisarRadarBand>(
+      (cs.nisar_bands?.values ?? []).filter((b): b is NisarRadarBand => b === "L-Band" || b === "S-Band"),
+    );
+    let resolvedBands = NISAR_BAND_ORDER.filter((candidate) => bandSet.has(candidate));
+    if (!cs.nisar_bands_complete) {
+      resolvedBands = authoritativeBand
+        ? [authoritativeBand]
+        : resolvedBands.length > 1
+          ? resolvedBands
+          : [];
+    } else if (resolvedBands.length === 0 && authoritativeBand) {
+      resolvedBands = [authoritativeBand];
+    }
+    const band: NisarRadarBand | null = resolvedBands.length === 1 ? resolvedBands[0]! : null;
+
+    const levelSet = new Set<NisarProductLevel>(
+      (cs.nisar_product_types?.values ?? []).filter((l): l is NisarProductLevel => NISAR_PRODUCT_LEVELS.has(l)),
+    );
+    let resolvedLevels = NISAR_PRODUCT_LEVEL_ORDER.filter((candidate) => levelSet.has(candidate));
+    if (!cs.nisar_product_types_complete) {
+      resolvedLevels = authoritativeLevel ? [authoritativeLevel] : [];
+    } else if (resolvedLevels.length === 0) {
+      const fallbackLevel =
+        authoritativeLevel ?? detectNisarProductTypeInText(safeTask.name);
+      if (fallbackLevel) {
+        resolvedLevels = [fallbackLevel];
+      }
+    }
+    const productType: NisarProductLevel | null =
+      resolvedLevels.length === 1 ? resolvedLevels[0]! : null;
+
+    const bandSegment = resolvedBands.join(" / ");
+    const levelSegment = resolvedLevels.join(" / ");
+    const attributeLabel = [bandSegment, levelSegment].filter(Boolean).join(" · ") || null;
+    return {
+      band,
+      bands: resolvedBands,
+      productType,
+      productTypes: resolvedLevels,
+      attributeLabel,
+      isSubset,
+    };
+  }
 
   const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
     ? []
@@ -806,6 +875,7 @@ export function isSentinel1BurstTask(
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): boolean {
   if (!task) return false;
+  if (task.card_summary?.is_burst_task) return true;
   const dsUpper = (task.dataset || "").trim().toUpperCase();
   const taskTypeLower = (task.task_type || "").trim().toLowerCase();
   const nameUpper = (task.name || "").trim().toUpperCase();
@@ -1470,6 +1540,205 @@ function compactJoinValues(
     items: unique.slice(0, 2).join(separator),
     count: unique.length - 2,
   });
+}
+
+function compactJoinValueList(
+  list: TaskCardSummaryValueList | null | undefined,
+  maxInline = 3,
+  separator = "/",
+  transform?: (raw: string) => string,
+): string | null {
+  if (!list) return null;
+  const rawValues = transform ? list.values.map(transform) : list.values;
+  const unique = uniqueStrings(rawValues).filter((val) => !CLOUD_COVER_TOKEN_RE.test(val));
+  if (unique.length === 0) return null;
+  const total = Math.max(list.total_unique_count, unique.length);
+  if (total <= maxInline) return unique.join(separator);
+  return t("downloads.row.scienceParamMore", {
+    items: unique.slice(0, 2).join(separator),
+    count: total - 2,
+  });
+}
+
+function summarizeFromCardSummary(
+  task: NisarTaskClassificationInput,
+  cs: TaskCardSummaryV1,
+  typeKey: string,
+): string | null {
+  const formatMaterializedOrbit = (raw: string): string => {
+    const dir = normalizeOrbitDir(raw);
+    return dir ? formatOrbitLabel(dir) : raw;
+  };
+
+  if (isNisarRadarTask(task)) {
+    if (cs.is_nisar_subset || isNisarSubsetTaskIndicators(task, [])) {
+      const parts: string[] = [];
+      const freqSummary = compactJoinValueList(cs.nisar_subset?.frequencies, 3, "/");
+      if (freqSummary) {
+        parts.push(t("downloads.row.subsetParamBand", { value: freqSummary }));
+      }
+      const polSummary = compactJoinValueList(cs.nisar_subset?.polarizations, 3, "/");
+      if (polSummary) {
+        parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+      } else {
+        const layerSummary = compactJoinValueList(cs.nisar_subset?.layers, 3, ", ");
+        if (layerSummary) {
+          parts.push(t("downloads.row.subsetParamLayers", { value: layerSummary }));
+        }
+      }
+      return parts.length > 0 ? parts.join(" · ") : null;
+    }
+
+    if (
+      (cs.nisar_frequencies?.values.length ?? 0) === 0 &&
+      (cs.nisar_polarizations?.values.length ?? 0) === 0 &&
+      (cs.orbit_directions?.values.length ?? 0) === 0 &&
+      (cs.relative_orbits?.values.length ?? 0) === 0
+    ) {
+      return summarizeNisarFullScene(task, []);
+    }
+    const parts: string[] = [];
+    const freqSummary = compactJoinValueList(cs.nisar_frequencies, 3, "/");
+    if (freqSummary) parts.push(t("downloads.row.subsetParamBand", { value: freqSummary }));
+    const polSummary = compactJoinValueList(cs.nisar_polarizations, 3, "/");
+    if (polSummary) parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+    const orbitSummary = compactJoinValueList(cs.orbit_directions, 3, "/", formatMaterializedOrbit);
+    if (orbitSummary) parts.push(orbitSummary);
+    const trackSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
+    if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  if (task.category === "dem_convert" || typeKey === "DEM 高程" || typeKey === "builtin:dem_convert") {
+    const datasetUpper = (task.dataset || "").trim().toUpperCase();
+    const sourceProvUpper = (task.source_provider_id || "").trim().toUpperCase();
+    const taskRes = DEM_RESOLUTION_MAP[datasetUpper] ?? DEM_RESOLUTION_MAP[sourceProvUpper] ?? null;
+    const resSummary =
+      compactJoinValueList(cs.dem_resolutions, 3, "/") ??
+      (taskRes ? compactJoinValues([taskRes], 3, "/") : null);
+
+    let datumLabel: string | null = null;
+    if (cs.dem_vertical_datum === "wgs84_ellipsoid") {
+      datumLabel = t("downloads.row.scienceDatumWgs84");
+    } else if (cs.dem_vertical_datum === "egm2008") {
+      datumLabel = t("downloads.row.scienceDatumOrthometric", { datum: "EGM2008" });
+    } else if (cs.dem_vertical_datum === "egm96") {
+      datumLabel = t("downloads.row.scienceDatumOrthometric", { datum: "EGM96" });
+    }
+
+    const fallbackFormats: string[] = [];
+    if ((cs.dem_formats?.values.length ?? 0) === 0 && cs.dem_deliverables) {
+      if (cs.dem_deliverables.has_geotiff) fallbackFormats.push("GeoTIFF");
+      if (cs.dem_deliverables.has_sarscape_dem) fallbackFormats.push("SARscape");
+    }
+    const formatSummary =
+      compactJoinValueList(cs.dem_formats, 3, "/") ?? compactJoinValues(fallbackFormats, 3, "/");
+
+    const parts: string[] = [];
+    if (resSummary) parts.push(resSummary);
+    if (datumLabel) parts.push(datumLabel);
+    if (formatSummary) parts.push(formatSummary);
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  if (
+    typeKey === "GACOS" ||
+    typeKey === "ERA5 气象" ||
+    typeKey === "NOAA 气象" ||
+    typeKey === "Sentinel-5P" ||
+    classifyTaskDomain(task).domain === "atmospheric_correction"
+  ) {
+    const isGacos =
+      typeKey === "GACOS" ||
+      (task.source_provider_id || "").toLowerCase().includes("gacos") ||
+      (task.provider || "").toLowerCase().includes("gacos") ||
+      (task.dataset || "").toLowerCase().includes("gacos");
+    const parts: string[] = [];
+    const varSummary = compactJoinValueList(cs.atmo_variables, 3, "/");
+    if (!isGacos && varSummary) {
+      parts.push(t("downloads.row.scienceVariables", { value: varSummary }));
+    }
+    const utcSummary = compactJoinValueList(cs.atmo_utc_times, 3, "/");
+    if (utcSummary) parts.push(utcSummary);
+    const formatSummary = compactJoinValueList(cs.atmo_formats, 3, "/");
+    if (formatSummary) parts.push(formatSummary);
+    if ((cs.atmo_date_count ?? 0) > 0) {
+      parts.push(t("downloads.row.scienceDateCount", { count: cs.atmo_date_count ?? 0 }));
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  const domain = classifyTaskDomain(task).domain;
+  if (
+    domain === "optical_imagery" ||
+    typeKey === "Landsat" ||
+    typeKey === "HLS" ||
+    typeKey === "Sentinel-2" ||
+    typeKey === "Sentinel-3" ||
+    typeKey === "LISS-4" ||
+    typeKey === "IRS-1A" ||
+    typeKey === "DLR EnMAP" ||
+    typeKey === "NASA EMIT" ||
+    typeKey === "ECOSTRESS" ||
+    typeKey === "MODIS NDVI" ||
+    typeKey === "NASA 黑夜灯光" ||
+    typeKey === "ESA WorldCover" ||
+    typeKey === "JRC 地表水"
+  ) {
+    const isBandDeliveryTask =
+      cs.optical_is_band_delivery ||
+      task.task_type === "sentinel2_band_subset" ||
+      task.items_unit === "files" ||
+      /-(?:bands|assets)-(?:batch-)?/i.test(task.batch_id || "");
+    const parts: string[] = [];
+    const platformSummary = compactJoinValueList(cs.optical_platforms, 3, "/");
+    if (platformSummary) {
+      parts.push(t("downloads.row.sciencePlatform", { value: platformSummary }));
+    }
+    const bandSummary = compactJoinValueList(cs.optical_bands, 4, "/");
+    if (bandSummary) {
+      parts.push(t("downloads.row.scienceBands", { value: bandSummary }));
+    } else if (!isBandDeliveryTask && cs.optical_has_full_product) {
+      parts.push(t("downloads.row.scienceFullBands"));
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  if (
+    domain === "sar_imagery" ||
+    typeKey.startsWith("Sentinel-1") ||
+    typeKey === "OPERA RTC-S1" ||
+    typeKey === "MPC Sentinel-1 RTC" ||
+    typeKey === "ALOS-2" ||
+    typeKey === "ALOS PALSAR" ||
+    typeKey === "EOS-04 L2B" ||
+    typeKey === "EOS-04 土壤湿度" ||
+    typeKey === "SAR 影像"
+  ) {
+    if (
+      (cs.sar_modes?.values.length ?? 0) === 0 &&
+      (cs.sar_subswaths?.values.length ?? 0) === 0 &&
+      (cs.sar_polarizations?.values.length ?? 0) === 0 &&
+      (cs.orbit_directions?.values.length ?? 0) === 0 &&
+      (cs.relative_orbits?.values.length ?? 0) === 0
+    ) {
+      return summarizeOtherSar(task, []);
+    }
+    const parts: string[] = [];
+    const modeSummary = compactJoinValueList(cs.sar_modes, 3, "/");
+    if (modeSummary) parts.push(t("downloads.row.scienceMode", { value: modeSummary }));
+    const subswathSummary = compactJoinValueList(cs.sar_subswaths, 3, "/");
+    if (subswathSummary) parts.push(t("downloads.row.scienceSubswath", { value: subswathSummary }));
+    const polSummary = compactJoinValueList(cs.sar_polarizations, 3, "/");
+    if (polSummary) parts.push(t("downloads.row.subsetParamPolarization", { value: polSummary }));
+    const orbitSummary = compactJoinValueList(cs.orbit_directions, 3, "/", formatMaterializedOrbit);
+    if (orbitSummary) parts.push(orbitSummary);
+    const trackSummary = compactJoinValueList(cs.relative_orbits, 3, "/");
+    if (trackSummary) parts.push(t("downloads.row.scienceTrack", { value: trackSummary }));
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }
+
+  return null;
 }
 
 function extractScienceSummaryContext(loadedContext?: unknown): {
@@ -2627,6 +2896,10 @@ export function taskScienceParamSummary(
     return null;
   }
 
+  if (task.card_summary) {
+    return summarizeFromCardSummary(task, task.card_summary, typeKey);
+  }
+
   const { items } = collectTaskScienceItems(task, loadedContext);
 
   if (isNisarRadarTask(task)) {
@@ -2983,7 +3256,12 @@ function readModeFromRecord(record: Record<string, unknown> | null | undefined):
     if (lm.includes("rslc") || lm.includes("concat")) return "rslc_concat";
     if (lm.includes("mosaic") || lm.includes("l2")) return "l2_mosaic";
   }
-  if (readBoolFlag(record, "concat_adjacent_rslc_frames")) return "rslc_concat";
+  if (
+    readBoolFlag(record, "concat_adjacent_rslc_frames") ||
+    readBoolFlag(record, "nisar_rslc_concat_adjacent_frames")
+  ) {
+    return "rslc_concat";
+  }
   if (readBoolFlag(record, "mosaic_adjacent_frames")) return "l2_mosaic";
   return null;
 }
@@ -3102,6 +3380,60 @@ function absorbMultiframeRecordIntoMap(
   return recMode;
 }
 
+function synthesisSummaryFromCardSummary(
+  so: TaskCardSummaryStitchOutcome | null | undefined,
+): TaskMultiframeSynthesisSummary {
+  if (!so) {
+    return {
+      hasAnyFallback: false,
+      hasAnyCompleted: false,
+      isMixed: false,
+      fallbackGroupCount: 0,
+      completedGroupCount: 0,
+      fallbackMeta: null,
+      completedMode: null,
+    };
+  }
+  const hasAnyFallback = so.status === "fallback_separate" || so.status === "mixed";
+  const hasAnyCompleted = so.status === "stitched" || so.status === "mixed";
+  const isMixed = so.status === "mixed";
+  return {
+    hasAnyFallback,
+    hasAnyCompleted,
+    isMixed,
+    fallbackGroupCount: hasAnyFallback ? 1 : 0,
+    completedGroupCount: hasAnyCompleted ? 1 : 0,
+    fallbackMeta: hasAnyFallback
+      ? {
+          mode: so.mode,
+          code: null,
+          reason: resolveMultiframeFallbackReason(null),
+          frameSpan: so.frame_span ?? null,
+          constituentFrames: [...so.constituent_frames],
+          fallbackGroupCount: 1,
+          completedGroupCount: hasAnyCompleted ? 1 : 0,
+          isMixed,
+        }
+      : null,
+    completedMode: hasAnyCompleted ? so.mode : null,
+  };
+}
+
+function stitchMetaFromCardSummary(
+  so: TaskCardSummaryStitchOutcome | null | undefined,
+): TaskStitchMeta | null {
+  if (!so || so.status === "fallback_separate") {
+    return null;
+  }
+  return {
+    mode: so.mode,
+    constituentFrames: [...so.constituent_frames],
+    frameSpan: so.frame_span ?? null,
+    frameCount: so.frame_count ?? null,
+    sceneCount: so.scene_count ?? null,
+  };
+}
+
 /**
  * Resolves latest multiframe synthesis outcome independently per `group_id`.
  * A newer successful event for group X supersedes an earlier `fallback_separate` for group X,
@@ -3113,15 +3445,15 @@ export function taskMultiframeSynthesisSummary(
   events?: readonly TaskEventLike[] | null,
 ): TaskMultiframeSynthesisSummary {
   if (!task) {
-    return {
-      hasAnyFallback: false,
-      hasAnyCompleted: false,
-      isMixed: false,
-      fallbackGroupCount: 0,
-      completedGroupCount: 0,
-      fallbackMeta: null,
-      completedMode: null,
-    };
+    return synthesisSummaryFromCardSummary(null);
+  }
+  const hasExtraOrEvents =
+    (Array.isArray(extraItems) ? extraItems.length > 0 : Boolean(extraItems)) ||
+    (task.items?.length ?? 0) > 0 ||
+    (task.scene_items?.length ?? 0) > 0 ||
+    (events?.length ?? 0) > 0;
+  if (task.card_summary && !hasExtraOrEvents) {
+    return synthesisSummaryFromCardSummary(task.card_summary.stitch_outcome);
   }
   const normalizedExtra: readonly NisarHierarchyItemInput[] = !extraItems
     ? []
@@ -3148,8 +3480,14 @@ export function taskMultiframeSynthesisSummary(
     if (!meta) continue;
     inferredMode = absorbMultiframeRecordIntoMap(meta, byGroup, inferredMode);
     if (!inferredMode) {
-      if (readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames")) inferredMode = "rslc_concat";
-      else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) inferredMode = "l2_mosaic";
+      if (
+        readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames") ||
+        readEnvelopeBoolFlag(meta, "nisar_rslc_concat_adjacent_frames")
+      ) {
+        inferredMode = "rslc_concat";
+      } else if (readEnvelopeBoolFlag(meta, "mosaic_adjacent_frames")) {
+        inferredMode = "l2_mosaic";
+      }
     }
     const envelope = meta.nisar_subset_prepared_intent_v2_envelope;
     if (envelope && typeof envelope === "object") {
@@ -3267,6 +3605,9 @@ export function taskMultiframeSynthesisSummary(
     }
   }
 
+  if (byGroup.size === 0 && task.card_summary?.stitch_outcome) {
+    return synthesisSummaryFromCardSummary(task.card_summary.stitch_outcome);
+  }
   const fallbackGroups: GroupOutcomeEntry[] = [];
   const completedGroups: GroupOutcomeEntry[] = [];
   for (const entry of byGroup.values()) {
@@ -3350,6 +3691,14 @@ export function taskStitchMeta(
   events?: readonly TaskEventLike[] | null,
 ): TaskStitchMeta | null {
   if (!task) return null;
+  const hasExtraOrEvents =
+    (Array.isArray(extraItems) ? extraItems.length > 0 : Boolean(extraItems)) ||
+    (task.items?.length ?? 0) > 0 ||
+    (task.scene_items?.length ?? 0) > 0 ||
+    (events?.length ?? 0) > 0;
+  if (task.card_summary && !hasExtraOrEvents) {
+    return stitchMetaFromCardSummary(task.card_summary.stitch_outcome);
+  }
   const synthesis = taskMultiframeSynthesisSummary(task, extraItems, events);
   if (synthesis.hasAnyFallback && !synthesis.hasAnyCompleted) {
     return null;
@@ -3367,7 +3716,10 @@ export function taskStitchMeta(
 
   let mode: TaskStitchMode | null = null;
   const frozen = task.frozen_search_params as Record<string, unknown> | null | undefined;
-  if (readBoolFlag(frozen, "concat_adjacent_rslc_frames")) {
+  if (
+    readBoolFlag(frozen, "concat_adjacent_rslc_frames") ||
+    readBoolFlag(frozen, "nisar_rslc_concat_adjacent_frames")
+  ) {
     mode = "rslc_concat";
   } else if (readBoolFlag(frozen, "mosaic_adjacent_frames")) {
     mode = "l2_mosaic";
@@ -3391,7 +3743,9 @@ export function taskStitchMeta(
       if (
         !mode &&
         (readBoolFlag(meta, "concat_adjacent_rslc_frames") ||
-          readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames"))
+          readBoolFlag(meta, "nisar_rslc_concat_adjacent_frames") ||
+          readEnvelopeBoolFlag(meta, "concat_adjacent_rslc_frames") ||
+          readEnvelopeBoolFlag(meta, "nisar_rslc_concat_adjacent_frames"))
       ) {
         mode = "rslc_concat";
       }
@@ -3468,11 +3822,18 @@ export function taskStitchMeta(
   if (!mode && synthesis.hasAnyCompleted && synthesis.completedMode) {
     mode = synthesis.completedMode;
   }
-  if (!mode) return null;
+  if (!mode) {
+    return stitchMetaFromCardSummary(task.card_summary?.stitch_outcome);
+  }
 
-  const uniqueFrames = [
+  const csStitchFallback = stitchMetaFromCardSummary(task.card_summary?.stitch_outcome);
+  const itemUniqueFrames = [
     ...new Set(explicitFrames.length > 0 ? explicitFrames : parsedGranuleFrames),
   ];
+  const uniqueFrames =
+    itemUniqueFrames.length > 0
+      ? itemUniqueFrames
+      : [...(csStitchFallback?.constituentFrames ?? [])];
   const distinctSceneIds = [
     ...new Set(
       (task.scene_ids ?? [])
@@ -3480,14 +3841,20 @@ export function taskStitchMeta(
         .filter(Boolean),
     ),
   ];
+  const frameSpan = explicitFrameSpan ?? csStitchFallback?.frameSpan ?? null;
   const frameCount =
-    uniqueFrames.length > 0 ? uniqueFrames.length : spanFrameCount;
-  const sceneCount = distinctSceneIds.length > 1 ? distinctSceneIds.length : null;
+    itemUniqueFrames.length > 0
+      ? itemUniqueFrames.length
+      : (spanFrameCount ?? csStitchFallback?.frameCount ?? null);
+  const sceneCount =
+    distinctSceneIds.length > 1
+      ? distinctSceneIds.length
+      : (csStitchFallback?.sceneCount ?? null);
 
   return {
     mode,
     constituentFrames: uniqueFrames,
-    frameSpan: explicitFrameSpan,
+    frameSpan,
     frameCount,
     sceneCount,
   };

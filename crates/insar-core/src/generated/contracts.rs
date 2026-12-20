@@ -1961,6 +1961,313 @@ impl TaskOverviewOperation {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct TaskCardSummaryValueList {
+    pub values: Vec<String>,
+    pub total_unique_count: u64,
+}
+
+impl TaskCardSummaryValueList {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.values.len() > 16 {
+            return Err("values must contain at most 16 items".to_string());
+        }
+        if self.total_unique_count < 0 as _ {
+            return Err("total_unique_count must be >= 0".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCardSummaryNisarSubset {
+    #[serde(default)]
+    pub frequencies: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub polarizations: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub layers: Option<TaskCardSummaryValueList>,
+}
+
+impl TaskCardSummaryNisarSubset {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(value) = &self.frequencies {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "frequencies", error))?;
+        }
+        if let Some(value) = &self.polarizations {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "polarizations", error))?;
+        }
+        if let Some(value) = &self.layers {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "layers", error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCardSummaryDemDeliverables {
+    pub has_raw_dem: bool,
+    pub has_ellipsoid_dem: bool,
+    pub has_sarscape_dem: bool,
+    pub has_geotiff: bool,
+}
+
+impl TaskCardSummaryDemDeliverables {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum TaskCardSummaryStitchMode {
+    #[serde(rename = "l2_mosaic")]
+    L2Mosaic,
+    #[serde(rename = "rslc_concat")]
+    RslcConcat,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum TaskCardSummaryStitchStatus {
+    #[serde(rename = "planned")]
+    Planned,
+    #[serde(rename = "stitched")]
+    Stitched,
+    #[serde(rename = "fallback_separate")]
+    FallbackSeparate,
+    #[serde(rename = "mixed")]
+    Mixed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCardSummaryStitchOutcome {
+    pub mode: TaskCardSummaryStitchMode,
+    pub status: TaskCardSummaryStitchStatus,
+    pub has_canonical_output: bool,
+    pub constituent_frames: Vec<String>,
+    #[serde(default)]
+    pub frame_span: Option<String>,
+    #[serde(default)]
+    pub frame_count: Option<u64>,
+    #[serde(default)]
+    pub scene_count: Option<u64>,
+}
+
+impl TaskCardSummaryStitchOutcome {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.constituent_frames.len() > 16 {
+            return Err("constituent_frames must contain at most 16 items".to_string());
+        }
+        if let Some(value) = &self.frame_span {
+            if value.chars().count() > 64 {
+                return Err("frame_span is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.frame_count {
+            if *value < 0 as _ {
+                return Err("frame_count must be >= 0".to_string());
+            }
+        }
+        if let Some(value) = &self.scene_count {
+            if *value < 0 as _ {
+                return Err("scene_count must be >= 0".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCardSummaryV1 {
+    pub schema_version: u64,
+    #[serde(default)]
+    pub single_scene_name: Option<String>,
+    #[serde(default)]
+    pub is_nisar_subset: bool,
+    #[serde(default)]
+    pub nisar_bands: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub nisar_bands_complete: bool,
+    #[serde(default)]
+    pub nisar_product_types: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub nisar_product_types_complete: bool,
+    #[serde(default)]
+    pub is_burst_task: bool,
+    #[serde(default)]
+    pub nisar_frequencies: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub nisar_polarizations: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub orbit_directions: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub relative_orbits: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub nisar_subset: Option<TaskCardSummaryNisarSubset>,
+    #[serde(default)]
+    pub sar_modes: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub sar_subswaths: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub sar_polarizations: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub optical_platforms: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub optical_bands: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub optical_has_full_product: bool,
+    #[serde(default)]
+    pub optical_is_band_delivery: bool,
+    #[serde(default)]
+    pub dem_resolutions: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub dem_vertical_datum: Option<String>,
+    #[serde(default)]
+    pub dem_formats: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub dem_deliverables: Option<TaskCardSummaryDemDeliverables>,
+    #[serde(default)]
+    pub atmo_variables: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub atmo_utc_times: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub atmo_formats: Option<TaskCardSummaryValueList>,
+    #[serde(default)]
+    pub atmo_date_count: u64,
+    #[serde(default)]
+    pub stitch_outcome: Option<TaskCardSummaryStitchOutcome>,
+}
+
+impl TaskCardSummaryV1 {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version < 1 as _ {
+            return Err("schema_version must be >= 1".to_string());
+        }
+        if self.schema_version > 1 as _ {
+            return Err("schema_version must be <= 1".to_string());
+        }
+        if let Some(value) = &self.single_scene_name {
+            if value.chars().count() > 256 {
+                return Err("single_scene_name is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.nisar_bands {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "nisar_bands", error))?;
+        }
+        if let Some(value) = &self.nisar_product_types {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "nisar_product_types", error))?;
+        }
+        if let Some(value) = &self.nisar_frequencies {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "nisar_frequencies", error))?;
+        }
+        if let Some(value) = &self.nisar_polarizations {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "nisar_polarizations", error))?;
+        }
+        if let Some(value) = &self.orbit_directions {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "orbit_directions", error))?;
+        }
+        if let Some(value) = &self.relative_orbits {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "relative_orbits", error))?;
+        }
+        if let Some(value) = &self.nisar_subset {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "nisar_subset", error))?;
+        }
+        if let Some(value) = &self.sar_modes {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "sar_modes", error))?;
+        }
+        if let Some(value) = &self.sar_subswaths {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "sar_subswaths", error))?;
+        }
+        if let Some(value) = &self.sar_polarizations {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "sar_polarizations", error))?;
+        }
+        if let Some(value) = &self.optical_platforms {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "optical_platforms", error))?;
+        }
+        if let Some(value) = &self.optical_bands {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "optical_bands", error))?;
+        }
+        if let Some(value) = &self.dem_resolutions {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "dem_resolutions", error))?;
+        }
+        if let Some(value) = &self.dem_vertical_datum {
+            if value.chars().count() > 64 {
+                return Err("dem_vertical_datum is too long".to_string());
+            }
+        }
+        if let Some(value) = &self.dem_formats {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "dem_formats", error))?;
+        }
+        if let Some(value) = &self.dem_deliverables {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "dem_deliverables", error))?;
+        }
+        if let Some(value) = &self.atmo_variables {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "atmo_variables", error))?;
+        }
+        if let Some(value) = &self.atmo_utc_times {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "atmo_utc_times", error))?;
+        }
+        if let Some(value) = &self.atmo_formats {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "atmo_formats", error))?;
+        }
+        if self.atmo_date_count < 0 as _ {
+            return Err("atmo_date_count must be >= 0".to_string());
+        }
+        if let Some(value) = &self.stitch_outcome {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "stitch_outcome", error))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct TaskOverviewTask {
     pub task_id: String,
     pub batch_id: String,
@@ -2022,6 +2329,8 @@ pub struct TaskOverviewTask {
     pub failure: Option<TaskFailureSummary>,
     #[serde(default)]
     pub pause_reason: Option<TaskPauseReason>,
+    #[serde(default)]
+    pub card_summary: Option<TaskCardSummaryV1>,
     pub actionable: bool,
 }
 
@@ -2162,6 +2471,11 @@ impl TaskOverviewTask {
                 .validate()
                 .map_err(|error| format!("{}.{}", "pause_reason", error))?;
         }
+        if let Some(value) = &self.card_summary {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "card_summary", error))?;
+        }
         Ok(())
     }
 }
@@ -2228,6 +2542,8 @@ pub struct TaskOverviewHistoryItem {
     pub auxiliary_kind: Option<String>,
     #[serde(default)]
     pub failure: Option<TaskFailureSummary>,
+    #[serde(default)]
+    pub card_summary: Option<TaskCardSummaryV1>,
     pub actionable: bool,
 }
 
@@ -2362,6 +2678,11 @@ impl TaskOverviewHistoryItem {
             value
                 .validate()
                 .map_err(|error| format!("{}.{}", "failure", error))?;
+        }
+        if let Some(value) = &self.card_summary {
+            value
+                .validate()
+                .map_err(|error| format!("{}.{}", "card_summary", error))?;
         }
         Ok(())
     }

@@ -607,6 +607,7 @@ impl TaskStore {
             )?;
         }
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -673,6 +674,7 @@ impl TaskStore {
             &request_json,
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -701,6 +703,7 @@ impl TaskStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = update_task_in_transaction(&transaction, request, &request_json)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -727,6 +730,7 @@ impl TaskStore {
         let task =
             update_task_in_transaction_with_options(&transaction, request, &request_json, true)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -880,6 +884,7 @@ impl TaskStore {
             ],
         )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(task)
     }
 
@@ -972,6 +977,7 @@ impl TaskStore {
         let runtime =
             update_scheduler_runtime_in_transaction(&transaction, &mut request, rejection)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&request.task_id);
         Ok(runtime)
     }
 }
@@ -1088,6 +1094,7 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
     let state = selection_state_from_runtime(&runtime)?;
     let next = reduce_task_state(&state, &command)
         .map_err(|error| StoreError::invalid(format!("{}: {}", error.code, error.user_message)))?;
+    let prev_status = runtime.status.clone();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -1136,6 +1143,21 @@ pub(crate) fn update_scheduler_runtime_in_transaction(
             error_json
         ],
     )?;
+    if runtime.status != prev_status
+        && matches!(
+            runtime.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        )
+    {
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            transaction,
+            &runtime.task_id,
+            None,
+            None,
+        )?;
+    }
     Ok(runtime)
 }
 
@@ -1498,8 +1520,22 @@ impl TaskStore {
                 error_json,
             ],
         )?;
+        if matches!(
+            next.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        ) {
+            crate::card_summary::refresh_task_card_summary_in_connection(
+                &transaction,
+                &next.task_id,
+                None,
+                None,
+            )?;
+        }
         forget_pending_cancelled_finish(&transaction, &result.task_id, &result.item_id)?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&next.task_id);
         Ok(SchedulerCancelledFinish::Settled(Some(next)))
     }
 
@@ -1831,7 +1867,14 @@ impl TaskStore {
                 error_json,
             ],
         )?;
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(task_id);
         Ok(true)
     }
 }
@@ -2166,6 +2209,7 @@ fn update_task_in_transaction_with_options(
     ) {
         next.task_paused = false;
     }
+    let prev_status = task.runtime.status.clone();
     let revision = request
         .expected_revision
         .checked_add(1)
@@ -2213,6 +2257,21 @@ fn update_task_in_transaction_with_options(
             request_json
         ],
     )?;
+    if task.runtime.status != prev_status
+        && matches!(
+            task.runtime.status,
+            TaskLifecycleStatus::Completed
+                | TaskLifecycleStatus::Failed
+                | TaskLifecycleStatus::Cancelled
+        )
+    {
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            transaction,
+            &task.runtime.task_id,
+            None,
+            None,
+        )?;
+    }
     if archived_retry {
         // Restore the exact frozen task and its original ID in this transaction;
         // a failed retry leaves one task in the queue until archived again.
@@ -2352,6 +2411,12 @@ pub(crate) fn append_task_membership_in_transaction(
     let explicit =
         load_explicit_task_source_item_ids(transaction, &task.runtime.task_id)?.is_some();
     crate::source_index::index_task_items(transaction, &task.snapshot, explicit, item_ids)?;
+    crate::card_summary::refresh_task_card_summary_in_connection(
+        transaction,
+        &task.runtime.task_id,
+        None,
+        None,
+    )?;
     Ok(task)
 }
 
@@ -2880,7 +2945,14 @@ impl TaskStore {
             }
             applied.push(item.item_id.clone());
         }
+        crate::card_summary::refresh_task_card_summary_in_connection(
+            &transaction,
+            &batch.task_id,
+            None,
+            None,
+        )?;
         transaction.commit()?;
+        self.invalidate_snapshot_header_cache(&batch.task_id);
         Ok(applied)
     }
 }

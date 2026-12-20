@@ -539,3 +539,83 @@ fn overview_history_item_source_task_id_is_optional_and_round_trips() {
     let round_trip: TaskOverviewHistoryItem = serde_json::from_value(serialized).unwrap();
     assert_eq!(round_trip, item);
 }
+
+#[test]
+fn overview_task_and_history_card_summary_round_trip_and_validate() {
+    let old_task: TaskOverviewTask = serde_json::from_value(overview_task_value()).unwrap();
+    assert_eq!(old_task.card_summary, None);
+
+    let card_summary_val = json!({
+        "schema_version": 1,
+        "single_scene_name": null,
+        "is_nisar_subset": false,
+        "nisar_bands": { "values": ["L-Band"], "total_unique_count": 1 },
+        "nisar_bands_complete": true,
+        "nisar_product_types": { "values": ["RSLC"], "total_unique_count": 1 },
+        "nisar_product_types_complete": true,
+        "is_burst_task": false,
+        "nisar_frequencies": { "values": ["A"], "total_unique_count": 1 },
+        "nisar_polarizations": { "values": ["HH+HV"], "total_unique_count": 1 },
+        "orbit_directions": { "values": ["ascending"], "total_unique_count": 1 },
+        "relative_orbits": { "values": ["42"], "total_unique_count": 1 },
+        "nisar_subset": null,
+        "sar_modes": { "values": [], "total_unique_count": 0 },
+        "sar_subswaths": { "values": [], "total_unique_count": 0 },
+        "sar_polarizations": { "values": [], "total_unique_count": 0 },
+        "optical_platforms": { "values": [], "total_unique_count": 0 },
+        "optical_bands": { "values": [], "total_unique_count": 0 },
+        "optical_has_full_product": false,
+        "optical_is_band_delivery": false,
+        "dem_resolutions": { "values": [], "total_unique_count": 0 },
+        "dem_vertical_datum": null,
+        "dem_formats": { "values": [], "total_unique_count": 0 },
+        "dem_deliverables": null,
+        "atmo_variables": { "values": [], "total_unique_count": 0 },
+        "atmo_utc_times": { "values": [], "total_unique_count": 0 },
+        "atmo_formats": { "values": [], "total_unique_count": 0 },
+        "atmo_date_count": 0,
+        "stitch_outcome": {
+            "mode": "rslc_concat",
+            "status": "stitched",
+            "has_canonical_output": true,
+            "constituent_frames": ["001", "002"],
+            "frame_span": "F001-002",
+            "frame_count": 2,
+            "scene_count": 2
+        }
+    });
+
+    let mut value = overview_task_value();
+    value["card_summary"] = card_summary_val.clone();
+    let task: TaskOverviewTask = serde_json::from_value(value).unwrap();
+    task.validate().expect("valid card_summary passes contract");
+    assert_eq!(task.card_summary.as_ref().unwrap().schema_version, 1);
+    let round_trip: TaskOverviewTask =
+        serde_json::from_value(serde_json::to_value(&task).unwrap()).unwrap();
+    assert_eq!(round_trip, task);
+
+    let mut hist_val = overview_task_value();
+    hist_val.as_object_mut().unwrap().remove("pause_reason");
+    hist_val["archived_at"] = json!("2026-11-01T01:00:00Z");
+    hist_val["card_summary"] = card_summary_val;
+    let hist: TaskOverviewHistoryItem = serde_json::from_value(hist_val).unwrap();
+    hist.validate()
+        .expect("valid history card_summary passes contract");
+    assert_eq!(
+        hist.card_summary
+            .as_ref()
+            .unwrap()
+            .nisar_bands
+            .as_ref()
+            .unwrap()
+            .values,
+        vec!["L-Band"]
+    );
+
+    let mut bad_val = overview_task_value();
+    let mut bad_cs = serde_json::to_value(task.card_summary.unwrap()).unwrap();
+    bad_cs["schema_version"] = json!(2);
+    bad_val["card_summary"] = bad_cs;
+    let bad_task: TaskOverviewTask = serde_json::from_value(bad_val).unwrap();
+    assert!(bad_task.validate().is_err());
+}

@@ -359,7 +359,9 @@ export function DownloadTaskRow({
     taskStitchMeta(task, inlineItems) !== null &&
     !hasInlineCanonicalStitchedOutput &&
     !hasInlineItemDestination;
+  const hasMaterializedSummary = task.card_summary != null;
   const needNisarMetaAutoLoad =
+    !hasMaterializedSummary &&
     (task.category === "scene_download" || task.category === "dem_convert") &&
     !isOrbitTask &&
     !hasCachedSingleScene &&
@@ -375,6 +377,7 @@ export function DownloadTaskRow({
   const singleSceneTaskKey = `${task.task_id}:${task.revision}`;
   const isSingleSceneSettled = settledSingleSceneTaskKey === singleSceneTaskKey;
   const needSingleSceneAutoLoad =
+    !hasMaterializedSummary &&
     task.category === "scene_download" &&
     task.items_count === 1 &&
     !hasCachedSingleScene &&
@@ -385,6 +388,7 @@ export function DownloadTaskRow({
     300,
   );
   const needDemDeliverablesAutoLoad =
+    !hasMaterializedSummary &&
     task.category === "dem_convert" &&
     task.status === "completed" &&
     !hasCachedSingleScene &&
@@ -1054,8 +1058,10 @@ export function DownloadTaskRow({
   const stitchMeta = taskStitchMeta(task, currentNisarItems, rowEventLikes);
 
   const hasCanonicalStitchedOutput = useMemo(
-    () => hasCanonicalNisarStitchedOutput(currentNisarItems),
-    [currentNisarItems],
+    () =>
+      hasCanonicalNisarStitchedOutput(currentNisarItems) ||
+      Boolean(task.card_summary?.stitch_outcome?.has_canonical_output),
+    [currentNisarItems, task.card_summary?.stitch_outcome?.has_canonical_output],
   );
 
   useEffect(() => {
@@ -1107,6 +1113,7 @@ export function DownloadTaskRow({
     (task.scene_ids?.length ?? 0) >= 2 ||
     currentNisarItems.length >= 2;
   const shouldCheckPersistedFallback =
+    !hasMaterializedSummary &&
     task.status === "completed" &&
     (stitchMeta !== null ||
       hasCanonicalStitchedOutput ||
@@ -1162,16 +1169,21 @@ export function DownloadTaskRow({
     task.status === "completed" ||
     task.status === "failed" ||
     task.status === "cancelled";
+  const csStitch = task.card_summary?.stitch_outcome ?? null;
   const hasFallbackOnly = synthesisSummary.hasAnyFallback && !synthesisSummary.hasAnyCompleted;
   // Fail closed for canonical stitched filenames on completed tasks: never show
   // the stitch icon while fallback verification is pending/failed or if
   // fallback_separate is present without a confirmed stitch completion event.
   const showStitchBadge =
     stitchMeta !== null &&
+    !hasFallbackOnly &&
     (task.status === "completed"
       ? (synthesisSummary.hasAnyCompleted && !hasFallbackOnly) ||
+        (hasMaterializedSummary &&
+          (csStitch?.status === "stitched" || csStitch?.status === "mixed")) ||
         (hasCanonicalStitchedOutput &&
-          persistedLookupResolved &&
+          (persistedLookupResolved ||
+            (hasMaterializedSummary && csStitch?.status !== "fallback_separate")) &&
           !synthesisSummary.hasAnyFallback)
       : !isTerminalStitchTask);
   const stitchTooltip = stitchMeta
@@ -1203,9 +1215,15 @@ export function DownloadTaskRow({
   );
   const cachedSingleSceneId =
     scenePage?.taskId === task.task_id ? scenePage.items[0]?.scene_id : null;
+  const materializedSingleScene =
+    !isGacosWebform ? (task.card_summary?.single_scene_name ?? null) : null;
   const rawSingleSceneName =
     !isGacosWebform && sceneCount === 1
-      ? sceneItems?.[0]?.scene_id || cachedSingleSceneId || task.scene_ids?.[0] || null
+      ? materializedSingleScene ||
+        sceneItems?.[0]?.scene_id ||
+        cachedSingleSceneId ||
+        task.scene_ids?.[0] ||
+        null
       : null;
   const singleSceneName = rawSingleSceneName
     ? formatReadableSceneId(rawSingleSceneName) || rawSingleSceneName

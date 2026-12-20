@@ -4,6 +4,7 @@
  * 与 ui/src/lib/accountSessions.ts 同等严格度
  */
 
+import { parseTaskCardSummaryV1 } from "../../lib/taskCardSummaryParser.ts";
 import type {
   StoreTaskSummary,
   StoreTaskHistoryPage,
@@ -209,6 +210,17 @@ export function parseStoreTaskSummary(raw: unknown): StoreTaskSummary {
       : { output_root: expectString(raw.output_root, "output_root") }),
     source_task_id: expectNullableString(raw.source_task_id, "source_task_id"),
     auxiliary_kind: expectNullableString(raw.auxiliary_kind, "auxiliary_kind"),
+    ...(raw.card_summary !== undefined
+      ? {
+          card_summary: (() => {
+            const parsed = parseTaskCardSummaryV1(raw.card_summary);
+            if (parsed === undefined) {
+              throw new Error("TASK_OVERVIEW_INVALID: card_summary");
+            }
+            return parsed;
+          })(),
+        }
+      : {}),
   };
 }
 

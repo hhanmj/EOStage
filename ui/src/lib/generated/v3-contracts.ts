@@ -415,6 +415,70 @@ export type TaskOverviewOperation = {
   bbox?: [number, number, number, number, ...number[]] | null;
 };
 
+export type TaskCardSummaryValueList = {
+  values: string[];
+  total_unique_count: number;
+};
+
+export type TaskCardSummaryNisarSubset = {
+  frequencies?: TaskCardSummaryValueList | null;
+  polarizations?: TaskCardSummaryValueList | null;
+  layers?: TaskCardSummaryValueList | null;
+};
+
+export type TaskCardSummaryDemDeliverables = {
+  has_raw_dem: boolean;
+  has_ellipsoid_dem: boolean;
+  has_sarscape_dem: boolean;
+  has_geotiff: boolean;
+};
+
+export type TaskCardSummaryStitchMode = "l2_mosaic" | "rslc_concat";
+
+export type TaskCardSummaryStitchStatus = "planned" | "stitched" | "fallback_separate" | "mixed";
+
+export type TaskCardSummaryStitchOutcome = {
+  mode: TaskCardSummaryStitchMode;
+  status: TaskCardSummaryStitchStatus;
+  has_canonical_output: boolean;
+  constituent_frames: string[];
+  frame_span: string | null;
+  frame_count: number | null;
+  scene_count: number | null;
+};
+
+export type TaskCardSummaryV1 = {
+  schema_version: number;
+  single_scene_name?: string | null;
+  is_nisar_subset?: boolean;
+  nisar_bands?: TaskCardSummaryValueList | null;
+  nisar_bands_complete?: boolean;
+  nisar_product_types?: TaskCardSummaryValueList | null;
+  nisar_product_types_complete?: boolean;
+  is_burst_task?: boolean;
+  nisar_frequencies?: TaskCardSummaryValueList | null;
+  nisar_polarizations?: TaskCardSummaryValueList | null;
+  orbit_directions?: TaskCardSummaryValueList | null;
+  relative_orbits?: TaskCardSummaryValueList | null;
+  nisar_subset?: TaskCardSummaryNisarSubset | null;
+  sar_modes?: TaskCardSummaryValueList | null;
+  sar_subswaths?: TaskCardSummaryValueList | null;
+  sar_polarizations?: TaskCardSummaryValueList | null;
+  optical_platforms?: TaskCardSummaryValueList | null;
+  optical_bands?: TaskCardSummaryValueList | null;
+  optical_has_full_product?: boolean;
+  optical_is_band_delivery?: boolean;
+  dem_resolutions?: TaskCardSummaryValueList | null;
+  dem_vertical_datum?: string | null;
+  dem_formats?: TaskCardSummaryValueList | null;
+  dem_deliverables?: TaskCardSummaryDemDeliverables | null;
+  atmo_variables?: TaskCardSummaryValueList | null;
+  atmo_utc_times?: TaskCardSummaryValueList | null;
+  atmo_formats?: TaskCardSummaryValueList | null;
+  atmo_date_count?: number;
+  stitch_outcome?: TaskCardSummaryStitchOutcome | null;
+};
+
 export type TaskOverviewTask = {
   task_id: string;
   batch_id: string;
@@ -459,6 +523,7 @@ export type TaskOverviewTask = {
   auxiliary_kind?: string | null;
   failure?: TaskFailureSummary | null;
   pause_reason?: TaskPauseReason | null;
+  card_summary?: TaskCardSummaryV1 | null;
   actionable: boolean;
 };
 
@@ -506,6 +571,7 @@ export type TaskOverviewHistoryItem = {
   source_task_id?: string | null;
   auxiliary_kind?: string | null;
   failure?: TaskFailureSummary | null;
+  card_summary?: TaskCardSummaryV1 | null;
   actionable: boolean;
 };
 

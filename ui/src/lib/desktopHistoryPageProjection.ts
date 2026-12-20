@@ -79,6 +79,7 @@ export function mapCoreTaskSummaryToStoreTaskSummary(
       : null,
     source_task_id: task.source_task_id ?? null,
     auxiliary_kind: task.auxiliary_kind ?? null,
+    ...(task.card_summary !== undefined ? { card_summary: task.card_summary } : {}),
   };
 }
 

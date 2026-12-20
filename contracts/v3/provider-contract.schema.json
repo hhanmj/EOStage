@@ -1697,6 +1697,105 @@
         "bbox": {"description": "Frozen task AOI bounds in WGS84 [west, south, east, north]; null for old payloads.", "type": ["array", "null"], "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "default": null}
       }
     },
+    "TaskCardSummaryValueList": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["values", "total_unique_count"],
+      "properties": {
+        "values": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "minLength": 1, "maxLength": 96 }
+        },
+        "total_unique_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TaskCardSummaryNisarSubset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "frequencies": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "polarizations": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "layers": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null }
+      }
+    },
+    "TaskCardSummaryDemDeliverables": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["has_raw_dem", "has_ellipsoid_dem", "has_sarscape_dem", "has_geotiff"],
+      "properties": {
+        "has_raw_dem": { "type": "boolean" },
+        "has_ellipsoid_dem": { "type": "boolean" },
+        "has_sarscape_dem": { "type": "boolean" },
+        "has_geotiff": { "type": "boolean" }
+      }
+    },
+    "TaskCardSummaryStitchMode": {
+      "type": "string",
+      "enum": ["l2_mosaic", "rslc_concat"]
+    },
+    "TaskCardSummaryStitchStatus": {
+      "type": "string",
+      "enum": ["planned", "stitched", "fallback_separate", "mixed"]
+    },
+    "TaskCardSummaryStitchOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "status", "has_canonical_output", "constituent_frames", "frame_span", "frame_count", "scene_count"],
+      "properties": {
+        "mode": { "$ref": "#/$defs/TaskCardSummaryStitchMode" },
+        "status": { "$ref": "#/$defs/TaskCardSummaryStitchStatus" },
+        "has_canonical_output": { "type": "boolean" },
+        "constituent_frames": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+        },
+        "frame_span": { "type": ["string", "null"], "maxLength": 64, "default": null },
+        "frame_count": { "type": ["integer", "null"], "minimum": 0, "default": null },
+        "scene_count": { "type": ["integer", "null"], "minimum": 0, "default": null }
+      }
+    },
+    "TaskCardSummaryV1": {
+      "description": "Language-neutral, bounded materialized card summary for synchronous collapsed Download Center rendering across all data sources without extra IPC.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "minimum": 1, "maximum": 1 },
+        "single_scene_name": { "type": ["string", "null"], "maxLength": 256, "default": null },
+        "is_nisar_subset": { "type": "boolean", "default": false },
+        "nisar_bands": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "nisar_bands_complete": { "type": "boolean", "default": false },
+        "nisar_product_types": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "nisar_product_types_complete": { "type": "boolean", "default": false },
+        "is_burst_task": { "type": "boolean", "default": false },
+        "nisar_frequencies": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "nisar_polarizations": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "orbit_directions": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "relative_orbits": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "nisar_subset": { "$ref": "#/$defs/TaskCardSummaryNisarSubset", "x-insar-nullable": true, "default": null },
+        "sar_modes": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "sar_subswaths": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "sar_polarizations": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "optical_platforms": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "optical_bands": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "optical_has_full_product": { "type": "boolean", "default": false },
+        "optical_is_band_delivery": { "type": "boolean", "default": false },
+        "dem_resolutions": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "dem_vertical_datum": { "type": ["string", "null"], "maxLength": 64, "default": null },
+        "dem_formats": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "dem_deliverables": { "$ref": "#/$defs/TaskCardSummaryDemDeliverables", "x-insar-nullable": true, "default": null },
+        "atmo_variables": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "atmo_utc_times": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "atmo_formats": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
+        "atmo_date_count": { "type": "integer", "minimum": 0, "default": 0 },
+        "stitch_outcome": { "$ref": "#/$defs/TaskCardSummaryStitchOutcome", "x-insar-nullable": true, "default": null }
+      }
+    },
     "TaskOverviewTask": {
       "type": "object",
       "additionalProperties": false,
@@ -1745,6 +1844,7 @@
         "auxiliary_kind": {"description": "Orbit scheduled-fetch S4: the auxiliary row kind of this task, e.g. AUX_POEORB for a companion precise-orbit task; null for ordinary tasks and old payloads.", "type": "string", "minLength": 1, "x-insar-nullable": true, "default": null},
         "failure": {"$ref": "#/$defs/TaskFailureSummary", "x-insar-nullable": true, "default": null, "description": "Persisted failure of the task's failed items (download results and mark_failed events), readable after restart; null when no item failed and the task is not failed."},
         "pause_reason": {"$ref": "#/$defs/TaskPauseReason", "x-insar-nullable": true, "default": null, "description": "Why the engine paused the task, from its latest pause_task event; null when the task is not paused or was paused by the user."},
+        "card_summary": {"$ref": "#/$defs/TaskCardSummaryV1", "x-insar-nullable": true, "default": null},
         "actionable": {"type": "boolean"}
       }
     },
@@ -1796,6 +1896,7 @@
         "source_task_id": {"description": "Orbit scheduled-fetch S4 (plan B): the owning image task this archived companion task was derived from, projected from the frozen operation payload; null for ordinary tasks and old payloads.", "type": "string", "minLength": 1, "x-insar-nullable": true, "default": null},
         "auxiliary_kind": {"description": "Orbit scheduled-fetch S4: the auxiliary row kind of this archived task, e.g. AUX_POEORB for a companion precise-orbit task; null for ordinary tasks and old payloads.", "type": "string", "minLength": 1, "x-insar-nullable": true, "default": null},
         "failure": {"$ref": "#/$defs/TaskFailureSummary", "x-insar-nullable": true, "default": null, "description": "Persisted failure of the task's failed items (download results and mark_failed events), readable after restart; null when no item failed and the task is not failed."},
+        "card_summary": {"$ref": "#/$defs/TaskCardSummaryV1", "x-insar-nullable": true, "default": null},
         "actionable": {"type": "boolean"}
       }
     },
