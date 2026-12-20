@@ -952,23 +952,47 @@ fn unreaped_children_queue() -> &'static Mutex<Vec<Child>> {
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn drain_unreaped_children() {
+fn is_no_child_wait_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        // ECHILD (10): no child processes exist to wait for.
+        err.raw_os_error() == Some(10)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_HANDLE (6): handle is no longer valid.
+        err.raw_os_error() == Some(6)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn drain_unreaped_children() -> Vec<u32> {
     let mut queue = unreaped_children_queue()
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let mut still_alive = Vec::new();
+    let mut reaped_pids = Vec::new();
     for mut child in queue.drain(..) {
+        let pid = child.id();
         match child.try_wait() {
-            Ok(Some(_)) => {}
+            Ok(Some(_)) => reaped_pids.push(pid),
+            Err(err) if is_no_child_wait_error(&err) => {}
             Ok(None) | Err(_) => {
                 let _ = child.kill();
-                if matches!(child.try_wait(), Ok(None)) {
-                    still_alive.push(child);
+                match child.try_wait() {
+                    Ok(Some(_)) => reaped_pids.push(pid),
+                    Err(err) if is_no_child_wait_error(&err) => {}
+                    Ok(None) | Err(_) => still_alive.push(child),
                 }
             }
         }
     }
     *queue = still_alive;
+    reaped_pids
 }
 
 fn spawn_background_reaper(child: Child) {
@@ -1004,11 +1028,7 @@ fn spawn_background_reaper_with(
             let _ = child.wait();
         }
     }));
-    if spawned.is_err() {
-        // Keep unexited killed children in the global fallback queue so later
-        // reap_child / drain_unreaped_children calls reap them without leaking.
-        drain_unreaped_children();
-    }
+    let _ = spawned;
 }
 
 #[cfg(test)]
@@ -1480,25 +1500,42 @@ mod tests {
             .spawn()
             .expect("spawn sleeping child");
 
+        let pid = child.id();
         super::spawn_background_reaper_with(child, |_| {
             Err(std::io::Error::other("simulated reaper spawn failure"))
         });
 
+        let retained = super::unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|c| c.id() == pid);
+        assert!(
+            retained,
+            "spawn failure must retain child pid={pid} in fallback queue"
+        );
+
         let wait_deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            super::drain_unreaped_children();
-            let remaining = super::unreaped_children_queue()
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .len();
-            if remaining == 0 {
+        let mut confirmed_reaped = false;
+        while Instant::now() < wait_deadline {
+            if super::drain_unreaped_children().contains(&pid) {
+                confirmed_reaped = true;
                 break;
             }
-            assert!(
-                Instant::now() < wait_deadline,
-                "fallback queue still holds {remaining} unreaped child(ren)"
-            );
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            confirmed_reaped,
+            "drain_unreaped_children must confirm pid={pid} was reaped"
+        );
+        let still_queued = super::unreaped_children_queue()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .any(|c| c.id() == pid);
+        assert!(
+            !still_queued,
+            "reaped child pid={pid} must be removed from fallback queue"
+        );
     }
 }
