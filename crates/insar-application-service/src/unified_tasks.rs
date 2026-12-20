@@ -28,7 +28,8 @@ use uuid::Uuid;
 use crate::{hls_catalogue, ApplicationService, ApplicationServiceError};
 
 pub const ALL_MATCH_PREDICATE_VERSION_V1: u32 = 1;
-pub const MAX_ALL_MATCH_CANDIDATES: usize = 10_000;
+pub const MAX_EXPLICIT_TASK_ITEMS: usize = insar_store::MAX_EXPLICIT_TASK_ITEMS;
+pub const MAX_ALL_MATCH_CANDIDATES: usize = MAX_EXPLICIT_TASK_ITEMS;
 /// Exclusions may legitimately hold every precheck-skipped intact scene
 /// (the download-skip policy), so the cap matches the candidate ceiling.
 pub const MAX_ALL_MATCH_EXCLUSIONS: usize = MAX_ALL_MATCH_CANDIDATES;
@@ -1909,6 +1910,11 @@ impl ApplicationService {
             });
         }
         let explicit_scenes = entries.len();
+        if explicit_scenes > MAX_EXPLICIT_TASK_ITEMS {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "too many scenes to check in one request".to_owned(),
+            });
+        }
         let mut batch_by_scene: HashMap<String, Vec<PrecheckEntry>> = HashMap::new();
         let mut batch_resolution = BatchPrecheckResolution::Resolved(Vec::new());
         if let Some(batch_id) = request.search_batch_id.as_deref().map(str::trim) {
@@ -1953,11 +1959,6 @@ impl ApplicationService {
             }
         }
         merged.extend(batch_by_scene.into_values().flatten());
-        if explicit_scenes > 500 {
-            return Err(ApplicationServiceError::InvalidRequest {
-                reason: "too many scenes to check in one request".to_owned(),
-            });
-        }
         // The ceiling counts unique scenes, not expanded per-asset
         // entries: a multi-asset scene expands to several entries.
         let unique_scenes = merged
@@ -2026,11 +2027,19 @@ impl ApplicationService {
                 }
                 items
             } else {
-                let ids = selected_ids
-                    .iter()
-                    .map(|id| id.trim().to_owned())
-                    .filter(|id| !id.is_empty())
-                    .collect::<Vec<_>>();
+                if selected_ids.len() > MAX_EXPLICIT_TASK_ITEMS {
+                    return Err(ApplicationServiceError::InvalidRequest {
+                        reason: "too many selected_ids to check in one request".to_owned(),
+                    });
+                }
+                let mut seen = HashSet::with_capacity(selected_ids.len());
+                let mut ids = Vec::with_capacity(selected_ids.len());
+                for raw in selected_ids {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed) {
+                        ids.push(trimmed.to_owned());
+                    }
+                }
                 if ids.is_empty() {
                     return Err(ApplicationServiceError::InvalidRequest {
                         reason: "batch precheck needs selected_ids or all_matching".to_owned(),
@@ -2345,16 +2354,36 @@ impl ApplicationService {
         options: UnifiedCreateTaskOptions,
         preflight: &dyn TaskAdmissionPreflight,
     ) -> Result<TaskRef, TypedError> {
-        if batch_id.trim().is_empty()
-            || revision != 0
-            || item_ids.is_empty()
-            || item_ids.len() > 250
-            || item_ids.iter().any(|id| id.trim().is_empty())
-            || item_ids.iter().collect::<HashSet<_>>().len() != item_ids.len()
-            || options.output_root.as_os_str().is_empty()
-            || options.concurrency == 0
-        {
-            return Err(invalid("冻结批次、版本、产品或输出设置无效"));
+        if batch_id.trim().is_empty() {
+            return Err(invalid("冻结批次编号不能为空"));
+        }
+        if revision != 0 {
+            return Err(invalid("冻结批次版本已过期，请刷新检索结果后重试"));
+        }
+        if item_ids.is_empty() {
+            return Err(invalid("请至少选择 1 景影像后再创建下载任务"));
+        }
+        if item_ids.len() > MAX_EXPLICIT_TASK_ITEMS {
+            return Err(invalid(&format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                item_ids.len(),
+                MAX_EXPLICIT_TASK_ITEMS
+            )));
+        }
+        let mut seen_item_ids = HashSet::with_capacity(item_ids.len());
+        for id in &item_ids {
+            if id.trim().is_empty() {
+                return Err(invalid("所选影像中包含无效的产品编号，请重新选择"));
+            }
+            if !seen_item_ids.insert(id.as_str()) {
+                return Err(invalid("所选影像中存在重复项，请重新选择"));
+            }
+        }
+        if options.output_root.as_os_str().is_empty() {
+            return Err(invalid("请先选择有效的下载输出目录"));
+        }
+        if options.concurrency == 0 {
+            return Err(invalid("下载并发数必须大于 0"));
         }
         let store_handle = self.store_handle().map_err(task_error)?;
         // #22 B slice 2: the frozen batch header plus exactly the selected
@@ -4490,5 +4519,457 @@ mod all_match_tests {
         );
         non_burst.metadata.remove("product_family");
         assert_eq!(canonical_burst_scene_name(&non_burst), None);
+    }
+
+    fn burst_asset_fixture(
+        parent_scene: &str,
+        file: &str,
+        media_type: &str,
+        size_bytes: Option<i64>,
+    ) -> insar_core::ProviderAsset {
+        let parent_key = format!("ASF::SLC-BURST::{parent_scene}");
+        let asset_key = format!("{parent_scene}:{file}");
+        insar_core::ProviderAsset {
+            stable_asset_key: Some(insar_core::stable_asset_key(&parent_key, &asset_key).unwrap()),
+            asset_key: Some(asset_key),
+            access_descriptor: None,
+            role: if file.ends_with(".tiff") {
+                insar_core::AssetRole::Primary
+            } else {
+                insar_core::AssetRole::Metadata
+            },
+            native_roles: vec!["USE SERVICE API".to_owned()],
+            url: Some(format!(
+                "https://sentinel1-burst.asf.alaska.edu/{parent_scene}/{file}"
+            )),
+            file_name: Some(file.to_owned()),
+            media_type: Some(media_type.to_owned()),
+            size_bytes,
+        }
+    }
+
+    fn burst_parent_fixture(index: usize) -> SnapshotItem {
+        let scene =
+            format!("S1A_IW_SLC__1SDV_20240312T000000_20240312T000027_052931_066A01_{index:04X}");
+        let assets = vec![
+            burst_asset_fixture(&scene, "measurement.tiff", "image/tiff", Some(1_024)),
+            burst_asset_fixture(&scene, "metadata.xml", "application/xml", None),
+        ];
+        SnapshotItem {
+            item_id: format!("ASF::SLC-BURST::{scene}"),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: scene.clone(),
+            acquisition_datetime: Some("2024-03-12T00:00:00Z".to_owned()),
+            footprint_geojson: None,
+            metadata: Map::from_iter([
+                (
+                    "provider".to_owned(),
+                    Value::String("asf.catalog".to_owned()),
+                ),
+                ("dataset".to_owned(), Value::String("SLC-BURST".to_owned())),
+                (
+                    "product_family".to_owned(),
+                    Value::String("BURST".to_owned()),
+                ),
+                ("scene_id".to_owned(), Value::String(scene)),
+                ("assets".to_owned(), serde_json::to_value(&assets).unwrap()),
+            ]),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    }
+
+    #[test]
+    fn explicit_selection_admits_552_slc_burst_products_and_expands_1104_assets() {
+        let root = std::env::temp_dir().join(format!("explicit-burst-552-{}", Uuid::new_v4()));
+        let output_root = root.join("浏览器下载");
+        fs::create_dir_all(&output_root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..552).map(burst_parent_fixture).collect();
+        let item_ids: Vec<String> = parents.iter().map(|item| item.item_id.clone()).collect();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst-552".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Test AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-burst-552".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-burst-552".to_owned(),
+                0,
+                item_ids.clone(),
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("552 SLC-BURST explicit selection must succeed");
+
+        assert!(task_ref.created);
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let created = store.load_task(&task_ref.task_id)?.unwrap();
+            assert_eq!(created.runtime.selected_item_ids.len(), 1_104);
+            assert_eq!(created.snapshot.candidates.len(), 1_104);
+            assert_eq!(created.snapshot.output_root, output_root);
+            Ok(())
+        })
+        .unwrap();
+
+        // Precheck must also accept >500 explicit scenes without failing.
+        let check_items: Vec<ExistingDownloadCheckItem> = item_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| ExistingDownloadCheckItem {
+                scene_id: id.clone(),
+                file_name: format!("burst_{idx:04}.tiff"),
+                expected_bytes: Some(1_024),
+                target_relpath: None,
+            })
+            .collect();
+        let precheck = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: check_items,
+                target_dir: Some(output_root.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-burst-552".to_owned()),
+                selected_ids: item_ids,
+                all_matching: false,
+            })
+            .expect("precheck must accept 552 explicit scenes");
+        assert!(precheck.existing_scenes.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_task_validation_returns_specific_chinese_error_messages() {
+        let root = std::env::temp_dir().join(format!("explicit-val-msgs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+        let opts = |output_root: PathBuf, concurrency: u64| UnifiedCreateTaskOptions {
+            reacquire_requested: false,
+            output_root,
+            layout: DownloadLayout::Direct,
+            concurrency,
+            include_precise_orbit: Some(false),
+        };
+
+        let err_empty_batch = app
+            .create_task_with_preflight(
+                "   ".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_empty_batch.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_empty_batch.message_zh, "冻结批次编号不能为空");
+
+        let err_rev = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                1,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_rev.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_rev.message_zh,
+            "冻结批次版本已过期，请刷新检索结果后重试"
+        );
+
+        let err_empty_items = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                Vec::new(),
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_empty_items.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_empty_items.message_zh,
+            "请至少选择 1 景影像后再创建下载任务"
+        );
+
+        let over_cap: Vec<String> = (0..=MAX_EXPLICIT_TASK_ITEMS)
+            .map(|i| format!("p-{i}"))
+            .collect();
+        let err_over_cap = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                over_cap,
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_over_cap.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_over_cap.message_zh,
+            format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                MAX_EXPLICIT_TASK_ITEMS + 1,
+                MAX_EXPLICIT_TASK_ITEMS
+            )
+        );
+
+        let err_blank_id = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned(), "  ".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_blank_id.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_blank_id.message_zh,
+            "所选影像中包含无效的产品编号，请重新选择"
+        );
+
+        let err_dup = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned(), "p-1".to_owned()],
+                opts(root.clone(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_dup.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_dup.message_zh, "所选影像中存在重复项，请重新选择");
+
+        let err_output = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(PathBuf::new(), 2),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_output.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_output.message_zh, "请先选择有效的下载输出目录");
+
+        let err_concurrency = app
+            .create_task_with_preflight(
+                "batch-1".to_owned(),
+                0,
+                vec!["p-1".to_owned()],
+                opts(root.clone(), 0),
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_concurrency.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(err_concurrency.message_zh, "下载并发数必须大于 0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn precheck_bounds_and_deduplicates_selected_ids_before_lookup() {
+        let root = std::env::temp_dir().join(format!("precheck-dedupe-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..3).map(burst_parent_fixture).collect();
+        let id0 = parents[0].item_id.clone();
+        let id1 = parents[1].item_id.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-precheck-dedupe".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Test AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-precheck-dedupe".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        // Raw selected_ids above MAX_EXPLICIT_TASK_ITEMS must be rejected even when all entries duplicate one ID.
+        let over_cap_dupes = vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS + 1];
+        let err = app
+            .check_existing_downloaded_scenes_precheck(ExistingDownloadPrecheckRequest {
+                scenes: Vec::new(),
+                target_dir: Some(root.to_string_lossy().into_owned()),
+                search_batch_id: Some("batch-precheck-dedupe".to_owned()),
+                selected_ids: over_cap_dupes,
+                all_matching: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+        // create_task_with_preflight must also reject MAX_EXPLICIT_TASK_ITEMS + 1 repeated IDs before lookup.
+        let err_create = app
+            .create_task_with_preflight(
+                "batch-precheck-dedupe".to_owned(),
+                0,
+                vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS + 1],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    output_root: root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .unwrap_err();
+        assert_eq!(err_create.code, "V3_APPLICATION_INVALID_REQUEST");
+        assert_eq!(
+            err_create.message_zh,
+            format!(
+                "单次显式勾选数量（{} 景）超出上限（{} 景），请分批提交或使用「全选全部匹配结果」",
+                MAX_EXPLICIT_TASK_ITEMS + 1,
+                MAX_EXPLICIT_TASK_ITEMS
+            )
+        );
+
+        // Exactly MAX_EXPLICIT_TASK_ITEMS duplicates of id0 + id1 must resolve cleanly once per scene.
+        let mut exact_cap_dupes = vec![id0.clone(); MAX_EXPLICIT_TASK_ITEMS - 2];
+        exact_cap_dupes.push(format!("  {id1}  "));
+        exact_cap_dupes.push("   ".to_owned());
+        assert_eq!(exact_cap_dupes.len(), MAX_EXPLICIT_TASK_ITEMS);
+
+        let entries = app
+            .resolve_batch_precheck_entries("batch-precheck-dedupe", &exact_cap_dupes, false)
+            .unwrap()
+            .into_resolved();
+        let unique_scene_ids: BTreeSet<&str> = entries
+            .iter()
+            .map(|entry| entry.scene_id.as_str())
+            .collect();
+        assert_eq!(
+            unique_scene_ids,
+            BTreeSet::from([id0.as_str(), id1.as_str()])
+        );
+        // 2 burst parents x 2 assets (measurement.tiff + metadata.xml) = 4 entries total, never multiplied.
+        assert_eq!(entries.len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_selection_10000_burst_parents_expands_20000_assets_linearly() {
+        let root = std::env::temp_dir().join(format!("explicit-burst-10k-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let app = test_service(&root.join("tasks.sqlite3"));
+
+        let parents: Vec<SnapshotItem> = (0..MAX_EXPLICIT_TASK_ITEMS)
+            .map(burst_parent_fixture)
+            .collect();
+        let item_ids: Vec<String> = parents.iter().map(|item| item.item_id.clone()).collect();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst-10k".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-19T00:00:00Z".to_owned(),
+                    aoi_name: "Scale AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: parents,
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-burst-10k".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 250,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-burst-10k".to_owned(),
+                0,
+                item_ids,
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    output_root,
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("10,000 SLC-BURST explicit selection must succeed");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "10,000 SLC-BURST -> 20,000 assets create_task_with_preflight elapsed: {:.3}s",
+            elapsed.as_secs_f64()
+        );
+        assert!(task_ref.created);
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "10,000-item explicit task admission should stay linear (took {:.3}s)",
+            elapsed.as_secs_f64()
+        );
+
+        app.with_business_runtime(|runtime| {
+            let store = runtime.store.lock().unwrap();
+            let created = store.load_task(&task_ref.task_id)?.unwrap();
+            assert_eq!(created.runtime.selected_item_ids.len(), 20_000);
+            assert_eq!(created.snapshot.candidates.len(), 20_000);
+            Ok(())
+        })
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
