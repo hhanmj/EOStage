@@ -3155,7 +3155,7 @@ fn upsert_workbench_state(
     Ok(())
 }
 
-fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
+pub(crate) fn is_per_row_sqlite_error(err: &rusqlite::Error) -> bool {
     matches!(
         err,
         rusqlite::Error::InvalidColumnType(_, _, _)
@@ -3634,7 +3634,15 @@ pub(crate) fn load_task_membership_additions(
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.map(|row| {
-        let (item_id, item_json) = row?;
+        let (item_id, item_json) = match row {
+            Ok(values) => values,
+            Err(err) if is_per_row_sqlite_error(&err) => {
+                return Err(StoreError::invalid(
+                    "task membership addition row conversion failed",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        };
         decode_task_membership_addition(&item_id, &item_json)
     })
     .collect()

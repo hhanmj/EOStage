@@ -895,27 +895,40 @@ fn compat_worker_command(component_path: &std::path::Path) -> Command {
 }
 
 fn reap_child(child: &mut Child, timeout: Duration) -> bool {
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return true,
-            Ok(None) if started.elapsed() < timeout => {
-                let remaining = timeout.saturating_sub(started.elapsed());
-                thread::sleep(remaining.min(FRAME_POLL_INTERVAL));
-            }
-            Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let kill_deadline = Instant::now() + Duration::from_millis(250);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => return true,
-                        Ok(None) if Instant::now() < kill_deadline => {
-                            thread::sleep(Duration::from_millis(10));
-                        }
-                        Ok(None) | Err(_) => return false,
-                    }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
                 }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(FRAME_POLL_INTERVAL),
+                );
             }
+            Err(_) => return false,
+        }
+    }
+    let _ = child.kill();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            Err(_) => return false,
         }
     }
 }
@@ -1348,5 +1361,30 @@ mod tests {
             cv.notify_all();
         }
         holder.join().unwrap();
+    }
+
+    #[test]
+    fn reap_child_respects_strict_deadline_without_extra_grace_window() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 10 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn sleeping child");
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 10"])
+            .spawn()
+            .expect("spawn sleeping child");
+
+        let start = Instant::now();
+        let _ = super::reap_child(&mut child, Duration::from_millis(80));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "reap_child exceeded strict deadline budget: {elapsed:?}"
+        );
+        // Ensure the child is gone after the test.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

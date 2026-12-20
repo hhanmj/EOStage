@@ -1303,3 +1303,70 @@ fn load_compact_task_reads_archived_and_terminal_tasks_without_batch_snapshot() 
     assert_eq!(compact.snapshot.candidates.len(), 1);
     assert_eq!(compact.snapshot.candidates[0].item_id, "ITEM-A");
 }
+
+#[test]
+fn load_scheduler_tasks_isolates_non_json_row_conversion_error_in_membership_additions() {
+    let database = TempDatabase::new();
+    let mut store = TaskStore::open(database.path()).expect("open store");
+    let root = database.path().parent().expect("parent");
+    seed_task(&mut store, root);
+    let batch_id = store
+        .load_task("bounded-task")
+        .expect("load seeded task")
+        .expect("seeded task exists")
+        .snapshot
+        .batch_id;
+    for task_id in ["nonjson-good-1", "nonjson-bad-row", "nonjson-good-2"] {
+        store
+            .create_task(&StoreCreateTaskRequest {
+                task_id: task_id.to_owned(),
+                batch_id: batch_id.clone(),
+                selected_item_ids: vec!["ITEM-A".to_owned()],
+                checked_item_ids: vec!["ITEM-A".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: root.join(task_id),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-08-17T00:04:00Z".to_owned(),
+            })
+            .expect("create task");
+    }
+    drop(store);
+
+    // Replace `task_membership_additions` with a non-STRICT table on this
+    // throwaway test DB so we can inject a real non-JSON SQLite column type
+    // mismatch (BLOB in TEXT `item_id`), exercising `is_per_row_sqlite_error`
+    // in `load_task_membership_additions` directly.
+    let conn = rusqlite::Connection::open(database.path()).expect("open raw sqlite");
+    conn.execute("DROP TABLE task_membership_additions", [])
+        .expect("drop strict membership table in throwaway test db");
+    conn.execute(
+        "CREATE TABLE task_membership_additions (
+            task_id TEXT,
+            item_id,
+            added_revision INTEGER,
+            position INTEGER,
+            added_at TEXT,
+            item_json TEXT
+        )",
+        [],
+    )
+    .expect("create non-strict membership table in throwaway test db");
+    conn.execute(
+        "INSERT INTO task_membership_additions (task_id, item_id, added_revision, position, added_at, item_json) \
+         VALUES ('nonjson-bad-row', X'FF', 1, 0, '2026-08-17T00:04:01Z', '{}')",
+        [],
+    )
+    .expect("inject real non-json BLOB conversion error");
+    drop(conn);
+
+    let store = TaskStore::open(database.path()).expect("reopen store");
+    let loaded = store
+        .load_scheduler_tasks()
+        .expect("non-json per-row InvalidColumnType must isolate only the bad task");
+    let ids: Vec<&str> = loaded.iter().map(|t| t.runtime.task_id.as_str()).collect();
+    assert!(ids.contains(&"nonjson-good-1"), "got {ids:?}");
+    assert!(ids.contains(&"nonjson-good-2"), "got {ids:?}");
+    assert!(!ids.contains(&"nonjson-bad-row"), "got {ids:?}");
+}

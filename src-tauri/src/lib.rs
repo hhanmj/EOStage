@@ -2363,7 +2363,9 @@ fn run_desktop_with_application_service(
                         // after `prevent_close()` and `window.hide()`.
                         let fallback_handle = window.app_handle().clone();
                         #[cfg(target_os = "macos")]
-                        macos_cdp_bridge::shutdown();
+                        macos_cdp_bridge::shutdown_with_timeout(
+                            std::time::Duration::from_millis(250),
+                        );
                         if let Some(state) =
                             fallback_handle.try_state::<application::ApplicationServiceState>()
                         {

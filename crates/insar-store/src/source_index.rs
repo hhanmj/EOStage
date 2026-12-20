@@ -1082,6 +1082,11 @@ pub(crate) fn apply_task_item_rebinds(
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) if missing_table(&error) => return Ok(task),
+        Err(error) if crate::repository::is_per_row_sqlite_error(&error) => {
+            return Err(StoreError::invalid(
+                "task item rebind row conversion failed",
+            ));
+        }
         Err(error) => return Err(error.into()),
     };
     for (item_id, item_json) in rows {

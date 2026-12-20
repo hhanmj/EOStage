@@ -245,19 +245,19 @@ impl SingleFlightFreeSpaceRunner {
         })
     }
 
-    /// Ensures at most one probe thread is running for `path`'s volume key and
-    /// returns the slot + target generation without waiting for completion.
-    fn start_or_join_probe(
+    /// Ensures at most one probe thread is running for `key` and returns the
+    /// slot + target generation without waiting for completion.
+    fn start_or_join_probe_for_key(
         &self,
         probe: Arc<dyn FreeSpaceProbe>,
         path: &Path,
+        key: &Path,
     ) -> Option<(Arc<InFlightVolumeProbe>, u64)> {
-        let key = volume_probe_key(path);
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(|err| err.into_inner());
             Arc::clone(
                 slots
-                    .entry(key)
+                    .entry(key.to_path_buf())
                     .or_insert_with(|| Arc::new(InFlightVolumeProbe::default())),
             )
         };
@@ -309,7 +309,9 @@ impl SingleFlightFreeSpaceRunner {
         if stopping.load(Ordering::Acquire) {
             return BoundedProbeOutcome::Stopped;
         }
-        let Some((slot, target_generation)) = self.start_or_join_probe(probe, path) else {
+        let key = volume_probe_key(path);
+        let Some((slot, target_generation)) = self.start_or_join_probe_for_key(probe, path, &key)
+        else {
             return BoundedProbeOutcome::Completed(None);
         };
         let deadline = Instant::now() + timeout;
@@ -489,6 +491,8 @@ pub(crate) struct CoordinatorDiskGuard {
     failures: DiskProbeFailureLog,
     timeout_logged: HashMap<PathBuf, Instant>,
     iteration_start: Instant,
+    #[cfg(test)]
+    key_fn: fn(&Path) -> PathBuf,
 }
 
 impl CoordinatorDiskGuard {
@@ -521,7 +525,19 @@ impl CoordinatorDiskGuard {
             failures: DiskProbeFailureLog::default(),
             timeout_logged: HashMap::new(),
             iteration_start: Instant::now(),
+            #[cfg(test)]
+            key_fn: volume_probe_key,
         }
+    }
+
+    #[cfg(test)]
+    fn probe_key(&self, path: &Path) -> PathBuf {
+        (self.key_fn)(path)
+    }
+
+    #[cfg(not(test))]
+    fn probe_key(&self, path: &Path) -> PathBuf {
+        volume_probe_key(path)
     }
 
     /// Marks the start of a coordinator iteration: a pause decision needs a
@@ -537,47 +553,55 @@ impl CoordinatorDiskGuard {
         self.refresh_wanted_until(&AtomicBool::new(false))
     }
 
-    /// Bounded, single-flight refresh outside the Store lock. Launches all
-    /// requested volume probes concurrently under one shared deadline so a slow
-    /// volume never serializes probes for healthy sibling volumes, and exits
-    /// promptly if `stopping` turns true.
+    /// Bounded, single-flight refresh outside the Store lock. Groups roots by
+    /// canonical `volume_key` first so each volume is probed at most once per
+    /// pass, runs distinct volumes concurrently under one shared deadline, and
+    /// fans each volume's result out to every root sharing that key.
     pub(crate) fn refresh_wanted_until(&mut self, stopping: &AtomicBool) -> bool {
         if self.wanted.is_empty() {
             return false;
         }
         let deadline = Instant::now() + self.probe_timeout;
         let fresh_ttl = self.probe.freshness_ttl();
-        let mut updated = false;
-        let mut pending: Vec<(PathBuf, PathBuf, Arc<InFlightVolumeProbe>, u64)> = Vec::new();
+        let mut by_key = std::collections::BTreeMap::<PathBuf, Vec<PathBuf>>::new();
         for root in std::mem::take(&mut self.wanted) {
+            by_key.entry(self.probe_key(&root)).or_default().push(root);
+        }
+        let mut updated = false;
+        let mut pending: Vec<(PathBuf, Vec<PathBuf>, Arc<InFlightVolumeProbe>, u64)> = Vec::new();
+        for (key, roots) in by_key {
             if stopping.load(Ordering::Acquire) {
                 return updated;
             }
-            let key = volume_probe_key(&root);
             if self.runner.is_running(&key) {
                 // Previous probe thread for this volume is still wedged: never
                 // spawn another thread and never block the coordinator again.
-                self.measured
-                    .insert(root, (Instant::now(), Self::TIMEOUT_BACKOFF_FOR, None));
+                let now = Instant::now();
+                for root in roots {
+                    self.measured
+                        .insert(root, (now, Self::TIMEOUT_BACKOFF_FOR, None));
+                }
                 self.note_timeout(&key);
                 updated = true;
                 continue;
             }
             match self
                 .runner
-                .start_or_join_probe(Arc::clone(&self.probe), &root)
+                .start_or_join_probe_for_key(Arc::clone(&self.probe), &roots[0], &key)
             {
-                Some((slot, generation)) => pending.push((root, key, slot, generation)),
+                Some((slot, generation)) => pending.push((key, roots, slot, generation)),
                 None => {
-                    self.measured
-                        .insert(root, (Instant::now(), fresh_ttl, None));
+                    let now = Instant::now();
+                    for root in roots {
+                        self.measured.insert(root, (now, fresh_ttl, None));
+                    }
                     updated = true;
                 }
             }
         }
         while !pending.is_empty() {
             let mut still_running = Vec::with_capacity(pending.len());
-            for (root, key, slot, target_generation) in pending {
+            for (key, roots, slot, target_generation) in pending {
                 let completed = {
                     let state = slot.state.lock().unwrap_or_else(|err| err.into_inner());
                     if !state.running && state.generation >= target_generation {
@@ -587,11 +611,13 @@ impl CoordinatorDiskGuard {
                     }
                 };
                 if let Some(space) = completed {
-                    self.measured
-                        .insert(root, (Instant::now(), fresh_ttl, space));
+                    let now = Instant::now();
+                    for root in roots {
+                        self.measured.insert(root, (now, fresh_ttl, space));
+                    }
                     updated = true;
                 } else {
-                    still_running.push((root, key, slot, target_generation));
+                    still_running.push((key, roots, slot, target_generation));
                 }
             }
             pending = still_running;
@@ -603,9 +629,11 @@ impl CoordinatorDiskGuard {
             }
             let now = Instant::now();
             if now >= deadline {
-                for (root, key, _, _) in pending {
-                    self.measured
-                        .insert(root, (Instant::now(), Self::TIMEOUT_BACKOFF_FOR, None));
+                for (key, roots, _, _) in pending {
+                    for root in roots {
+                        self.measured
+                            .insert(root, (now, Self::TIMEOUT_BACKOFF_FOR, None));
+                    }
                     self.note_timeout(&key);
                     updated = true;
                 }
@@ -914,6 +942,13 @@ mod tests {
             Arc::new(|_| {}),
             Duration::from_millis(600),
         );
+        #[cfg(windows)]
+        let roots = [
+            Path::new(r"C:\eostage-concurrent-vol-a"),
+            Path::new(r"D:\eostage-concurrent-vol-b"),
+            Path::new(r"Z:\eostage-concurrent-vol-c"),
+        ];
+        #[cfg(not(windows))]
         let roots = [
             Path::new("/tmp/eostage-concurrent-vol-a"),
             Path::new("/tmp/eostage-concurrent-vol-b"),
@@ -940,6 +975,57 @@ mod tests {
                 CachedDiskVerdict::Allow
             ));
         }
+    }
+
+    #[test]
+    fn same_volume_roots_share_one_probe_and_fan_out_low_space_verdict() {
+        fn shared_volume_key(_path: &Path) -> PathBuf {
+            PathBuf::from("SHARED_VOL:")
+        }
+
+        let probe = Arc::new(CountingProbe {
+            calls: AtomicUsize::new(0),
+            space: Some(VolumeSpace {
+                free_bytes: 1 << 30,
+                total_bytes: 20 << 30,
+            }),
+        });
+        let mut guard = CoordinatorDiskGuard::new_with_timeout(
+            probe.clone(),
+            Arc::new(|_| {}),
+            Duration::from_millis(500),
+        );
+        guard.key_fn = shared_volume_key;
+        guard.begin_iteration();
+        let root_a = Path::new("/tmp/eostage-shared-vol/dir-a");
+        let root_b = Path::new("/tmp/eostage-shared-vol/dir-b");
+        assert!(matches!(
+            guard.cached_verdict("t1", root_a, Instant::now()),
+            CachedDiskVerdict::Pending
+        ));
+        assert!(matches!(
+            guard.cached_verdict("t2", root_b, Instant::now()),
+            CachedDiskVerdict::Pending
+        ));
+
+        assert!(guard.refresh_wanted_until(&AtomicBool::new(false)));
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            1,
+            "roots sharing a volume key must only probe once per pass"
+        );
+        let now = Instant::now();
+        assert!(
+            matches!(
+                guard.cached_verdict("t1", root_a, now),
+                CachedDiskVerdict::Low(_)
+            ),
+            "first root must receive low-space verdict"
+        );
+        assert!(
+            matches!(guard.cached_verdict("t2", root_b, now), CachedDiskVerdict::Low(_)),
+            "second root on the same volume must receive fanned-out low-space verdict, not fail-open"
+        );
     }
 
     #[test]
