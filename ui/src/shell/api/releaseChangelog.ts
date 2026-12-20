@@ -35,7 +35,7 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
     version: "0.1.2",
-    date: "2026-12-19",
+    date: "2026-12-20",
     title: "EOStage v0.1.2 正式版",
     titleEn: "EOStage v0.1.2",
     titleJa: "EOStage v0.1.2",
@@ -43,22 +43,25 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
       {
         category: "fixes",
         items: [
-          "修复 NISAR L/S 双波段在外置 ExFAT 磁盘裁剪失败、Bhoonidhi 会话过期中断以及校验误报失败的问题。",
-          "修复更新弹窗在校验阶段卡住、后台下载与跳过此版本按钮无响应以及深色模式勾选框对比度不足的问题。",
-          "修复导入包含连续重复顶点的 KML、KMZ、GeoJSON 或 Shapefile 研究区失败，以及切换区域后空间范围错误提示残留的问题。",
-          "修复重新检索或切换数据源后仍残留过期结果提示、检索历史回退以及 RSLC 裁剪任务提交时误报无法调度的问题。",
+          "修复 NISAR L/S 双波段在外置 ExFAT 磁盘裁剪失败、Bhoonidhi 会话过期中断、限流冷却缺少提示以及暂停续传进度回退的问题。",
+          "修复切换数据源或重启后 NISAR 与 GEE 检索结果丢失，以及重新检索后仍残留过期提示、历史回退或 RSLC 裁剪提交误报失败的问题。",
+          "修复更新弹窗在校验阶段卡住、后台下载与跳过此版本按钮无响应、深色模式勾选框对比度不足，以及 Sentinel-1 Burst 伴随精密轨道与 GACOS 缺失的问题。",
+          "修复导入含连续重复顶点的 KML、KMZ、GeoJSON 或 Shapefile 研究区失败，以及切换区域后空间范围错误提示残留的问题。",
+          "修复下载任务展开子项完成时顺序跳动、详情页刷新闪烁，以及已完成的跨帧拼接历史卡片缺少拼接图标的问题。",
         ],
         itemsEn: [
-          "Fixed NISAR L/S dual-band cropping failures on ExFAT external drives, interruptions from short-lived Bhoonidhi sessions, and false verification errors.",
-          "Fixed the update dialog stalling during verification, unresponsive Background Download and Skip Version controls, and dark-mode checkbox contrast.",
+          "Fixed NISAR L/S dual-band cropping failures on ExFAT external drives, interruptions from short-lived Bhoonidhi sessions, missing rate-limit cooldown hints, and resume progress regressions.",
+          "Fixed lost NISAR and GEE search results across source switches or restarts, stale result banners, search-history reversion, and false RSLC subset creation errors.",
+          "Fixed the update dialog stalling during verification, unresponsive Background Download and Skip Version controls, dark-mode checkbox contrast, and missing companion precise orbit or GACOS support for Sentinel-1 Burst.",
           "Fixed KML, KMZ, GeoJSON, and Shapefile import failures caused by consecutive duplicate vertices, and cleared stuck spatial-scope error banners after switching regions.",
-          "Fixed stale result banners after fresh searches, search-history reversion, and false RSLC subset creation errors.",
+          "Fixed download child rows jumping order on completion, flickering detail refreshes, and missing stitch icons on collapsed completed concat/mosaic history cards.",
         ],
         itemsJa: [
-          "ExFAT 外付けドライブでの NISAR L/S デュアルバンド切り出し失敗、Bhoonidhi の短時間セッション切れによる中断、および誤った検証エラーを修正しました。",
-          "更新ダイアログが検証中に停止する問題、バックグラウンドダウンロードとこのバージョンをスキップ操作が応答しない問題、およびダークモード時のチェックボックスの視認性を修正しました。",
+          "ExFAT 外付けドライブでの NISAR L/S デュアルバンド切り出し失敗、Bhoonidhi のセッション切れ中断、レート制限待機案内の不足、および一時停止再開時の進捗巻き戻りを修正しました。",
+          "データソース切替や再起動後に NISAR・GEE の検索結果が失われる問題、古い結果バナーの残留、検索履歴の巻き戻り、および RSLC 切り出し送信時の誤エラーを修正しました。",
+          "更新ダイアログの検証停止、バックグラウンドダウンロードやスキップ操作の無応答、ダークモード時のチェックボックス視認性、および Sentinel-1 Burst の精密軌道・GACOS 連携不足を修正しました。",
           "連続重複頂点を含む KML、KMZ、GeoJSON、Shapefile の読み込み失敗と、領域切替後に空間範囲エラーバナーが消えない問題を修正しました。",
-          "検索更新やデータソース切替後に古い結果バナーが残る問題、検索履歴の巻き戻り、および RSLC 切り出しタスク送信時の誤ったスケジュール不可エラーを修正しました。",
+          "完了時にダウンロード子項目の並び順が入れ替わる問題、詳細画面の更新時のちらつき、および折りたたまれた連結・モザイク履歴カードでアイコンが欠落する問題を修正しました。",
         ],
       },
       {
@@ -83,16 +86,19 @@ export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
         category: "improvements",
         items: [
           "支持中国行政区本地秒级地名检索，并提升复杂或高顶点研究区在各数据源下的检索稳定性与空间边界匹配精度。",
+          "支持在 2D 与 3D 地图工作台中双击检索结果行快速缩放定位至影像足迹范围。",
           "优化 Sentinel-1 Burst 下载卡片展示，采用规范 Burst 编号、.tiff + .xml 成对归组与展开子项实时进度显示。",
           "稳定关于页面更新检查状态布局，将 2D 研究区边界调整至影像足迹下方，并支持一键关闭空间范围错误提示。",
         ],
         itemsEn: [
           "Added instant place-name search for Chinese administrative regions and improved search reliability and accuracy for complex study areas.",
+          "Added double-click zoom-to-footprint for search result rows in both 2D and 3D map workbenches.",
           "Polished Sentinel-1 Burst download cards with canonical Burst IDs, paired .tiff + .xml grouping, and real-time expanded child progress.",
           "Stabilized About page update status layout, placed 2D AOI boundaries beneath scene footprints, and made spatial-scope error alerts cleanly dismissible.",
         ],
         itemsJa: [
           "中国行政区のローカル即時地名検索に対応し、複雑なポリゴン領域でも各データソースの検索安定性と境界一致精度を向上しました。",
+          "2D・3D マップワークベンチで検索結果行をダブルクリックして画像フットプリントへ素早くズームできるようになりました。",
           "Sentinel-1 Burst ダウンロードカードの表示を改善し、正規 Burst ID、.tiff + .xml のペアグループ化、展開時の子項目リアルタイム進捗に対応しました。",
           "アプリ情報画面の更新確認レイアウトを安定化し、2D の対象領域境界をシーンフットプリントの下に配置するとともに、空間範囲エラー通知をワンクリックで閉じられるようにしました。",
         ],
