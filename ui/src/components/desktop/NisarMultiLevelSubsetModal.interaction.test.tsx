@@ -1218,3 +1218,72 @@ test("Item 112: Bhoonidhi S-Band scenes with wrapper/nested canonical IDs activa
   assert.ok(viewConflict.getByTestId("nisar-multiframe-ambiguous-warning") !== null);
   viewConflict.unmount();
 });
+
+test("Item 112 P1-2: L2 opaque Bhoonidhi scene_id keeps Store identity and forwards query-free canonicalSceneId", async () => {
+  const c11 =
+    "NISAR_S2_UR_GCOV_038_127_A_011_3700_DHNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+  const c12 =
+    "NISAR_S2_UR_GCOV_038_127_A_012_3700_DHNA_A_20261219T235344_20261219T235421_P00500_N_F_I_001";
+  const sc11 = makeNisarScene(1);
+  sc11.scene_id = "bhoonidhi-opaque-011";
+  sc11.product_id = "bhoonidhi-opaque-011";
+  sc11.native_metadata = { properties: { ID: `bhoonidhi:${c11}?token=SECRET` } };
+  sc11.assets = [
+    {
+      role: "data",
+      url: `https://bhoonidhi-api.nrsc.gov.in/download/${c11}.h5?token=SECRET`,
+      file_name: `${c11}.h5`,
+      media_type: "application/x-hdf5",
+      size_bytes: 2_000_000_000,
+    },
+  ];
+  const sc12 = makeNisarScene(2);
+  sc12.scene_id = "bhoonidhi-opaque-012";
+  sc12.product_id = "bhoonidhi-opaque-012";
+  sc12.native_metadata = { properties: { ID: c12 } };
+  sc12.assets = [
+    {
+      role: "data",
+      url: `https://bhoonidhi-api.nrsc.gov.in/download/${c12}.h5?token=SECRET`,
+      file_name: `${c12}.h5`,
+      media_type: "application/x-hdf5",
+      size_bytes: 2_000_000_000,
+    },
+  ];
+
+  let captured: {
+    mosaicAdjacentFrames?: boolean;
+    requests: Array<{ sceneId: string; canonicalSceneId?: string }>;
+  } | null = null;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GCOV"
+      band="S"
+      scenes={[sc11, sc12]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async (payload) => {
+        captured = {
+          mosaicAdjacentFrames: payload.mosaicAdjacentFrames,
+          requests: payload.requests.map((r) => ({
+            sceneId: r.scene.scene_id,
+            canonicalSceneId: r.canonicalSceneId,
+          })),
+        };
+        return { ok: true, queued: true };
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(view.getByTestId("nisar-multiframe-mosaic-toggle") !== null);
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.ok(captured !== null));
+  assert.equal(captured!.mosaicAdjacentFrames, true);
+  assert.deepEqual(captured!.requests, [
+    { sceneId: "bhoonidhi-opaque-011", canonicalSceneId: c11 },
+    { sceneId: "bhoonidhi-opaque-012", canonicalSceneId: c12 },
+  ]);
+  view.unmount();
+});

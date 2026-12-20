@@ -35,6 +35,7 @@ import {
 } from "@/lib/storagePathValidation";
 import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 import {
+  extractValidatedCanonicalNisarId,
   groupSamePassAdjacentFramesWithAmbiguities,
   resolveCanonicalNisarGranuleId,
 } from "@/lib/nisarMultiframe";
@@ -42,6 +43,8 @@ import type { SceneRow } from "@/shell/api/types";
 
 export interface NisarBackgroundSubsetRequest {
   scene: SceneRow;
+  /** Validated canonical NISAR granule stem (query/fragment stripped, separate from opaque Store `scene.scene_id`). */
+  canonicalSceneId?: string;
   url: string;
   productLevel: string;
   band: "L" | "S";
@@ -922,8 +925,10 @@ export function NisarMultiLevelSubsetModal({
           sceneEstimates: { [sc.scene_id]: estSceneBytes },
         });
       }
+      const canonicalSceneId = extractValidatedCanonicalNisarId(sc) ?? undefined;
       requests.push({
         scene: sc,
+        canonicalSceneId,
         url,
         productLevel: level,
         band,

@@ -93,7 +93,10 @@ function isCridToken(token: string): boolean {
 }
 
 function stripNisarStem(raw: string): string {
-  const base = (raw.split(/[/\\]/).pop() ?? raw).trim();
+  // Strip URL query strings and fragments BEFORE splitting on path separators
+  // so `?token=...` or `?id=...` parameters are never parsed or leaked.
+  const withoutQuery = raw.split(/[?#]/, 1)[0].trim();
+  const base = (withoutQuery.split(/[/\\]/).pop() ?? withoutQuery).trim();
   let unwrapped = base;
   const matchIdx = base.toUpperCase().indexOf("NISAR_");
   if (matchIdx >= 0) {
@@ -112,7 +115,7 @@ function stripNisarStem(raw: string): string {
 /**
  * Normalizes a raw granule ID, file path, or provider-wrapped ID (for example
  * `bhoonidhi:NISAR_S1_...` or `isro.nrsc.bhoonidhi/NISAR_S1_...`) into the
- * bare canonical NISAR stem.
+ * bare canonical NISAR stem, stripping any URL query/fragment first.
  */
 export function normalizeCanonicalNisarId(raw: string): string {
   return stripNisarStem(raw);
@@ -129,14 +132,14 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Resolves the canonical NISAR granule ID from a SceneRow-like object before
- * adjacent-frame detection so Bhoonidhi S-Band items with provider wrapper IDs
- * or metadata-nested canonical identifiers still surface stitch/concat controls.
+ * Returns the validated canonical NISAR granule stem (query/fragment stripped
+ * and verified against `parseNisarGranuleTokens`), or `null` if no candidate
+ * contains a valid NISAR granule identifier.
  */
-export function resolveCanonicalNisarGranuleId(
+export function extractValidatedCanonicalNisarId(
   scene: NisarSceneIdSource | null | undefined,
-): string {
-  if (!scene) return "";
+): string | null {
+  if (!scene) return null;
   const native = asRecord(scene.native_metadata);
   const props = asRecord(native?.properties);
   const candidates: Array<string | null> = [
@@ -166,7 +169,22 @@ export function resolveCanonicalNisarGranuleId(
       return normalized;
     }
   }
-  return asNonEmptyString(scene.scene_id) ?? asNonEmptyString(scene.product_id) ?? "";
+  return null;
+}
+
+/**
+ * Resolves the canonical NISAR granule ID from a SceneRow-like object before
+ * adjacent-frame detection so Bhoonidhi S-Band items with provider wrapper IDs
+ * or metadata-nested canonical identifiers still surface stitch/concat controls.
+ */
+export function resolveCanonicalNisarGranuleId(
+  scene: NisarSceneIdSource | null | undefined,
+): string {
+  if (!scene) return "";
+  return extractValidatedCanonicalNisarId(scene)
+    ?? asNonEmptyString(scene.scene_id)
+    ?? asNonEmptyString(scene.product_id)
+    ?? "";
 }
 
 function productClassFromLevel(level: string): NisarProductClass | null {
@@ -185,6 +203,9 @@ export function formatNisarFrameSpanToken(frames: readonly number[]): string {
 
 export function parseNisarGranuleTokens(rawId: string): ParsedNisarGranuleTokens | null {
   const cleanStem = stripNisarStem(rawId);
+  if (/[\s?#&=]/.test(cleanStem)) {
+    return null;
+  }
   const tokens = cleanStem.split("_");
   if (tokens.length < 8 || tokens[0].toUpperCase() !== "NISAR") {
     return null;

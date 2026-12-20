@@ -15980,6 +15980,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               requests.map((req) => ({
                 url: req.url,
                 granule_id: req.scene.scene_id,
+                canonical_scene_id: req.canonicalSceneId || undefined,
                 product_level: req.productLevel,
                 band: req.band,
                 bbox_wgs84: [req.bbox.west, req.bbox.south, req.bbox.east, req.bbox.north],

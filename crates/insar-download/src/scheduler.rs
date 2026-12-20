@@ -737,6 +737,11 @@ pub struct NisarExecutionPlanFreezeAuthority {
 }
 
 impl NisarExecutionPlanFreezeAuthority {
+    /// True once the scheduler coordinator is stopping/shutting down.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.coordinator_stopping.load(Ordering::SeqCst)
+    }
+
     /// Downloader D3: reads the ledger row of a planned destination and the
     /// item's earlier local reuse decision; a pause or cancellation stops it.
     pub(crate) fn load_local_reuse(
@@ -4156,7 +4161,10 @@ fn schedule_stored_task(
     let capacity = usize::try_from(effective_concurrency)
         .unwrap_or(usize::MAX)
         .saturating_sub(runtime.active_item_ids.len());
-    if is_bhoonidhi_task && other_bhoonidhi_active > 0 {
+    if is_bhoonidhi_task
+        && (other_bhoonidhi_active > 0
+            || crate::asset_resolver::bhoonidhi::is_bhoonidhi_execution_permit_held())
+    {
         return 0;
     }
     // Downloader D3-2: only queued items the pre-scan released are claimed.

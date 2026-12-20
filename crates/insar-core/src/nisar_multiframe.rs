@@ -99,7 +99,14 @@ fn is_crid_token(token: &str) -> bool {
 }
 
 fn strip_nisar_stem(raw: &str) -> &str {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    // Strip URL query strings and fragments BEFORE splitting on path separators
+    // so `?token=...` or `?id=...` parameters are never parsed or leaked.
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+    let base = without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query)
+        .trim();
     let unwrapped = if let Some(idx) = base.find("NISAR_") {
         let boundary_ok = idx == 0 || !base.as_bytes()[idx - 1].is_ascii_alphanumeric();
         if boundary_ok {
@@ -134,9 +141,17 @@ fn strip_nisar_stem(raw: &str) -> &str {
 
 /// Normalizes a raw granule identifier, filename, path, or provider-wrapped ID
 /// (e.g. `bhoonidhi:NISAR_S1_...`, `isro.nrsc.bhoonidhi/NISAR_S1_...`) to its
-/// bare canonical NISAR granule stem.
+/// bare canonical NISAR granule stem, stripping any URL query/fragment first.
 pub fn normalize_canonical_nisar_id(raw: &str) -> String {
     strip_nisar_stem(raw).to_owned()
+}
+
+/// Validates and returns the bare canonical NISAR granule stem when `raw`
+/// parses as a legal NISAR L1/L2/S1/S2 identifier (URL query/fragment stripped
+/// first and never trusted).
+pub fn validate_canonical_nisar_id(raw: &str) -> Option<String> {
+    let normalized = normalize_canonical_nisar_id(raw);
+    parse_nisar_granule_tokens(&normalized).map(|_| normalized)
 }
 
 /// Parses an official NISAR L-Band (ASF) or S-Band (Bhoonidhi) granule ID or filename.
@@ -145,6 +160,12 @@ pub fn normalize_canonical_nisar_id(raw: &str) -> String {
 /// pair products (`GUNW`, `GOFF`, `RIFG`, `RUNW`, `ROFF`).
 pub fn parse_nisar_granule_tokens(raw_id: &str) -> Option<NisarGranuleTokens> {
     let clean_stem = strip_nisar_stem(raw_id);
+    if clean_stem
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '&' | '='))
+    {
+        return None;
+    }
     let tokens: Vec<&str> = clean_stem.split('_').collect();
     // Minimum structure: NISAR _ {L1|L2|S1|S2} _ {PT} _ {LEVEL} _ {CYC} _ {TRK} _ {DIR} _ {FRM} _ ...
     if tokens.len() < 8 || !tokens[0].eq_ignore_ascii_case("NISAR") {
@@ -1129,5 +1150,22 @@ mod tests {
         assert_eq!(groups[0].secondary_cycle, Some(38));
         assert!(groups[0].can_seamless_mosaic);
         assert!(groups[0].canonical_mosaic_filename.contains("_F070-071_"));
+    }
+
+    #[test]
+    fn validate_canonical_nisar_id_strips_url_query_and_never_parses_query_params() {
+        let bare = "NISAR_S2_UR_GCOV_038_127_A_011_3700_DHNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+        let with_query =
+            format!("https://bhoonidhi.nrsc.gov.in/stac/{bare}.h5?token=SUPER_SECRET&sig=xyz#frag");
+        let validated = validate_canonical_nisar_id(&with_query).expect("valid path stem");
+        assert_eq!(validated, bare);
+        assert!(!validated.contains("SECRET"));
+        assert!(!validated.contains('?'));
+        assert!(!validated.contains('#'));
+
+        // Query-only ID MUST be rejected (never trust or parse URL query parameters).
+        let query_only = format!("https://bhoonidhi.nrsc.gov.in/download?id={bare}&token=SECRET");
+        assert_eq!(validate_canonical_nisar_id(&query_only), None);
+        assert_eq!(validate_canonical_nisar_id("bhoonidhi-opaque-123"), None);
     }
 }

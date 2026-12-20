@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   canonicalNisarConcatFilename,
   canonicalNisarMosaicFilename,
+  extractValidatedCanonicalNisarId,
   findAmbiguousNisarFrameSlots,
   groupSamePassAdjacentFrames,
   groupSamePassAdjacentFramesWithAmbiguities,
@@ -154,5 +155,20 @@ test("normalizeCanonicalNisarId and resolveCanonicalNisarGranuleId unwrap Bhooni
       product_id: `isro.nrsc.bhoonidhi/${bare}_SUBSET.h5`,
     }),
     bare,
+  );
+  // URL query strings & fragments are stripped and never parsed or leaked.
+  assert.equal(
+    extractValidatedCanonicalNisarId({
+      scene_id: "bhoonidhi-opaque-003",
+      assets: [{ url: `https://bhoonidhi.nrsc.gov.in/stac/${bare}.h5?token=SECRET#frag` }],
+    }),
+    bare,
+  );
+  assert.equal(
+    extractValidatedCanonicalNisarId({
+      scene_id: "bhoonidhi-opaque-004",
+      assets: [{ url: `https://bhoonidhi.nrsc.gov.in/download?id=${bare}&token=SECRET` }],
+    }),
+    null,
   );
 });

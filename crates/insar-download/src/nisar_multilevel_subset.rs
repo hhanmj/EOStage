@@ -73,6 +73,10 @@ pub struct NisarMultilevelRuntimeOptions {
     pub proxy_policy: Option<insar_core::ProxyPolicy>,
     pub stall_timeout: Option<Duration>,
     pub on_progress: Option<NisarMultilevelProgressCallback>,
+    /// Optional cooperative application-shutdown predicate checked while
+    /// waiting for the process-wide Bhoonidhi execution permit, request pacing,
+    /// and HTTP 429 cooldown windows.
+    pub shutting_down: Option<CancelCheck>,
 }
 
 impl std::fmt::Debug for NisarMultilevelRuntimeOptions {
@@ -81,6 +85,7 @@ impl std::fmt::Debug for NisarMultilevelRuntimeOptions {
             .field("proxy_policy", &self.proxy_policy)
             .field("stall_timeout", &self.stall_timeout)
             .field("on_progress", &self.on_progress.as_ref().map(|_| ".."))
+            .field("shutting_down", &self.shutting_down.as_ref().map(|_| ".."))
             .finish()
     }
 }
@@ -143,6 +148,12 @@ pub struct NisarMultilevelSubsetRequest {
     /// missing one of the groups has that group skipped gracefully.
     #[serde(default)]
     pub frequencies: Option<Vec<String>>,
+    /// Optional validated canonical NISAR granule identifier (separate from
+    /// opaque provider/Store `granule_id`). Used strictly for same-pass
+    /// multi-frame grouping and mosaic/concat naming; never carries URL query
+    /// parameters.
+    #[serde(default)]
+    pub canonical_scene_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -625,6 +636,10 @@ struct HttpRangeSession {
     last_modified: Option<String>,
     client: Client,
     auth: RangeAuthMode,
+    /// Declared AFTER `auth` so Rust's deterministic drop order runs
+    /// `BhoonidhiSessionGuard::drop` (logout) BEFORE releasing the process-wide
+    /// exclusive Bhoonidhi execution permit.
+    _bhoonidhi_permit: Option<crate::asset_resolver::BhoonidhiExecutionPermit>,
     is_bhoonidhi: bool,
     cache: Mutex<SparseCacheState>,
     requests_count: AtomicU64,
@@ -632,6 +647,7 @@ struct HttpRangeSession {
     last_error: Mutex<Option<String>>,
     saw_cancel: AtomicBool,
     cancel: Option<CancelCheck>,
+    shutting_down: Option<CancelCheck>,
     stall_timeout: Duration,
     on_progress: Option<NisarMultilevelProgressCallback>,
 }
@@ -1722,6 +1738,10 @@ impl HttpRangeSession {
         cancel: Option<CancelCheck>,
         options: NisarMultilevelRuntimeOptions,
     ) -> Result<Arc<Self>, String> {
+        let shutting_down = options.shutting_down.clone();
+        if shutting_down.as_ref().is_some_and(|check| check()) {
+            return Err("NISAR_SUBSET_SHUTTING_DOWN".to_owned());
+        }
         if cancel.as_ref().is_some_and(|check| check()) {
             return Err("NISAR_SUBSET_CANCELLED".to_owned());
         }
@@ -1754,12 +1774,32 @@ impl HttpRangeSession {
             .build()
             .map_err(|err| format!("HTTP_CLIENT_INIT_FAILED: {err}"))?;
 
-        let auth = if is_bhoonidhi {
-            RangeAuthMode::Bhoonidhi(Box::new(Mutex::new(Some(
-                BhoonidhiSessionGuard::authenticate_with_policy(provider_policy_from_route(
-                    effective_proxy,
-                ))?,
-            ))))
+        let (auth, bhoonidhi_permit) = if is_bhoonidhi {
+            // Acquire the process-wide exclusive Bhoonidhi execution permit
+            // BEFORE authenticating so scheduler workers and detached L2
+            // external jobs never overlap login/Range/logout windows.
+            let is_cancelled = || cancel.as_ref().is_some_and(|check| check());
+            let is_shutting_down = || shutting_down.as_ref().is_some_and(|check| check());
+            let permit =
+                crate::asset_resolver::bhoonidhi::acquire_bhoonidhi_execution_permit_with_shutdown(
+                    &is_cancelled,
+                    &is_shutting_down,
+                )
+                .map_err(|stop| match stop {
+                    crate::asset_resolver::BhoonidhiExecutionStop::ShuttingDown => {
+                        "NISAR_SUBSET_SHUTTING_DOWN".to_owned()
+                    }
+                    crate::asset_resolver::BhoonidhiExecutionStop::Cancelled => {
+                        "NISAR_SUBSET_CANCELLED".to_owned()
+                    }
+                })?;
+            let guard = BhoonidhiSessionGuard::authenticate_with_policy(
+                provider_policy_from_route(effective_proxy),
+            )?;
+            (
+                RangeAuthMode::Bhoonidhi(Box::new(Mutex::new(Some(guard)))),
+                Some(permit),
+            )
         } else if is_earthdata {
             let auth = resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
                 .map_err(|err| {
@@ -1767,12 +1807,15 @@ impl HttpRangeSession {
                         "EARTHDATA_CREDENTIALS_REQUIRED: 请先在「设置 -> 数据服务账号」配置 NASA Earthdata 凭据 ({err})"
                     )
                 })?;
-            RangeAuthMode::Earthdata {
-                auth,
-                resolved_s3_url: Mutex::new(None),
-            }
+            (
+                RangeAuthMode::Earthdata {
+                    auth,
+                    resolved_s3_url: Mutex::new(None),
+                },
+                None,
+            )
         } else {
-            RangeAuthMode::None
+            (RangeAuthMode::None, None)
         };
 
         let (cache_state, loaded_meta) = Self::open_cache_state(persistent_target)?;
@@ -1784,6 +1827,7 @@ impl HttpRangeSession {
             last_modified: None,
             client,
             auth,
+            _bhoonidhi_permit: bhoonidhi_permit,
             is_bhoonidhi,
             cache: Mutex::new(cache_state),
             requests_count: AtomicU64::new(0),
@@ -1791,6 +1835,7 @@ impl HttpRangeSession {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel,
+            shutting_down,
             stall_timeout,
             on_progress: options.on_progress.clone(),
         };
@@ -2314,7 +2359,8 @@ impl HttpRangeSession {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|check| check())
+        self.shutting_down.as_ref().is_some_and(|check| check())
+            || self.cancel.as_ref().is_some_and(|check| check())
     }
 
     fn pace_if_bhoonidhi(&self, url: &Url, remaining_budget: &mut Duration) -> Result<(), String> {
@@ -7049,6 +7095,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let err = execute_remote_nisar_subset_with_cancel(&req, Arc::new(AtomicBool::new(true)))
             .unwrap_err();
@@ -7208,6 +7255,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let pre = preflight_remote_nisar_subset(&pre_req).expect("preflight should succeed");
         let _ = pre_srv.join();
@@ -7230,6 +7278,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("subset should succeed");
         let _ = srv.join();
@@ -7389,6 +7438,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gunw subset");
         let _ = srv.join();
@@ -7509,6 +7559,7 @@ mod tests {
                 resolved_s3_url: Mutex::new(None),
             },
             is_bhoonidhi: false,
+            _bhoonidhi_permit: None,
             cache: Mutex::new(SparseCacheState {
                 file: Some(edl_cache_file),
                 segments: Vec::new(),
@@ -7525,6 +7576,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            shutting_down: None,
             stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
             on_progress: None,
         };
@@ -8055,6 +8107,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let result = execute_remote_nisar_subset(&request).unwrap();
         let _ = server.join();
@@ -8244,6 +8297,7 @@ mod tests {
             datasets: Some(vec!["HHHH".to_owned(), "HVHV".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gcov subset");
         let _ = srv.join();
@@ -8445,6 +8499,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gunw 3-subgrid subset must succeed");
         let _ = srv.join();
@@ -8618,6 +8673,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("dual-frequency subset must succeed");
         let _ = srv.join();
@@ -8745,6 +8801,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+            canonical_scene_id: None,
         };
         let res_b = execute_remote_nisar_subset(&req_b)
             .expect("missing frequencyB must be skipped gracefully");
@@ -8920,6 +8977,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("dual-frequency swaths must succeed");
         let _ = srv.join();
@@ -9071,6 +9129,7 @@ mod tests {
             datasets: Some(vec!["HH".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req)
             .expect("valid frequencyA must succeed when frequencyB has zero matched datasets");
@@ -9230,6 +9289,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let err = execute_remote_nisar_subset(&req).unwrap_err();
         let _ = srv.join();
@@ -9397,6 +9457,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("RSLC subset must succeed");
         let _ = srv.join();
@@ -9561,6 +9622,7 @@ mod tests {
             datasets: Some(vec!["HH".to_owned(), "inputDataExceptionMask".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: Some(vec!["frequencyA".to_owned(), "frequencyB".to_owned()]),
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req)
             .expect("frequencyA with HH + inputDataExceptionMask must succeed");
@@ -9734,6 +9796,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("geocoded subset");
         let _ = srv.join();
@@ -9828,6 +9891,7 @@ mod tests {
             datasets: Some(vec!["HHHH".to_owned(), "HVHV".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gcov subset");
         let _ = srv.join();
@@ -10094,6 +10158,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let result = execute_remote_nisar_subset(&request).unwrap();
         let _ = server.join();
@@ -10344,6 +10409,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .unwrap();
         let _ = server1.join();
@@ -10364,6 +10430,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .unwrap();
         let _ = server2.join();
@@ -10619,6 +10686,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("gunw subset must succeed");
         let _ = srv.join();
@@ -10905,6 +10973,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("goff 3-level subset must succeed");
         let _ = srv.join();
@@ -11314,6 +11383,7 @@ mod tests {
                 datasets: None,
                 estimated_subset_bytes: None,
                 frequencies: None,
+                canonical_scene_id: None,
             };
             let res = execute_remote_nisar_subset(&req)
                 .unwrap_or_else(|e| panic!("{level} subset must succeed, got: {e}"));
@@ -11561,6 +11631,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let geo_res = execute_remote_nisar_subset(&geo_req)
             .expect("mixed root+nested geocoded product must not fail with duplicate creation");
@@ -11746,6 +11817,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let sw_res = execute_remote_nisar_subset(&sw_req)
             .expect("swath with inherited+own axes must succeed");
@@ -11950,6 +12022,7 @@ mod tests {
             datasets: Some(vec!["HH/unwrappedPhase".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("pol-filtered gunw must succeed");
         let _ = srv.join();
@@ -12124,6 +12197,7 @@ mod tests {
                 datasets: None,
                 estimated_subset_bytes: None,
                 frequencies: None,
+                canonical_scene_id: None,
             };
             let err = execute_remote_nisar_subset(&req)
                 .expect_err("invalid/unreadable or non-geographic missing epsg must error");
@@ -12275,6 +12349,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .expect("SSAR GUNW subset must succeed");
         let _ = g_srv.join();
@@ -12341,6 +12416,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .expect("SSAR GOFF subset must succeed");
         let _ = o_srv.join();
@@ -12460,6 +12536,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .expect("SSAR RUNW subset must succeed");
         let _ = r_srv.join();
@@ -12636,6 +12713,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("parent+child subset must succeed");
         let _ = srv.join();
@@ -12842,6 +12920,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("local zdt + inherited sr must succeed");
         let _ = srv.join();
@@ -12986,6 +13065,7 @@ mod tests {
             datasets: Some(vec!["unwrappedInterferogram/HH/unwrappedPhase".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("shared-grid pol subset must succeed");
         let _ = srv.join();
@@ -13164,6 +13244,7 @@ mod tests {
             datasets: Some(vec!["alongTrackOffset".to_owned()]),
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res = execute_remote_nisar_subset(&req).expect("three-grid goff subset must succeed");
         let _ = srv.join();
@@ -13322,6 +13403,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let pre = preflight_remote_nisar_subset(&req_p1)
             .expect("preflight must resolve intervening ancestor projection");
@@ -13435,6 +13517,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let res_2 = execute_remote_nisar_subset(&req_2)
             .expect("nested HH reusing parent projection must not fail with duplicate creation");
@@ -13693,6 +13776,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .expect("baseline run must succeed");
         let _ = srv_base.join();
@@ -13719,6 +13803,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let err_1 = execute_remote_nisar_subset(&req_1)
             .expect_err("attempt 1 must fail after request budget");
@@ -13847,6 +13932,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         assert!(execute_remote_nisar_subset(&req_1).is_err());
         let _ = srv_1.join();
@@ -13971,6 +14057,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         let err = execute_remote_nisar_subset_with_cancel(&req, cancel_flag)
             .expect_err("mid-transfer cancel must return NISAR_SUBSET_CANCELLED");
@@ -14013,6 +14100,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .unwrap();
         let _ = srv_probe.join();
@@ -14044,6 +14132,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         })
         .expect_err("failing collision subset must return Err");
         let _ = srv_fail.join();
@@ -14215,6 +14304,7 @@ mod tests {
             datasets: None,
             estimated_subset_bytes: None,
             frequencies: None,
+            canonical_scene_id: None,
         };
         assert!(execute_remote_nisar_subset(&req_1).is_err());
         let _ = srv_1.join();
@@ -14510,6 +14600,7 @@ mod tests {
             last_modified: None,
             client: Client::builder().no_proxy().build().unwrap(),
             auth: RangeAuthMode::None,
+            _bhoonidhi_permit: None,
             is_bhoonidhi: false,
             cache: Mutex::new(state),
             requests_count: AtomicU64::new(0),
@@ -14517,6 +14608,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            shutting_down: None,
             stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
             on_progress: None,
         };
@@ -14573,6 +14665,7 @@ mod tests {
             last_modified: None,
             client: Client::builder().no_proxy().build().unwrap(),
             auth: RangeAuthMode::None,
+            _bhoonidhi_permit: None,
             is_bhoonidhi: false,
             cache: Mutex::new(reopened_state),
             requests_count: AtomicU64::new(0),
@@ -14580,6 +14673,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            shutting_down: None,
             stall_timeout: crate::stream_health::DEFAULT_NO_BYTE_STALL_TIMEOUT,
             on_progress: None,
         };
@@ -14644,6 +14738,7 @@ mod tests {
                 .build()
                 .unwrap(),
             auth: RangeAuthMode::None,
+            _bhoonidhi_permit: None,
             is_bhoonidhi: false,
             cache: Mutex::new(SparseCacheState {
                 file: None,
@@ -14661,6 +14756,7 @@ mod tests {
             last_error: Mutex::new(None),
             saw_cancel: AtomicBool::new(false),
             cancel: None,
+            shutting_down: None,
             stall_timeout: Duration::from_millis(120),
             on_progress: Some(Arc::new(move |ev| {
                 if let Ok(mut guard) = recorded.lock() {
@@ -14734,6 +14830,7 @@ mod tests {
                         guard.push(ev);
                     }
                 })),
+                shutting_down: None,
             },
         )
         .unwrap();
