@@ -13,6 +13,7 @@ import {
   clearTestDesktopShellBridge,
   registerTestDesktopShellBridge,
 } from "@/lib/desktopShellBridge";
+import { resetLastDownloadDirCacheForTests } from "@/lib/lastDownloadDir";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 import { opticalTaskReceiptFixture } from "../../test-utils/optical-task-fixture";
 import type {
@@ -316,11 +317,12 @@ function rowDownload(view: ReturnType<typeof render>, index: number, family: "sa
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
+  resetLastDownloadDirCacheForTests();
   window.localStorage.clear();
   window.location.hash = "";
 });
 
-test("SAR row downloads always confirm, prefill the previous confirmation in the same batch, honor edits, and reset on new search", async () => {
+test("SAR row downloads always confirm, persist last confirmed directory across new search, and offer Reset to default", async () => {
   const { taskCalls, batchReads } = installBridge(SAR_RESOURCE_ID, "sar");
   const rendered = await renderWorkbench();
 
@@ -369,6 +371,9 @@ test("SAR row downloads always confirm, prefill the previous confirmation in the
   await waitFor(() => assert.ok(batchReads.includes("batch-2")));
   fireEvent.click(rowDownload(rendered, 1));
   const nextSearchDialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
+  // Remembered last-used dir persists across new searches; Reset to default restores Settings default.
+  assert.equal((within(nextSearchDialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT);
+  fireEvent.click(within(nextSearchDialog).getByTestId("reset-default-download-dir"));
   assert.equal((within(nextSearchDialog).getByLabelText("目的目录") as HTMLInputElement).value, DEFAULT_OUTPUT);
   assert.equal(taskCalls.length, 2);
 });

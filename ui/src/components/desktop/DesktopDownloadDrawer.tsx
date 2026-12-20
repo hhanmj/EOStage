@@ -197,6 +197,7 @@ export interface DesktopDownloadDrawerProps {
   focusTaskRequest?: { taskId: string; nonce: number } | null;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
+  defaultOutputRoot?: string | null;
   pendingPreparations?: readonly DesktopPendingDownloadPreparation[];
   onDismissPreparation?: (id: string) => void;
   onConfigureAccount?: (accountId?: AccountId) => void;
@@ -243,6 +244,7 @@ export function DesktopDownloadDrawer({
   focusTaskRequest = null,
   onHistoricalMutationApplied,
   newTaskPolicy = null,
+  defaultOutputRoot = null,
   pendingPreparations = [],
   onDismissPreparation,
   onConfigureAccount,
@@ -1091,6 +1093,7 @@ export function DesktopDownloadDrawer({
               onConfigureAccount={onConfigureAccount}
               onInstallRuntimeComponents={onInstallRuntimeComponents}
               newTaskPolicy={newTaskPolicy}
+              defaultOutputRoot={defaultOutputRoot}
               onHistoricalMutationApplied={async () => {
                 await reloadTasks();
                 if (onHistoricalMutationApplied) {
@@ -2026,6 +2029,7 @@ export function TaskDetailView({
   onInstallRuntimeComponents,
   onHistoricalMutationApplied,
   newTaskPolicy,
+  defaultOutputRoot,
 }: {
   task: ApplicationTask;
   parentTask?: ApplicationTask | null;
@@ -2040,6 +2044,7 @@ export function TaskDetailView({
   ) => void;
   onHistoricalMutationApplied?: () => void | Promise<void>;
   newTaskPolicy?: { concurrency: number; layout: DownloadLayout } | null;
+  defaultOutputRoot?: string | null;
 }) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState<string | null>(null);
@@ -3966,6 +3971,7 @@ export function TaskDetailView({
                   sourceProviderId={task.source_provider_id}
                   taskType={task.task_type}
                   outputDir={outputDir}
+                  defaultOutputRoot={defaultOutputRoot}
                   newTaskPolicyReady={Boolean(newTaskPolicy)}
                   newTaskConcurrency={newTaskPolicy?.concurrency}
                   newTaskDownloadLayout={newTaskPolicy?.layout}

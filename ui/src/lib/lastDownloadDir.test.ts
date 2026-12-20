@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  LAST_DOWNLOAD_DIR_STORAGE_KEY,
+  hydrateLastDownloadDirFromDesktop,
+  normalizeOutputDirForCompare,
+  readLastDownloadDir,
+  rememberLastDownloadDir,
+  resetLastDownloadDirCacheForTests,
+  resolvePreferredDownloadDir,
+  shouldShowResetToDefaultDir,
+  subscribeLastDownloadDirChange,
+  writeLastDownloadDir,
+} from "./lastDownloadDir.ts";
+import { createTauriDesktopShellBridge } from "./desktopShellBridgeTauri.ts";
+import {
+  clearTestDesktopShellBridge,
+  registerTestDesktopShellBridge,
+} from "./desktopShellBridge.ts";
+
+function installMemoryLocalStorage() {
+  const store = new Map<string, string>();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  };
+  resetLastDownloadDirCacheForTests();
+  return {
+    store,
+    restore: () => {
+      resetLastDownloadDirCacheForTests();
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    },
+  };
+}
+
+test("writeLastDownloadDir persists valid non-temp paths and ignores empty/temp paths", () => {
+  const env = installMemoryLocalStorage();
+  try {
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(writeLastDownloadDir(""), "");
+    assert.equal(writeLastDownloadDir("   "), "");
+    assert.equal(writeLastDownloadDir("/tmp/scratch"), "");
+    assert.equal(writeLastDownloadDir("/private/var/folders/ab/cd"), "");
+    assert.equal(writeLastDownloadDir("C:\\Windows\\Temp\\out"), "");
+    assert.equal(writeLastDownloadDir(["C:", "Users", "example", "AppData", "Local", "Temp", "out"].join("\\")), "");
+    assert.equal(readLastDownloadDir(), "");
+
+    const saved = writeLastDownloadDir("  /data/CampaignA  ");
+    assert.equal(saved, "/data/CampaignA");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/CampaignA");
+    assert.equal(readLastDownloadDir(), "/data/CampaignA");
+
+    // Temp or empty writes must NOT wipe the previously remembered valid path.
+    assert.equal(writeLastDownloadDir("/tmp/bad"), "");
+    assert.equal(writeLastDownloadDir(""), "");
+    assert.equal(readLastDownloadDir(), "/data/CampaignA");
+  } finally {
+    env.restore();
+  }
+});
+
+test("rememberLastDownloadDir writes locally and calls desktop persistence hook only for valid dirs", async () => {
+  const env = installMemoryLocalStorage();
+  try {
+    const persisted: string[] = [];
+    const hook = async (dir: string) => {
+      persisted.push(dir);
+    };
+    assert.equal(rememberLastDownloadDir("/tmp/nope", hook), "");
+    assert.equal(rememberLastDownloadDir("", hook), "");
+    assert.deepEqual(persisted, []);
+
+    assert.equal(rememberLastDownloadDir("/data/insar/run1", hook), "/data/insar/run1");
+    assert.deepEqual(persisted, ["/data/insar/run1"]);
+    assert.equal(readLastDownloadDir(), "/data/insar/run1");
+  } finally {
+    env.restore();
+  }
+});
+
+test("hydrateLastDownloadDirFromDesktop clears stale localStorage when disk dir is missing", async () => {
+  const env = installMemoryLocalStorage();
+  try {
+    env.store.set(LAST_DOWNLOAD_DIR_STORAGE_KEY, "/mnt/unplugged/SAR");
+    assert.equal(readLastDownloadDir(), "/mnt/unplugged/SAR");
+
+    // Simulate backend returning null (folder deleted or external drive unmounted).
+    const hydrated = await hydrateLastDownloadDirFromDesktop(async () => null);
+    assert.equal(hydrated, "");
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+
+    // Fallback now resolves to Settings default_output_root.
+    assert.equal(
+      resolvePreferredDownloadDir({ defaultRoot: "/data/EOStageDefault" }),
+      "/data/EOStageDefault",
+    );
+
+    // Simulate backend returning a valid mounted directory.
+    const mounted = await hydrateLastDownloadDirFromDesktop(async () => "/mnt/mounted/SAR");
+    assert.equal(mounted, "/mnt/mounted/SAR");
+    assert.equal(readLastDownloadDir(), "/mnt/mounted/SAR");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/mnt/mounted/SAR");
+  } finally {
+    env.restore();
+  }
+});
+
+test("hydrateLastDownloadDirFromDesktop ignores stale responses after a mid-flight confirm", async () => {
+  const env = installMemoryLocalStorage();
+  try {
+    let resolveLoad!: (val: string | null) => void;
+    const pending = hydrateLastDownloadDirFromDesktop(
+      () => new Promise((resolve) => { resolveLoad = resolve; }),
+    );
+    writeLastDownloadDir("/data/newer-confirmed");
+    resolveLoad("/data/older-from-disk");
+    const result = await pending;
+    assert.equal(result, "/data/newer-confirmed");
+    assert.equal(readLastDownloadDir(), "/data/newer-confirmed");
+  } finally {
+    env.restore();
+  }
+});
+
+test("resolvePreferredDownloadDir enforces explicit > last > default > empty", () => {
+  const env = installMemoryLocalStorage();
+  try {
+    assert.equal(resolvePreferredDownloadDir({}), "");
+    assert.equal(
+      resolvePreferredDownloadDir({ defaultRoot: "/default/root" }),
+      "/default/root",
+    );
+
+    writeLastDownloadDir("/last/used");
+    assert.equal(
+      resolvePreferredDownloadDir({ defaultRoot: "/default/root" }),
+      "/last/used",
+    );
+    assert.equal(
+      resolvePreferredDownloadDir({
+        explicitDir: "/task/explicit",
+        defaultRoot: "/default/root",
+      }),
+      "/task/explicit",
+    );
+    // Temp explicit dir is skipped cleanly.
+    assert.equal(
+      resolvePreferredDownloadDir({
+        explicitDir: "/tmp/temp-dir",
+        defaultRoot: "/default/root",
+      }),
+      "/last/used",
+    );
+  } finally {
+    env.restore();
+  }
+});
+
+test("shouldShowResetToDefaultDir normalizes slashes and hides when empty or equal", () => {
+  assert.equal(shouldShowResetToDefaultDir("/a/b", ""), false);
+  assert.equal(shouldShowResetToDefaultDir("/a/b", "/tmp/bad"), false);
+  assert.equal(shouldShowResetToDefaultDir("/a/b/", "/a/b"), false);
+  assert.equal(shouldShowResetToDefaultDir("D:\\EOStage\\data\\", "D:/EOStage/data"), false);
+  assert.equal(shouldShowResetToDefaultDir("/a/other", "/a/default"), true);
+  assert.equal(shouldShowResetToDefaultDir("", "/a/default"), true);
+  assert.equal(normalizeOutputDirForCompare("C:\\"), "C:/");
+  assert.equal(normalizeOutputDirForCompare("/"), "/");
+});
+
+test("tauri bridge pickDirectory forwards defaultPath only when non-empty", async () => {
+  const captured: Array<Record<string, unknown>> = [];
+  const bridge = createTauriDesktopShellBridge(
+    {
+      invoke: async () => null,
+      getCurrentWindow: () => ({
+        minimize: async () => {},
+        toggleMaximize: async () => {},
+        isMaximized: async () => false,
+        close: async () => {},
+        innerSize: async () => ({ width: 1200, height: 800 }),
+        startResizeDragging: async () => {},
+      }),
+      open: async (opts) => {
+        captured.push(opts);
+        return "/picked/dir";
+      },
+    },
+    "http://tauri.localhost",
+  );
+
+  await bridge.dialog.pickDirectory("Choose folder", "  /current/dir  ");
+  await bridge.dialog.pickDirectory("Choose folder", "   ");
+  await bridge.dialog.pickDirectory("Choose folder");
+
+  assert.deepEqual(captured[0], {
+    title: "Choose folder",
+    multiple: false,
+    directory: true,
+    defaultPath: "/current/dir",
+  });
+  assert.deepEqual(captured[1], {
+    title: "Choose folder",
+    multiple: false,
+    directory: true,
+  });
+  assert.deepEqual(captured[2], {
+    title: "Choose folder",
+    multiple: false,
+    directory: true,
+  });
+});
+
+test("desktop host hides unverified localStorage before hydration and fails closed on hydration error", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  registerTestDesktopShellBridge({
+    kind: "tauri",
+    ready: async () => true,
+    application: {
+      desktopLastDownloadDirGet: async () => {
+        throw new Error("disk check failed");
+      },
+    } as never,
+    window: {} as never,
+    dialog: {
+      pickOpenFile: async () => ({ ok: true, path: "" }),
+      pickOpenFiles: async () => ({ ok: true, path: "", paths: [] }),
+      pickDirectory: async () => ({ ok: true, path: "" }),
+    },
+  });
+  try {
+    env.store.set(LAST_DOWNLOAD_DIR_STORAGE_KEY, "/mnt/stale-drive/SAR");
+    // Unverified localStorage MUST NOT be returned on a desktop host before hydration.
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(
+      resolvePreferredDownloadDir({ defaultRoot: "/data/default-root" }),
+      "/data/default-root",
+    );
+
+    const hydrated = await hydrateLastDownloadDirFromDesktop();
+    assert.equal(hydrated, "");
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+    assert.deepEqual(seenNotifications, [""]);
+  } finally {
+    unsubscribe();
+    clearTestDesktopShellBridge();
+    env.restore();
+  }
+});
+
+test("rememberLastDownloadDir rolls back localStorage on backend rejection or null and canonicalizes on success", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  try {
+    // Establish a known-good previous value
+    writeLastDownloadDir("/data/good-prev");
+    seenNotifications.length = 0;
+
+    // 1. Backend rejects (throws) -> rolls back to /data/good-prev and never keeps rejected path
+    rememberLastDownloadDir("/data/symlink-to-tmp", async () => {
+      throw new Error("rejected temp symlink");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/good-prev");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/good-prev");
+    assert.deepEqual(seenNotifications, ["/data/symlink-to-tmp", "/data/good-prev"]);
+
+    // 2. Backend returns null -> rolls back to /data/good-prev
+    seenNotifications.length = 0;
+    rememberLastDownloadDir("/data/missing-dir", async () => null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/good-prev");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/good-prev");
+    assert.deepEqual(seenNotifications, ["/data/missing-dir", "/data/good-prev"]);
+
+    // 3. Backend returns canonicalized path -> stores canonical path
+    seenNotifications.length = 0;
+    rememberLastDownloadDir("/data/sub/../canonical", async () => "/data/canonical");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(readLastDownloadDir(), "/data/canonical");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/canonical");
+    assert.deepEqual(seenNotifications, ["/data/sub/../canonical", "/data/canonical"]);
+
+    // 4. Subsequent hydration returning null clears cached path cleanly
+    seenNotifications.length = 0;
+    const afterUnmount = await hydrateLastDownloadDirFromDesktop(async () => null);
+    assert.equal(afterUnmount, "");
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+    assert.deepEqual(seenNotifications, [""]);
+  } finally {
+    unsubscribe();
+    env.restore();
+  }
+});
+
+test("rememberLastDownloadDir overlapping failed saves restore lastValidatedDir and rejected same-path retry clears localStorage", async () => {
+  const env = installMemoryLocalStorage();
+  const seenNotifications: string[] = [];
+  const unsubscribe = subscribeLastDownloadDirChange((dir) => seenNotifications.push(dir));
+  try {
+    // Case (a): overlapping failed saves A and B must restore lastValidatedDir, never rejected A
+    const validated = await hydrateLastDownloadDirFromDesktop(async () => "/data/validated-root");
+    assert.equal(validated, "/data/validated-root");
+    seenNotifications.length = 0;
+
+    let rejectA!: (err: Error) => void;
+    let rejectB!: (err: Error) => void;
+    rememberLastDownloadDir(
+      "/data/bad-A",
+      () => new Promise((_res, rej) => { rejectA = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/data/bad-B",
+      () => new Promise((_res, rej) => { rejectB = rej; }),
+    );
+    rejectA(new Error("A failed"));
+    rejectB(new Error("B failed"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "/data/validated-root");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/validated-root");
+
+    // Case (b): rejected retry of a stale localStorage path clears localStorage instead of keeping it
+    resetLastDownloadDirCacheForTests();
+    env.store.set(LAST_DOWNLOAD_DIR_STORAGE_KEY, "/data/stale-retry");
+    rememberLastDownloadDir("/data/stale-retry", async () => {
+      throw new Error("still invalid");
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+
+    // Case (c): hydrate /removed, start save(/removed) then overlapping save(/bad),
+    // reject both in order -> must invalidate /removed (never leave it in memory/localStorage)
+    resetLastDownloadDirCacheForTests();
+    await hydrateLastDownloadDirFromDesktop(async () => "/removed");
+    assert.equal(readLastDownloadDir(), "/removed");
+
+    let rejectRemoved!: (err: Error) => void;
+    let rejectBad!: (err: Error) => void;
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((_res, rej) => { rejectRemoved = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/bad",
+      () => new Promise((_res, rej) => { rejectBad = rej; }),
+    );
+    rejectRemoved(new Error("removed no longer exists"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    rejectBad(new Error("bad rejected"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    assert.equal(readLastDownloadDir(), "");
+    assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+
+    // Case (d): a stale rejection of /removed must NOT displace a newer successful save of /removed
+    resetLastDownloadDirCacheForTests();
+    let rejectOldRemoved!: (err: Error) => void;
+    let resolveNewRemoved!: (val: string) => void;
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((_res, rej) => { rejectOldRemoved = rej; }),
+    );
+    rememberLastDownloadDir(
+      "/removed",
+      () => new Promise((res) => { resolveNewRemoved = res; }),
+    );
+    resolveNewRemoved("/removed");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    rejectOldRemoved(new Error("old attempt failed"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    assert.equal(readLastDownloadDir(), "/removed");
+    assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/removed");
+
+    // Case (e): reverse rejection order (/bad rejects first, /removed rejects second)
+    // must clear memory, localStorage, and notify listeners with "".
+    resetLastDownloadDirCacheForTests();
+    const revNotifications: string[] = [];
+    const unsubscribeRev = subscribeLastDownloadDirChange((dir) => revNotifications.push(dir));
+    try {
+      await hydrateLastDownloadDirFromDesktop(async () => "/removed");
+      revNotifications.length = 0;
+
+      let rejectRemovedRev!: (err: Error) => void;
+      let rejectBadRev!: (err: Error) => void;
+      rememberLastDownloadDir(
+        "/removed",
+        () => new Promise((_res, rej) => { rejectRemovedRev = rej; }),
+      );
+      rememberLastDownloadDir(
+        "/bad",
+        () => new Promise((_res, rej) => { rejectBadRev = rej; }),
+      );
+      rejectBadRev(new Error("bad rejected first"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      rejectRemovedRev(new Error("removed rejected second"));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(readLastDownloadDir(), "");
+      assert.equal(env.store.has(LAST_DOWNLOAD_DIR_STORAGE_KEY), false);
+      assert.equal(revNotifications[revNotifications.length - 1], "");
+    } finally {
+      unsubscribeRev();
+    }
+
+    // Case (f): overlapping save A succeeds while save B is pending, then B fails
+    // -> B MUST roll back memory, localStorage, and listeners to A (not pre-A state)
+    resetLastDownloadDirCacheForTests();
+    const overlapNotifications: string[] = [];
+    const unsubscribeOverlap = subscribeLastDownloadDirChange((dir) => overlapNotifications.push(dir));
+    try {
+      await hydrateLastDownloadDirFromDesktop(async () => "/data/pre-A");
+      overlapNotifications.length = 0;
+
+      let resolveA!: (val: string) => void;
+      let rejectB!: (err: Error) => void;
+      rememberLastDownloadDir(
+        "/data/save-A",
+        () => new Promise((res) => { resolveA = res; }),
+      );
+      rememberLastDownloadDir(
+        "/data/save-B",
+        () => new Promise((_res, rej) => { rejectB = rej; }),
+      );
+      // While B is still pending, A succeeds with canonicalized path.
+      resolveA("/data/save-A-canon");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(readLastDownloadDir(), "/data/save-B");
+
+      // B then fails -> must roll back to A's validated canonical path, NOT /data/pre-A.
+      rejectB(new Error("B rejected"));
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      assert.equal(readLastDownloadDir(), "/data/save-A-canon");
+      assert.equal(env.store.get(LAST_DOWNLOAD_DIR_STORAGE_KEY), "/data/save-A-canon");
+      assert.equal(overlapNotifications[overlapNotifications.length - 1], "/data/save-A-canon");
+    } finally {
+      unsubscribeOverlap();
+    }
+  } finally {
+    unsubscribe();
+    env.restore();
+  }
+});

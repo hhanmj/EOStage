@@ -105,6 +105,7 @@ import {
   isAcceptedVectorFileName,
   vectorAoiDisplayName,
 } from "@/shell/api/agentComposerLogic";
+import { resolvePreferredDownloadDir } from "@/lib/lastDownloadDir";
 import {
   advanceWorkingAoiMutationEpoch,
   captureWorkingAoiMutationEpoch,
@@ -6305,7 +6306,10 @@ export function ManualConditionsPanel({
                       type="button"
                       onClick={async () => {
                         try {
-                          const picked = await pickDirectory(C.pickDirTitle);
+                          const picked = await pickDirectory(
+                            C.pickDirTitle,
+                            toolOptions.convertOutputDir.trim() || resolvePreferredDownloadDir({}) || undefined,
+                          );
                           if (picked && picked.ok && picked.path) {
                             updateWorkbenchToolOptions({ convertOutputDir: picked.path });
                           }

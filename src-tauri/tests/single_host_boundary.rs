@@ -573,6 +573,8 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "desktop_onboarding_state_set",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
+        "desktop_last_download_dir_get",
+        "desktop_last_download_dir_set",
         "shell_diagnostics_get_state",
         "shell_diagnostics_set_enabled",
         "shell_diagnostics_record",
@@ -1006,6 +1008,8 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         "desktop_onboarding_state_set",
         "desktop_active_resource_get",
         "desktop_active_resource_set",
+        "desktop_last_download_dir_get",
+        "desktop_last_download_dir_set",
         "shell_cancel_app_update_download",
         "shell_download_and_apply_app_update",
     ] {

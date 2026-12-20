@@ -1140,7 +1140,7 @@ type DesktopCompatApi = {
   get_v3_store_settings?: () => Promise<V3StoreSettingsResult>;
   stage_v3_store_migration?: (targetDirectory: string) => Promise<V3StoreSettingsResult | SimpleOk>;
   pick_open_file: (title?: string, filters?: string[]) => Promise<PickResult>;
-  pick_directory: (title?: string) => Promise<PickResult>;
+  pick_directory: (title?: string, defaultPath?: string) => Promise<PickResult>;
   save_public_preview?: (
     url: string,
     outputDir: string,
@@ -3944,8 +3944,11 @@ export async function pickOpenFiles(
   return getDesktopShellBridge().dialog.pickOpenFiles(title, filters);
 }
 
-export async function pickDirectory(title = ""): Promise<PickResult> {
-  return getDesktopShellBridge().dialog.pickDirectory(title);
+export async function pickDirectory(title = "", defaultPath?: string): Promise<PickResult> {
+  const trimmedDefault = typeof defaultPath === "string" ? defaultPath.trim() : "";
+  return trimmedDefault
+    ? getDesktopShellBridge().dialog.pickDirectory(title, trimmedDefault)
+    : getDesktopShellBridge().dialog.pickDirectory(title);
 }
 
 export async function savePublicPreview(
@@ -12266,6 +12269,22 @@ export async function setPreferredActiveResourceId(
     } catch {
       return null;
     }
+  }
+  return null;
+}
+
+export async function getPreferredLastDownloadDir(): Promise<string | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.desktopLastDownloadDirGet === "function") {
+    return await bridge.application.desktopLastDownloadDirGet();
+  }
+  return null;
+}
+
+export async function setPreferredLastDownloadDir(path: string): Promise<string | null> {
+  const bridge = getDesktopShellBridge();
+  if (bridge?.application && typeof bridge.application.desktopLastDownloadDirSet === "function") {
+    return await bridge.application.desktopLastDownloadDirSet(path);
   }
   return null;
 }

@@ -10,6 +10,7 @@ import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { CollapsiblePanel } from "@/components/ui/CollapsiblePanel";
 import { OpticalPreparationStatus } from "@/components/OpticalPreparationStatus";
 import { formatByteSize } from "@/lib/formatByteSize";
+import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
 import { preflightNisarSubsetBatchV2, type Bbox, type SceneRow } from "@/lib/bridge";
 import {
   landsatContentSelectionLabel,
@@ -212,7 +213,8 @@ function acquisitionSummary(
 
 export interface DownloadDestinationConfirmationProps {
   draft: DownloadAcquisitionDraft;
-  chooseDirectory: () => Promise<string | null>;
+  chooseDirectory: (currentDir?: string) => Promise<string | null>;
+  defaultOutputRoot?: string | null;
   onCancel: () => void;
   onCancelPreparation?: () => Promise<void>;
   preparationRequestId?: string;
@@ -264,6 +266,7 @@ const RADIO_INPUT_CLASS =
 export function DownloadDestinationConfirmation({
   draft,
   chooseDirectory,
+  defaultOutputRoot,
   onCancel,
   onCancelPreparation,
   preparationRequestId,
@@ -295,6 +298,32 @@ export function DownloadDestinationConfirmation({
     draft,
     beginDownloadDestinationConfirmation,
   );
+  const userEditedOutputRootRef = useRef(false);
+  const prevDraftPrefillRef = useRef(draft.destinationPrefill);
+  const prevDraftIdentityRef = useRef(draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(","));
+  useEffect(() => {
+    const nextIdentity = draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(",");
+    if (prevDraftIdentityRef.current !== nextIdentity) {
+      prevDraftIdentityRef.current = nextIdentity;
+      userEditedOutputRootRef.current = false;
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      return;
+    }
+    if (prevDraftPrefillRef.current !== draft.destinationPrefill) {
+      if (userEditedOutputRootRef.current) {
+        prevDraftPrefillRef.current = draft.destinationPrefill;
+        return;
+      }
+      // Defer applying incoming prefill until reviewing resumes (e.g., after
+      // the native directory picker closes without a user selection).
+      if (state.status !== "reviewing") {
+        return;
+      }
+      prevDraftPrefillRef.current = draft.destinationPrefill;
+      dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
+      onOutputRootChange?.(draft.destinationPrefill);
+    }
+  }, [draft.destinationPrefill, draft.sourceBatchId, draft.sourceBatchRevision, draft.selectedProductIds, state.status, onOutputRootChange]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -512,11 +541,13 @@ export function DownloadDestinationConfirmation({
   const useUnifiedOpticalSheet = false;
 
   async function handleChooseDirectory() {
-    if (busy) return;
+    if (busy || state.status === "idle") return;
+    const currentOutputRoot = state.outputRoot;
     dispatch({ type: "begin_directory_selection" });
     try {
-      const outputRoot = await chooseDirectory();
+      const outputRoot = await chooseDirectory(currentOutputRoot);
       if (outputRoot && isTemporarySystemDownloadPath(outputRoot)) {
+        userEditedOutputRootRef.current = true;
         dispatch({ type: "directory_selection_cancelled" });
         dispatch({ type: "output_root_changed", outputRoot });
         return;
@@ -525,6 +556,7 @@ export function DownloadDestinationConfirmation({
         ? { type: "directory_selected", outputRoot }
         : { type: "directory_selection_cancelled" });
       if (outputRoot) {
+        userEditedOutputRootRef.current = true;
         onOutputRootChange?.(outputRoot);
       }
     } catch (cause) {
@@ -739,13 +771,33 @@ export function DownloadDestinationConfirmation({
         </div>
 
         <div className="mt-4 space-y-1.5">
-          <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="download-destination-output" className="text-sm font-medium">{t("panels.downloadDestination.destination")}</label>
+            {shouldShowResetToDefaultDir(state.outputRoot, defaultOutputRoot) && defaultOutputRoot && (
+              <button
+                type="button"
+                data-testid="reset-default-download-dir"
+                disabled={busy}
+                title={t("panels.downloadDestination.resetToDefaultTitle", { path: defaultOutputRoot.trim() })}
+                onClick={() => {
+                  const next = defaultOutputRoot.trim();
+                  userEditedOutputRootRef.current = true;
+                  dispatch({ type: "output_root_changed", outputRoot: next });
+                  onOutputRootChange?.(next);
+                }}
+                className="text-xs text-sp-text-secondary hover:text-sp-text underline-offset-2 hover:underline disabled:opacity-50 cursor-pointer"
+              >
+                {t("panels.downloadDestination.resetToDefault")}
+              </button>
+            )}
+          </div>
           <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
             <Input
               id="download-destination-output"
               value={state.outputRoot}
               onChange={(event) => {
                 const next = event.target.value;
+                userEditedOutputRootRef.current = true;
                 dispatch({ type: "output_root_changed", outputRoot: next });
                 onOutputRootChange?.(next);
               }}

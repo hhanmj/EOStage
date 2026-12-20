@@ -5619,6 +5619,44 @@ pub async fn desktop_active_resource_set(
 }
 
 #[tauri::command]
+pub async fn desktop_last_download_dir_get(
+    window: tauri::WebviewWindow,
+) -> Result<Option<String>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        Ok(crate::desktop_ui_prefs::get_last_download_dir(&app_data))
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn desktop_last_download_dir_set(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<Option<String>, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ApplicationServiceState>();
+        let app_data = crate::application::resolve_app_data_dir(&state);
+        let has_existing_tasks = state
+            .task_overview()
+            .map(|ov| !ov.queue.is_empty() || !ov.history_page.items.is_empty())
+            .unwrap_or(false);
+        crate::desktop_ui_prefs::set_last_download_dir(&app_data, &path, has_existing_tasks)
+            .map_err(|msg| {
+                ShellError::application_service_with_context("DESKTOP_UI_PREFS_SAVE_FAILED", msg)
+            })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn shell_diagnostics_get_state(
     window: tauri::WebviewWindow,
 ) -> Result<crate::diagnostics::DiagnosticsStateView, ShellError> {
@@ -10507,6 +10545,30 @@ pub fn dispatch_macos_cdp_command(
             match tauri::async_runtime::block_on(desktop_active_resource_set(
                 window.clone(),
                 arg_resource_id,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "desktop_last_download_dir_get" => {
+            match tauri::async_runtime::block_on(desktop_last_download_dir_get(window.clone())) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "desktop_last_download_dir_set" => {
+            let arg_path: String = extract_cdp_arg(args, "path", "path")?;
+            match tauri::async_runtime::block_on(desktop_last_download_dir_set(
+                window.clone(),
+                arg_path,
             )) {
                 Ok(val) => serde_json::to_value(val).map_err(
                     |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),

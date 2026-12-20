@@ -140,6 +140,7 @@ export function LandsatDownloadConfirmation({
   duplicatePolicy,
   onDuplicatePolicyChange,
   onOutputRootChange,
+  defaultOutputRoot,
   resolveDuplicateIds,
   onAllExistingSkipped,
   onOpenAccountSettings,
@@ -161,6 +162,7 @@ export function LandsatDownloadConfirmation({
   duplicatePolicy?: "skip" | "overwrite";
   onDuplicatePolicyChange?: (policy: "skip" | "overwrite") => void;
   onOutputRootChange?: (dir: string) => void;
+  defaultOutputRoot?: string | null;
   resolveDuplicateIds?: (candidateIds: string[], targetDir: string) => Promise<{ itemIds: string[]; skipIds: string[] }>;
   onAllExistingSkipped?: () => void;
   onOpenAccountSettings?: (accountId?: AccountId) => void;
@@ -394,9 +396,10 @@ export function LandsatDownloadConfirmation({
         duplicatePolicy={duplicatePolicy}
         onDuplicatePolicyChange={onDuplicatePolicyChange}
         onOutputRootChange={onOutputRootChange}
+        defaultOutputRoot={defaultOutputRoot}
         onOpenAccountSettings={onOpenAccountSettings}
-        chooseDirectory={async () => {
-          const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"));
+        chooseDirectory={async (currentDir) => {
+          const picked = await pickDirectory(t("mapWorkbench.desktop.chooseTaskOutput"), currentDir);
           if (!picked.ok) throw new Error(t("mapWorkbench.desktop.chooseDirectoryFailed"));
           return picked.path?.trim() || null;
         }}
