@@ -5,7 +5,7 @@
 
 import { t } from "../../i18n/index.ts";
 import type { SceneRow } from "../../lib/bridge.ts";
-import { stackKey } from "./mapLinkLogic.ts";
+import { stackKey, trackKey } from "./mapLinkLogic.ts";
 import { extractSceneMagnitude, type SortKey, type SortState } from "./resultListLogic.ts";
 import { extractCloudCover } from "./rowProjection.ts";
 
@@ -44,6 +44,7 @@ export interface ResultQuickFilterOption {
 export interface ResultListCapabilities {
   domain: ResultListDomain;
   supportsStackGrouping: boolean;
+  supportsTrackGrouping: boolean;
   defaultSort: SortState;
   sortKeys: Array<{ key: SortKey; label: string }>;
   quickFilters: ResultQuickFilterOption[];
@@ -387,6 +388,17 @@ export interface ResolveResultListCapabilitiesInput {
   scenes: readonly SceneRow[];
 }
 
+function isSentinel2OrLandsatResource(resourceId: string | null | undefined): boolean {
+  const lower = (resourceId ?? "").trim().toLowerCase();
+  if (!lower || lower.includes("hls")) return false;
+  return (
+    lower.includes("sentinel-2") ||
+    lower.includes("sentinel_2") ||
+    lower.includes(".s2.") ||
+    lower.includes("landsat")
+  );
+}
+
 export function resolveResultListCapabilities({
   resourceId,
   sourceFamily,
@@ -403,6 +415,15 @@ export function resolveResultListCapabilities({
   const supportsStackGrouping =
     (domain === "sar_orbital" || domain === "optical_tiled") &&
     (scenesHaveSpatialKey || !noSpatialKeyDataset);
+  const supportsTrackGrouping =
+    domain === "sar_orbital"
+      ? supportsStackGrouping
+      : domain === "optical_tiled"
+        ? supportsStackGrouping &&
+          (scenes.length > 0
+            ? scenes.some((s) => trackKey(s) !== null)
+            : isSentinel2OrLandsatResource(resourceId))
+        : false;
   const hasScenes = scenes.length > 0;
 
   const hasDate = hasScenes ? scenes.some(hasAcquisitionDate) : false;
@@ -593,6 +614,7 @@ export function resolveResultListCapabilities({
   return {
     domain,
     supportsStackGrouping,
+    supportsTrackGrouping,
     defaultSort: defaultSortForDomain(domain),
     sortKeys,
     quickFilters,

@@ -3075,6 +3075,21 @@ function WorkbenchMapComponent({
     onSceneSelectRef.current = onSceneSelect;
   }, [onSceneSelect]);
 
+  const renderedSceneIdentitySet = useMemo(
+    () => new Set(scenes.map((s) => sceneIdentity(s))),
+    [scenes]
+  );
+  const visibleStackScenesFor = useCallback(
+    (sceneId: string): SceneRow[] => {
+      if (!stackScenesFor) return [];
+      const stack = stackScenesFor(sceneId);
+      if (!stack || stack.length < 2) return [];
+      const visible = stack.filter((s) => renderedSceneIdentitySet.has(sceneIdentity(s)));
+      return visible.length >= 2 ? visible : [];
+    },
+    [renderedSceneIdentitySet, stackScenesFor]
+  );
+
   const [activeStackScenes, setActiveStackScenes] = useState<SceneRow[] | null>(null);
   useEffect(() => {
     if (scenes.length === 0) {
@@ -3085,11 +3100,10 @@ function WorkbenchMapComponent({
     }
     setActiveStackScenes((prev) => {
       if (!prev) return prev;
-      const visibleIds = new Set(scenes.map((s) => s.scene_id));
-      const filtered = prev.filter((s) => visibleIds.has(s.scene_id));
+      const filtered = prev.filter((s) => renderedSceneIdentitySet.has(sceneIdentity(s)));
       return filtered.length >= 2 ? filtered : null;
     });
-  }, [hideSceneTooltip, scenes]);
+  }, [hideSceneTooltip, renderedSceneIdentitySet, scenes]);
   const stackPopoverRef = useRef<HTMLDivElement | null>(null);
   const layersOpenRef = useRef(layersOpen);
   layersOpenRef.current = layersOpen;
@@ -3156,19 +3170,17 @@ function WorkbenchMapComponent({
 
   const handleSceneSelect = useCallback(
     (sceneId: string) => {
-      if (stackScenesFor) {
-        const stack = stackScenesFor(sceneId);
-        if (stack && stack.length >= 2) {
-          setLayersOpen(false);
-          setLegendOpen(false);
-          setActiveStackScenes(stack);
-          return;
-        }
+      const stack = visibleStackScenesFor(sceneId);
+      if (stack.length >= 2) {
+        setLayersOpen(false);
+        setLegendOpen(false);
+        setActiveStackScenes(stack);
+        return;
       }
       setActiveStackScenes(null);
       onSceneSelectRef.current?.(sceneId);
     },
-    [stackScenesFor]
+    [visibleStackScenesFor]
   );
   const handleSceneDoubleClick = useCallback(
     (sceneId: string) => {
@@ -4453,7 +4465,10 @@ function WorkbenchMapComponent({
         stackSize={
           sceneTooltip
             ? (stackSizeFor?.(sceneTooltip.scene.scene_id) ??
-               stackScenesFor?.(sceneTooltip.scene.scene_id)?.length)
+               (() => {
+                 const count = visibleStackScenesFor(sceneTooltip.scene.scene_id).length;
+                 return count >= 2 ? count : undefined;
+               })())
             : undefined
         }
       />

@@ -259,7 +259,7 @@ test("Map Workbench keeps checked scenes and result filter/sort/group state acro
   fireEvent.click(row(rendered, "s1-item-1").getByRole("button", { name: "勾选" }));
   const ascending = rendered.getByTestId("result-quick-filter-orbit:asc");
   fireEvent.click(ascending);
-  const grouping = rendered.getByTestId("toggle-sar-stack-grouping");
+  const grouping = rendered.getByTestId("grouping-mode-frame");
   fireEvent.click(grouping);
   const sort = rendered.getByRole("button", { name: /日期/ });
   fireEvent.click(sort);
@@ -267,7 +267,7 @@ test("Map Workbench keeps checked scenes and result filter/sort/group state acro
   const grouped = rendered.container.querySelector('[data-testid^="sar-stack-group-"]');
   assert.ok(grouped, "same-frame grouping is active before navigation");
   const groupTestId = grouped.getAttribute("data-testid");
-  const groupToggle = grouped.querySelector("button");
+  const groupToggle = grouped.querySelector("button[aria-expanded]");
   assert.ok(groupToggle);
   fireEvent.click(groupToggle);
   assert.equal(groupToggle.getAttribute("aria-expanded"), "false");
@@ -280,11 +280,11 @@ test("Map Workbench keeps checked scenes and result filter/sort/group state acro
 
   assert.ok(rendered.container.textContent?.includes("已勾选 1"));
   assert.equal(rendered.getByTestId("result-quick-filter-orbit:asc").getAttribute("aria-pressed"), "true");
-  assert.equal(rendered.getByTestId("toggle-sar-stack-grouping").getAttribute("aria-pressed"), "true");
+  assert.equal(rendered.getByTestId("grouping-mode-frame").getAttribute("aria-pressed"), "true");
   assert.equal(rendered.getByRole("button", { name: /日期/ }).textContent, sortLabel);
   const returnedGroup = rendered.container.querySelector(`[data-testid="${groupTestId}"]`);
   assert.ok(returnedGroup, "the same expanded/collapsed group survives navigation");
-  assert.equal(returnedGroup.querySelector("button")?.getAttribute("aria-expanded"), "false");
+  assert.equal(returnedGroup.querySelector("button[aria-expanded]")?.getAttribute("aria-expanded"), "false");
   assert.equal(rendered.container.querySelectorAll('[data-scene-id="s1-item-2"]').length, 0);
 
   fireEvent.click(rendered.getByRole("button", { name: "清空勾选" }));
