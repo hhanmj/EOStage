@@ -117,6 +117,15 @@ fn enabled_map_external_origins() -> BTreeSet<String> {
         .collect()
 }
 
+const GCJ02_PROTOCOL_SOURCES: [&str; 2] = ["gcj02:", "http://gcj02.localhost"];
+const MAPLIBRE_FETCH_OVERLAY_ORIGINS: [&str; 5] = [
+    NISAR_PREVIEW_ORIGIN,
+    EARTHENGINE_TILE_ORIGIN,
+    PLANETARY_COMPUTER_PREVIEW_ORIGIN,
+    WAYBACK_TILE_ORIGIN,
+    TERRAIN_DEM_ORIGIN,
+];
+
 fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<String>>) {
     let contract = map_provider_contract();
     let providers = contract["providers"]
@@ -248,7 +257,14 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
         enabled_external_origins.extend(origins);
     }
     assert_eq!(enabled_external_origins, enabled_map_external_origins());
+    // MapLibre WebGL fetches raster tiles via `connect-src` and decodes images
+    // under `img-src`; keep both directives aligned with all 17 basemaps, all 3
+    // annotation layers, and the local `gcj02://` protocol.
     assert!(sources["img-src"].is_superset(&enabled_external_origins));
+    assert!(sources["connect-src"].is_superset(&enabled_external_origins));
+    let gcj_sources = expected_strings(&GCJ02_PROTOCOL_SOURCES);
+    assert!(sources["img-src"].is_superset(&gcj_sources));
+    assert!(sources["connect-src"].is_superset(&gcj_sources));
 
     for directive_sources in sources.values() {
         assert!(directive_sources.iter().all(|source| source != "https://*"));
@@ -257,25 +273,34 @@ fn assert_map_contract_and_csp_alignment(sources: &BTreeMap<String, BTreeSet<Str
     let map_origins = enabled_map_external_origins();
     for (directive, directive_sources) in sources {
         if directive != "img-src" {
-            assert!(!directive_sources.contains(NISAR_PREVIEW_ORIGIN));
-            assert!(!directive_sources.contains(EARTHENGINE_TILE_ORIGIN));
-            assert!(!directive_sources.contains(PLANETARY_COMPUTER_PREVIEW_ORIGIN));
-            assert!(!directive_sources.contains(WAYBACK_TILE_ORIGIN));
+            // Static browse thumbnails and onboarding atlas CDN assets remain `img-src` only.
             assert!(!directive_sources.contains(ONBOARDING_ATLAS_CDN_ORIGIN));
             assert!(RESULT_BROWSE_ORIGINS
                 .iter()
                 .all(|origin| !directive_sources.contains(*origin)));
+        }
+        if directive != "img-src" && directive != "connect-src" {
+            for origin in MAPLIBRE_FETCH_OVERLAY_ORIGINS {
+                assert!(!directive_sources.contains(origin));
+            }
             assert!(directive_sources.is_disjoint(&map_origins));
+            assert!(directive_sources.is_disjoint(&gcj_sources));
         }
     }
 }
 
+fn expected_maplibre_connect_sources(extra: &[&str]) -> BTreeSet<String> {
+    let mut expected = expected_strings(extra);
+    expected.extend(expected_strings(&GCJ02_PROTOCOL_SOURCES));
+    expected.extend(expected_strings(&MAPLIBRE_FETCH_OVERLAY_ORIGINS));
+    expected.extend(enabled_map_external_origins());
+    expected
+}
+
 fn assert_reviewed_image_policy(
     sources: &BTreeMap<String, BTreeSet<String>>,
-    expected_connect_sources: &[&str],
+    expected_base_connect_sources: &[&str],
 ) {
-    // `EARTHENGINE_TILE_ORIGIN` is reviewed strictly for GEE `/maps` raster XYZ
-    // overlay tiles rendered inside Leaflet (`img-src` only).
     let mut expected_image_sources = expected_strings(&[
         "'self'",
         "blob:",
@@ -287,6 +312,7 @@ fn assert_reviewed_image_policy(
         ONBOARDING_ATLAS_CDN_ORIGIN,
         TERRAIN_DEM_ORIGIN,
     ]);
+    expected_image_sources.extend(expected_strings(&GCJ02_PROTOCOL_SOURCES));
     expected_image_sources.extend(expected_strings(&RESULT_BROWSE_ORIGINS));
     expected_image_sources.extend(enabled_map_external_origins());
     assert_eq!(sources.get("img-src"), Some(&expected_image_sources));
@@ -296,7 +322,9 @@ fn assert_reviewed_image_policy(
     );
     assert_eq!(
         sources.get("connect-src"),
-        Some(&expected_strings(expected_connect_sources))
+        Some(&expected_maplibre_connect_sources(
+            expected_base_connect_sources
+        ))
     );
     assert_map_contract_and_csp_alignment(sources);
 }
@@ -306,17 +334,13 @@ fn profiles_allow_only_reviewed_preview_and_basemap_image_origins() {
     let production = csp(&read_json("tauri.conf.json"), "csp");
     let development = csp(&read_json("tauri.dev.conf.json"), "devCsp");
 
-    assert_reviewed_image_policy(
-        &production,
-        &["'self'", "ipc:", "http://ipc.localhost", TERRAIN_DEM_ORIGIN],
-    );
+    assert_reviewed_image_policy(&production, &["'self'", "ipc:", "http://ipc.localhost"]);
     assert_reviewed_image_policy(
         &development,
         &[
             "'self'",
             "ipc:",
             "http://ipc.localhost",
-            TERRAIN_DEM_ORIGIN,
             "http://127.0.0.1:5173",
             "ws://127.0.0.1:5173",
         ],
@@ -339,11 +363,10 @@ fn ordinary_development_and_capability_boundaries_remain_closed() {
     let ordinary_sources = csp(&development, "devCsp");
     assert_eq!(
         ordinary_sources["connect-src"],
-        expected_strings(&[
+        expected_maplibre_connect_sources(&[
             "'self'",
             "ipc:",
             "http://ipc.localhost",
-            TERRAIN_DEM_ORIGIN,
             "http://127.0.0.1:5173",
             "ws://127.0.0.1:5173",
         ])
