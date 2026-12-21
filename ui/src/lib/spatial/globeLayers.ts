@@ -4,6 +4,8 @@ import { sceneProductKey } from "../sarProduct.ts";
 import { sceneFootprintRenderModel } from "../sceneFootprint.ts";
 import { isOpticalScene, MAP_GENERAL_FOOTPRINT_COLOR, sceneFootprintColor } from "../sceneFootprintColor.ts";
 
+import type { SwipeRasterSpec } from "./maplibreSwipeLayers.ts";
+
 export type GlobeRasterOverlay = {
   id: string;
   bbox: Bbox;
@@ -14,13 +16,60 @@ export type GlobeRasterOverlay = {
   opacity?: number;
 };
 
+export function rasterSourceId(image: Pick<GlobeRasterOverlay, "id" | "tileUrlTemplate" | "url">) {
+  return `globe-image-${image.id}-${image.tileUrlTemplate ?? image.url ?? ""}`;
+}
+
+export type GlobeGeeRasterLayer = {
+  id: string;
+  urlTemplate: string;
+  opacity: number;
+  maxZoom?: number;
+};
+
+export type GlobeExtraVectorLayer = {
+  id: string;
+  geojson: FeatureCollection;
+  strokeColor: string;
+  fillColor: string;
+  fillOpacity: number;
+  lineWidth?: number;
+  dashArray?: number[];
+  opacity?: number;
+};
+
+export type GlobeLocalPmTilesLayer = {
+  id: string;
+  archiveId: string;
+  path: string;
+  bounds: [number, number, number, number];
+  minZoom: number;
+  maxZoom: number;
+  opacity: number;
+  visible: boolean;
+};
+
+export type GlobeSwipeSpec = {
+  enabled: boolean;
+  leftLayer: SwipeRasterSpec | null;
+  rightLayer: SwipeRasterSpec | null;
+  positionPct: number;
+};
+
 export type GlobeLayers = {
   aoi: FeatureCollection;
   scenes: FeatureCollection;
   selectedScenes: FeatureCollection;
   images: GlobeRasterOverlay[];
-  /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 3D. */
+  /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 2D/3D. */
   externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeRasterLayers?: readonly GlobeGeeRasterLayer[];
+  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  extraVectorLayers?: readonly GlobeExtraVectorLayer[];
+  localPmTiles?: GlobeLocalPmTilesLayer | null;
+  swipe?: GlobeSwipeSpec | null;
+  aoiVisible?: boolean;
+  scenesVisible?: boolean;
   aoiOpacity?: number;
   scenesOpacity?: number;
 };
@@ -446,6 +495,8 @@ function footprintFor(scene: SceneRow): Geometry | null {
 
 /** Canonical WGS84 layer projection shared by both map renderers. */
 export function buildGlobeLayers(input: {
+  /** Validated continuous WGS84 copies for the flat map, already placed in the AOI world. */
+  preserveWorldCopy?: boolean;
   aoiGeometry?: Json | null;
   aoiBbox?: Bbox | null;
   scenes: readonly SceneRow[];
@@ -453,13 +504,22 @@ export function buildGlobeLayers(input: {
   hoveredSceneId?: string | null;
   images?: readonly GlobeRasterOverlay[];
   externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  geeRasterLayers?: readonly GlobeGeeRasterLayer[];
+  geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
+  extraVectorLayers?: readonly GlobeExtraVectorLayer[];
+  localPmTiles?: GlobeLocalPmTilesLayer | null;
+  swipe?: GlobeSwipeSpec | null;
+  aoiVisible?: boolean;
+  scenesVisible?: boolean;
   aoiOpacity?: number;
   scenesOpacity?: number;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
-  const displayAoiGeometry = aoiGeometry ? unwrapDatelineGeometry(aoiGeometry) : null;
+  const displayAoiGeometry = aoiGeometry && !input.preserveWorldCopy ? unwrapDatelineGeometry(aoiGeometry) : aoiGeometry;
   const sceneFeatures = input.scenes.flatMap((scene) => {
-    const geometry = footprintFor(scene);
+    const geometry = input.preserveWorldCopy
+      ? geometryOf(scene.footprint_geojson, scene.footprint_bbox)
+      : footprintFor(scene);
     if (!geometry) return [];
     const id = sceneProductKey(scene);
     const color = sceneFootprintColor(scene);
@@ -475,6 +535,9 @@ export function buildGlobeLayers(input: {
         hovered: id === input.hoveredSceneId,
         color,
         isGeneral,
+        bbox: validBbox(scene.footprint_bbox)
+          ? [scene.footprint_bbox.west, scene.footprint_bbox.south, scene.footprint_bbox.east, scene.footprint_bbox.north]
+          : null,
       },
     }];
   });
@@ -486,6 +549,13 @@ export function buildGlobeLayers(input: {
     selectedScenes: collection(sceneFeatures.filter((feature) => feature.properties.selected)),
     images: (input.images ?? []).filter((image) => validBbox(image.bbox) && Boolean(image.url || image.tileUrlTemplate)),
     externalVectors: input.externalVectors ?? [],
+    geeRasterLayers: input.geeRasterLayers ?? [],
+    geeVectorLayers: input.geeVectorLayers ?? [],
+    extraVectorLayers: input.extraVectorLayers ?? [],
+    localPmTiles: input.localPmTiles ?? null,
+    swipe: input.swipe ?? null,
+    aoiVisible: input.aoiVisible ?? true,
+    scenesVisible: input.scenesVisible ?? true,
     aoiOpacity: input.aoiOpacity,
     scenesOpacity: input.scenesOpacity,
   };

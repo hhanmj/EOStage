@@ -14,11 +14,13 @@ export function shouldEnableTerrain(opts: {
   projection: MapLibreProjectionType;
   terrainRequested: boolean;
   zoom: number;
+  minTerrainZoom?: number;
 }): boolean {
   if (!opts.terrainRequested) return false;
   if (opts.projection === "mercator") return false;
   if (!Number.isFinite(opts.zoom)) return false;
-  return opts.zoom >= GLOBE_TERRAIN_MIN_ZOOM;
+  const threshold = opts.minTerrainZoom ?? GLOBE_TERRAIN_MIN_ZOOM;
+  return opts.zoom >= threshold;
 }
 
 export function shouldResetPitchForLowZoomGlobe(opts: {
@@ -45,7 +47,7 @@ export type MapLibreGuardrailTarget = {
 /**
  * Applies EOStage's MapLibre 2D/3D guardrails on a single map instance:
  * - seamless `mercator` <-> `globe` switching via `setProjection`
- * - auto-disable 3D terrain when `zoom < 9` in globe mode (or in mercator)
+ * - auto-disable 3D terrain when `zoom < minTerrainZoom` in globe mode (or in mercator)
  * - smooth pitch reset when entering low-zoom globe (always preserving `bearing`!)
  */
 export function applyProjectionGuardrails(
@@ -57,6 +59,7 @@ export function applyProjectionGuardrails(
     hillshadeLayerId?: string;
     switchProjection?: boolean;
     reducedMotion?: boolean;
+    minTerrainZoom?: number;
   },
 ): { terrainActive: boolean; pitchReset: boolean } {
   if (opts.switchProjection && typeof map.setProjection === "function") {
@@ -68,6 +71,7 @@ export function applyProjectionGuardrails(
     projection: opts.projection,
     terrainRequested: opts.terrainRequested,
     zoom,
+    minTerrainZoom: opts.minTerrainZoom,
   });
   if (typeof map.setTerrain === "function") {
     map.setTerrain(
@@ -81,11 +85,13 @@ export function applyProjectionGuardrails(
       terrainActive ? "visible" : "none",
     );
   }
-  const pitchReset = shouldResetPitchForLowZoomGlobe({
-    projection: opts.projection,
-    zoom,
-    pitch,
-  });
+  const pitchReset =
+    shouldResetPitchForLowZoomGlobe({
+      projection: opts.projection,
+      zoom,
+      pitch,
+    })
+    || (opts.projection === "mercator" && Number.isFinite(pitch) && pitch > 1);
   if (pitchReset && typeof map.easeTo === "function") {
     map.easeTo({
       pitch: 0,
@@ -129,6 +135,10 @@ export function safeMapPointerLonLat(opts: {
   return [lon, raw.lat];
 }
 
+export type MapLibrePadding =
+  | number
+  | { top: number; right: number; bottom: number; left: number };
+
 export type SceneFocusCommand =
   | {
       kind: "flyTo";
@@ -140,7 +150,7 @@ export type SceneFocusCommand =
   | {
       kind: "fitBounds";
       bounds: [[number, number], [number, number]];
-      padding: number;
+      padding: MapLibrePadding;
       maxZoom: number;
       bearing: number;
       duration: number;
@@ -206,7 +216,7 @@ export function computeSceneFocusCamera(opts: {
   currentBearing: number;
   width: number;
   maxZoom?: number;
-  padding?: number;
+  padding?: MapLibrePadding;
   reducedMotion?: boolean;
 }): SceneFocusCommand | null {
   const { bbox, geojson, currentBearing, width, maxZoom = 13, padding = 40, reducedMotion = false } = opts;
@@ -219,6 +229,16 @@ export function computeSceneFocusCamera(opts: {
   const span = computeBboxSpanDeg(resolved);
   const duration = reducedMotion ? 0 : 300;
   const bearing = Number.isFinite(currentBearing) ? currentBearing : 0;
+
+  // Opposite edges of a full world coincide on the sphere. Treating them
+  // as a narrow seam makes its centroid degenerate to the first corner.
+  if (resolved.east - resolved.west === 360) {
+    return {
+      kind: "fitBounds",
+      bounds: [[resolved.west, resolved.south], [resolved.east, resolved.north]],
+      padding, maxZoom, bearing, duration,
+    };
+  }
 
   // Wide AOIs (>90° span) or antimeridian-crossing bboxes fly to their spherical centroid.
   if (span.lonSpan > SPHERICAL_FLYTO_SPAN_DEG || span.latSpan > SPHERICAL_FLYTO_SPAN_DEG || span.crossesAntimeridian) {

@@ -1,3 +1,4 @@
+import { createMapLibreRuntime } from "../test-utils/mapLibreRuntime";
 import "../test-utils/setup-dom";
 import React, { useState } from "react";
 import assert from "node:assert/strict";
@@ -14,17 +15,26 @@ import {
   reorderLayer,
   moveLayerByDelta,
   requestZoomToLayer,
+  requestZoomToBbox,
+  setGroupVisibility,
   setLayerOpacity,
   setLayerVisibility,
   syncDerivedMapLayers,
 } from "../lib/mapLayerStore";
+import {
+  pushGeeMapLayer,
+  zoomToGeeBbox,
+  resetGeeLayerStoreForTest,
+  setGeeSwipeState,
+} from "../lib/geeCloudSuiteClient";
+import { configureUiSmoke, uiSmokeReportForTest } from "../lib/uiSmoke";
+import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
 import { cleanup, fireEvent, render } from "../test-utils/render-harness";
 import L from "leaflet";
 import { WorkbenchMap, resolveEffectiveFocusRequest, type GeodataRasterOverlaySpec, type WorkbenchDrawMode } from "./WorkbenchMap";
-import type { GlobeRuntime } from "./WorkbenchGlobeMap";
-import { GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
+import { WorkbenchGlobeMap, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./WorkbenchGlobeMap";
 import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
@@ -51,162 +61,13 @@ const fakeImageLoader = async (url: string) => {
 test.beforeEach(() => { imageInstances.length = 0; resetMapLayerStoreForTest(); });
 test.afterEach(() => cleanup());
 
-function fakeRuntime(styleLoaded = true) {
-  const handlers = new Map<string, (...args: any[]) => void>();
-  const sources = new Map<string, any>();
-  const layers = new Map<string, any>();
-  const canvasListeners = new Map<string, Set<(...args: any[]) => void>>();
-  const canvas = {
-    style: { cursor: "" },
-    addEventListener(type: string, listener: (...args: any[]) => void) {
-      const listeners = canvasListeners.get(type) ?? new Set();
-      listeners.add(listener);
-      canvasListeners.set(type, listeners);
-    },
-    removeEventListener(type: string, listener: (...args: any[]) => void) { canvasListeners.get(type)?.delete(listener); },
-    dispatchEvent(event: any) {
-      for (const listener of canvasListeners.get(event.type) ?? []) listener(event);
-      return true;
-    },
-  };
-  const state = { removed: 0, resizes: 0, styles: [] as any[], fits: [] as any[], options: [] as any[], maps: 0, controls: 0, center: { lng: 0, lat: 0 }, zoom: 0, dragPan: true, doubleClickZoom: true, pitch: 0, bearing: 0, wheelZoomRates: [] as number[], trackpadZoomRates: [] as number[], touchZoomRates: [] as Array<number | undefined>, paints: new Map<string, any>(), layerOrder: [] as string[], moves: [] as any[], terrain: undefined as any, sky: undefined as any, layouts: {} as Record<string, string>, dragPanEnableOptions: [] as any[], eases: [] as any[], jumps: [] as any[], canvasContainer: document.createElement("div"), canvas, map: null as any, container: null as HTMLElement | null, unprojectOverride: null as ((point: [number, number]) => { lng: number; lat: number } | null) | null };
-  class FakeMap {
-    _camera: any = null;
-    constructor(options: any) {
-      state.map = this;
-      state.container = options.container ?? null;
-      state.maps += 1;
-      state.options.push(options);
-      sources.clear();
-      layers.clear();
-      state.styles.push(options.style);
-      for (const layer of options.style.layers ?? []) layers.set(layer.id, layer);
-      state.center = { lng: options.center[0], lat: options.center[1] };
-      state.zoom = options.zoom;
-      state.pitch = options.pitch ?? 0;
-      state.bearing = options.bearing ?? 0;
-      queueMicrotask(() => handlers.get("style.load")?.());
-    }
-    addControl() { state.controls += 1; }
-    on(event: string, handler: (...args: any[]) => void) { handlers.set(event, handler); return this; }
-    setStyle(style: unknown) {
-      state.styles.push(style);
-      sources.clear();
-      layers.clear();
-      for (const layer of (style as any).layers ?? []) layers.set(layer.id, layer);
-      queueMicrotask(() => handlers.get("style.load")?.());
-    }
-    getSource(id: string) { return sources.get(id); }
-    addSource(id: string, source: unknown) {
-      if (sources.has(id)) throw new Error(`duplicate source: ${id}`);
-      const entry = source as any;
-      if (entry.type === "image" && ("image" in entry || "url" in entry)) {
-        throw new Error("ImageSource media must be supplied through updateImage");
-      }
-      sources.set(id, entry.type === "geojson" ? { ...entry, setData(this: any, data: unknown) { this.data = data; } } : { ...entry, updateImage(this: any, update: any) { this.image = update.image; }, remove() { sources.delete(id); } });
-    }
-    getLayer(id: string) { return layers.get(id); }
-    addLayer(layer: unknown) { const id = (layer as any).id; layers.set(id, layer); state.layerOrder.push(id); }
-    moveLayer(id: string, beforeId?: string) {
-      state.moves.push([id, beforeId]);
-      const idx = state.layerOrder.indexOf(id);
-      if (idx >= 0) state.layerOrder.splice(idx, 1);
-      if (beforeId) {
-        const beforeIdx = state.layerOrder.indexOf(beforeId);
-        if (beforeIdx >= 0) state.layerOrder.splice(beforeIdx, 0, id);
-        else state.layerOrder.push(id);
-      } else {
-        state.layerOrder.push(id);
-      }
-    }
-    setPaintProperty(id: string, property: string, value: any) { state.paints.set(`${id}:${property}`, value); }
-    removeLayer(id: string) { layers.delete(id); const idx = state.layerOrder.indexOf(id); if (idx >= 0) state.layerOrder.splice(idx, 1); }
-    removeSource(id: string) {
-      // Real MapLibre refuses removeSource while any layer still references it.
-      const stillReferenced = Array.from(layers.values()).some((layer) => (layer as any).source === id);
-      if (stillReferenced) throw new Error(`removeSource("${id}") refused: a layer still references it`);
-      sources.delete(id);
-    }
-    isStyleLoaded() { return styleLoaded; }
-    fitBounds(bounds: unknown, options: any) {
-      state.fits.push({ bounds, options });
-      const [[west, south], [east, north]] = bounds as [[number, number], [number, number]];
-      state.center = { lng: (west + east) / 2, lat: (south + north) / 2 };
-      state.zoom = 5;
-      // Match real MapLibre Camera.cameraForBounds: bearing defaults to 0 when omitted.
-      state.bearing = options?.bearing ?? 0;
-      handlers.get("move")?.();
-    }
-    scrollZoom = {
-      setWheelZoomRate: (rate: number) => { state.wheelZoomRates.push(rate); },
-      setZoomRate: (rate: number) => { state.trackpadZoomRates.push(rate); },
-    };
-    touchZoomRotate = {
-      setZoomRate: (rate?: number) => { state.touchZoomRates.push(rate); },
-    };
-    dragPan = {
-      isEnabled: () => state.dragPan,
-      enable: (options?: unknown) => { state.dragPan = true; state.dragPanEnableOptions.push(options); },
-      disable: () => { state.dragPan = false; },
-    };
-    doubleClickZoom = {
-      isEnabled: () => state.doubleClickZoom,
-      enable: () => { state.doubleClickZoom = true; },
-      disable: () => { state.doubleClickZoom = false; },
-    };
-    project(coordinate: [number, number]) { return { x: coordinate[0] * 10, y: coordinate[1] * 10 }; }
-    getCenter() { return state.center; }
-    getZoom() { return state.zoom; }
-    getPitch() { return state.pitch; }
-    getBearing() { return state.bearing; }
-    easeTo(options: any) {
-      state.eases.push(options);
-      state.zoom = options.zoom ?? state.zoom;
-      state.pitch = options.pitch ?? state.pitch;
-      state.bearing = options.bearing ?? state.bearing;
-      if (options.zoom !== undefined) handlers.get("zoom")?.();
-      handlers.get("move")?.();
-      handlers.get("rotate")?.();
-      handlers.get("pitch")?.();
-    }
-    jumpTo(options: any) {
-      state.jumps.push(options);
-      state.pitch = options.pitch ?? state.pitch;
-      state.bearing = options.bearing ?? state.bearing;
-      handlers.get("move")?.();
-      handlers.get("rotate")?.();
-      handlers.get("pitch")?.();
-    }
-    setTerrain(terrain: unknown) { state.terrain = terrain; }
-    setSky(sky: unknown) { state.sky = sky; }
-    setLayoutProperty(layer: string, key: string, value: string) { state.layouts[`${layer}:${key}`] = value; }
-    getCanvasContainer() { return state.canvasContainer; }
-    zoomIn() { state.zoom += 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
-    zoomOut() { state.zoom -= 1; handlers.get("zoom")?.(); handlers.get("move")?.(); }
-    getStyle() { return { layers: state.layerOrder.map((id) => layers.get(id)).filter(Boolean) }; }
-    queryRenderedFeatures() { return [{ properties: { sceneId: sceneKey } }]; }
-    getCanvas() { return state.canvas; }
-    getContainer() { return state.container; }
-    resize() { state.resizes += 1; }
-    unproject(point: [number, number]) {
-      if (state.unprojectOverride) return state.unprojectOverride(point);
-      return { lng: point[0], lat: point[1] };
-    }
-    remove() { state.removed += 1; }
-  }
-  const runtime = {
-    Map: FakeMap,
-    NavigationControl: class {},
-    AttributionControl: class {},
-  } as unknown as GlobeRuntime;
-  return { runtime, state, sources, layers, handlers };
-}
+const fakeRuntime = (styleLoaded = true) => createMapLibreRuntime(styleLoaded, sceneKey);
 
 const overlay: GeodataRasterOverlaySpec = {
   id: "geodata-one", bbox, previewDataUrl: "data:image/png;base64,BB==",
 };
 
-function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
+function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSelection, currentBbox = bbox, overlayEnabled = true, chrome = "default", declutter = true, imageLoader = fakeImageLoader, swipeLeftLayer = null, swipeRightLayer = null, resizeSuspended = false, sceneList = scenes, pinnedPreviews = [] as any[], placeLabelMode, isVisible = true }: { globe: ReturnType<typeof fakeRuntime>; token?: string; layerKey?: "cartoLight" | "gaodeMap" | "tiandituVector" | "googleHybrid" | "osm"; onSelection?: (id: string) => void; currentBbox?: typeof bbox; overlayEnabled?: boolean; chrome?: "default" | "panel"; declutter?: boolean; imageLoader?: (url: string) => Promise<HTMLImageElement>; swipeLeftLayer?: any; swipeRightLayer?: any; resizeSuspended?: boolean; sceneList?: SceneRow[]; pinnedPreviews?: any[]; placeLabelMode?: PlaceLabelMode; isVisible?: boolean }) {
   const [selected, setSelected] = useState<string | null>(sceneKey);
   const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
   const [drawActive, setDrawActive] = useState(false);
@@ -218,7 +79,7 @@ function Harness({ globe, token = "initial key", layerKey = "cartoLight", onSele
       scenes={sceneList} selectedSceneId={selected}
       onSceneSelect={(id) => { setSelected(id); onSelection?.(id); }}
       geodataRasterOverlay={overlayEnabled ? overlay : null} pinnedPreviews={pinnedPreviews}
-      swipeLeftLayer={swipeLeftLayer}
+      swipeLeftLayer={swipeLeftLayer} swipeRightLayer={swipeRightLayer}
       chrome={chrome} declutter={declutter}
       layerKey={layerKey} tiandituToken={token} onLayerChange={() => {}} placeLabelMode={placeLabelMode}
       drawMode={drawMode} drawActive={drawActive} onDrawModeChange={setDrawMode} onDrawActiveChange={setDrawActive}
@@ -249,18 +110,20 @@ test("globe image loading uses anonymous CORS only for HTTP images", async () =>
   }
 });
 
-test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geodata; 2D restores Leaflet", async () => {
+test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geodata on a single MapLibre instance", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
-  assert.ok(view.container.querySelector(".leaflet-container"));
-  assert.ok(view.container.querySelector('img[src*="cia_w"]'));
+  await waitFor(() => assert.ok(globe.state.map, "2D MapLibre map must mount"));
+  assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator");
+  assert.ok(globe.state.styles[0].sources["place-labels"].tiles.every((u: string) => u.includes("cia_w")));
   const toolbar = view.getByTestId("map-toolbar");
   const toggle = view.getByTestId("btn-toggle-map-mode");
   assert.ok(toolbar.contains(toggle));
   assert.equal(toggle.nextElementSibling, view.getByTestId("map-tool-btn-layers"));
   const toolbarIds = () => [...toolbar.querySelectorAll("button")].map((button) => button.getAttribute("data-testid"));
   const toolbarIds2d = toolbarIds();
-  assert.equal(toolbarIds2d.length, 7);
+  assert.equal(toolbarIds2d.length, 8);
+  assert.ok(toolbarIds2d.includes("map-tool-btn-edit-vertices"));
   assert.equal(view.queryByTestId("globe-camera-dock"), null);
   assert.equal(toggle.tagName, "BUTTON");
   assert.ok(toggle.className.includes("w-8"));
@@ -272,12 +135,15 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   fireEvent.mouseEnter(toggle);
   assert.equal(view.getByTestId("map-toolbar-fluid-tooltip").getAttribute("data-tooltip-label"), "三维地球");
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await waitFor(() => assert.equal(globe.layers.has("globe-selected-fill-outline"), true));
+  assert.equal(globe.state.maps, 1, "2D->3D must reuse the single MapLibre instance");
+  assert.equal(globe.state.removed, 0);
   assert.deepEqual(toolbarIds(), toolbarIds2d);
   assert.equal(view.queryByTestId("map-tool-btn-toggle-pitch"), null);
   assert.equal(view.queryByTestId("map-tool-btn-reset-north"), null);
   assert.ok(view.getByTestId("globe-camera-dock"));
-  await waitFor(() => assert.equal(imageInstances.length, 1));
+  await waitFor(() => assert.ok(imageInstances.length >= 1));
   assert.ok(view.getByTestId("map-context-coords").textContent?.includes("· Z"));
 
   assert.equal((globe.sources.get("globe-aoi") as any).data.features.length, 1);
@@ -297,17 +163,18 @@ test("main workbench 2D/3D toggle preserves AOI, footprints, selection and geoda
   ]);
   assert.equal(view.container.querySelector(".leaflet-container"), null);
 
-  act(() => globe.handlers.get("click")?.({ point: { x: 500, y: 300 } }));
+  act(() => globe.emit("click", { point: { x: 500, y: 300 } }));
   await waitFor(() => assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "true"));
   fireEvent.mouseEnter(view.getByTestId("btn-toggle-map-mode"));
   assert.equal(view.getByTestId("map-toolbar-fluid-tooltip").getAttribute("data-tooltip-label"), "二维地图");
 
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "false");
-  await waitFor(() => assert.ok(view.container.querySelector(".leaflet-container")));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  assert.equal(view.getByTestId("btn-toggle-map-mode").getAttribute("aria-pressed"), "false");
   assert.equal(view.queryByTestId("workbench-globe-map"), null);
   assert.equal(view.queryByTestId("globe-camera-dock"), null);
-  assert.equal(globe.state.removed, 1);
+  assert.equal(globe.state.maps, 1, "3D->2D must reuse the single MapLibre instance");
+  assert.equal(globe.state.removed, 0);
   assert.equal((globe.sources.get("globe-scenes") as any).data.features[0].properties.sceneId, sceneKey);
 });
 
@@ -322,6 +189,9 @@ test("style.load syncs AOI, scenes, and images while basemap tiles remain in fli
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
   view.rerender(<Harness globe={globe} layerKey="tiandituVector" token="rotated key" />);
   await waitFor(() => assert.equal(globe.state.styles.length, 2));
+  assert.equal(globe.state.terrain, null, "terrain stays deferred below GLOBE_TERRAIN_MIN_ZOOM");
+  globe.state.zoom = 10;
+  act(() => globe.emit("zoomend"));
   await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
   await waitFor(() => assert.equal((globe.sources.get("globe-aoi") as any)?.data.features.length, 1));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
@@ -357,34 +227,38 @@ test("globe hover never reports outer space and off-globe clicks cannot select s
   assert.equal(selections, 1);
 });
 
-test("main globe rebuild forwards rotated credentials and surfaces the GCJ-02 fallback hint", async () => {
+test("main globe rebuild forwards rotated credentials and loads Gaode GCJ-02 natively via gcj02://", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} layerKey="tiandituVector" token="initial key" />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.ok(globe.state.styles[0].sources.basemap.tiles.every((url: string) => url.includes("tk=initial%20key")));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  assert.ok(globe.state.styles[0].sources.basemap.tiles.every((url: string) => url.includes("tk=initial%20key")));
   act(() => view.rerender(<Harness globe={globe} token="rotated key" layerKey="tiandituVector" />));
   await waitFor(() => assert.equal(globe.state.styles.length, 2));
   await waitFor(() => assert.equal((globe.sources.get("globe-selected") as any)?.data.features.length, 1));
   const rebuilt = globe.state.styles.at(-1);
   assert.ok(rebuilt.sources.basemap.tiles.every((url: string) => url.includes("tk=rotated%20key")));
   view.rerender(<Harness globe={globe} layerKey="gaodeMap" />);
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint"));
-  const fallback = globe.state.styles.at(-1);
-  assert.ok(fallback.sources.basemap.tiles.every((url: string) => url.includes("arcgisonline.com")));
   await waitFor(() => assert.equal(globe.state.styles.length, 3));
+  assert.equal(view.queryByTestId("globe-basemap-fallback-hint"), null, "PR2 supports Gaode natively via gcj02://");
+  const gaodeStyle = globe.state.styles.at(-1);
+  assert.ok(gaodeStyle.sources.basemap.tiles.every((url: string) => url.startsWith("gcj02://")));
 });
 
 
-test("strict globe runtime survives toggle-off/toggle-on without duplicate sources", async () => {
+test("strict globe runtime survives 2D/3D toggle-off/toggle-on on a single instance without duplicate sources", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
-  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(globe.state.maps, 2));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
   await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
-  assert.equal(globe.state.removed, 1);
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await waitFor(() => assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-geodata-one-"))));
+  assert.equal(globe.state.maps, 1);
+  assert.equal(globe.state.removed, 0);
 });
 
 test("removing a geodata overlay removes both its globe layer and source", async () => {
@@ -411,7 +285,9 @@ test("invalid AOI bounds do not move the globe camera", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.ok(globe.state.fits.length > 0));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await waitFor(() => assert.ok(globe.state.fits.length > 0));
+  await act(async () => {});
   const fits = globe.state.fits.length;
   view.rerender(<Harness globe={globe} currentBbox={{ west: 118, south: 32, east: 110, north: 30 }} />);
   await act(async () => {});
@@ -422,8 +298,9 @@ test("3D keeps toolbar zoom working and unified bottom-right attribution without
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} chrome="panel" declutter layerKey="gaodeMap" />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
   await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+  await act(async () => {});
   const zoomIn = view.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
   const zoomOut = view.getByTestId("map-tool-btn-zoom-out") as HTMLButtonElement;
   assert.equal(zoomIn.disabled, false);
@@ -440,9 +317,9 @@ test("3D keeps toolbar zoom working and unified bottom-right attribution without
   assert.ok(attribution.closest(".right-3"));
   fireEvent.click(attribution);
   assert.ok(view.getByText("MapLibre"));
-  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("Esri"));
+  assert.ok(view.getByText("MapLibre").parentElement?.textContent?.includes("高德地图"));
   assert.equal(view.queryByText("Leaflet"), null);
-  assert.ok(view.getByTestId("globe-basemap-fallback-hint").parentElement?.className.includes("bottom-11"));
+  assert.equal(view.queryByTestId("globe-basemap-fallback-hint"), null);
   assert.ok(view.getByTestId("map-bottom-left-dock").className.includes("left-3"));
   assert.equal(view.getByTestId("map-bottom-left-dock").className.includes("right-3"), false);
   const scale = view.getByTestId("map-scale-bar");
@@ -469,10 +346,11 @@ test("3D rectangle drawing commits a WGS84 bbox and ignores outer-space pointer 
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.equal((view.getByTestId("map-tool-btn-draw-rect") as HTMLButtonElement).disabled, false);
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  assert.equal((view.getByTestId("map-tool-btn-draw-rect") as HTMLButtonElement).disabled, false);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
   globe.state.pitch = 55;
-  act(() => globe.handlers.get("pitch")?.());
+  act(() => globe.emit("pitch"));
   assert.equal(globe.state.dragPan, false);
   globe.state.map._camera = { projectedCamera: {
     projection: "globe", globeness: 1,
@@ -483,36 +361,36 @@ test("3D rectangle drawing commits a WGS84 bbox and ignores outer-space pointer 
     },
   } };
   act(() => {
-    globe.handlers.get("mousedown")?.({ point: { x: 200, y: 50 } });
-    globe.handlers.get("mouseup")?.({ point: { x: 200, y: 50 } });
+    globe.emit("mousedown", { point: { x: 200, y: 50 } });
+    globe.emit("mouseup", { point: { x: 200, y: 50 } });
   });
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
-  view.getByTestId("workbench-globe-map").firstElementChild!.appendChild(globe.state.canvasContainer);
-  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
-  act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features[0].geometry.type, "Polygon");
+  act(() => globe.emit("mousedown", { point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.emit("mousemove", { point: { x: 118, y: 32 } }));
+  assert.equal((globe.sources.get("aoi") as any).data.features[0].geometry.type, "Polygon");
   act(() => globe.state.canvasContainer.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
-  act(() => globe.handlers.get("mouseup")?.({ point: { x: 118, y: 32 } }));
+  act(() => globe.emit("mouseup", { point: { x: 118, y: 32 } }));
   assert.deepEqual(JSON.parse(view.getByTestId("drawn-aoi").textContent || "null"), {
     kind: "bbox", bbox: { west: 110, east: 118, south: 30, north: 32, crs: "EPSG:4326" },
   });
   assert.equal(globe.state.dragPan, true);
   assert.deepEqual(globe.state.dragPanEnableOptions.at(-1), GLOBE_DRAG_PAN_OPTIONS);
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, 0);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
-  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
-  act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
+  act(() => globe.emit("mousedown", { point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.emit("mousemove", { point: { x: 118, y: 32 } }));
   act(() => window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, 0);
 });
 
 test("3D polygon drawing commits a closed GeoJSON ring and ignores outer-space clicks", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.equal((view.getByTestId("map-tool-btn-draw-polygon") as HTMLButtonElement).disabled, false);
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  assert.equal((view.getByTestId("map-tool-btn-draw-polygon") as HTMLButtonElement).disabled, false);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   assert.equal(globe.state.dragPan, false);
   assert.equal(globe.state.doubleClickZoom, false);
@@ -524,15 +402,15 @@ test("3D polygon drawing commits a closed GeoJSON ring and ignores outer-space c
       width: 100, height: 100,
     },
   } };
-  act(() => globe.handlers.get("click")?.({ point: { x: 200, y: 50 }, originalEvent: { detail: 1 } }));
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  act(() => globe.emit("click", { point: { x: 200, y: 50 }, originalEvent: { detail: 1 } }));
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, 0);
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
   let doubleClickPrevented = false;
   act(() => {
     for (const point of [{ x: 110, y: 30 }, { x: 118, y: 30 }, { x: 118, y: 32 }, { x: 110, y: 32 }]) {
-      globe.handlers.get("click")?.({ point, originalEvent: { detail: 1 } });
+      globe.emit("click", { point, originalEvent: { detail: 1 } });
     }
-    globe.handlers.get("dblclick")?.({ point: { x: 110, y: 32 }, originalEvent: { detail: 2 }, preventDefault() { doubleClickPrevented = true; } });
+    globe.emit("dblclick", { point: { x: 110, y: 32 }, originalEvent: { detail: 2 }, preventDefault() { doubleClickPrevented = true; } });
   });
   assert.equal(doubleClickPrevented, true);
   const result = JSON.parse(view.getByTestId("drawn-aoi").textContent || "null");
@@ -547,18 +425,19 @@ test("clear AOI in 3D removes the active drawing preview and exits draw mode", a
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.equal((view.getByTestId("map-tool-btn-clear") as HTMLButtonElement).disabled, false);
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  assert.equal((view.getByTestId("map-tool-btn-clear") as HTMLButtonElement).disabled, false);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
   act(() => {
-    globe.handlers.get("click")?.({ point: { x: 110, y: 30 }, originalEvent: { detail: 1 } });
-    globe.handlers.get("click")?.({ point: { x: 118, y: 30 }, originalEvent: { detail: 1 } });
+    globe.emit("click", { point: { x: 110, y: 30 }, originalEvent: { detail: 1 } });
+    globe.emit("click", { point: { x: 118, y: 30 }, originalEvent: { detail: 1 } });
   });
-  assert.ok((globe.sources.get("globe-draw-preview") as any).data.features.length > 0);
+  assert.ok((globe.sources.get("aoi") as any).data.features.length > 0);
   fireEvent.click(view.getByTestId("map-tool-btn-clear"));
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
   assert.equal(view.getByTestId("drawn-aoi").getAttribute("data-draw-active"), "false");
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, 0);
   assert.equal(globe.state.dragPan, true);
 });
 
@@ -573,7 +452,7 @@ test("3D polygon Enter finishes and Escape cancels while restoring map interacti
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   act(() => {
     for (const point of [{ x: 110, y: 30 }, { x: 118, y: 30 }, { x: 118, y: 32 }]) {
-      globe.handlers.get("click")?.({ point, originalEvent: { detail: 1 } });
+      globe.emit("click", { point, originalEvent: { detail: 1 } });
     }
     window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }));
   });
@@ -581,12 +460,12 @@ test("3D polygon Enter finishes and Escape cancels while restoring map interacti
   assert.equal(globe.state.dragPan, true);
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   act(() => {
-    globe.handlers.get("click")?.({ point: { x: 110, y: 30 }, originalEvent: { detail: 1 } });
-    globe.handlers.get("click")?.({ point: { x: 118, y: 30 }, originalEvent: { detail: 1 } });
+    globe.emit("click", { point: { x: 110, y: 30 }, originalEvent: { detail: 1 } });
+    globe.emit("click", { point: { x: 118, y: 30 }, originalEvent: { detail: 1 } });
     window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
   });
   assert.equal(view.getByTestId("drawn-aoi").getAttribute("data-draw-active"), "false");
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, 0);
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, 0);
   assert.equal(globe.state.dragPan, true);
 });
 
@@ -600,48 +479,57 @@ test("hidden workbench ignores polygon and rectangle keyboard/pointer completion
   fireEvent.click(view.getByTestId("map-tool-btn-draw-polygon"));
   act(() => {
     for (const point of [{ x: 110, y: 30 }, { x: 118, y: 30 }, { x: 118, y: 32 }]) {
-      globe.handlers.get("click")?.({ point, originalEvent: { detail: 1 } });
+      globe.emit("click", { point, originalEvent: { detail: 1 } });
     }
   });
-  assert.ok((globe.sources.get("globe-draw-preview") as any).data.features.length > 0);
+  assert.ok((globe.sources.get("aoi") as any).data.features.length > 0);
   view.rerender(<Harness globe={globe} isVisible={false} />);
-  const hiddenPolygonPreviewCount = (globe.sources.get("globe-draw-preview") as any).data.features.length;
+  const hiddenPolygonPreviewCount = (globe.sources.get("aoi") as any).data.features.length;
   act(() => window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" })));
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
-  assert.equal((globe.sources.get("globe-draw-preview") as any).data.features.length, hiddenPolygonPreviewCount);
+  assert.equal((globe.sources.get("aoi") as any).data.features.length, hiddenPolygonPreviewCount);
 
   view.rerender(<Harness globe={globe} isVisible />);
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
   fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
-  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
-  act(() => globe.handlers.get("mousemove")?.({ point: { x: 118, y: 32 } }));
+  act(() => globe.emit("mousedown", { point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.emit("mousemove", { point: { x: 118, y: 32 } }));
   view.rerender(<Harness globe={globe} isVisible={false} />);
   act(() => window.dispatchEvent(new window.MouseEvent("pointerup", { bubbles: true })));
   act(() => window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })));
   assert.equal(view.getByTestId("drawn-aoi").textContent, "null");
 });
 
-test("switching modes mid-draw restores interactions and starts 3D without a stale preview", async () => {
+test("switching modes mid-draw restores interactions and stays on a single instance without a stale preview", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  fireEvent.click(view.getByTestId("map-tool-btn-draw-rect"));
   globe.state.map._camera = { projectedCamera: { projection: "globe", globeness: 0 } };
-  act(() => globe.handlers.get("mousedown")?.({ point: { x: 110, y: 30 }, preventDefault() {} }));
+  act(() => globe.emit("mousedown", { point: { x: 110, y: 30 }, preventDefault() {} }));
   assert.equal(globe.state.dragPan, false);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.equal(globe.state.dragPan, true);
+  await waitFor(() => assert.equal(view.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  assert.equal(globe.state.dragPan, true);
   assert.equal(view.getByTestId("drawn-aoi").getAttribute("data-draw-active"), "false");
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.equal(globe.state.maps, 2));
-  await waitFor(() => assert.equal((globe.sources.get("globe-draw-preview") as any)?.data.features.length, 0));
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  assert.equal(globe.state.maps, 1);
+  await waitFor(() => assert.equal((globe.sources.get("aoi") as any)?.data.features.length, 0));
 });
 
 test("3D terrain source activates by default and toggles off from the layer switcher", async () => {
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
+  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+  // The constructor fits first. Wait for the post-style workbench fit before simulating user zoom.
+  await waitFor(() => assert.ok(globe.state.fits.some(({ options }) => options.padding?.left > 0)));
+  assert.equal(globe.state.terrain, null, "terrain must respect GLOBE_TERRAIN_MIN_ZOOM = 9 at low zoom");
+  globe.state.zoom = 10;
+  act(() => globe.emit("zoomend"));
+  await waitFor(() => assert.deepEqual(globe.state.terrain, { source: "globe-terrain", exaggeration: 1.0 }));
   const terrain = globe.sources.get("globe-terrain");
   assert.equal(terrain.type, "raster-dem");
   assert.equal(terrain.encoding, "terrarium");
@@ -683,7 +571,9 @@ test("3D tilt and compass controls animate pitch and reset bearing", async () =>
   const globe = fakeRuntime();
   const view = render(<Harness globe={globe} />);
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  const tilt = view.getByTestId("camera-dock-tilt");
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
+  const tilt = view.getByTestId("camera-dock-tilt");
   const compass = view.getByTestId("camera-dock-compass");
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("right-3"));
   assert.ok(view.getByTestId("globe-camera-dock").className.includes("bottom-16"));
@@ -1011,12 +901,20 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   assert.equal(byId.get("S2A_OPT")?.color, "#8b5cf6");
 });
 
-test("3D shows a subtle 2D-only hint instead of swipe controls when comparison is active", async () => {
+test("3D supports WebGL scissor swipe controls alongside 2D without a 2D-only fallback hint", async () => {
   const globe = fakeRuntime();
-  const view = render(<Harness globe={globe} swipeLeftLayer={{ id: "left", label: "Before", url: "data:image/png;base64,AA==", bbox }} />);
+  const view = render(
+    <Harness
+      globe={globe}
+      swipeLeftLayer={{ id: "left", title: "Before", previewDataUrl: "data:image/png;base64,AA==", bbox }}
+      swipeRightLayer={{ id: "right", title: "After", previewDataUrl: "data:image/png;base64,BB==", bbox }}
+    />,
+  );
   fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));  assert.ok(view.getByTestId("globe-gee-2d-hint"));
-  assert.equal(view.queryByTestId("gee-layer-stack-hud"), null);
+  await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  assert.equal(view.queryByTestId("globe-gee-2d-hint"), null);
+  assert.ok(view.getByTestId("gee-map-hud"));
+  assert.ok(view.getByTestId("gee-swipe-divider"));
 });
 
 test("expanded attribution opens official engine and provider URLs through the safe external opener", async () => {
@@ -1030,15 +928,16 @@ test("expanded attribution opens official engine and provider URLs through the s
   try {
     const view = render(<Harness globe={globe} layerKey="gaodeMap" />);
     fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));    const toggle = view.getByRole("button", { name: "地图来源" });
+    await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+    const toggle = view.getByRole("button", { name: "地图来源" });
     fireEvent.click(toggle);
     fireEvent.click(view.getByRole("link", { name: "MapLibre" }));
-    fireEvent.click(view.getByRole("link", { name: "© Esri" }));
+    fireEvent.click(view.getByRole("link", { name: "© 高德地图" }));
     fireEvent.click(view.getByRole("link", { name: "© 天地图" }));
     fireEvent.click(view.getByRole("link", { name: "© AWS Terrain" }));
     assert.deepEqual(opened, [
       "https://maplibre.org/",
-      "https://www.esri.com/",
+      "https://www.amap.com/",
       "https://lbs.tianditu.gov.cn/",
       "https://registry.opendata.aws/terrain-tiles/",
     ]);
@@ -1388,44 +1287,42 @@ test("3D fitBounds preserves user bearing on AOI refit and Zoom-to-Layer", async
   assert.equal(globe.state.bearing, 33, "3D Zoom-to-Layer must preserve bearing");
 });
 
-test("2D/3D toggle keeps 2D zoom behavior unchanged while syncing 3D zoom across Map Workbench and Agent Map", async () => {
+test("2D/3D toggle keeps 2D zoom step=1 while syncing 3D zoom across Map Workbench and Agent Map", async () => {
   const globeMain = fakeRuntime();
   const viewMain = render(<Harness globe={globeMain} chrome="panel" declutter />);
 
-  // 2D mode: verify Leaflet zoom controls keep standard 2D zoomDelta=1 behavior
-  assert.ok(viewMain.container.querySelector(".leaflet-container"));
-  const parse2dZoom = () => {
-    const text = viewMain.getByTestId("map-coordinate-overlay").textContent ?? "";
-    const match = text.match(/Z(\d+(?:\.\d+)?)/);
-    return match ? Number(match[1]) : Number.NaN;
-  };
+  // 2D mode: MapLibre mercator keeps standard 2D zoom step = 1
+  await waitFor(() => assert.ok(globeMain.state.map, "2D MapLibre map must mount"));
+  await waitFor(() => assert.ok(globeMain.state.fits.length > 0, "initial 2D fitBounds must settle"));
+  await act(async () => {});
+  assert.equal(viewMain.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator");
   const zoomIn2d = viewMain.getByTestId("map-tool-btn-zoom-in") as HTMLButtonElement;
   const zoomOut2d = viewMain.getByTestId("map-tool-btn-zoom-out") as HTMLButtonElement;
   assert.equal(zoomIn2d.disabled, false);
-  const initial2dZoom = parse2dZoom();
-  assert.ok(Number.isFinite(initial2dZoom), "2D coordinate HUD must display numeric zoom");
+  const initial2dZoom = globeMain.state.zoom;
   fireEvent.click(zoomIn2d);
-  await waitFor(() => assert.equal(parse2dZoom(), initial2dZoom + 1));
+  await waitFor(() => assert.equal(globeMain.state.zoom, initial2dZoom + 1));
   fireEvent.click(zoomOut2d);
-  await waitFor(() => assert.equal(parse2dZoom(), initial2dZoom));
+  await waitFor(() => assert.equal(globeMain.state.zoom, initial2dZoom));
 
-  // Switch to 3D mode on Map Workbench
+  // Switch to 3D mode on Map Workbench (same MapLibre instance)
   fireEvent.click(viewMain.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globeMain.state.map, "Map Workbench 3D globe must mount"));
-  await waitFor(() => assert.ok(globeMain.state.fits.length > 0, "initial globe fitBounds must settle"));
+  await waitFor(() => assert.equal(viewMain.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
+  await act(async () => {});
   assert.equal(globeMain.state.options[0].bearingSnap, 0);
   assert.deepEqual(globeMain.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
   const initial3dZoom = globeMain.state.zoom;
   fireEvent.click(viewMain.getByTestId("map-tool-btn-zoom-in"));
   assert.equal(globeMain.state.zoom, initial3dZoom + GLOBE_ZOOM_CONFIG.buttonStep);
 
-  // Switch back to 2D mode: Leaflet container restores cleanly with unchanged 2D step
+  // Switch back to 2D mode: single MapLibre instance returns to mercator with step = 1
   fireEvent.click(viewMain.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(viewMain.container.querySelector(".leaflet-container")));
+  await waitFor(() => assert.equal(viewMain.getByTestId("workbench-maplibre-map").getAttribute("data-map-projection"), "mercator"));
+  await act(async () => {});
   assert.equal(viewMain.queryByTestId("workbench-globe-map"), null);
-  const restored2dZoom = parse2dZoom();
+  const restored2dZoom = globeMain.state.zoom;
   fireEvent.click(viewMain.getByTestId("map-tool-btn-zoom-in"));
-  await waitFor(() => assert.equal(parse2dZoom(), restored2dZoom + 1));
+  assert.equal(globeMain.state.zoom, restored2dZoom + 1);
   viewMain.unmount();
 
   // Agent Map configuration (verticalTopRightControls, fitScope="aoi-and-results", isolated workspace)
@@ -1465,8 +1362,9 @@ test("2D/3D toggle keeps 2D zoom behavior unchanged while syncing 3D zoom across
   );
   const agentScope = within(viewAgent.container);
   fireEvent.click(agentScope.getByTestId("btn-toggle-map-mode"));
-  await waitFor(() => assert.ok(globeAgent.state.map, "Agent Map 3D globe must mount"));
+  await waitFor(() => assert.equal(agentScope.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
   await waitFor(() => assert.ok(globeAgent.state.fits.length > 0, "initial globe fitBounds must settle"));
+  await act(async () => {});
   assert.equal(globeAgent.state.options[0].bearingSnap, 0);
   assert.deepEqual(globeAgent.state.wheelZoomRates, [GLOBE_ZOOM_CONFIG.wheelZoomRate]);
   assert.deepEqual(globeAgent.state.trackpadZoomRates, [GLOBE_ZOOM_CONFIG.trackpadZoomRate]);
@@ -1500,8 +1398,9 @@ test("3D zoom buttons respect prefers-reduced-motion by setting duration to 0", 
     const globe = fakeRuntime();
     const view = render(<Harness globe={globe} chrome="panel" declutter />);
     fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
-    await waitFor(() => assert.ok(globe.state.map, "globe map must mount"));
+    await waitFor(() => assert.equal(view.getByTestId("workbench-globe-map").getAttribute("data-map-projection"), "globe"));
     await waitFor(() => assert.ok(globe.state.fits.length > 0, "initial globe fitBounds must settle"));
+    await act(async () => {});
     const startZoom = globe.state.zoom;
     fireEvent.click(view.getByTestId("map-tool-btn-zoom-in"));
     assert.equal(globe.state.zoom, startZoom + GLOBE_ZOOM_CONFIG.buttonStep);
@@ -1552,4 +1451,1153 @@ test("Round-2 Finding 5: WorkbenchGlobeMap normalizes antimeridian and split dat
   assert.ok(antimeridianOnly !== null);
   assert.equal(antimeridianOnly.west, -180.0);
   assert.equal(antimeridianOnly.east, 180.0);
+});
+
+test("scene footprint double-click focuses the scene bounds and notifies onSceneDoubleClick", async () => {
+  const globe = fakeRuntime();
+  const doubleClicked: string[] = [];
+  const sceneBbox = { west: 112.2, south: 31.4, east: 113.6, north: 32.8 };
+  const scenePoly = { type: "Polygon" as const, coordinates: [[[112.2, 31.4], [113.6, 31.4], [113.6, 32.8], [112.2, 32.8], [112.2, 31.4]]] };
+  render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={bbox}
+        layers={{
+          aoi: { type: "FeatureCollection", features: [] },
+          scenes: {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                geometry: scenePoly,
+                properties: {
+                  sceneId: "scene-dbl-1",
+                  bbox: [sceneBbox.west, sceneBbox.south, sceneBbox.east, sceneBbox.north],
+                  color: "#2563eb",
+                  selected: false,
+                  hovered: false,
+                  isGeneral: true,
+                },
+              },
+            ],
+          },
+          selected: { type: "FeatureCollection", features: [] },
+          hovered: { type: "FeatureCollection", features: [] },
+          images: [],
+          externalVectors: [],
+        }}
+        onSceneDoubleClick={(id) => doubleClicked.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill")));
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("globe-scene-fill")) {
+      return [{ properties: { sceneId: "scene-dbl-1" } }];
+    }
+    return [];
+  };
+  const fitsBefore = globe.state.fits.length;
+  let prevented = false;
+  act(() => {
+    globe.emit("dblclick", {
+      point: { x: 112.8, y: 32.0 },
+      preventDefault() { prevented = true; },
+    });
+    // Simulate MapLibre HandlerManager calling map.stop() synchronously right after dblclick dispatch.
+    globe.state.map.stop();
+  });
+  assert.equal(prevented, true);
+  assert.deepEqual(doubleClicked, ["scene-dbl-1"]);
+  assert.equal(globe.state.fits.length, fitsBefore, "camera focus must be deferred past synchronous dblclick dispatch");
+  await waitFor(() => {
+    assert.ok(globe.state.fits.length > fitsBefore, "double-click on scene footprint must focus camera via fitBounds");
+  });
+  assert.equal(globe.state.lastAnimationCancelled, false, "synchronous map.stop() after dblclick must not cancel deferred camera focus");
+  assert.deepEqual(globe.state.fits.at(-1).bounds, [[112.2, 31.4], [113.6, 32.8]]);
+});
+
+test("AOI vertex and midpoint drag-editing commits updated closed polygon rings via onPolygonDraw", async () => {
+  const globe = fakeRuntime();
+  const committedRings: Array<[number, number][]> = [];
+  render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={bbox}
+        drawMode="edit"
+        drawActive
+        layers={{
+          aoi: {
+            type: "FeatureCollection",
+            features: [{ type: "Feature", geometry: aoi as any, properties: {} }],
+          },
+          scenes: { type: "FeatureCollection", features: [] },
+          selected: { type: "FeatureCollection", features: [] },
+          hovered: { type: "FeatureCollection", features: [] },
+          images: [],
+          externalVectors: [],
+        }}
+        onPolygonDraw={(ring) => committedRings.push(ring)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.sources.has("aoi")));
+  await waitFor(() => {
+    const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+    assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), "vertex handles must render in edit mode");
+    assert.ok(features.some((f: any) => f.properties?.kind === "midpoint"), "midpoint handles must render in edit mode");
+  });
+
+  // 1) Drag existing vertex index 1 ([111, 30]) to [112, 29]
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("aoi-vertices")) {
+      return [{ properties: { kind: "vertex", index: 1 } }];
+    }
+    return [];
+  };
+  act(() => {
+    globe.emit("mousedown", { point: { x: 111, y: 30 }, preventDefault() {} });
+    globe.emit("mousemove", { point: { x: 112, y: 29 } });
+    globe.emit("mouseup", { point: { x: 112, y: 29 } });
+  });
+  assert.equal(committedRings.length, 1);
+  assert.deepEqual(committedRings[0]![1], [112, 29]);
+  assert.deepEqual(committedRings[0]![0], committedRings[0]!.at(-1), "edited ring must remain closed");
+  assert.equal(committedRings[0]!.length, 5);
+
+  // 2) Drag midpoint after index 0 to [110.5, 29.5] -> inserts a 5th vertex (6 ring coords)
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("aoi-midpoints")) {
+      return [{ properties: { kind: "midpoint", insertAfterIndex: 0 } }];
+    }
+    return [];
+  };
+  act(() => {
+    globe.emit("mousedown", { point: { x: 111, y: 29.5 }, preventDefault() {} });
+    globe.emit("mousemove", { point: { x: 110.5, y: 29.5 } });
+    globe.emit("mouseup", { point: { x: 110.5, y: 29.5 } });
+  });
+  assert.equal(committedRings.length, 2);
+  assert.equal(committedRings[1]!.length, 6, "midpoint drag must insert a new vertex");
+  assert.deepEqual(committedRings[1]![1], [110.5, 29.5]);
+  assert.deepEqual(committedRings[1]![0], committedRings[1]!.at(-1), "midpoint-edited ring must remain closed");
+});
+
+test("SharedMapLibreView emits ui_smoke map_width, map_height, and map_resized telemetry", async () => {
+  const globe = fakeRuntime();
+  const origRect = HTMLElement.prototype.getBoundingClientRect;
+  configureUiSmoke({ enabled: true });
+  HTMLElement.prototype.getBoundingClientRect = function () {
+    return { width: 920, height: 640, top: 0, left: 0, right: 920, bottom: 640, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+  };
+  try {
+    render(<Harness globe={globe} />);
+    await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+    const report = uiSmokeReportForTest();
+    assert.equal(report.map_resized, true);
+    assert.equal(report.map_width, 920);
+    assert.equal(report.map_height, 640);
+  } finally {
+    HTMLElement.prototype.getBoundingClientRect = origRect;
+    configureUiSmoke({ enabled: false });
+  }
+});
+
+test("Local PMTiles uses archive_id in protocol URL and local-pmtiles-fly-to triggers MapLibre fitBounds", async () => {
+  const globe = fakeRuntime();
+  const view = render(
+    <WorkbenchMap
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={aoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      localPmTiles={{
+        archive_id: "arch-42",
+        name: "demo.pmtiles",
+        path: "/tmp/demo.pmtiles",
+        bounds: [112, 29, 115, 32],
+        min_zoom: 2,
+        max_zoom: 14,
+        tile_type: "mvt",
+        size_bytes: 1024,
+        vector_layers: [],
+      } as any}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.ok(globe.sources.has("globe-local-pmtiles")));
+  const src = globe.sources.get("globe-local-pmtiles") as any;
+  assert.ok(
+    src.tiles.every((u: string) => u.includes("archiveId=arch-42")),
+    "PMTiles source tiles must pass archiveId, not raw filesystem path",
+  );
+  const fitsBefore = globe.state.fits.length;
+  fireEvent.click(view.getByTestId("local-pmtiles-fly-to"));
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBefore, "fly-to button must focus PMTiles bounds"));
+  assert.deepEqual(globe.state.fits.at(-1).bounds, [[112, 29], [115, 32]]);
+});
+
+test("Local raster previewDataUrl renders in Agent Map without leaking cloud GEE layers, and respects group-hide", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  try {
+    pushGeeMapLayer({
+      id: "local-tif-1",
+      title: "Local Elevation TIF",
+      datasetId: "local-tif",
+      sourceKind: "local_raster",
+      bbox: [110, 30, 111, 31],
+      previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      visible: true,
+      opacity: 0.85,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "cloud-gee-1",
+      title: "Cloud NDVI",
+      datasetId: "COPERNICUS/S2",
+      sourceKind: "gee",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-gee/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+
+    // 1) Agent Map: local_raster renders, cloud GEE layer must NOT leak!
+    const agentGlobe = fakeRuntime();
+    const agentView = render(
+      <WorkbenchMap
+        mapWorkspaceId="agent"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => agentGlobe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() =>
+      assert.ok(
+        [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+        "local_raster previewDataUrl must render in Agent Map",
+      ),
+    );
+    assert.equal(
+      agentGlobe.sources.has("globe-gee-raster-cloud-gee-1"),
+      false,
+      "cloud GEE layers must NOT leak into Agent Map",
+    );
+    agentView.unmount();
+
+    // 2) Manual Workbench: hiding overlay group suppresses both GEE & local raster layers
+    const manualGlobe = fakeRuntime();
+    render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => manualGlobe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => assert.ok(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1")));
+    act(() => setGroupVisibility("manual", "overlay", false));
+    await waitFor(() => {
+      assert.equal(manualGlobe.sources.has("globe-gee-raster-cloud-gee-1"), false, "overlay group hide must remove cloud GEE raster");
+      assert.equal(
+        [...manualGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+        false,
+        "overlay group hide must remove local raster preview",
+      );
+    });
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("GEE store swipe resolves left/right layers and suppresses them from unclipped raster rendering", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  try {
+    pushGeeMapLayer({
+      id: "swipe-left-id",
+      title: "Before",
+      datasetId: "S2_BEFORE",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-before/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "swipe-right-id",
+      title: "After",
+      datasetId: "S2_AFTER",
+      bbox: [110, 30, 111, 31],
+      previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-left-id", rightLayerId: "swipe-right-id", positionPct: 45 });
+
+    const globe = fakeRuntime();
+    render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "left swipe custom layer must mount");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe custom layer must mount");
+    });
+    assert.equal(globe.sources.has("globe-gee-raster-swipe-left-id"), false, "swiped left layer must not double-render unclipped");
+    assert.equal(
+      [...globe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-swipe-right-id-")),
+      false,
+      "swiped right preview layer must not double-render unclipped",
+    );
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("MapToolbar vertex-edit toggle hides static globe-aoi layers while editing and re-syncs external AOI changes", async () => {
+  const globe = fakeRuntime();
+  const aoi2 = { type: "Polygon", coordinates: [[[112, 31], [113, 31], [113, 32], [112, 32], [112, 31]]] };
+  const view = render(
+    <WorkbenchMap
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={aoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  const editBtn = view.getByTestId("map-tool-btn-edit-vertices");
+  fireEvent.click(editBtn);
+  assert.equal(editBtn.getAttribute("aria-pressed"), "true");
+  await waitFor(() => {
+    assert.equal(globe.state.layouts["globe-aoi-fill:visibility"], "none");
+    assert.equal(globe.state.layouts["globe-aoi-fill-outline:visibility"], "none");
+  });
+  // External AOI update while in edit mode (not dragging) must re-sync vertices
+  view.rerender(
+    <WorkbenchMap
+      bbox={{ west: 112, south: 31, east: 113, north: 32 }}
+      aoiBbox={{ west: 112, south: 31, east: 113, north: 32 }}
+      aoiGeometry={aoi2}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => {
+    const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+    const firstVertex = features.find((f: any) => f.properties?.kind === "vertex" && f.properties?.index === 0);
+    assert.deepEqual(firstVertex?.geometry?.coordinates, [112, 31]);
+  });
+});
+
+test("NISAR Subset Workspace overlays render footprints, preview geometry, effective geometries, and quicklook image", async () => {
+  const globe = fakeRuntime();
+  render(
+    <WorkbenchMap
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={aoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      subsetFootprintGeometries={[aoi]}
+      subsetPreviewGeometry={aoi}
+      subsetEffectiveGeometries={[aoi]}
+      subsetPreviewImageUrl="data:image/png;base64,iVBORw0KGgo="
+      subsetPreviewImageBbox={bbox}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => {
+    assert.ok(globe.sources.has("globe-extra-subset-footprints"));
+    assert.ok(globe.sources.has("globe-extra-subset-preview-footprint"));
+    assert.ok(globe.sources.has("globe-extra-subset-effective-geometries"));
+    assert.ok([...globe.sources.keys()].some((id) => id.startsWith("globe-image-subset-preview-image-")));
+  });
+});
+
+test("Right-click context menu clamps to container-local bounds and closes on camera move", async () => {
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
+  const view = render(<Harness globe={globe} />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  if (globe.state.container) {
+    Object.defineProperty(globe.state.container, "clientWidth", { value: 900, configurable: true });
+    Object.defineProperty(globe.state.container, "clientHeight", { value: 600, configurable: true });
+  }
+  act(() => {
+    globe.emit("contextmenu", {
+      point: { x: 880, y: 580 },
+      lngLat: { lng: 110.5, lat: 30.5 },
+      originalEvent: { clientX: 1500, clientY: 980, preventDefault() {} },
+      preventDefault() {},
+    });
+  });
+  const menu = await waitFor(() => view.getByTestId("map-context-menu"));
+  const leftPx = Number.parseFloat(menu.style.left);
+  const topPx = Number.parseFloat(menu.style.top);
+  assert.ok(leftPx <= 900 - 242 - 8, `expected container-clamped left <= 650, got ${leftPx}`);
+  assert.ok(topPx <= 600 - 112 - 8, `expected container-clamped top <= 480, got ${topPx}`);
+  act(() => globe.emit("movestart"));
+  await waitFor(() => assert.equal(view.queryByTestId("map-context-menu"), null, "movestart must close context menu"));
+});
+
+test("BoundedSceneTooltip renders via containerRef on scene hover without Leaflet mapApi", async () => {
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { value: 900, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { value: 600, configurable: true });
+  try {
+    const view = render(<Harness globe={globe} />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("globe-scene-fill")) {
+        return [{ properties: { sceneId: sceneKey } }];
+      }
+      return [];
+    };
+    act(() => {
+      globe.emit("mousemove", { point: { x: 200, y: 180 }, lngLat: { lng: 110.5, lat: 30.5 } });
+    });
+    await waitFor(() => {
+      const tooltip = view.getByRole("tooltip");
+      assert.ok(tooltip.textContent?.includes("scene-one"), "BoundedSceneTooltip must render scene id");
+    }, { timeout: 1500 });
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
+});
+
+test("sessionResetKey clears ephemeral context menu and allows fresh camera fit on Agent session switch", async () => {
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
+  const view = render(
+    <WorkbenchMap
+      mapWorkspaceId="agent"
+      sessionResetKey="session-A:0"
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={aoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.ok(globe.state.fits.length >= 1));
+  act(() => {
+    globe.emit("contextmenu", {
+      point: { x: 100, y: 100 },
+      lngLat: { lng: 110.5, lat: 30.5 },
+      originalEvent: { clientX: 100, clientY: 100, preventDefault() {} },
+      preventDefault() {},
+    });
+  });
+  await waitFor(() => assert.ok(view.getByTestId("map-context-menu")));
+  const fitsBefore = globe.state.fits.length;
+  view.rerender(
+    <WorkbenchMap
+      mapWorkspaceId="agent"
+      sessionResetKey="session-B:0"
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={aoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.equal(view.queryByTestId("map-context-menu"), null, "session switch must clear context menu"));
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBefore, "session switch must re-allow initial camera fit"));
+});
+
+test("Carto keyless fallback swaps MapLibre basemap source to Esri Gray Canvas", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} layerKey="cartoDark" />);
+  await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+  assert.equal(view.container.querySelector("[data-carto-fallback]")?.getAttribute("data-carto-fallback"), "true");
+  const tiles: string[] = globe.state.styles[0].sources.basemap.tiles;
+  assert.ok(tiles.every((u) => u.includes("World_Dark_Gray_Base")), "Carto dark keyless fallback must use Esri Dark Gray Canvas");
+});
+
+test("BoundedAoiTooltip renders on AOI hover in MapLibre and clears on mouseout", async () => {
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { value: 900, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { value: 600, configurable: true });
+  try {
+    const view = render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        aoiName="Yangtze Study Area"
+        aoiKind="polygon"
+        aoiAreaKm2={1234.5}
+        scenes={scenes}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "aoi layer must mount"));
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("globe-aoi-fill")) {
+        return [{ properties: { kind: "aoi" } }];
+      }
+      return [];
+    };
+    act(() => {
+      globe.emit("mousemove", { point: { x: 240, y: 190 }, lngLat: { lng: 110.5, lat: 30.5 } });
+    });
+    await waitFor(() => {
+      const tooltip = view.getByRole("tooltip");
+      assert.ok(tooltip.textContent?.includes("Yangtze Study Area"), "BoundedAoiTooltip must render AOI name");
+    }, { timeout: 1500 });
+    act(() => {
+      globe.emit("mouseout", {});
+    });
+    await waitFor(() => {
+      assert.equal(view.queryByRole("tooltip"), null, "mouseout must clear BoundedAoiTooltip");
+    }, { timeout: 1500 });
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
+});
+
+test("Swipe prefers high-res XYZ tileUrlTemplate over low-res previewDataUrl", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  const loadedUrls: string[] = [];
+  const trackingImageLoader = async (url: string) => {
+    loadedUrls.push(url);
+    return fakeImageLoader(url);
+  };
+  try {
+    const globe = fakeRuntime();
+    render(
+      <Harness
+        globe={globe}
+        imageLoader={trackingImageLoader}
+        swipeLeftLayer={{
+          id: "hi-res-left",
+          title: "Before",
+          tileUrlTemplate: "/mock-highres-left/{z}/{x}/{y}.png",
+          previewDataUrl: "data:image/png;base64,LOWRESLEFT",
+          bbox,
+        }}
+        swipeRightLayer={{
+          id: "hi-res-right",
+          title: "After",
+          tileUrlTemplate: "/mock-highres-right/{z}/{x}/{y}.png",
+          previewDataUrl: "data:image/png;base64,LOWRESRIGHT",
+          bbox,
+        }}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "left swipe layer must mount");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe layer must mount");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-highres-left/")), "left swipe must load XYZ tiles");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-highres-right/")), "right swipe must load XYZ tiles");
+    });
+    assert.equal(loadedUrls.includes("data:image/png;base64,LOWRESLEFT"), false, "low-res previewDataUrl must not override left XYZ tiles");
+    assert.equal(loadedUrls.includes("data:image/png;base64,LOWRESRIGHT"), false, "low-res previewDataUrl must not override right XYZ tiles");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  try {
+    pushGeeMapLayer({
+      id: "swipe-hidden-left",
+      title: "Hidden Left",
+      datasetId: "S2_HIDDEN",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-hidden-left/{z}/{x}/{y}.png",
+      visible: false,
+      opacity: 0.9,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "swipe-visible-right",
+      title: "Visible Right",
+      datasetId: "S2_VISIBLE",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-visible-right/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
+
+    const globe = fakeRuntime();
+    render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "visible right swipe layer must mount");
+    });
+    assert.equal(globe.layers.has(SWIPE_LEFT_LAYER_ID), false, "hidden left swipe layer must not render");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("Single-side controlled swipe prop does not override store swipe or desync positionPct", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  const loadedUrls: string[] = [];
+  const trackingImageLoader = async (url: string) => {
+    loadedUrls.push(url);
+    return fakeImageLoader(url);
+  };
+  try {
+    pushGeeMapLayer({
+      id: "store-left-id",
+      title: "Store Left",
+      datasetId: "S2_LEFT",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-store-left/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "store-right-id",
+      title: "Store Right",
+      datasetId: "S2_RIGHT",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-store-right/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    setGeeSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
+
+    const globe = fakeRuntime();
+    const view = render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        swipeLeftLayer={{
+          id: "orphan-controlled-left",
+          title: "Orphan Controlled",
+          tileUrlTemplate: "/mock-orphan-left/{z}/{x}/{y}.png",
+          bbox,
+        }}
+        swipePosition={82}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={trackingImageLoader}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "store left swipe layer must mount");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "store right swipe layer must mount");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-store-left/")), "store left layer must win over unpaired controlled prop");
+    });
+    assert.equal(loadedUrls.some((u) => u.startsWith("/mock-orphan-left/")), false, "unpaired controlled swipeLeftLayer must not override store swipe");
+    const divider = view.getByTestId("gee-swipe-divider");
+    assert.equal(divider.getAttribute("aria-valuenow"), "33", "unpaired controlled prop must not desync positionPct from store");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", async () => {
+  const globe = fakeRuntime();
+  const multiAoi = {
+    type: "MultiPolygon",
+    coordinates: [
+      [[[110, 30], [110.5, 30], [110.5, 30.5], [110, 30.5], [110, 30]]],
+      [[[110.6, 30.6], [111, 30.6], [111, 31], [110.6, 31], [110.6, 30.6]]],
+    ],
+  };
+  const view = render(
+    <WorkbenchMap
+      mapWorkspaceId="manual"
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={multiAoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "MultiPolygon AOI layer must mount"));
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must disable vertex-edit toggle");
+  assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
+  assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
+});
+
+test("vertex drag in edit mode updates AOI geometry without yanking camera, while external fitBbox still focuses", async () => {
+  const globe = fakeRuntime();
+  const initialRing: [number, number][] = [[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]];
+  function EditHarness() {
+    const [currentBbox, setCurrentBbox] = useState<Bbox>(bbox);
+    const [currentGeom, setCurrentGeom] = useState<any>({ type: "Polygon", coordinates: [initialRing] });
+    const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
+    const [drawActive, setDrawActive] = useState(false);
+    return (
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          mapWorkspaceId="manual"
+          bbox={currentBbox}
+          aoiBbox={currentBbox}
+          aoiGeometry={currentGeom}
+          scenes={[]}
+          layerKey="cartoLight"
+          tiandituToken=""
+          drawMode={drawMode}
+          drawActive={drawActive}
+          onLayerChange={() => {}}
+          onDrawModeChange={setDrawMode}
+          onDrawActiveChange={setDrawActive}
+          onClearLayers={() => {}}
+          onRectDraw={(next) => setCurrentBbox(next)}
+          onPolygonDraw={(ring) => {
+            const lons = ring.map(([lon]) => lon);
+            const lats = ring.map(([, lat]) => lat);
+            setCurrentGeom({ type: "Polygon", coordinates: [ring] });
+            setCurrentBbox({
+              west: Math.min(...lons),
+              south: Math.min(...lats),
+              east: Math.max(...lons),
+              north: Math.max(...lats),
+              crs: "EPSG:4326",
+            });
+          }}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+        />
+        <button
+          type="button"
+          data-testid="btn-external-aoi-change"
+          onClick={() => {
+            const extBbox = { west: 115, south: 33, east: 117, north: 35, crs: "EPSG:4326" };
+            setCurrentBbox(extBbox);
+            setCurrentGeom({
+              type: "Polygon",
+              coordinates: [[[115, 33], [117, 33], [117, 35], [115, 35], [115, 33]]],
+            });
+          }}
+        >
+          External AOI
+        </button>
+        <output data-testid="current-aoi-bbox">{JSON.stringify(currentBbox)}</output>
+      </div>
+    );
+  }
+
+  const view = render(<EditHarness />);
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
+
+  // Enter vertex-edit mode
+  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  await waitFor(() => {
+    const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+    assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), "vertex handles must render");
+  });
+
+  const fitsBeforeDrag = globe.state.fits.length;
+  const fliesBeforeDrag = globe.state.flies.length;
+
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("aoi-vertices")) {
+      return [{ properties: { kind: "vertex", index: 1 } }];
+    }
+    return [];
+  };
+
+  act(() => {
+    globe.emit("mousedown", { point: { x: 111, y: 30 }, preventDefault() {} });
+    globe.emit("mousemove", { point: { x: 113, y: 29 } });
+    globe.emit("mouseup", { point: { x: 113, y: 29 } });
+  });
+
+  await waitFor(() => {
+    const parsed = JSON.parse(view.getByTestId("current-aoi-bbox").textContent || "{}");
+    assert.equal(parsed.east, 113);
+    assert.equal(parsed.south, 29);
+  });
+
+  // Releasing vertex drag must NOT yank camera via fitBounds or flyTo
+  assert.equal(globe.state.fits.length, fitsBeforeDrag, "vertex drag must not call fitBounds");
+  assert.equal(globe.state.flies.length, fliesBeforeDrag, "vertex drag must not call flyTo");
+
+  // Exit edit mode and trigger an external fitBbox update (e.g., admin region or KML import)
+  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  fireEvent.click(view.getByTestId("btn-external-aoi-change"));
+
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDrag, "external fitBbox must focus camera"));
+  const lastFit = globe.state.fits.at(-1);
+  assert.deepEqual(lastFit.bounds, [[115, 33], [117, 35]]);
+  assert.ok(
+    typeof lastFit.options?.padding === "object" && lastFit.options.padding.left >= 76,
+    "focus fitBounds must include left padding clearing the floating toolbar",
+  );
+});
+
+test("double-clicking a stacked scene footprint focuses camera and closes activeStackScenes popover", async () => {
+  const globe = fakeRuntime();
+  const stackedBbox = { west: 112.0, south: 31.0, east: 114.5, north: 33.2, crs: "EPSG:4326" };
+  const stackedPoly = {
+    type: "Polygon",
+    coordinates: [[[112.0, 31.0], [114.5, 31.0], [114.5, 33.2], [112.0, 33.2], [112.0, 31.0]]],
+  };
+  const stackedScenes: SceneRow[] = [
+    {
+      ...scenes[0]!,
+      scene_id: "S1A_STACK_1",
+      product_key: "S1A_STACK_1",
+      acquisition_datetime: "2026-01-01T10:00:00Z",
+      footprint_bbox: stackedBbox,
+      footprint_geojson: stackedPoly,
+    },
+    {
+      ...scenes[0]!,
+      scene_id: "S1A_STACK_2",
+      product_key: "S1A_STACK_2",
+      acquisition_datetime: "2026-01-13T10:00:00Z",
+      footprint_bbox: stackedBbox,
+      footprint_geojson: stackedPoly,
+    },
+  ];
+  const selectedIds: string[] = [];
+  const view = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        declutter
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={stackedScenes}
+        selectedSceneId={null}
+        stackScenesFor={() => stackedScenes}
+        onSceneSelect={(id) => selectedIds.push(id)}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
+
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("globe-scene-fill") || opts?.layers?.includes("globe-selected-fill")) {
+      return [{ properties: { sceneId: "S1A_STACK_1" } }];
+    }
+    return [];
+  };
+
+  const plus = view.getByTestId("map-tool-btn-zoom-in");
+  fireEvent.click(plus);
+  // Click #1 opens the stacked-scene picker popover
+  act(() => {
+    globe.emit("click", { point: { x: 113, y: 32 }, originalEvent: { detail: 1 } });
+  });
+  await waitFor(() => assert.ok(view.getByRole("dialog"), "click #1 on stacked footprint opens stack popover"));
+
+  // Click #2 (detail: 2) followed by dblclick must focus the scene and dismiss the stack popover
+  const fitsBeforeDbl = globe.state.fits.length;
+  let prevented = false;
+  let origPrevented = false;
+  act(() => {
+    globe.emit("click", { point: { x: 113, y: 32 }, originalEvent: { detail: 2 } });
+    globe.emit("dblclick", {
+      point: { x: 113, y: 32 },
+      preventDefault() { prevented = true; },
+      originalEvent: { detail: 2, preventDefault() { origPrevented = true; } },
+    });
+  });
+
+  assert.equal(prevented, true, "dblclick must preventDefault on MapLibre event");
+  assert.equal(origPrevented, true, "dblclick must preventDefault on originalEvent");
+  await waitFor(() => assert.equal(view.queryByRole("dialog"), null, "dblclick must close activeStackScenes popover"));
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDbl, "dblclick on stacked footprint must focus camera via fitBounds"));
+  assert.deepEqual(globe.state.fits.at(-1).bounds, [[112.0, 31.0], [114.5, 33.2]]);
+  assert.equal(selectedIds.at(-1), "S1A_STACK_1", "dblclick must select the focused scene");
+  const focusedZoom = globe.state.zoom;
+  fireEvent.click(plus);
+  assert.equal(globe.state.zoom, focusedZoom + 1, "zoom from the focused scene, not the old button target");
+});
+
+test("manual GEE zoom requests refocus on repeated bounds and expire button zoom", async () => {
+  resetGeeLayerStoreForTest();
+  try {
+    const globe = fakeRuntime();
+    const view = render(<Harness globe={globe} />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+    const plus = view.getByTestId("map-tool-btn-zoom-in");
+    act(() => {
+      pushGeeMapLayer({
+        id: "local-focus", title: "Local raster", datasetId: "local_raster", operation: "raster",
+        sourceKind: "local_raster", bbox: [20, 21, 22, 23], visMin: 0, visMax: 1, palette: [], unit: "",
+      });
+    });
+    await waitFor(() => assert.deepEqual(globe.state.fits.at(-1).bounds, [[20, 21], [22, 23]]));
+    act(() => {
+      zoomToGeeBbox([11, 20, 15, 22]);
+      requestZoomToBbox("manual", bbox);
+    });
+    assert.deepEqual(globe.state.fits.at(-1).bounds, [[110, 30], [111, 31]]);
+    fireEvent.click(plus);
+    for (let i = 0; i < 2; i++) {
+      const before = globe.state.fits.length;
+      act(() => zoomToGeeBbox([12, 30, 14, 32]));
+      await waitFor(() => assert.ok(globe.state.fits.length > before));
+      assert.deepEqual(globe.state.fits.at(-1).bounds, [[12, 30], [14, 32]]);
+      fireEvent.click(plus);
+      assert.equal(globe.state.zoom, 6);
+    }
+  } finally {
+    cleanup();
+    resetGeeLayerStoreForTest();
+  }
+});
+
+test("completed button zoom and touch gestures release the in-flight zoom target", async () => {
+  const globe = fakeRuntime();
+  const view = render(<Harness globe={globe} />);
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  const plus = view.getByTestId("map-tool-btn-zoom-in");
+  for (const event of ["zoomend", "moveend", "touchstart"]) {
+    fireEvent.click(plus);
+    act(() => {
+      if (event === "touchstart") globe.state.canvas.dispatchEvent(new window.Event(event));
+      else globe.emit(event);
+      globe.state.zoom = 10;
+    });
+    fireEvent.click(plus);
+    assert.equal(globe.state.zoom, 11, event);
+  }
+});
+
+test("reverse image completion preserves the full store order below AOI", async () => {
+  const globe = fakeRuntime();
+  const pending = new Map<string, () => void>();
+  const url = "https://example.invalid/top.png";
+  render(<Harness globe={globe} pinnedPreviews={[{
+    identity: "top", sceneId: "top", productKey: "top", url, bbox, tileLayer: null,
+  }]} imageLoader={(src) => new Promise((resolve) => {
+    pending.set(src, () => resolve(document.createElement("img")));
+  })} />);
+  await waitFor(() => assert.ok(pending.has(url) && pending.has(overlay.previewDataUrl!)));
+  await act(async () => pending.get(url)!());
+  await act(async () => pending.get(overlay.previewDataUrl!)!());
+  const order = globe.state.layerOrder;
+  const bottom = order.findIndex(id => id.startsWith("globe-image-geodata"));
+  const top = order.findIndex(id => id.startsWith("globe-image-preview"));
+  assert.ok(bottom >= 0 && bottom < top && top < order.indexOf("globe-aoi-fill"));
 });

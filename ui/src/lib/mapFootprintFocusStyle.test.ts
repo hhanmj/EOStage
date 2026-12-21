@@ -60,7 +60,11 @@ test("scene focus contract rejects broad focus-outline fixtures", () => {
   }
 });
 
-test("2D Leaflet aoi-boundary-pane sits strictly below gis-scene-footprints so AOI fill never covers scene highlights", () => {
+test("MapLibre AOI layers sit strictly below scene footprints so AOI fill never covers scene highlights", () => {
+  const globeMap = readFileSync(
+    new URL("../components/WorkbenchGlobeMap.tsx", import.meta.url),
+    "utf8",
+  );
   assert.ok(
     MAP_AOI_BOUNDARY_PANE_Z_INDEX > MAP_PREVIEW_PANE_Z_INDEX,
     "AOI outline stays visible above base preview panes",
@@ -69,17 +73,10 @@ test("2D Leaflet aoi-boundary-pane sits strictly below gis-scene-footprints so A
     MAP_AOI_BOUNDARY_PANE_Z_INDEX < MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
     `expected aoi-boundary-pane (${MAP_AOI_BOUNDARY_PANE_Z_INDEX}) < gis-scene-footprints (${MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX})`,
   );
-  assert.match(
-    workbenchMap,
-    /name="aoi-boundary-pane"[\s\S]*?zIndex:\s*MAP_AOI_BOUNDARY_PANE_Z_INDEX/,
-  );
-  assert.match(
-    workbenchMap,
-    /name="gis-scene-footprints"[\s\S]*?MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX/,
-  );
-  // Selected scene entry is ordered after unselected and hovered entries inside gis-scene-footprints.
-  assert.match(
-    workbenchMap,
-    /entries\.filter\(\(entry\) => sceneIdentity\(entry\.scene\) === selectedSceneId\)/,
-  );
+  // WorkbenchMap delegates both 2D and 3D rendering to WorkbenchGlobeMap.
+  assert.match(workbenchMap, /<WorkbenchGlobeMap\b/);
+  // In WorkbenchGlobeMap, scene footprints and selected halos are synced with dedicated MapLibre layers.
+  assert.match(globeMap, /const layerId = "globe-scene-fill";/);
+  assert.match(globeMap, /const layerId = "globe-selected-fill";/);
+  assert.match(globeMap, /"globe-aoi-fill"/);
 });

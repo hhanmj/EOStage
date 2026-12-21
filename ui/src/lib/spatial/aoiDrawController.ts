@@ -35,6 +35,7 @@ export interface AoiCommitCallbacks {
   onPointDraw?: (lat: number, lng: number) => void;
   onAreaChange?: (areaSqKm: number) => void;
   onModeChange?: (mode: AoiInteractionMode) => void;
+  onCancel?: () => void;
 }
 
 export interface AoiStateSnapshot {
@@ -182,7 +183,12 @@ function extractExteriorRing(geometry: Json | null | undefined): [number, number
   if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
     return extractExteriorRing(obj.features[0] as Json | null);
   }
-  if (obj.type === "Polygon" && Array.isArray(obj.coordinates) && Array.isArray(obj.coordinates[0])) {
+  if (
+    obj.type === "Polygon"
+    && Array.isArray(obj.coordinates)
+    && obj.coordinates.length === 1
+    && Array.isArray(obj.coordinates[0])
+  ) {
     const pts = (obj.coordinates[0] as unknown[])
       .filter((p): p is [number, number] => Array.isArray(p) && p.length >= 2)
       .map((p) => [Number(p[0]), Number(p[1])] as [number, number]);
@@ -263,7 +269,11 @@ export class AoiDrawStateMachine {
 
   syncFromExternalGeometry(geometry: Json | null | undefined): boolean {
     const ring = extractExteriorRing(geometry);
-    if (!ring) return false;
+    if (!ring) {
+      this.activePolygon = null;
+      this.activeBbox = null;
+      return false;
+    }
     this.activePolygon = ring;
     this.activeBbox = ringToBbox(ring);
     return true;
@@ -660,6 +670,7 @@ export function attachAoiDrawController(
     legacyPointMode?: boolean;
     callbacks: AoiCommitCallbacks;
     isStyleReady: () => boolean;
+    isInteractive?: () => boolean;
   },
 ): AttachedAoiController {
   let legacyPointMode = Boolean(options.legacyPointMode);
@@ -807,6 +818,7 @@ export function attachAoiDrawController(
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (options.isInteractive && !options.isInteractive()) return;
     if (event.key === "Escape") {
       // Only consume Escape while an in-flight sketch/drag is active so idle
       // maps allow parent modals to close normally.
@@ -819,6 +831,7 @@ export function attachAoiDrawController(
         map.getCanvas().style.cursor = "grab";
       }
       syncVisuals();
+      options.callbacks.onCancel?.();
     } else if (event.key === "Enter" && machine.getMode() === "draw_poly" && machine.hasActiveTransient()) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -829,6 +842,7 @@ export function attachAoiDrawController(
   };
 
   const onWindowRelease = (event: Event) => {
+    if (options.isInteractive && !options.isInteractive()) return;
     if (!machine.isDragging()) return;
     if (event.type !== "blur") {
       const target = event.target;

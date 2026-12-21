@@ -420,7 +420,7 @@ test("Sentinel-2 L2A optical workbench & result rows translate filters, preview 
   const attrToggleBtn = view.getByRole("button", { name: "地図ソース" });
   fireEvent.click(attrToggleBtn);
   const attrText = view.container.textContent || "";
-  assert.ok(attrText.includes("Leaflet"));
+  assert.ok(attrText.includes("MapLibre"));
   assert.equal(attrText.includes("天地图"), false, "map attribution leaked Simplified Chinese 天地图");
   assert.equal(attrText.includes("高德地图"), false, "map attribution leaked Simplified Chinese 高德地图");
   assert.equal(translate("ja", "panels.mapAttribution.tianditu"), "天地図");

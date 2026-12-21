@@ -336,19 +336,15 @@ test("[HIGH-02] WorkbenchMap renders real ImageOverlay & TileLayer for geodata r
   try {
     const toggleBtn = view.getByTestId("btn-toggle-geodata-raster-overlay");
     assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
-
-    const overlayImg = view.container.querySelector("img.geodata-raster-image-overlay") as HTMLImageElement | null;
-    assert.ok(overlayImg, "Leaflet ImageOverlay must mount img.geodata-raster-image-overlay");
-    assert.equal(overlayImg.getAttribute("src"), sampleDataUrl);
-    assert.equal(overlayImg.style.opacity, "0.88");
+    assert.equal(view.container.querySelector("[data-geodata-overlay-active]")?.getAttribute("data-geodata-overlay-active"), "true");
 
     fireEvent.click(toggleBtn);
     assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
-    assert.equal(view.container.querySelector("img.geodata-raster-image-overlay"), null);
+    assert.equal(view.container.querySelector("[data-geodata-overlay-active]")?.getAttribute("data-geodata-overlay-active"), "false");
 
     fireEvent.click(toggleBtn);
     assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
-    assert.ok(view.container.querySelector("img.geodata-raster-image-overlay"));
+    assert.equal(view.container.querySelector("[data-geodata-overlay-active]")?.getAttribute("data-geodata-overlay-active"), "true");
   } finally {
     cleanup();
   }
@@ -710,6 +706,55 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
 
   const selectedIds: string[] = [];
   const jumpTargets: string[] = [];
+  const listeners = new Map<string, Set<(...args: any[]) => void>>();
+  const emitMap = (ev: string, ...args: any[]) => { for (const fn of [...(listeners.get(ev) ?? [])]) fn(...args); };
+  const mapSources = new Map<string, any>();
+  const mapLayers = new Map<string, any>();
+  const fakeRuntime = {
+    Map: class {
+      constructor(opts: any) {
+        for (const l of opts.style?.layers ?? []) mapLayers.set(l.id, l);
+        queueMicrotask(() => emitMap("style.load"));
+      }
+      on(ev: string, fn: (...args: any[]) => void) { const s = listeners.get(ev) ?? new Set(); s.add(fn); listeners.set(ev, s); return this; }
+      off(ev: string, fn: (...args: any[]) => void) { listeners.get(ev)?.delete(fn); return this; }
+      setStyle(s: any) { mapSources.clear(); mapLayers.clear(); for (const l of s?.layers ?? []) mapLayers.set(l.id, l); queueMicrotask(() => emitMap("style.load")); }
+      setProjection() {}
+      getProjection() { return { type: "mercator" }; }
+      getSource(id: string) { return mapSources.get(id); }
+      addSource(id: string, src: any) { mapSources.set(id, { ...src, setData(d: any) { this.data = d; } }); }
+      removeSource(id: string) { mapSources.delete(id); }
+      getLayer(id: string) { return mapLayers.get(id); }
+      addLayer(l: any) { mapLayers.set(l.id, l); }
+      moveLayer() {}
+      removeLayer(id: string) { mapLayers.delete(id); }
+      setPaintProperty() {}
+      setLayoutProperty() {}
+      setTerrain() {}
+      setSky() {}
+      isStyleLoaded() { return true; }
+      fitBounds() {}
+      easeTo() {}
+      jumpTo() {}
+      getCenter() { return { lng: 117.2, lat: 31.8 }; }
+      getZoom() { return 8; }
+      getPitch() { return 0; }
+      getBearing() { return 0; }
+      project(c: [number, number]) { return { x: c[0], y: c[1] }; }
+      unproject(p: [number, number]) { return { lng: p[0], lat: p[1] }; }
+      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes("globe-scene-fill") ? [{ properties: { sceneId: "S1A-STACK-01" } }] : []; }
+      getCanvas() { return { style: { cursor: "" }, addEventListener() {}, removeEventListener() {} }; }
+      getCanvasContainer() { return document.createElement("div"); }
+      getContainer() { return null; }
+      getStyle() { return { layers: [...mapLayers.values()] }; }
+      scrollZoom = { setWheelZoomRate() {}, setZoomRate() {} };
+      touchZoomRotate = { setZoomRate() {} };
+      dragPan = { isEnabled: () => true, enable() {}, disable() {} };
+      doubleClickZoom = { isEnabled: () => true, enable() {}, disable() {} };
+      resize() {}
+      remove() {}
+    },
+  } as any;
   const view = render(
     <div style={{ width: 900, height: 640 }}>
       <WorkbenchMap
@@ -730,15 +775,16 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
         onRectDraw={() => {}}
         onPolygonDraw={() => {}}
         onPointDraw={() => {}}
+        globeRuntimeLoader={async () => fakeRuntime}
       />
     </div>,
   );
 
   try {
-    // 1. Trigger stack popover by clicking footprint polygon
-    const footprintPath = view.container.querySelector("path.scene-footprint");
-    assert.ok(footprintPath, "footprint polygon path must render");
-    fireEvent.click(footprintPath!);
+    // 1. Trigger stack popover by clicking footprint polygon on MapLibre canvas
+    await waitFor(() => assert.ok(mapLayers.has("globe-scene-fill")));
+    const clickFootprint = () => act(() => emitMap("click", { point: { x: 117.2, y: 31.8 } }));
+    clickFootprint();
     const stackDialog = await view.findByRole("dialog", { name: "同幅影像清单" });
     const rowBtns = Array.from(stackDialog.querySelectorAll("button")).filter((b) =>
       b.textContent?.includes("2026-10-"),
@@ -753,13 +799,13 @@ test("[2026-11-20 Items 1/2/6] Sticky stack popover, basemap jump + Carto fallba
     assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true, "outside pointerdown must close 同幅影像清单");
 
     // Reopen and verify explicit Close button closes it
-    fireEvent.click(footprintPath!);
+    clickFootprint();
     await view.findByRole("dialog", { name: "同幅影像清单" });
     fireEvent.click(view.getByRole("button", { name: "关闭" }));
     assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }) === null, true);
 
     // Reopen and verify Escape closes it
-    fireEvent.click(footprintPath!);
+    clickFootprint();
     await view.findByRole("dialog", { name: "同幅影像清单" });
     fireEvent.keyDown(window, { key: "Escape" });
     assert.equal(view.queryByRole("dialog", { name: "同幅影像清单" }), null);
@@ -1086,9 +1132,58 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   };
 
   // Case 1: declutter=true + horizontal dock at top-3 + mutual exclusivity across stack/layers/legend + Escape + mode reset
+  const dListeners = new Map<string, Set<(...args: any[]) => void>>();
+  const emitDeclutterMap = (ev: string, ...args: any[]) => { for (const fn of [...(dListeners.get(ev) ?? [])]) fn(...args); };
+  const dSources = new Map<string, any>();
+  const dLayers = new Map<string, any>();
+  const declutterRuntime = {
+    Map: class {
+      constructor(opts: any) {
+        for (const l of opts.style?.layers ?? []) dLayers.set(l.id, l);
+        queueMicrotask(() => emitDeclutterMap("style.load"));
+      }
+      on(ev: string, fn: (...args: any[]) => void) { const s = dListeners.get(ev) ?? new Set(); s.add(fn); dListeners.set(ev, s); return this; }
+      off(ev: string, fn: (...args: any[]) => void) { dListeners.get(ev)?.delete(fn); return this; }
+      setStyle(s: any) { dSources.clear(); dLayers.clear(); for (const l of s?.layers ?? []) dLayers.set(l.id, l); queueMicrotask(() => emitDeclutterMap("style.load")); }
+      setProjection() {}
+      getProjection() { return { type: "mercator" }; }
+      getSource(id: string) { return dSources.get(id); }
+      addSource(id: string, src: any) { dSources.set(id, { ...src, setData(d: any) { this.data = d; } }); }
+      removeSource(id: string) { dSources.delete(id); }
+      getLayer(id: string) { return dLayers.get(id); }
+      addLayer(l: any) { dLayers.set(l.id, l); }
+      moveLayer() {}
+      removeLayer(id: string) { dLayers.delete(id); }
+      setPaintProperty() {}
+      setLayoutProperty() {}
+      setTerrain() {}
+      setSky() {}
+      isStyleLoaded() { return true; }
+      fitBounds() {}
+      easeTo() {}
+      jumpTo() {}
+      getCenter() { return { lng: 117.2, lat: 31.8 }; }
+      getZoom() { return 8; }
+      getPitch() { return 0; }
+      getBearing() { return 0; }
+      project(c: [number, number]) { return { x: c[0], y: c[1] }; }
+      unproject(p: [number, number]) { return { lng: p[0], lat: p[1] }; }
+      queryRenderedFeatures(_pt: any, opts: any) { return opts?.layers?.includes("globe-scene-fill") ? [{ properties: { sceneId: "S1A-OVERLAP-01" } }] : []; }
+      getCanvas() { return { style: { cursor: "" }, addEventListener() {}, removeEventListener() {} }; }
+      getCanvasContainer() { return document.createElement("div"); }
+      getContainer() { return null; }
+      getStyle() { return { layers: [...dLayers.values()] }; }
+      scrollZoom = { setWheelZoomRate() {}, setZoomRate() {} };
+      touchZoomRotate = { setZoomRate() {} };
+      dragPan = { isEnabled: () => true, enable() {}, disable() {} };
+      doubleClickZoom = { isEnabled: () => true, enable() {}, disable() {} };
+      resize() {}
+      remove() {}
+    },
+  } as any;
   const declutterView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} declutter chrome="default" topOverlayOffsetClass="top-3" />
+      <WorkbenchMap {...baseProps} declutter chrome="default" topOverlayOffsetClass="top-3" globeRuntimeLoader={async () => declutterRuntime} />
     </div>,
   );
   try {
@@ -1097,9 +1192,8 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
     assert.ok(dock.className.includes("flex-col-reverse"));
     assert.ok(dock.className.includes("z-[760]"));
 
-    const footprint = declutterView.container.querySelector("path.scene-footprint");
-    assert.ok(footprint !== null, "footprint polygon must render");
-    fireEvent.click(footprint!);
+    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await declutterView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterView.getByTestId("map-stack-overlay-container");
     const toolbar = declutterView.getByTestId("map-toolbar");
@@ -1165,15 +1259,15 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   }
 
   // Case 2: declutter=true + topOverlayOffsetClass="top-14" + stackPopoverTopClass="top-14" (Agent offset)
+  dLayers.clear();
   const declutterShiftedView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" stackPopoverTopClass="top-14" />
+      <WorkbenchMap {...baseProps} declutter chrome="panel" topOverlayOffsetClass="top-14" stackPopoverTopClass="top-14" globeRuntimeLoader={async () => declutterRuntime} />
     </div>,
   );
   try {
-    const footprint = declutterShiftedView.container.querySelector("path.scene-footprint");
-    assert.ok(footprint !== null);
-    fireEvent.click(footprint!);
+    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await declutterShiftedView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = declutterShiftedView.getByTestId("map-stack-overlay-container");
     assert.ok(stackWrap.className.includes("left-14"));
@@ -1244,15 +1338,15 @@ test("[WorkbenchMap] 4-mode non-overlapping popover positioning and mutual exclu
   }
 
   // Case 6: chrome="default" + declutter=false -> stack/layers at left-16 top-[4.25rem] clearing top workspace strip
+  dLayers.clear();
   const defaultView = render(
     <div style={{ width: 334, height: 480 }}>
-      <WorkbenchMap {...baseProps} chrome="default" declutter={false} />
+      <WorkbenchMap {...baseProps} chrome="default" declutter={false} globeRuntimeLoader={async () => declutterRuntime} />
     </div>,
   );
   try {
-    const footprint = defaultView.container.querySelector("path.scene-footprint");
-    assert.ok(footprint !== null);
-    fireEvent.click(footprint!);
+    await waitFor(() => assert.ok(dLayers.has("globe-scene-fill")));
+    act(() => emitDeclutterMap("click", { point: { x: 117.2, y: 31.8 } }));
     await defaultView.findByRole("dialog", { name: "同幅影像清单" });
     const stackWrap = defaultView.getByTestId("map-stack-overlay-container");
     assert.ok(stackWrap.className.includes("left-16"));

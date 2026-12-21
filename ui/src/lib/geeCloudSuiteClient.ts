@@ -1,3 +1,4 @@
+import { nextFocusSequence } from "./mapLayerStore.ts";
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { getCurrentLocale, t, translate } from "@/i18n";
 
@@ -633,7 +634,7 @@ export interface GeeSwipeState {
 export interface GeeLayerStoreSnapshot {
   layers: GeeMapLayerItem[];
   swipe: GeeSwipeState;
-  zoomTarget: { bbox: [number, number, number, number]; nonce: number } | null;
+  zoomTarget: { bbox: [number, number, number, number]; nonce: number; sourceKind?: GeeMapLayerItem["sourceKind"] } | null;
 }
 
 let storeState: GeeLayerStoreSnapshot = {
@@ -700,7 +701,7 @@ export function pushGeeMapLayer(
     ...storeState,
     layers,
     zoomTarget: autoZoom
-      ? { bbox: nextLayer.bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 }
+      ? { bbox: nextLayer.bbox, nonce: nextFocusSequence(), sourceKind: nextLayer.sourceKind }
       : storeState.zoomTarget,
   };
   emitChange();
@@ -759,7 +760,7 @@ export function pushGeeArtifactToMap(
         leftLayerId: beforeId,
         rightLayerId: afterId,
       },
-      zoomTarget: { bbox: record.bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 },
+      zoomTarget: { bbox: record.bbox, nonce: nextFocusSequence() },
     };
     emitChange();
     return;
@@ -863,7 +864,7 @@ export function setGeeSwipeState(patch: Partial<GeeSwipeState>): void {
 export function zoomToGeeBbox(bbox: [number, number, number, number]): void {
   storeState = {
     ...storeState,
-    zoomTarget: { bbox, nonce: (storeState.zoomTarget?.nonce ?? 0) + 1 },
+    zoomTarget: { bbox, nonce: nextFocusSequence() },
   };
   emitChange();
 }
