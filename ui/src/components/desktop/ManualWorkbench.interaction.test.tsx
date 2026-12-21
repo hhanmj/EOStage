@@ -1876,7 +1876,7 @@ test("Major-2: workbench sumbar uses semantic sp-surface token and maintains ide
   view.unmount();
 });
 
-test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map footprint filter, and zh-CN/en/ja i18n", () => {
+test("fixed Row 2 grouping dock, same-track grouping, Eye/Solo map visibility filter, and zh-CN/en/ja i18n", () => {
   const makePoly = (lon: number, lat: number) => ({
     type: "Polygon",
     coordinates: [
@@ -1946,7 +1946,7 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
     },
   ];
 
-  function Item125LocaleSwitch({ target }: { target: "zh-CN" | "en" | "ja" }) {
+  function GroupingDockLocaleSwitch({ target }: { target: "zh-CN" | "en" | "ja" }) {
     const { setLocale } = useI18n();
     return (
       <button type="button" data-testid={`switch-locale-${target}`} onClick={() => setLocale(target)}>
@@ -1958,9 +1958,9 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
   const checkedHistory: string[][] = [];
   const view = render(
     <I18nProvider>
-      <Item125LocaleSwitch target="en" />
-      <Item125LocaleSwitch target="ja" />
-      <Item125LocaleSwitch target="zh-CN" />
+      <GroupingDockLocaleSwitch target="en" />
+      <GroupingDockLocaleSwitch target="ja" />
+      <GroupingDockLocaleSwitch target="zh-CN" />
       <Harness
         scenes={trackScenes}
         resultTotalCount={3}

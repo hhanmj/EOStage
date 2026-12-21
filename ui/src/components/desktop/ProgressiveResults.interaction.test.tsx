@@ -475,7 +475,7 @@ test("3-scope selection (current page / loaded / all matching) previews and admi
   assert.equal(selectPageBtn.textContent, "全选本页");
   assert.equal(view.queryByTestId("select-all-matching"), null, "<250 scenes does not render 全选全部");
 
-  // Item 125: grouping segmented control lives in Row 2's fixed right-aligned dock (removed from Row 1 sort bar)
+  // Grouping segmented control lives in Row 2's fixed right-aligned dock (removed from Row 1 sort bar)
   assert.equal(view.queryByTestId("toggle-sar-stack-grouping"), null);
   const groupingDock = view.getByTestId("result-grouping-dock");
   assert.ok(within(groupingDock).getByTestId("grouping-mode-flat"));
