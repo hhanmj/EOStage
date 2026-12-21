@@ -35,6 +35,7 @@ export const panels = {
     zoomOut: "缩小",
     drawPolygon: "绘制多边形",
     drawRectangle: "框选矩形",
+    editAoiVertices: "编辑 AOI 顶点",
     clearLayers: "删除所有图层",
     switchBasemap: "切换底图",
     coordinateCenter: "中心",

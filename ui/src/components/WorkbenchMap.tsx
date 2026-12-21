@@ -49,6 +49,7 @@ import {
   MapPinned,
   Minus,
   Mountain,
+  PencilRuler,
   Pentagon,
   Plus,
   Square,
@@ -1442,14 +1443,14 @@ const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
 });
 
 function BoundedSceneTooltip({
-  map,
+  containerRef,
   state,
   heading,
   stackSize,
   popupTitleMode,
   hideDownloadEntry,
 }: {
-  map: LeafletMap | null;
+  containerRef: React.RefObject<HTMLDivElement | null>;
   state: SceneTooltipState | null;
   heading?: string;
   stackSize?: number;
@@ -1461,18 +1462,21 @@ function BoundedSceneTooltip({
   const [tooltipSize, setTooltipSize] = useState({ width: 300, height: 220 });
 
   useLayoutEffect(() => {
-    if (!map) return;
-    const container = map.getContainer();
-    const updateViewport = () => setViewport({
-      width: container.clientWidth,
-      height: container.clientHeight,
-    });
+    const container = containerRef.current;
+    if (!container) return;
+    const updateViewport = () => {
+      const rect = container.getBoundingClientRect();
+      setViewport({
+        width: container.clientWidth || rect.width,
+        height: container.clientHeight || rect.height,
+      });
+    };
     updateViewport();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(updateViewport);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [map]);
+  }, [containerRef, state]);
 
   useLayoutEffect(() => {
     const element = tooltipRef.current;
@@ -1497,13 +1501,13 @@ function BoundedSceneTooltip({
 }
 
 function BoundedAoiTooltip({
-  map,
+  containerRef,
   state,
   name,
   kind,
   areaKm2,
 }: {
-  map: LeafletMap | null;
+  containerRef: React.RefObject<HTMLDivElement | null>;
   state: AoiTooltipState | null;
   name: string;
   kind: string;
@@ -1515,18 +1519,21 @@ function BoundedAoiTooltip({
   const [tooltipSize, setTooltipSize] = useState({ width: 220, height: 100 });
 
   useLayoutEffect(() => {
-    if (!map) return;
-    const container = map.getContainer();
-    const updateViewport = () => setViewport({
-      width: container.clientWidth,
-      height: container.clientHeight,
-    });
+    const container = containerRef.current;
+    if (!container) return;
+    const updateViewport = () => {
+      const rect = container.getBoundingClientRect();
+      setViewport({
+        width: container.clientWidth || rect.width,
+        height: container.clientHeight || rect.height,
+      });
+    };
     updateViewport();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(updateViewport);
     observer.observe(container);
     return () => observer.disconnect();
-  }, [map]);
+  }, [containerRef, state]);
 
   useLayoutEffect(() => {
     const element = tooltipRef.current;
@@ -1942,6 +1949,9 @@ function MapToolbar({
   drawMode,
   drawActive,
   drawDisabled = false,
+  canEditAoi = false,
+  editingVertices = false,
+  onToggleEditVertices,
   globeMode = false,
   globeToggleEnabled = false,
   onToggleGlobe,
@@ -1959,6 +1969,9 @@ function MapToolbar({
   drawMode: WorkbenchDrawMode;
   drawActive: boolean;
   drawDisabled?: boolean;
+  canEditAoi?: boolean;
+  editingVertices?: boolean;
+  onToggleEditVertices?: () => void;
   globeMode?: boolean;
   globeToggleEnabled?: boolean;
   onToggleGlobe?: () => void;
@@ -2096,6 +2109,23 @@ function MapToolbar({
           >
             <Square className="h-4 w-4" />
           </MapToolButton>
+          {canEditAoi && onToggleEditVertices && (
+            <MapToolButton
+              declutter
+              disabled={drawDisabled}
+              dataTestId="map-tool-btn-edit-vertices"
+              ariaPressed={editingVertices}
+              ariaDescribedBy={fluidTooltip.visible && fluidTooltip.activeIndex === 7 ? tooltipId : undefined}
+              title={t("panels.map.editAoiVertices")}
+              active={!drawDisabled && editingVertices}
+              onHover={(el) => updateTooltipForButton(el, t("panels.map.editAoiVertices"), 7)}
+              onFocusButton={(el) => updateTooltipForButton(el, t("panels.map.editAoiVertices"), 7)}
+              onBlurButton={hideFluidTooltip}
+              onClick={onToggleEditVertices}
+            >
+              <PencilRuler className="h-4 w-4" />
+            </MapToolButton>
+          )}
           <MapToolButton
             declutter
             disabled={drawDisabled}
@@ -2185,6 +2215,18 @@ function MapToolbar({
             >
               <Square className="h-4 w-4" />
             </MapToolButton>
+            {canEditAoi && onToggleEditVertices && (
+              <MapToolButton
+                disabled={drawDisabled}
+                dataTestId="map-tool-btn-edit-vertices"
+                ariaPressed={editingVertices}
+                title={t("panels.map.editAoiVertices")}
+                active={!drawDisabled && editingVertices}
+                onClick={onToggleEditVertices}
+              >
+                <PencilRuler className="h-4 w-4" />
+              </MapToolButton>
+            )}
           </div>
           <div className="overflow-hidden rounded-sp-md border border-sp-line bg-sp-surface shadow-sp-card dark:bg-sp-card">
             <MapToolButton disabled={drawDisabled} title={t("panels.map.clearLayers")} onClick={onClearLayers}>
@@ -2975,6 +3017,8 @@ export interface WorkbenchMapProps {
   extraFootprintLayers?: readonly SyncedAgentMapLayer[];
   /** Unified layer-store workspace id; strict isolation between manual and agent workbenches. */
   mapWorkspaceId?: MapWorkspaceId;
+  /** Optional key that resets ephemeral map state and camera fit lock on Agent session switch. */
+  sessionResetKey?: string | number;
   /** Invoked when the layer manager toggles a synced Agent layer's visibility. */
   onToggleAgentLayer?: (agentLayerId: string) => void;
   /** Invoked when the layer manager removes a synced Agent layer. */
@@ -3079,6 +3123,7 @@ function WorkbenchMapComponent({
   resizeSuspended = false,
   extraFootprintLayers = [],
   mapWorkspaceId = "manual",
+  sessionResetKey,
   onToggleAgentLayer,
   onRemoveAgentLayer,
   onClearPinnedPreviews,
@@ -3135,22 +3180,7 @@ function WorkbenchMapComponent({
     [localPmTiles, onLocalPmTilesChange],
   );
 
-  const flyToLocalPmTilesBounds = useCallback(
-    (archive: LocalPmTilesInfo | null, targetMap: LeafletMap | null, crs: string) => {
-      if (!archive || !targetMap) return;
-      const [w, s, e, n] = archive.bounds;
-      if (![w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v)) || e <= w || n <= s) {
-        return;
-      }
-      const rawBbox: Bbox = { west: w, south: s, east: e, north: n };
-      const projected = projectBboxForMapProvider(rawBbox, crs);
-      targetMap.fitBounds(boundsFromBbox(projected), {
-        padding: [24, 24],
-        maxZoom: Math.max(archive.min_zoom, Math.min(18, archive.max_zoom)),
-      });
-    },
-    [],
-  );
+
 
   const inspectAndAttachLocalPmTilesRef = useRef<
     (filePath: string, options?: { suppressErrorState?: boolean }) => Promise<string | null>
@@ -3806,11 +3836,35 @@ function WorkbenchMapComponent({
 
   const [gisFocusRequest, setGisFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const handleGisFocusBounds = useCallback((bbox: Bbox) => {
-    setGisFocusRequest((current) => ({
+    setGisFocusRequest(() => ({
       bbox,
       nonce: nextFocusSequence(),
     }));
   }, []);
+  const flyToLocalPmTilesBounds = useCallback(
+    (archive: LocalPmTilesInfo | null) => {
+      if (!archive) return;
+      const [w, s, e, n] = archive.bounds;
+      if (![w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v)) || e <= w || n <= s) {
+        return;
+      }
+      handleGisFocusBounds({ west: w, south: s, east: e, north: n, crs: "EPSG:4326" });
+    },
+    [handleGisFocusBounds],
+  );
+  const [cameraFitResetEpoch, setCameraFitResetEpoch] = useState(0);
+  const prevSessionIdentityRef = useRef<string>(`${mapWorkspaceId}::${sessionResetKey ?? ""}`);
+  useEffect(() => {
+    const nextIdentity = `${mapWorkspaceId}::${sessionResetKey ?? ""}`;
+    if (nextIdentity === prevSessionIdentityRef.current) return;
+    prevSessionIdentityRef.current = nextIdentity;
+    setUncontrolledLocalPmTiles(null);
+    setLocalGeodataRasterOverlay(null);
+    setActiveStackScenes(null);
+    setMapContextMenu(null);
+    setEditingVertices(false);
+    setCameraFitResetEpoch((epoch) => epoch + 1);
+  }, [mapWorkspaceId, sessionResetKey]);
   // Stamp incoming parent requests with the shared sequence counter on arrival
   // so a newer panel/store request always wins over an older parent nonce.
   const [stampedParentFocus, setStampedParentFocus] = useState<{ bbox: Bbox; nonce: number } | null>(null);
@@ -3975,11 +4029,12 @@ function WorkbenchMapComponent({
         });
       }
     }
-    // Strict Manual vs Agent isolation: global GEE layers must never leak into
-    // an isolated Agent workspace.
-    if (mapWorkspaceId === "manual") {
-      for (const geeLayer of geeLayerSnap.layers) {
-        const isVector = Boolean(geeLayer.vectorGeoJson);
+    // Strict Manual vs Agent isolation: cloud GEE layers stay in Manual Workbench,
+    // while local GIS overlays (local_raster / local_vector) remain available in Agent Map.
+    for (const geeLayer of geeLayerSnap.layers) {
+      const isLocalGis = geeLayer.sourceKind === "local_raster" || geeLayer.sourceKind === "local_vector";
+      if (mapWorkspaceId !== "manual" && !isLocalGis) continue;
+      const isVector = Boolean(geeLayer.vectorGeoJson);
         inputs.push({
           id: `gee:${geeLayer.id}`,
           kind: isVector ? "gee_vector" : "gee_raster",
@@ -4015,9 +4070,8 @@ function WorkbenchMapComponent({
             imageUrl: geeLayer.previewDataUrl,
             tileUrlTemplate: geeLayer.tileUrlTemplate,
             geeLayerId: geeLayer.id,
-          },
-        });
-      }
+        },
+      });
     }
     for (const agentLayer of extraFootprintLayers) {
       inputs.push({
@@ -4035,7 +4089,7 @@ function WorkbenchMapComponent({
         reorderable: true,
         swipeEligible: false,
         status: "ready",
-        capabilities: { flat: true, globe: false },
+        capabilities: { flat: true, globe: true },
         legend: { items: [{ label: t("panels.map.layerManagerLegendAgentSynced"), color: "#8b5cf6" }] },
         source: { bbox: agentLayer.aoiBbox ?? null, agentLayerId: agentLayer.id },
       });
@@ -4082,7 +4136,7 @@ function WorkbenchMapComponent({
         reorderable: true,
         swipeEligible: false,
         status: "ready",
-        capabilities: { flat: true, globe: false },
+        capabilities: { flat: true, globe: true },
         legend: { items: [{ label: t("panels.map.loadLocalPmTiles"), color: "#64748b" }] },
         source: {
           bbox: {
@@ -4133,7 +4187,7 @@ function WorkbenchMapComponent({
       reorderable: false,
       swipeEligible: false,
       status: "ready",
-      capabilities: { flat: true, globe: false },
+      capabilities: { flat: true, globe: true },
       legend: {},
       source: {},
     });
@@ -4735,7 +4789,7 @@ function WorkbenchMapComponent({
             setVectorDropError(null);
           }
           updateActiveLocalPmTiles(info, false);
-          flyToLocalPmTilesBounds(info, mapApi, providerCrs);
+          flyToLocalPmTilesBounds(info);
           return null;
         }
         return null;
@@ -4753,7 +4807,7 @@ function WorkbenchMapComponent({
         }
       }
     },
-    [flyToLocalPmTilesBounds, mapApi, providerCrs, t, updateActiveLocalPmTiles],
+    [flyToLocalPmTilesBounds, t, updateActiveLocalPmTiles],
   );
   inspectAndAttachLocalPmTilesRef.current = inspectAndAttachLocalPmTiles;
 
@@ -4785,11 +4839,11 @@ function WorkbenchMapComponent({
     if (nextId && nextId !== lastControlledPmTilesIdRef.current) {
       lastControlledPmTilesIdRef.current = nextId;
       setLocalPmTilesVisible(true);
-      flyToLocalPmTilesBounds(activeLocalPmTiles, mapApi, providerCrs);
+      flyToLocalPmTilesBounds(activeLocalPmTiles);
     } else if (!nextId) {
       lastControlledPmTilesIdRef.current = null;
     }
-  }, [activeLocalPmTiles, flyToLocalPmTilesBounds, mapApi, providerCrs]);
+  }, [activeLocalPmTiles, flyToLocalPmTilesBounds]);
   useEffect(() => {
     if (
       preview?.status !== "loading"
@@ -5178,12 +5232,48 @@ function WorkbenchMapComponent({
         opacity: 0.9,
       });
     }
+    const storeSwipeActive = Boolean(geeStoreBridge.enabled && geeLayerSnap.swipe.enabled);
+    const storeSwipeLeft = storeSwipeActive && geeLayerSnap.swipe.leftLayerId
+      ? geeLayerSnap.layers.find((layer) => layer.id === geeLayerSnap.swipe.leftLayerId) ?? null
+      : null;
+    const storeSwipeRight = storeSwipeActive && geeLayerSnap.swipe.rightLayerId
+      ? geeLayerSnap.layers.find((layer) => layer.id === geeLayerSnap.swipe.rightLayerId) ?? null
+      : null;
+    const effectiveSwipeLeft = swipeLeftLayer ?? storeSwipeLeft;
+    const effectiveSwipeRight = swipeRightLayer ?? storeSwipeRight;
+    const activeSwipeEnabled = Boolean(
+      effectiveSwipeLeft || effectiveSwipeRight || storeSwipeActive,
+    );
+    const swipedLayerIds = new Set<string>();
+    if (activeSwipeEnabled) {
+      if (effectiveSwipeLeft?.id) swipedLayerIds.add(effectiveSwipeLeft.id);
+      if (effectiveSwipeRight?.id) swipedLayerIds.add(effectiveSwipeRight.id);
+    }
+
     const geeRasterLayers: Array<{ id: string; urlTemplate: string; opacity: number; maxZoom?: number }> = [];
     const geeVectorLayers: Array<{ id: string; geojson: unknown; opacity: number }> = [];
-    if (geeStoreBridge.enabled) {
-      for (const geeLayer of geeLayerSnap.layers) {
-        if (!geeLayer.visible) continue;
-        const opacity = gisLayerOpacity(`gee:${geeLayer.id}`, geeLayer.opacity ?? 0.9);
+    const admittedGeeLayers = geeLayerSnap.layers
+      .map((layer, index) => ({ layer, index }))
+      .filter(({ layer }) =>
+        geeStoreBridge.enabled
+          || layer.sourceKind === "local_raster"
+          || layer.sourceKind === "local_vector",
+      )
+      .sort((a, b) => {
+        const za = geeStoreBridge.layers[a.layer.id]?.zIndex;
+        const zb = geeStoreBridge.layers[b.layer.id]?.zIndex;
+        if (typeof za === "number" && typeof zb === "number" && za !== zb) return za - zb;
+        return a.index - b.index;
+      });
+    for (const { layer: geeLayer } of admittedGeeLayers) {
+      const storeEntry = geeStoreBridge.layers[geeLayer.id];
+      const isVector = Boolean(geeLayer.vectorGeoJson);
+      const isVisible = storeEntry
+        ? storeEntry.visible
+        : geeLayer.visible && !(isVector ? geeStoreBridge.groupHidden.vector : geeStoreBridge.groupHidden.overlay);
+      if (!isVisible) continue;
+      const opacity = storeEntry?.opacity ?? gisLayerOpacity(`gee:${geeLayer.id}`, geeLayer.opacity ?? 0.9);
+      if (!swipedLayerIds.has(geeLayer.id)) {
         if (geeLayer.tileUrlTemplate) {
           geeRasterLayers.push({
             id: geeLayer.id,
@@ -5191,14 +5281,25 @@ function WorkbenchMapComponent({
             opacity,
             maxZoom: 18,
           });
+        } else if (geeLayer.previewDataUrl && Array.isArray(geeLayer.bbox) && geeLayer.bbox.length === 4) {
+          const [west, south, east, north] = geeLayer.bbox;
+          const previewBboxObj: Bbox = { west, south, east, north, crs: "EPSG:4326" };
+          if (isValidBbox(previewBboxObj)) {
+            images.push({
+              id: `gee-preview-${geeLayer.id}`,
+              bbox: previewBboxObj,
+              url: geeLayer.previewDataUrl,
+              opacity,
+            });
+          }
         }
-        if (geeLayer.vectorGeoJson) {
-          geeVectorLayers.push({
-            id: geeLayer.id,
-            geojson: geeLayer.vectorGeoJson,
-            opacity,
-          });
-        }
+      }
+      if (geeLayer.vectorGeoJson) {
+        geeVectorLayers.push({
+          id: geeLayer.id,
+          geojson: geeLayer.vectorGeoJson,
+          opacity,
+        });
       }
     }
 
@@ -5275,6 +5376,71 @@ function WorkbenchMapComponent({
       }
     }
 
+    if (subsetFootprintGeometries.length > 0) {
+      const features = subsetFootprintGeometries
+        .filter((geom): geom is Record<string, unknown> => Boolean(geom && typeof geom === "object"))
+        .map((geometry, idx) => ({
+          type: "Feature" as const,
+          properties: { kind: "subset-footprint", index: idx },
+          geometry,
+        }));
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: "subset-footprints",
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: "#6366f1",
+          fillColor: "#6366f1",
+          fillOpacity: 0.06,
+          lineWidth: 1.5,
+          dashArray: [4, 3],
+        });
+      }
+    }
+    if (subsetPreviewGeometry && typeof subsetPreviewGeometry === "object") {
+      extraVectorLayers.push({
+        id: "subset-preview-footprint",
+        geojson: {
+          type: "FeatureCollection",
+          features: [{
+            type: "Feature",
+            properties: { kind: "subset-preview" },
+            geometry: subsetPreviewGeometry,
+          }],
+        },
+        strokeColor: "#0ea5e9",
+        fillColor: "#0ea5e9",
+        fillOpacity: 0.1,
+        lineWidth: 2.5,
+      });
+    }
+    if (subsetEffectiveGeometries.length > 0) {
+      const features = subsetEffectiveGeometries
+        .filter((geom): geom is Record<string, unknown> => Boolean(geom && typeof geom === "object"))
+        .map((geometry, idx) => ({
+          type: "Feature" as const,
+          properties: { kind: "subset-effective", index: idx },
+          geometry,
+        }));
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: "subset-effective-geometries",
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: "#10b981",
+          fillColor: "#10b981",
+          fillOpacity: 0.18,
+          lineWidth: 2.5,
+        });
+      }
+    }
+    if (subsetPreviewImageUrl && isValidBbox(subsetPreviewImageBbox)) {
+      images.push({
+        id: "subset-preview-image",
+        bbox: subsetPreviewImageBbox,
+        url: subsetPreviewImageUrl,
+        opacity: 0.92,
+      });
+    }
+
     const normalizeSwipeBbox = (raw: Bbox | [number, number, number, number] | null | undefined): Bbox | null => {
       if (!raw) return null;
       if (Array.isArray(raw) && raw.length === 4) {
@@ -5282,25 +5448,22 @@ function WorkbenchMapComponent({
       }
       return raw as Bbox;
     };
-    const activeSwipeEnabled = Boolean(
-      swipeLeftLayer || swipeRightLayer || (geeStoreBridge.enabled && geeLayerSnap.swipe.enabled),
-    );
-    const resolvedSwipeLeft = swipeLeftLayer
+    const resolvedSwipeLeft = effectiveSwipeLeft
       ? {
-          id: swipeLeftLayer.id,
-          label: swipeLeftLayer.title,
-          url: swipeLeftLayer.previewDataUrl ?? swipeLeftLayer.tileUrlTemplate ?? "",
-          bbox: normalizeSwipeBbox(swipeLeftLayer.bbox),
-          opacity: swipeLeftLayer.opacity ?? 1,
+          id: effectiveSwipeLeft.id,
+          label: effectiveSwipeLeft.title,
+          url: effectiveSwipeLeft.previewDataUrl ?? effectiveSwipeLeft.tileUrlTemplate ?? "",
+          bbox: normalizeSwipeBbox(effectiveSwipeLeft.bbox),
+          opacity: effectiveSwipeLeft.opacity ?? 1,
         }
       : null;
-    const resolvedSwipeRight = swipeRightLayer
+    const resolvedSwipeRight = effectiveSwipeRight
       ? {
-          id: swipeRightLayer.id,
-          label: swipeRightLayer.title,
-          url: swipeRightLayer.previewDataUrl ?? swipeRightLayer.tileUrlTemplate ?? "",
-          bbox: normalizeSwipeBbox(swipeRightLayer.bbox),
-          opacity: swipeRightLayer.opacity ?? 1,
+          id: effectiveSwipeRight.id,
+          label: effectiveSwipeRight.title,
+          url: effectiveSwipeRight.previewDataUrl ?? effectiveSwipeRight.tileUrlTemplate ?? "",
+          bbox: normalizeSwipeBbox(effectiveSwipeRight.bbox),
+          opacity: effectiveSwipeRight.opacity ?? 1,
         }
       : null;
 
@@ -5319,7 +5482,8 @@ function WorkbenchMapComponent({
       extraVectorLayers,
       localPmTiles: activeLocalPmTiles
         ? {
-            id: activeLocalPmTiles.path,
+            id: activeLocalPmTiles.archive_id || activeLocalPmTiles.path,
+            archiveId: activeLocalPmTiles.archive_id,
             path: activeLocalPmTiles.path,
             bounds: activeLocalPmTiles.bounds,
             minZoom: activeLocalPmTiles.min_zoom,
@@ -5333,7 +5497,7 @@ function WorkbenchMapComponent({
             enabled: true,
             leftLayer: resolvedSwipeLeft,
             rightLayer: resolvedSwipeRight,
-            positionPct: swipePosition ?? geeLayerSnap.swipe.positionPct ?? 50,
+            positionPct: (swipeLeftLayer || swipeRightLayer) ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50),
           }
         : null,
       aoiVisible,
@@ -5345,8 +5509,9 @@ function WorkbenchMapComponent({
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
     aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
-    adminPreviewGeometry, geeStoreBridge.enabled, geeLayerSnap.layers, geeLayerSnap.swipe,
+    adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
+    subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,
     activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition]);
 
   return (
@@ -5425,10 +5590,12 @@ function WorkbenchMapComponent({
       <WorkbenchGlobeMap
         projection={globeMode ? "globe" : "mercator"}
         basemapKey={globeBasemapKey}
+        cartoFallbackActive={isCartoLayer && cartoFallbackActive}
         basemapVisible={gisEffectiveVisible("system:basemap")}
         tiandituToken={effectiveToken}
         allowGcj02Protocol={true}
         fitBbox={displayFitBbox}
+        fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
         onSceneSelect={handleSceneSelect}
         onSceneHover={(sceneId, point) => {
@@ -5450,7 +5617,12 @@ function WorkbenchMapComponent({
         onBaseTileEvent={(kind) => {
           if (kind === "tileload") setBaseTileRuntime((rt) => baseTileOnTileload(rt));
           else if (kind === "load") setBaseTileRuntime((rt) => baseTileOnLoadEvent(rt));
-          else setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
+          else if (isCartoLayer && !cartoFallbackActive) {
+            setCartoFallbackActive(true);
+            setBaseTileRuntime(initialBaseTileRuntime());
+          } else {
+            setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
+          }
         }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
@@ -5507,7 +5679,7 @@ function WorkbenchMapComponent({
       )}
 
       <BoundedSceneTooltip
-        map={mapApi}
+        containerRef={containerRef}
         state={disableSceneHoverCard || drawActive ? null : sceneTooltip}
         heading={orbitLabels?.heading}
         popupTitleMode={popupTitleMode}
@@ -5520,7 +5692,7 @@ function WorkbenchMapComponent({
         }
       />
       <BoundedAoiTooltip
-        map={mapApi}
+        containerRef={containerRef}
         state={drawActive || sceneTooltip ? null : aoiTooltip}
         name={aoiName}
         kind={aoiKind}
@@ -5670,6 +5842,12 @@ function WorkbenchMapComponent({
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled}
+          canEditAoi={Boolean(aoiGeometry || isValidBbox(aoiBbox))}
+          editingVertices={editingVertices}
+          onToggleEditVertices={() => {
+            if (drawActive) onDrawActiveChange(false);
+            setEditingVertices((prev) => !prev);
+          }}
           globeMode={globeMode}
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
@@ -6345,7 +6523,7 @@ function WorkbenchMapComponent({
               title={t("panels.map.localPmTilesFlyTo")}
               aria-label={t("panels.map.localPmTilesFlyTo")}
               onClick={() =>
-                flyToLocalPmTilesBounds(activeLocalPmTiles, mapApi, providerCrs)
+                flyToLocalPmTilesBounds(activeLocalPmTiles)
               }
               className="inline-flex h-6 w-6 items-center justify-center rounded-full text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer transition-colors"
             >

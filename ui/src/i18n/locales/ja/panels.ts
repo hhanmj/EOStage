@@ -37,6 +37,7 @@ export const panels: Messages["panels"] = {
     zoomOut: "縮小",
     drawPolygon: "ポリゴンを描画",
     drawRectangle: "矩形を描画",
+    editAoiVertices: "AOI の頂点を編集",
     clearLayers: "すべてのレイヤーを削除",
     switchBasemap: "ベースマップを切り替え",
     coordinateCenter: "中心",

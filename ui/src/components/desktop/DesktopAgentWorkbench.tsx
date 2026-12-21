@@ -5263,7 +5263,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 <WorkbenchMap
                   key="agent-map-unified"
                   mapWorkspaceId={activeSessionId ? `agent:${activeSessionId}` : "agent:draft"}
-                  isVisible={panelOpen && panelTab === "map" && dockMode !== "full"}
+                  sessionResetKey={`${activeSessionId ?? "draft"}:${newChatNonce ?? 0}`}
+                  isVisible={Boolean(isPanelOpen && !isVisuallyCollapsed && panelTab === "map" && dockMode !== "full")}
                   declutter
                   chrome="panel"
                   resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}

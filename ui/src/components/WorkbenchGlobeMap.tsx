@@ -82,13 +82,13 @@ function ensurePmTilesProtocol(runtime: MapLibreRuntime): void {
   try {
     rt.addProtocol(PMTILES_PROTOCOL_NAME, async (params) => {
       const parsed = new URL(params.url.replace(`${PMTILES_PROTOCOL_NAME}://`, "https://pmtiles.local/"));
-      const path = parsed.searchParams.get("path") ?? "";
+      const archiveId = parsed.searchParams.get("archiveId") ?? parsed.searchParams.get("path") ?? "";
       const z = Number(parsed.searchParams.get("z") ?? "0");
       const x = Number(parsed.searchParams.get("x") ?? "0");
       const y = Number(parsed.searchParams.get("y") ?? "0");
       const readTile = getDesktopShellBridge()?.application?.readLocalPmTilesTile;
-      if (!readTile || !path) return { data: new ArrayBuffer(0) };
-      const res = await readTile(path, z, x, y);
+      if (!readTile || !archiveId) return { data: new ArrayBuffer(0) };
+      const res = await readTile(archiveId, z, x, y);
       if (!res?.data_base64) return { data: new ArrayBuffer(0) };
       const raw = atob(res.data_base64);
       const bytes = new Uint8Array(raw.length);
@@ -597,6 +597,13 @@ function syncGeeRasterLayers(
       );
     } else {
       map.setPaintProperty(sourceId, "raster-opacity", opacity);
+      if (anchor && map.getLayer(anchor)) {
+        try {
+          map.moveLayer(sourceId, anchor);
+        } catch {
+          // Ignore ordering race during style reload.
+        }
+      }
     }
   }
 
@@ -621,17 +628,18 @@ function syncLocalPmTilesLayer(
     activeSignatureRef.current = "";
     return;
   }
-  const sig = `${pmtiles.id}\u0000${pmtiles.path}`;
+  const archiveId = pmtiles.archiveId || pmtiles.id;
+  const sig = `${pmtiles.id}\u0000${archiveId}\u0000${pmtiles.path}`;
   const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
   const opacity = Math.max(0, Math.min(1, pmtiles.opacity ?? 0.95));
 
   if (activeSignatureRef.current !== sig || !map.getSource(sourceId)) {
     if (map.getLayer(sourceId)) map.removeLayer(sourceId);
     if (map.getSource(sourceId)) map.removeSource(sourceId);
-    const encodedPath = encodeURIComponent(pmtiles.path);
+    const encodedArchiveId = encodeURIComponent(archiveId);
     map.addSource(sourceId, {
       type: "raster",
-      tiles: [`${PMTILES_PROTOCOL_NAME}://tile?path=${encodedPath}&z={z}&x={x}&y={y}`],
+      tiles: [`${PMTILES_PROTOCOL_NAME}://tile?archiveId=${encodedArchiveId}&z={z}&x={x}&y={y}`],
       tileSize: 256,
       bounds: pmtiles.bounds,
       minzoom: Math.max(0, pmtiles.minZoom),
@@ -690,8 +698,10 @@ export function WorkbenchGlobeMap({
   basemapKey,
   basemapVisible = true,
   tiandituToken = "",
+  cartoFallbackActive = false,
   allowGcj02Protocol = true,
   fitBbox,
+  fitResetEpoch = 0,
   layers,
   onSceneSelect,
   onSceneDoubleClick,
@@ -701,6 +711,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange,
   onBaseTileEvent,
   terrainEnabled = true,
+  minTerrainZoom,
   placeLabelMode = "image",
   drawMode = "rect",
   drawActive = false,
@@ -720,8 +731,10 @@ export function WorkbenchGlobeMap({
   basemapKey: string;
   basemapVisible?: boolean;
   tiandituToken?: string;
+  cartoFallbackActive?: boolean;
   allowGcj02Protocol?: boolean;
   fitBbox?: Bbox | null;
+  fitResetEpoch?: number;
   layers: GlobeLayers;
   onSceneSelect?: (sceneId: string) => void;
   onSceneDoubleClick?: (sceneId: string) => void;
@@ -731,6 +744,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
   onBaseTileEvent?: (kind: "tileload" | "load" | "tileerror") => void;
   terrainEnabled?: boolean;
+  minTerrainZoom?: number;
   placeLabelMode?: PlaceLabelMode;
   drawMode?: "rect" | "polygon" | "point" | "edit";
   drawActive?: boolean;
@@ -993,7 +1007,8 @@ export function WorkbenchGlobeMap({
       if (!styleReadyRef.current) return;
       const cur = layersRef.current;
       const aoiOpacity = Math.max(0, Math.min(1, cur.aoiOpacity ?? 1));
-      const aoiVisible = cur.aoiVisible !== false;
+      const isAoiEditing = drawActiveRef.current && drawModeRef.current === "edit";
+      const aoiVisible = cur.aoiVisible !== false && !isAoiEditing;
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
 
@@ -1205,6 +1220,10 @@ export function WorkbenchGlobeMap({
         onSceneDoubleClickRef.current?.(sceneId);
       };
 
+      const onCameraMoveStart = () => {
+        onContextMenuChangeRef.current?.(null);
+      };
+
       const onContextMenu = (event: {
         point: { x: number; y: number };
         preventDefault?: () => void;
@@ -1218,11 +1237,19 @@ export function WorkbenchGlobeMap({
         if (!coord) return;
         event.preventDefault?.();
         event.originalEvent?.preventDefault?.();
+        const hostContainer = map.getContainer?.();
+        const containerRect = hostContainer?.getBoundingClientRect?.();
+        const containerWidth = hostContainer?.clientWidth || containerRect?.width || 1000;
+        const containerHeight = hostContainer?.clientHeight || containerRect?.height || 600;
+        const menuWidth = 242;
+        const menuHeight = 112;
+        const clampedX = Math.max(8, Math.min(event.point.x, Math.max(8, containerWidth - menuWidth - 8)));
+        const clampedY = Math.max(8, Math.min(event.point.y, Math.max(8, containerHeight - menuHeight - 8)));
         onContextMenuChangeRef.current?.({
           lat: coord[1],
           lng: coord[0],
-          x: event.originalEvent?.clientX ?? event.point.x,
-          y: event.originalEvent?.clientY ?? event.point.y,
+          x: clampedX,
+          y: clampedY,
         });
       };
 
@@ -1295,6 +1322,10 @@ export function WorkbenchGlobeMap({
       map.on("zoom", onMoveOrZoom as never);
       map.on("rotate", onMoveOrZoom as never);
       map.on("pitch", onMoveOrZoom as never);
+      map.on("movestart", onCameraMoveStart as never);
+      map.on("zoomstart", onCameraMoveStart as never);
+      map.on("rotatestart", onCameraMoveStart as never);
+      map.on("pitchstart", onCameraMoveStart as never);
       map.on("mousemove", onMouseMove as never);
       map.on("mouseout", onMouseOut as never);
       map.on("click", onClick as never);
@@ -1316,6 +1347,10 @@ export function WorkbenchGlobeMap({
         map.off?.("zoom", onMoveOrZoom as never);
         map.off?.("rotate", onMoveOrZoom as never);
         map.off?.("pitch", onMoveOrZoom as never);
+        map.off?.("movestart", onCameraMoveStart as never);
+        map.off?.("zoomstart", onCameraMoveStart as never);
+        map.off?.("rotatestart", onCameraMoveStart as never);
+        map.off?.("pitchstart", onCameraMoveStart as never);
         map.off?.("mousemove", onMouseMove as never);
         map.off?.("mouseout", onMouseOut as never);
         map.off?.("click", onClick as never);
@@ -1376,14 +1411,19 @@ export function WorkbenchGlobeMap({
     swipeControllerRef.current.setSplitPosition(layers.swipe.positionPct);
   }, [layers.swipe?.enabled, layers.swipe?.positionPct]);
 
-  // Sync AOI draw / edit mode onto PR1's `aoiDrawController`.
+  // Sync AOI draw / edit mode onto PR1's `aoiDrawController` and re-sync
+  // external `layers.aoi` edits whenever not actively dragging.
   useEffect(() => {
     const controller = aoiControllerRef.current;
     if (!controller) return;
     if (drawActive && drawMode === "edit") {
-      const aoiFeature = layersRef.current.aoi.features[0];
-      if (aoiFeature?.geometry) {
-        machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+      if (!machineRef.current.isDragging()) {
+        const aoiFeature = layers.aoi.features[0];
+        if (aoiFeature?.geometry) {
+          machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+        } else {
+          machineRef.current.clear();
+        }
       }
     } else if (!drawActive) {
       machineRef.current.clear();
@@ -1391,9 +1431,10 @@ export function WorkbenchGlobeMap({
     controller.setMode(drawModeToInteraction(drawMode, drawActive));
     controller.setLegacyPointMode(drawActive && drawMode === "point");
     if (mapRef.current && styleReadyRef.current) {
+      syncAllLayers(mapRef.current);
       ensureAoiOnTop(mapRef.current);
     }
-  }, [drawMode, drawActive, styleVersion]);
+  }, [drawMode, drawActive, layers.aoi, styleVersion, syncAllLayers]);
 
   // Update projection in AOI controller when toggling 2D <-> 3D.
   useEffect(() => {
@@ -1408,6 +1449,12 @@ export function WorkbenchGlobeMap({
     machineRef.current.clear();
     aoiControllerRef.current?.syncVisuals();
   }, [clearEpoch]);
+
+  // Allow one fresh initial camera fit when switching Agent sessions / workspaces.
+  useEffect(() => {
+    if (fitResetEpoch <= 0) return;
+    lastFitSigRef.current = "";
+  }, [fitResetEpoch]);
 
   // Focus camera when `fitBbox` or `focusBoundsRequest` updates.
   useEffect(() => {
@@ -1426,17 +1473,18 @@ export function WorkbenchGlobeMap({
         applyCameraFocus(map, fitBbox);
       }
     }
-  }, [fitBbox, focusBoundsRequest, styleVersion, applyCameraFocus]);
+  }, [fitBbox, fitResetEpoch, focusBoundsRequest, styleVersion, applyCameraFocus]);
 
   return (
     <SharedMapLibreView
       basemapKey={basemapKey}
       basemapVisible={basemapVisible}
       tiandituToken={tiandituToken}
+      cartoFallbackActive={cartoFallbackActive}
       projection={projection}
       placeLabelMode={placeLabelMode}
       terrainEnabled={terrainEnabled}
-      minTerrainZoom={0}
+      minTerrainZoom={minTerrainZoom}
       allowGcj02Protocol={allowGcj02Protocol}
       initialBbox={resolveGlobeFocusBbox(focusBoundsRequest?.bbox ?? fitBbox)}
       className="relative z-0 isolate h-full w-full"

@@ -3,6 +3,7 @@ import type { Map as MapLibreMap } from "maplibre-gl";
 import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
 import type { Bbox } from "@/lib/bridge";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
+import { markUiSmoke } from "@/lib/uiSmoke";
 import {
   buildGlobeMapStyle,
   GLOBE_PLACE_LABEL_LAYER_IDS,
@@ -31,6 +32,7 @@ export interface SharedMapLibreViewProps {
   basemapKey: string;
   basemapVisible?: boolean;
   tiandituToken?: string;
+  cartoFallbackActive?: boolean;
   projection?: MapLibreProjectionType;
   placeLabelMode?: PlaceLabelMode;
   terrainEnabled?: boolean;
@@ -58,6 +60,7 @@ export function SharedMapLibreView({
   basemapKey,
   basemapVisible = true,
   tiandituToken = "",
+  cartoFallbackActive = false,
   projection = "mercator",
   placeLabelMode = "off",
   terrainEnabled = false,
@@ -165,6 +168,7 @@ export function SharedMapLibreView({
             style: buildGlobeMapStyle({
               basemapKey,
               tiandituToken,
+              cartoFallbackActive,
               placeLabelMode: placeLabelModeRef.current,
               projection: projectionRef.current,
               allowGcj02Protocol,
@@ -186,8 +190,19 @@ export function SharedMapLibreView({
           });
           configureGlobeZoomHandlers(map);
           mapRef.current = map;
-          appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}`;
+          appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}\u0000${cartoFallbackActive ? "cf" : "ncf"}`;
           setMapApi(map);
+
+          if (containerRef.current) {
+            const initRect = containerRef.current.getBoundingClientRect();
+            const initWidth = Math.round(initRect.width || containerRef.current.clientWidth || 0);
+            const initHeight = Math.round(initRect.height || containerRef.current.clientHeight || 0);
+            if (initWidth > 0 && initHeight > 0) {
+              markUiSmoke("map_width", initWidth);
+              markUiSmoke("map_height", initHeight);
+              markUiSmoke("map_resized", true);
+            }
+          }
 
           if (initialBbox) {
             const cmd = computeSceneFocusCamera({
@@ -243,7 +258,7 @@ export function SharedMapLibreView({
   }, []);
 
   useEffect(() => {
-    const signature = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}`;
+    const signature = `${basemapKey}\u0000${tiandituToken}\u0000${allowGcj02Protocol ? "gcj" : "wgs"}\u0000${cartoFallbackActive ? "cf" : "ncf"}`;
     if (!mapApi || appliedStyleRef.current === signature) return;
     appliedStyleRef.current = signature;
     styleReadyRef.current = false;
@@ -251,12 +266,13 @@ export function SharedMapLibreView({
       buildGlobeMapStyle({
         basemapKey,
         tiandituToken,
+        cartoFallbackActive,
         placeLabelMode: placeLabelModeRef.current,
         projection: projectionRef.current,
         allowGcj02Protocol,
       }),
     );
-  }, [mapApi, basemapKey, tiandituToken, allowGcj02Protocol]);
+  }, [mapApi, basemapKey, tiandituToken, allowGcj02Protocol, cartoFallbackActive]);
 
   useEffect(() => {
     if (!mapApi || !styleReadyRef.current) return;
@@ -284,14 +300,23 @@ export function SharedMapLibreView({
 
   const resize = useCallback(() => {
     const el = containerRef.current;
+    let width = 0;
+    let height = 0;
     if (el) {
       const rect = el.getBoundingClientRect();
+      width = Math.round(rect.width || el.clientWidth || 0);
+      height = Math.round(rect.height || el.clientHeight || 0);
       // Guard against hidden session containers (display:none -> 0x0) causing WebGL 0x0 resize glitches.
-      if (rect.width === 0 && rect.height === 0 && el.clientWidth === 0 && el.clientHeight === 0) {
+      if (width === 0 && height === 0) {
         return;
       }
     }
     mapApi?.resize();
+    if (width > 0 && height > 0) {
+      markUiSmoke("map_width", width);
+      markUiSmoke("map_height", height);
+      markUiSmoke("map_resized", true);
+    }
   }, [mapApi]);
   useDeferredMapResize(mapApi, resize, resizeSuspended);
 

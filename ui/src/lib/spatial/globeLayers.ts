@@ -36,6 +36,7 @@ export type GlobeExtraVectorLayer = {
 
 export type GlobeLocalPmTilesLayer = {
   id: string;
+  archiveId: string;
   path: string;
   bounds: [number, number, number, number];
   minZoom: number;

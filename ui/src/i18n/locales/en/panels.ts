@@ -38,6 +38,7 @@ export const panels: Messages["panels"] = {
     zoomOut: "Zoom out",
     drawPolygon: "Draw polygon",
     drawRectangle: "Draw rectangle",
+    editAoiVertices: "Edit AOI vertices",
     clearLayers: "Delete all layers",
     switchBasemap: "Switch basemap",
     coordinateCenter: "Center",
