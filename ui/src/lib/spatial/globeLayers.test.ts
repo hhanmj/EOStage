@@ -621,3 +621,103 @@ test("preserveWorldCopy still preserves ordinary local continuous antimeridian w
   const ring = (layers.scenes.features[0]?.geometry as { type: "Polygon"; coordinates: Position[][] }).coordinates[0]!;
   assert.equal(ring[1]![0], 184);
 });
+
+test("Antarctica Sentinel-5P polar fixture produces strictly simple rings with no retraced segments along +-85.051129", () => {
+  const polarAntarcticaPolygon = {
+    type: "Polygon" as const,
+    coordinates: [[
+      [-170, -80],
+      [-80, -82],
+      [10, -84],
+      [100, -86],
+      [170, -89.2],
+      [-170, -80],
+    ]],
+  };
+
+  for (const clampPolarLatitude of [true, false]) {
+    const unwrapped = unwrapDatelineGeometry(polarAntarcticaPolygon, { clampPolarLatitude });
+    assert.equal(unwrapped.type, "MultiPolygon");
+    if (unwrapped.type !== "MultiPolygon") throw new Error("expected MultiPolygon");
+    assert.ok(unwrapped.coordinates.length >= 2);
+    for (const poly of unwrapped.coordinates) {
+      assert.equal(poly.length, 1);
+      const ring = poly[0]!;
+      assertValidSimpleClosedRing(ring as number[][]);
+      for (let i = 0; i < ring.length; i += 1) {
+        const [lon, lat] = ring[i]!;
+        if (clampPolarLatitude) {
+          assert.ok(Math.abs(lat!) <= 85.051129 + 1e-9, `clamped lat ${lat} exceeded Mercator limit`);
+        }
+        if (i > 0) {
+          const prevLon = ring[i - 1]![0]!;
+          assert.ok(Math.abs(lon! - prevLon!) <= 180 + 1e-9, `adjacent lon jump ${prevLon} -> ${lon} exceeded 180`);
+        }
+      }
+    }
+    if (clampPolarLatitude) {
+      // The swath south of -85.051129 between lon 100 and 170 is clipped away rather than retraced.
+      for (const poly of unwrapped.coordinates) {
+        const bounds = ringBounds(poly[0]! as number[][]);
+        assert.ok(
+          bounds.east < 100 || bounds.west > 170,
+          `unexpected ring spanning clipped-out polar gap [100, 170]: [${bounds.west}, ${bounds.east}]`,
+        );
+      }
+    }
+  }
+});
+
+test("fully polar antimeridian-spanning rectangle (87-89N) is cleanly discarded in 2D without restoring a >180 jump", () => {
+  const fullyPolarRect = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 87], [-170, 87], [-170, 89], [170, 89], [170, 87]]],
+  };
+  const clipped2d = unwrapDatelineGeometry(fullyPolarRect, { clampPolarLatitude: true });
+  assert.deepEqual(clipped2d, { type: "MultiPolygon", coordinates: [] });
+
+  const subPolarMidLat = {
+    type: "Polygon" as const,
+    coordinates: [[[170, 40], [-170, 40], [-170, 50], [170, 50], [170, 40]]],
+  };
+  const layers = buildGlobeLayers({
+    preserveWorldCopy: true,
+    scenes: [
+      {
+        scene_id: "FULLY_POLAR_RECT",
+        product_key: "FULLY_POLAR_RECT",
+        platform: "Sentinel-5P",
+        product_type: "L2__O3____",
+        beam_mode: "TROPOMI",
+        polarization: "",
+        orbit_direction: "ASCENDING",
+        footprint_bbox: { west: -180, south: 87, east: 180, north: 89, crs: "EPSG:4326" },
+        footprint_geojson: fullyPolarRect,
+      } as any,
+      {
+        scene_id: "MID_LAT_DATELINE",
+        product_key: "MID_LAT_DATELINE",
+        platform: "Sentinel-1A",
+        product_type: "GRD",
+        beam_mode: "IW",
+        polarization: "VV",
+        orbit_direction: "ASCENDING",
+        footprint_bbox: { west: -180, south: 40, east: 180, north: 50, crs: "EPSG:4326" },
+        footprint_geojson: subPolarMidLat,
+      } as any,
+    ],
+  });
+
+  const polarFeature = layers.scenes.features.find((f) => f.properties?.sceneId === "FULLY_POLAR_RECT");
+  assert.ok(polarFeature);
+  assert.deepEqual(polarFeature.geometry, { type: "MultiPolygon", coordinates: [] });
+
+  const midLatFeature = layers.scenes.features.find((f) => f.properties?.sceneId === "MID_LAT_DATELINE");
+  assert.ok(midLatFeature);
+  assert.equal(midLatFeature.geometry.type, "MultiPolygon");
+  if (midLatFeature.geometry.type !== "MultiPolygon") throw new Error("expected MultiPolygon");
+  assert.equal(midLatFeature.geometry.coordinates.length, 2);
+  for (const poly of midLatFeature.geometry.coordinates) {
+    assertValidSimpleClosedRing(poly[0]! as number[][]);
+  }
+});

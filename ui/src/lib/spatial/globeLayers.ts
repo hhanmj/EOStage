@@ -123,10 +123,6 @@ function clampMercatorLatitude(lat: number): number {
   return Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
 }
 
-function clampRingLatitudes(ring: Ring): Ring {
-  return ring.map((point) => [Number(point[0]), clampMercatorLatitude(Number(point[1])), ...point.slice(2)]);
-}
-
 function samePosition2D(a: Position, b: Position): boolean {
   return Math.abs(Number(a[0]) - Number(b[0])) <= RING_EPSILON
     && Math.abs(Number(a[1]) - Number(b[1])) <= RING_EPSILON;
@@ -197,7 +193,8 @@ function closeRing(ring: Ring): Ring {
 function unwrapRing(ring: Ring, shouldClose = true, clampPolarLatitude = false): Ring {
   const source = shouldClose ? openRing(ring) : ring;
   if (source.length === 0) return [];
-  const startLat = clampPolarLatitude ? clampMercatorLatitude(Number(source[0]![1])) : Number(source[0]![1]);
+  const clampOpenLineLat = !shouldClose && clampPolarLatitude;
+  const startLat = clampOpenLineLat ? clampMercatorLatitude(Number(source[0]![1])) : Number(source[0]![1]);
   const result: Ring = [[Number(source[0]![0]), startLat, ...source[0]!.slice(2)]];
   for (let index = 1; index < source.length; index += 1) {
     const previous = result[index - 1]!;
@@ -212,7 +209,7 @@ function unwrapRing(ring: Ring, shouldClose = true, clampPolarLatitude = false):
       while (longitude - Number(previous[0]) > 180) longitude -= 360;
       while (longitude - Number(previous[0]) < -180) longitude += 360;
     }
-    const latitude = clampPolarLatitude ? clampMercatorLatitude(Number(point[1])) : Number(point[1]);
+    const latitude = clampOpenLineLat ? clampMercatorLatitude(Number(point[1])) : Number(point[1]);
     result.push([longitude, latitude, ...point.slice(2)]);
   }
   if (!shouldClose) return result;
@@ -231,22 +228,21 @@ function unwrapRing(ring: Ring, shouldClose = true, clampPolarLatitude = false):
       while (closingLon - Number(last[0]) < -180) closingLon += 360;
     }
     // A closed ring whose unwrapped closing vertex winds by ±360° encircles a pole.
-    // Close it along the polar Mercator boundary instead of drawing a 360° horizontal streak.
+    // Close it along the true pole (±90°) before any Mercator latitude-band clipping
+    // so vertices beyond ±MAX_MERCATOR_LAT never collapse onto and retrace the cap edge.
     if (Math.abs(closingLon - Number(first[0])) > 180) {
       const avgLat = result.reduce((sum, pt) => sum + Number(pt[1]), 0) / result.length;
-      const poleLat = avgLat < 0 ? -MAX_MERCATOR_LAT : MAX_MERCATOR_LAT;
-      const clampedResult = clampRingLatitudes(result);
-      const clampedFirst = clampedResult[0]!;
-      const startLon = Number(clampedFirst[0]);
-      clampedResult.push([closingLon, Number(clampedFirst[1]), ...clampedFirst.slice(2)]);
-      clampedResult.push([closingLon, poleLat]);
+      const poleLat = avgLat < 0 ? -90 : 90;
+      const startLon = Number(first[0]);
+      result.push([closingLon, Number(first[1]), ...first.slice(2)]);
+      result.push([closingLon, poleLat]);
       const span = startLon - closingLon;
       const steps = Math.max(1, Math.ceil(Math.abs(span) / 60));
       for (let s = 1; s < steps; s += 1) {
-        clampedResult.push([closingLon + (span * s) / steps, poleLat]);
+        result.push([closingLon + (span * s) / steps, poleLat]);
       }
-      clampedResult.push([startLon, poleLat]);
-      return closeRing(clampedResult);
+      result.push([startLon, poleLat]);
+      return closeRing(result);
     }
   }
   return closeRing(result);
@@ -264,6 +260,14 @@ function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false):
 
 function rotateRing180(ring: Ring): Ring {
   return ring.map((point) => [-Number(point[0]), -Number(point[1]), ...point.slice(2)]);
+}
+
+function rotateRing90CW(ring: Ring): Ring {
+  return ring.map((point) => [Number(point[1]), -Number(point[0]), ...point.slice(2)]);
+}
+
+function rotateRing90CCW(ring: Ring): Ring {
+  return ring.map((point) => [-Number(point[1]), Number(point[0]), ...point.slice(2)]);
 }
 
 function interpolateLongitudeBoundary(a: Position, b: Position, boundaryX: number): Position {
@@ -463,20 +467,56 @@ function clipPolygonsVerticalHalfPlane(
   return clipped.map((polygon) => polygon.map(rotateRing180));
 }
 
+function densifyLongHorizontalEdges(open: Ring, maxLonStep = 60): Ring {
+  if (open.length < 3) return open;
+  const result: Ring = [];
+  for (let index = 0; index < open.length; index += 1) {
+    const curr = open[index]!;
+    const next = open[(index + 1) % open.length]!;
+    result.push(curr);
+    const dx = Number(next[0]) - Number(curr[0]);
+    const dy = Number(next[1]) - Number(curr[1]);
+    if (Math.abs(dy) <= RING_EPSILON && Math.abs(dx) > maxLonStep) {
+      const steps = Math.ceil(Math.abs(dx) / maxLonStep);
+      for (let step = 1; step < steps; step += 1) {
+        result.push([Number(curr[0]) + (dx * step) / steps, Number(curr[1])]);
+      }
+    }
+  }
+  return result;
+}
+
+function clipPolygonsHorizontalHalfPlane(
+  polygons: OpenPolygon[],
+  boundaryY: number,
+  keepSide: "lte" | "gte",
+): OpenPolygon[] {
+  if (keepSide === "lte") {
+    // 90-degree CW rotation (x, y) -> (y, -x) preserves ring orientation and maps y <= L to x' <= L.
+    const rotated = polygons.map((polygon) => polygon.map(rotateRing90CW));
+    const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, boundaryY));
+    return clipped.map((polygon) => polygon.map((ring) => densifyLongHorizontalEdges(rotateRing90CCW(ring))));
+  }
+  // 90-degree CCW rotation (x, y) -> (-y, x) preserves ring orientation and maps y >= L to x' <= -L.
+  const rotated = polygons.map((polygon) => polygon.map(rotateRing90CCW));
+  const clipped = rotated.flatMap((polygon) => clipSinglePolygonLeft(polygon, -boundaryY));
+  return clipped.map((polygon) => polygon.map((ring) => densifyLongHorizontalEdges(rotateRing90CW(ring))));
+}
+
 function splitPolygonAtDateline(
   coordinates: Position[][],
   options?: { clampPolarLatitude?: boolean },
 ): Position[][][] | null {
   if (!coordinates[0] || coordinates[0]!.length < 3) return null;
   const clampPolar = Boolean(options?.clampPolarLatitude);
-  const outer = unwrapRing(coordinates[0]!, true, clampPolar);
+  const outer = unwrapRing(coordinates[0]!, true, false);
   if (outer.length < 4) return null;
   const outerLongitudes = outer.map((point) => Number(point[0]));
   const outerCenter = (Math.min(...outerLongitudes) + Math.max(...outerLongitudes)) / 2;
 
   const holes = coordinates.slice(1).flatMap((rawHole) => {
     if (rawHole.length < 3) return [];
-    const unwrappedHole = unwrapRing(rawHole, true, clampPolar);
+    const unwrappedHole = unwrapRing(rawHole, true, false);
     if (unwrappedHole.length < 4) return [];
     const holeLongitudes = unwrappedHole.map((point) => Number(point[0]));
     const holeCenter = (Math.min(...holeLongitudes) + Math.max(...holeLongitudes)) / 2;
@@ -485,22 +525,48 @@ function splitPolygonAtDateline(
   });
   const rings = [outer, ...holes];
   const longitudes = rings.flatMap((ring) => ring.map((point) => Number(point[0])));
+  const latitudes = rings.flatMap((ring) => ring.map((point) => Number(point[1])));
   const west = Math.min(...longitudes);
   const east = Math.max(...longitudes);
-  if (west >= -180 && east <= 180) return [rings];
+  const south = Math.min(...latitudes);
+  const north = Math.max(...latitudes);
+  const needsLatClip = clampPolar && (south < -MAX_MERCATOR_LAT - RING_EPSILON || north > MAX_MERCATOR_LAT + RING_EPSILON);
+  const needsPoleClip = !clampPolar && (south <= -90 + RING_EPSILON || north >= 90 - RING_EPSILON);
+  const needsDatelineSplit = west < -180 || east > 180;
+  if (!needsLatClip && !needsPoleClip && !needsDatelineSplit) return [rings];
 
   const basePolygon: OpenPolygon = [
     orientOpenRing(dedupeOpenRing(openRing(outer)), "ccw"),
     ...holes.map((hole) => orientOpenRing(dedupeOpenRing(openRing(hole)), "cw")),
   ];
 
+  let workingPolygons: OpenPolygon[] = [basePolygon];
+  if (needsLatClip) {
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, MAX_MERCATOR_LAT, "lte");
+    if (workingPolygons.length === 0) return [];
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, -MAX_MERCATOR_LAT, "gte");
+    if (workingPolygons.length === 0) return [];
+  } else if (needsPoleClip) {
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, 90, "lte");
+    if (workingPolygons.length === 0) return [];
+    workingPolygons = clipPolygonsHorizontalHalfPlane(workingPolygons, -90, "gte");
+    if (workingPolygons.length === 0) return [];
+  }
+
+  const clippedLongitudes = workingPolygons.flatMap((poly) => poly.flatMap((ring) => ring.map((point) => Number(point[0]))));
+  const clippedWest = Math.min(...clippedLongitudes);
+  const clippedEast = Math.max(...clippedLongitudes);
+  if (clippedWest >= -180 && clippedEast <= 180) {
+    return workingPolygons.map((component) => component.map((ring) => closeRing(ring)));
+  }
+
   const polygons: Position[][][] = [];
-  const firstWindow = Math.floor((west + 180) / 360);
-  const lastWindow = Math.floor((east + 180) / 360);
+  const firstWindow = Math.floor((clippedWest + 180) / 360);
+  const lastWindow = Math.floor((clippedEast + 180) / 360);
   for (let windowIndex = firstWindow; windowIndex <= lastWindow; windowIndex += 1) {
     const windowWest = windowIndex * 360 - 180;
     const windowEast = windowWest + 360;
-    const afterWest = clipPolygonsVerticalHalfPlane([basePolygon], windowWest, "gte");
+    const afterWest = clipPolygonsVerticalHalfPlane(workingPolygons, windowWest, "gte");
     if (afterWest.length === 0) continue;
     const clipped = clipPolygonsVerticalHalfPlane(afterWest, windowEast, "lte");
     if (clipped.length === 0) continue;
@@ -510,7 +576,7 @@ function splitPolygonAtDateline(
       polygons.push(normalized);
     }
   }
-  return polygons.length > 0 ? polygons : null;
+  return polygons;
 }
 
 function ringNeedsPolarOrDatelineNormalization(ring: Ring): boolean {

@@ -2781,3 +2781,113 @@ test("3D globe raster tile preview clamps polar bounds into valid Web Mercator r
     assert.deepEqual(spec.bounds, [-180, -85.051129, 180, 85.051129]);
   });
 });
+
+test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-flight loads without reviving stale callbacks", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const pendingResolvers: Array<{ url: string; resolve: (img: HTMLImageElement) => void }> = [];
+  const deferredImageLoader = (url: string) => new Promise<HTMLImageElement>((resolve) => {
+    pendingResolvers.push({ url, resolve });
+  });
+
+  const previewBbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+  const preview = {
+    identity: "rapid-quicklook",
+    sceneId: "RAPID_SCENE_1",
+    url: "data:image/png;base64,RAPID_PAYLOAD_A",
+    bbox: previewBbox,
+    tileLayer: null,
+  };
+
+  const view = render(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[preview]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.equal(pendingResolvers.length, 1, "initial preview load must start"));
+
+  // Rapidly remove the preview while load #1 is still in flight.
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[]}
+    />,
+  );
+
+  // Immediately re-add the same preview (same sourceId), triggering load #2 with a fresh token.
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[preview]}
+    />,
+  );
+  await waitFor(() => assert.equal(pendingResolvers.length, 2, "re-added preview must issue a fresh image load"));
+
+  // Resolve stale load #1 first: it must be ignored and must not mount stale image data.
+  const staleImg = { width: 1, height: 1, alt: "stale" } as unknown as HTMLImageElement;
+  await act(async () => {
+    pendingResolvers[0]!.resolve(staleImg);
+  });
+  assert.equal(
+    Array.from(globe.sources.keys()).some((id) => id.startsWith("globe-image-preview:rapid-quicklook")),
+    false,
+    "superseded in-flight callback must not mount stale image",
+  );
+
+  // Resolve fresh load #2: it must mount cleanly with the new image.
+  const freshImg = { width: 256, height: 256, alt: "fresh" } as unknown as HTMLImageElement;
+  await act(async () => {
+    pendingResolvers[1]!.resolve(freshImg);
+  });
+  const mountedSourceId = await waitFor(() => {
+    const id = Array.from(globe.sources.keys()).find((key) => key.startsWith("globe-image-preview:rapid-quicklook"));
+    assert.ok(id, "fresh re-added preview load must mount");
+    return id;
+  });
+  assert.equal((globe.sources.get(mountedSourceId) as any).image, freshImg);
+
+  // Remove the mounted preview and verify cleanup, then add + remove a third preview in-flight.
+  const transientPreview = {
+    identity: "transient-quicklook",
+    sceneId: "TRANSIENT_SCENE_2",
+    url: "data:image/png;base64,TRANSIENT_PAYLOAD_B",
+    bbox: previewBbox,
+    tileLayer: null,
+  };
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[transientPreview]}
+    />,
+  );
+  await waitFor(() => assert.equal(globe.sources.has(mountedSourceId), false, "removed preview source must be pruned"));
+  await waitFor(() => assert.equal(pendingResolvers.length, 3, "transient preview load must start"));
+
+  view.rerender(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[]}
+    />,
+  );
+  await act(async () => {
+    pendingResolvers[2]!.resolve({ width: 128, height: 128 } as HTMLImageElement);
+  });
+  assert.equal(
+    Array.from(globe.sources.keys()).some((id) => id.startsWith("globe-image-preview:transient-quicklook")),
+    false,
+    "removed in-flight preview callback must not revive source after pruning",
+  );
+});

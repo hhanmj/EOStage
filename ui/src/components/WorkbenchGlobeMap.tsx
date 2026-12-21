@@ -801,6 +801,7 @@ export function WorkbenchGlobeMap({
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
   const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
+  const nextImageLoadTokenRef = useRef(0);
   const imageLoadTokenRef = useRef<Map<string, number>>(new Map());
   const inflightImageLoadsRef = useRef<Map<string, { url: string; token: number; epoch: number }>>(new Map());
   const styleEpochRef = useRef(0);
@@ -914,7 +915,7 @@ export function WorkbenchGlobeMap({
       // Remove stale image/tile sources & layers and cancel their pending loads.
       for (const [sourceId] of Array.from(activeImageIdsRef.current.entries())) {
         if (desired.has(sourceId)) continue;
-        imageLoadTokenRef.current.set(sourceId, (imageLoadTokenRef.current.get(sourceId) ?? 0) + 1);
+        imageLoadTokenRef.current.delete(sourceId);
         inflightImageLoadsRef.current.delete(sourceId);
         if (map.getLayer(sourceId)) map.removeLayer(sourceId);
         if (map.getSource(sourceId)) map.removeSource(sourceId);
@@ -923,7 +924,7 @@ export function WorkbenchGlobeMap({
       }
       for (const [sourceId] of Array.from(inflightImageLoadsRef.current.entries())) {
         if (desired.has(sourceId)) continue;
-        imageLoadTokenRef.current.set(sourceId, (imageLoadTokenRef.current.get(sourceId) ?? 0) + 1);
+        imageLoadTokenRef.current.delete(sourceId);
         inflightImageLoadsRef.current.delete(sourceId);
       }
 
@@ -1002,7 +1003,8 @@ export function WorkbenchGlobeMap({
           continue;
         }
 
-        const token = (imageLoadTokenRef.current.get(sourceId) ?? 0) + 1;
+        nextImageLoadTokenRef.current += 1;
+        const token = nextImageLoadTokenRef.current;
         imageLoadTokenRef.current.set(sourceId, token);
         inflightImageLoadsRef.current.set(sourceId, { url: img.url, token, epoch });
         activeImageIdsRef.current.set(sourceId, img.url);
@@ -1016,6 +1018,7 @@ export function WorkbenchGlobeMap({
             ) {
               return;
             }
+            imageLoadTokenRef.current.delete(sourceId);
             inflightImageLoadsRef.current.delete(sourceId);
             const liveImg = layersRef.current.images.find((candidate) => rasterSourceId(candidate) === sourceId);
             if (!liveImg || !activeImageIdsRef.current.has(sourceId)) return;
@@ -1055,6 +1058,9 @@ export function WorkbenchGlobeMap({
             live.triggerRepaint?.();
           })
           .catch(() => {
+            if (imageLoadTokenRef.current.get(sourceId) === token) {
+              imageLoadTokenRef.current.delete(sourceId);
+            }
             if (inflightImageLoadsRef.current.get(sourceId)?.token === token) {
               inflightImageLoadsRef.current.delete(sourceId);
               if (!mapRef.current?.getSource(sourceId)) {
