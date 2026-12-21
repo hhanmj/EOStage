@@ -1906,10 +1906,14 @@ export type DesktopApplicationBridge = {
     latest_version: string | null;
     has_update: boolean;
     release_url: string | null;
+    github_release_url?: string | null;
+    gitcode_release_url?: string | null;
     release_notes: string | null;
     published_at?: string | null;
     installer_asset_name?: string | null;
     installer_download_url?: string | null;
+    github_download_url?: string | null;
+    gitcode_download_url?: string | null;
     installer_sha256?: string | null;
     installer_size_bytes?: number | null;
     install_strategy?: string | null;
