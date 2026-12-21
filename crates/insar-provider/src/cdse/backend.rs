@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use chrono::{DateTime, SecondsFormat};
+use geo::{LineString, MultiPolygon, Polygon};
 use insar_core::{
     CatalogCollectionDescriptor, CatalogSearchQuery, CatalogSearchResponse, CatalogSearchStats,
     ContractError, ProviderNetworkPolicy, ProviderProduct, ProviderResult,
@@ -10,15 +12,20 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::asf::catalog_client::CatalogSearchProviderProgress;
+use crate::catalog::sentinel2_filters::decode_sentinel2_spacecraft;
+use crate::catalog::spatial::authoritative_catalogue_geometry;
 
 use super::catalog_client::{CdseODataCatalogClient, MAX_PRODUCTION_TIMEOUT};
-use super::query::CDSE_SENTINEL2_MAX_PAGE_SIZE;
+use super::query::{decode_sentinel3_spacecraft, CDSE_SENTINEL2_MAX_PAGE_SIZE};
 
 /// Production CDSE STAC search endpoint reserved for staged rollout.
 pub const CDSE_STAC_SEARCH_ENDPOINT: &str = "https://stac.dataspace.copernicus.eu/v1/search";
 
 /// Maximum page size accepted by the CDSE STAC search contract.
 pub const CDSE_STAC_MAX_PAGE_SIZE: u64 = 1000;
+
+/// Maximum byte length accepted for a STAC pagination token.
+pub const CDSE_STAC_MAX_PAGE_TOKEN_BYTES: usize = 4096;
 
 /// Active CDSE catalogue transport backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,6 +203,15 @@ impl StacCql2Filter {
         product_types: &[String],
         cloud_cover_lte: Option<f64>,
     ) -> Option<Self> {
+        Self::from_query_facets(product_types, &[], cloud_cover_lte)
+    }
+
+    /// Build a conjunctive CQL2-JSON filter from canonical CDSE query facets.
+    pub fn from_query_facets(
+        product_types: &[String],
+        spacecraft: &[String],
+        cloud_cover_lte: Option<f64>,
+    ) -> Option<Self> {
         let mut predicates = Vec::new();
         if product_types.len() == 1 {
             predicates.push(json!({
@@ -211,6 +227,23 @@ impl StacCql2Filter {
                 "args": [
                     { "property": "product:type" },
                     product_types
+                ]
+            }));
+        }
+        if spacecraft.len() == 1 {
+            predicates.push(json!({
+                "op": "=",
+                "args": [
+                    { "property": "platform" },
+                    spacecraft[0]
+                ]
+            }));
+        } else if spacecraft.len() > 1 {
+            predicates.push(json!({
+                "op": "in",
+                "args": [
+                    { "property": "platform" },
+                    spacecraft
                 ]
             }));
         }
@@ -264,22 +297,28 @@ impl StacSearchRequest {
                 "query_validation",
             )
         })?;
+        validate_known_filter_keys(&query.filters)?;
 
         let collection = map_cdse_stac_collection(&query.native_collection_id)?;
-        let intersects = query.aoi_geojson.clone().map(Value::Object);
+        let intersects = match query.aoi_geojson.as_ref() {
+            Some(aoi) => Some(normalize_stac_intersects_geometry(aoi)?),
+            None => None,
+        };
+        let parsed_bbox = extract_bbox_filter(&query.filters)?;
         let bbox = if intersects.is_none() {
-            extract_bbox_filter(&query.filters)?
+            parsed_bbox
         } else {
             None
         };
-        let datetime = extract_datetime_interval(&query.filters);
+        let datetime = extract_datetime_interval(&query.filters)?;
         let limit = query
             .result_limit
             .map(|value| value.clamp(1, CDSE_STAC_MAX_PAGE_SIZE));
 
-        let product_types = extract_product_types(&query.filters);
+        let product_types = extract_product_types(&query.filters)?;
+        let spacecraft = extract_spacecraft(collection, &query.filters)?;
         let cloud_cover_lte = extract_cloud_cover_lte(&query.filters)?;
-        let cql2 = StacCql2Filter::from_sentinel2_facets(&product_types, cloud_cover_lte);
+        let cql2 = StacCql2Filter::from_query_facets(&product_types, &spacecraft, cloud_cover_lte);
         let (filter_lang, filter) = match cql2 {
             Some(cql2) => (Some(cql2.lang), Some(cql2.expression)),
             None => (None, None),
@@ -366,23 +405,119 @@ pub struct StacSearchResponse {
 }
 
 impl StacSearchResponse {
-    /// Extract the next-page token from a `rel="next"` POST body or query string.
-    pub fn next_page_token(&self) -> Option<String> {
-        let next_link = self.links.iter().find(|link| link.rel == "next")?;
-        if let Some(token) = next_link
-            .body
-            .as_ref()
-            .and_then(|body| body.get("token"))
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
+    /// Extract and strictly validate the next-page token from a `rel="next"`
+    /// link against `base_endpoint` (defaults to `CDSE_STAC_SEARCH_ENDPOINT`).
+    pub fn next_page_token(&self, base_endpoint: Option<&Url>) -> ProviderResult<Option<String>> {
+        let base = match base_endpoint {
+            Some(url) => url.clone(),
+            None => Url::parse(CDSE_STAC_SEARCH_ENDPOINT).map_err(|_| {
+                stac_contract_error(
+                    "CDSE_STAC_ENDPOINT_INVALID",
+                    "CDSE STAC 端点配置无效",
+                    "endpoint",
+                )
+            })?,
+        };
+        if base.scheme() != "https"
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
         {
-            return Some(token.to_owned());
+            return Err(stac_contract_error(
+                "CDSE_STAC_ENDPOINT_INVALID",
+                "CDSE STAC 分页基准端点无效",
+                "base_endpoint",
+            ));
         }
-        Url::parse(&next_link.href).ok().and_then(|url| {
-            url.query_pairs()
-                .find(|(key, value)| key == "token" && !value.trim().is_empty())
-                .map(|(_, value)| value.into_owned())
-        })
+
+        let next_links: Vec<&StacLink> = self
+            .links
+            .iter()
+            .filter(|link| link.rel.eq_ignore_ascii_case("next"))
+            .collect();
+        if next_links.is_empty() {
+            return Ok(None);
+        }
+        if next_links.len() > 1 {
+            return Err(stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC 响应包含多个冲突的 next 分页链接",
+                "multiple_next_links",
+            ));
+        }
+        let next_link = next_links[0];
+        let raw_href = next_link.href.trim();
+        if raw_href.is_empty() || raw_href.chars().any(char::is_control) {
+            return Err(stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC next 链接地址无效",
+                "next_href_invalid",
+            ));
+        }
+        let resolved = base.join(raw_href).map_err(|_| {
+            stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC next 链接解析失败",
+                "next_href_parse",
+            )
+        })?;
+        if resolved.scheme() != "https"
+            || !resolved.username().is_empty()
+            || resolved.password().is_some()
+            || resolved.origin() != base.origin()
+        {
+            return Err(stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC next 链接必须与检索端点同源且使用 HTTPS",
+                "next_origin_mismatch",
+            ));
+        }
+
+        let body_token = match next_link.body.as_ref().and_then(|body| body.get("token")) {
+            None => None,
+            Some(value) => {
+                let Some(token) = value.as_str() else {
+                    return Err(stac_contract_error(
+                        "CDSE_STAC_CURSOR_INVALID",
+                        "CDSE STAC next 分页 token 类型无效",
+                        "token_type",
+                    ));
+                };
+                Some(validate_page_token(token)?)
+            }
+        };
+
+        let mut query_token: Option<String> = None;
+        for (key, value) in resolved.query_pairs() {
+            if key == "token" {
+                let validated = validate_page_token(value.as_ref())?;
+                if let Some(existing) = &query_token {
+                    if existing != &validated {
+                        return Err(stac_contract_error(
+                            "CDSE_STAC_CURSOR_INVALID",
+                            "CDSE STAC next 链接包含多个冲突的 token 参数",
+                            "conflicting_query_tokens",
+                        ));
+                    }
+                } else {
+                    query_token = Some(validated);
+                }
+            }
+        }
+
+        match (body_token, query_token) {
+            (Some(body), Some(query)) if body != query => Err(stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC next 链接的 body 与 query token 冲突",
+                "conflicting_body_and_query_token",
+            )),
+            (Some(token), _) | (_, Some(token)) => Ok(Some(token)),
+            (None, None) => Err(stac_contract_error(
+                "CDSE_STAC_CURSOR_INVALID",
+                "CDSE STAC next 链接缺少有效分页 token",
+                "missing_next_token",
+            )),
+        }
     }
 }
 
@@ -413,12 +548,15 @@ pub struct StacParsedAsset {
 
 /// Parse single-band COG, RGB visual, thumbnail, archive, and metadata assets
 /// from a CDSE STAC item without making any network requests.
+///
+/// Assets with unsafe schemes (anything other than credential-free `https://`
+/// or `s3://eodata/...`) or embedded credentials are dropped fail-closed.
 pub fn parse_stac_item_assets(item: &StacItem) -> Vec<StacParsedAsset> {
     item.assets
         .iter()
         .filter_map(|(asset_key, asset)| {
             let href = asset.href.trim();
-            if href.is_empty() {
+            if !is_safe_stac_asset_href(href) {
                 return None;
             }
             let kind = classify_stac_asset(asset_key, asset);
@@ -556,6 +694,43 @@ impl CdseCatalogBackend for StacCdseBackend {
     }
 }
 
+fn validate_page_token(raw: &str) -> ProviderResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > CDSE_STAC_MAX_PAGE_TOKEN_BYTES
+        || raw.chars().any(char::is_control)
+    {
+        return Err(stac_contract_error(
+            "CDSE_STAC_CURSOR_INVALID",
+            "CDSE STAC next 分页 token 格式或长度无效",
+            "token_invalid",
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_safe_stac_asset_href(href: &str) -> bool {
+    if href.is_empty() || href.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = Url::parse(href) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => url.host_str().is_some_and(|host| !host.is_empty()),
+        "s3" => {
+            url.host_str()
+                .is_some_and(|bucket| bucket.eq_ignore_ascii_case("eodata"))
+                && !url.path().is_empty()
+                && url.path() != "/"
+        }
+        _ => false,
+    }
+}
+
 fn classify_stac_asset(asset_key: &str, asset: &StacAsset) -> StacParsedAssetKind {
     let key_lower = asset_key.to_ascii_lowercase();
     let has_role = |target: &str| {
@@ -564,12 +739,28 @@ fn classify_stac_asset(asset_key: &str, asset: &StacAsset) -> StacParsedAssetKin
             .iter()
             .any(|role| role.eq_ignore_ascii_case(target))
     };
+    let is_cog_or_raster = asset.media_type.as_deref().is_some_and(|media| {
+        let lower = media.to_ascii_lowercase();
+        lower.contains("profile=cloud-optimized")
+            || lower.contains("geotiff")
+            || lower.contains("image/jp2")
+    });
 
-    if has_role("thumbnail") || has_role("overview") || key_lower.contains("thumbnail") {
-        return StacParsedAssetKind::Thumbnail;
-    }
+    // Prioritize visual COG/TCI assets before `overview` so downsampled visual
+    // products (e.g. `TCI_60m` with roles `["visual", "overview"]`) are never
+    // downgraded to Thumbnail.
     if has_role("visual") || key_lower == "visual" || key_lower.starts_with("tci") {
         return StacParsedAssetKind::VisualRgbCog;
+    }
+    // Prioritize single-band COG/JP2 rasters before `overview` so downsampled
+    // single-band COGs with roles `["data", "overview"]` stay SingleBandCog.
+    if is_cog_or_raster {
+        if let Some(single_band) = classify_single_band_asset(asset_key, asset) {
+            return single_band;
+        }
+    }
+    if has_role("thumbnail") || has_role("overview") || key_lower.contains("thumbnail") {
+        return StacParsedAssetKind::Thumbnail;
     }
     if has_role("metadata") || key_lower.contains("metadata") || key_lower.ends_with(".xml") {
         return StacParsedAssetKind::Metadata;
@@ -583,42 +774,44 @@ fn classify_stac_asset(asset_key: &str, asset: &StacAsset) -> StacParsedAssetKin
     {
         return StacParsedAssetKind::Archive;
     }
-    let is_cog_or_raster = asset.media_type.as_deref().is_some_and(|media| {
-        let lower = media.to_ascii_lowercase();
-        lower.contains("profile=cloud-optimized")
-            || lower.contains("geotiff")
-            || lower.contains("image/jp2")
-    });
-    if is_cog_or_raster || has_role("data") {
-        if let Some(band) = asset
-            .eo_bands
-            .as_deref()
-            .and_then(|bands| (bands.len() == 1).then(|| &bands[0]))
-        {
-            let band_name = band
-                .name
-                .clone()
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| asset_key.to_owned());
-            return StacParsedAssetKind::SingleBandCog {
-                band_name,
-                common_name: band.common_name.clone(),
-            };
-        }
-        if is_single_band_key(asset_key) {
-            return StacParsedAssetKind::SingleBandCog {
-                band_name: asset_key.to_ascii_uppercase(),
-                common_name: None,
-            };
+    if has_role("data") {
+        if let Some(single_band) = classify_single_band_asset(asset_key, asset) {
+            return single_band;
         }
     }
     StacParsedAssetKind::Other
 }
 
+fn classify_single_band_asset(asset_key: &str, asset: &StacAsset) -> Option<StacParsedAssetKind> {
+    if let Some(band) = asset
+        .eo_bands
+        .as_deref()
+        .and_then(|bands| (bands.len() == 1).then(|| &bands[0]))
+    {
+        let band_name = band
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| asset_key.to_owned());
+        return Some(StacParsedAssetKind::SingleBandCog {
+            band_name,
+            common_name: band.common_name.clone(),
+        });
+    }
+    if is_single_band_key(asset_key) {
+        return Some(StacParsedAssetKind::SingleBandCog {
+            band_name: asset_key.to_ascii_uppercase(),
+            common_name: None,
+        });
+    }
+    None
+}
+
 fn is_single_band_key(asset_key: &str) -> bool {
     let upper = asset_key.to_ascii_uppercase();
+    let prefix = upper.split('_').next().unwrap_or(upper.as_str());
     matches!(
-        upper.as_str(),
+        prefix,
         "B01"
             | "B02"
             | "B03"
@@ -636,6 +829,67 @@ fn is_single_band_key(asset_key: &str) -> bool {
             | "AOT"
             | "WVP"
     )
+}
+
+fn validate_known_filter_keys(filters: &Map<String, Value>) -> ProviderResult<()> {
+    for key in filters.keys() {
+        if !matches!(
+            key.as_str(),
+            "datetime" | "product_type" | "cloud_cover_lte" | "spacecraft" | "bbox"
+        ) {
+            return Err(stac_contract_error(
+                "CDSE_STAC_QUERY_INVALID",
+                "CDSE STAC 查询包含未声明的过滤条件",
+                "unknown_filter",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_stac_intersects_geometry(aoi: &Map<String, Value>) -> ProviderResult<Value> {
+    let geometry = authoritative_catalogue_geometry(aoi).ok_or_else(|| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC AOI 几何无效，无法归一化为权威 GeoJSON Geometry",
+            "aoi_geojson",
+        )
+    })?;
+    Ok(multipolygon_to_geojson_geometry(&geometry))
+}
+
+fn ring_to_geojson_coords(ring: &LineString<f64>) -> Vec<Value> {
+    ring.0
+        .iter()
+        .map(|coord| json!([coord.x, coord.y]))
+        .collect()
+}
+
+fn polygon_to_geojson_rings(polygon: &Polygon<f64>) -> Vec<Value> {
+    let mut rings = Vec::with_capacity(1 + polygon.interiors().len());
+    rings.push(Value::Array(ring_to_geojson_coords(polygon.exterior())));
+    for interior in polygon.interiors() {
+        rings.push(Value::Array(ring_to_geojson_coords(interior)));
+    }
+    rings
+}
+
+fn multipolygon_to_geojson_geometry(mp: &MultiPolygon<f64>) -> Value {
+    if mp.0.len() == 1 {
+        json!({
+            "type": "Polygon",
+            "coordinates": polygon_to_geojson_rings(&mp.0[0]),
+        })
+    } else {
+        let polygons: Vec<Value> =
+            mp.0.iter()
+                .map(|polygon| Value::Array(polygon_to_geojson_rings(polygon)))
+                .collect();
+        json!({
+            "type": "MultiPolygon",
+            "coordinates": polygons,
+        })
+    }
 }
 
 fn map_cdse_stac_collection(native_collection_id: &str) -> ProviderResult<&'static str> {
@@ -691,54 +945,165 @@ fn extract_bbox_filter(filters: &Map<String, Value>) -> ProviderResult<Option<[f
     Ok(Some(coords))
 }
 
-fn extract_datetime_interval(filters: &Map<String, Value>) -> Option<String> {
-    let start = filters
-        .get("start_time")
-        .or_else(|| filters.get("start"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let end = filters
-        .get("end_time")
-        .or_else(|| filters.get("end"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    match (start, end) {
-        (Some(start), Some(end)) => Some(format!("{start}/{end}")),
-        (Some(start), None) => Some(format!("{start}/..")),
-        (None, Some(end)) => Some(format!("../{end}")),
-        (None, None) => None,
+fn extract_datetime_interval(filters: &Map<String, Value>) -> ProviderResult<Option<String>> {
+    let Some(value) = filters.get("datetime") else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 时间过滤条件必须为包含 start/end 的对象",
+            "datetime",
+        ));
+    };
+    if object.len() != 2 || object.keys().any(|key| key != "start" && key != "end") {
+        return Err(stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 时间过滤条件必须仅包含 start 和 end",
+            "datetime",
+        ));
+    }
+    let start_raw = object.get("start").and_then(Value::as_str).ok_or_else(|| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 起始时间无效",
+            "datetime_start",
+        )
+    })?;
+    let end_raw = object.get("end").and_then(Value::as_str).ok_or_else(|| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 结束时间无效",
+            "datetime_end",
+        )
+    })?;
+    let (start_norm, start_time) = parse_strict_utc_rfc3339(start_raw).map_err(|_| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 起始时间必须为合法 RFC3339 UTC 时间",
+            "datetime_start",
+        )
+    })?;
+    let (end_norm, end_time) = parse_strict_utc_rfc3339(end_raw).map_err(|_| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 结束时间必须为合法 RFC3339 UTC 时间",
+            "datetime_end",
+        )
+    })?;
+    if start_time > end_time {
+        return Err(stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC 起始时间不能晚于结束时间",
+            "datetime_order",
+        ));
+    }
+    Ok(Some(format!("{start_norm}/{end_norm}")))
+}
+
+fn parse_strict_utc_rfc3339(value: &str) -> Result<(String, DateTime<chrono::FixedOffset>), ()> {
+    if value.contains('/') || value.chars().any(char::is_control) {
+        return Err(());
+    }
+    let local = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"))
+        .ok_or(())?;
+    let (_, time) = local.split_once('T').ok_or(())?;
+    if let Some((_, fraction)) = time.split_once('.') {
+        if !(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+    }
+    let parsed = DateTime::parse_from_rfc3339(value).map_err(|_| ())?;
+    if parsed.offset().local_minus_utc() != 0 {
+        return Err(());
+    }
+    Ok((parsed.to_rfc3339_opts(SecondsFormat::AutoSi, true), parsed))
+}
+
+fn extract_product_types(filters: &Map<String, Value>) -> ProviderResult<Vec<String>> {
+    let Some(value) = filters.get("product_type") else {
+        return Ok(Vec::new());
+    };
+    match value {
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(stac_contract_error(
+                    "CDSE_STAC_QUERY_INVALID",
+                    "CDSE STAC product_type 不能为空",
+                    "product_type",
+                ));
+            }
+            Ok(vec![trimmed.to_owned()])
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(stac_contract_error(
+                    "CDSE_STAC_QUERY_INVALID",
+                    "CDSE STAC product_type 数组不能为空",
+                    "product_type",
+                ));
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(stac_contract_error(
+                        "CDSE_STAC_QUERY_INVALID",
+                        "CDSE STAC product_type 数组元素必须为字符串",
+                        "product_type",
+                    ));
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(stac_contract_error(
+                        "CDSE_STAC_QUERY_INVALID",
+                        "CDSE STAC product_type 数组元素不能为空字符串",
+                        "product_type",
+                    ));
+                }
+                if !values.iter().any(|existing: &String| existing == trimmed) {
+                    values.push(trimmed.to_owned());
+                }
+            }
+            Ok(values)
+        }
+        _ => Err(stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC product_type 必须为字符串或字符串数组",
+            "product_type",
+        )),
     }
 }
 
-fn extract_product_types(filters: &Map<String, Value>) -> Vec<String> {
-    if let Some(array) = filters.get("product_types").and_then(Value::as_array) {
-        let values: Vec<String> = array
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        if !values.is_empty() {
-            return values;
-        }
+fn extract_spacecraft(
+    collection: &str,
+    filters: &Map<String, Value>,
+) -> ProviderResult<Vec<String>> {
+    let Some(value) = filters.get("spacecraft") else {
+        return Ok(Vec::new());
+    };
+    let platforms = match collection {
+        "sentinel-2-l2a" | "sentinel-2-l1c" => decode_sentinel2_spacecraft(Some(value)),
+        "sentinel-3-olci" => decode_sentinel3_spacecraft(Some(value)),
+        _ => Err("spacecraft_unsupported_for_collection"),
     }
-    filters
-        .get("product_type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|value| vec![value.to_owned()])
-        .unwrap_or_default()
+    .map_err(|reason| {
+        stac_contract_error(
+            "CDSE_STAC_QUERY_INVALID",
+            "CDSE STAC spacecraft 过滤条件无效",
+            reason,
+        )
+    })?;
+    Ok(platforms
+        .into_iter()
+        .map(|platform| platform.stac_name.to_ascii_lowercase())
+        .collect())
 }
 
 fn extract_cloud_cover_lte(filters: &Map<String, Value>) -> ProviderResult<Option<f64>> {
-    let Some(value) = filters
-        .get("max_cloud_cover")
-        .or_else(|| filters.get("cloud_cover_lte"))
-    else {
+    let Some(value) = filters.get("cloud_cover_lte") else {
         return Ok(None);
     };
     let Some(cloud) = value
@@ -748,7 +1113,7 @@ fn extract_cloud_cover_lte(filters: &Map<String, Value>) -> ProviderResult<Optio
         return Err(stac_contract_error(
             "CDSE_STAC_QUERY_INVALID",
             "CDSE STAC 云量阈值必须位于 0..=100",
-            "cloud_cover",
+            "cloud_cover_lte",
         ));
     };
     Ok(Some(cloud))
@@ -781,12 +1146,21 @@ mod tests {
             ]]),
         );
         let mut filters = Map::new();
-        filters.insert("start_time".to_owned(), json!("2026-01-01T00:00:00Z"));
-        filters.insert("end_time".to_owned(), json!("2026-01-31T23:59:59Z"));
-        filters.insert("product_type".to_owned(), json!("S2MSI2A"));
-        filters.insert("max_cloud_cover".to_owned(), json!(20.0));
+        filters.insert(
+            "datetime".to_owned(),
+            json!({
+                "start": "2026-01-01T00:00:00Z",
+                "end": "2026-01-31T23:59:59Z"
+            }),
+        );
+        filters.insert("product_type".to_owned(), json!(["S2MSI2A", "S2MSI1C"]));
+        filters.insert(
+            "spacecraft".to_owned(),
+            json!(["sentinel_2a", "sentinel_2b"]),
+        );
+        filters.insert("cloud_cover_lte".to_owned(), json!(20.0));
         CatalogSearchQuery {
-            logical_dataset: "sentinel2_l2a".to_owned(),
+            logical_dataset: "optical.sentinel-2.l2a".to_owned(),
             provider_id: "copernicus.dataspace.odata".to_owned(),
             native_collection_id: "SENTINEL-2".to_owned(),
             aoi_geojson: Some(aoi),
@@ -811,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn stac_backend_translates_polygon_intersects_and_cql2_filter() {
+    fn stac_backend_translates_canonical_query_including_spacecraft_and_feature_aoi() {
         let backend = StacCdseBackend::new(Duration::from_secs(15)).expect("stac backend");
         assert_eq!(backend.endpoint().as_str(), CDSE_STAC_SEARCH_ENDPOINT);
         let dyn_backend: &dyn CdseCatalogBackend = &backend;
@@ -822,12 +1196,33 @@ mod tests {
         assert!(caps.supports_single_band_cog_assets);
         assert!(caps.supports_thumbnail_assets);
 
-        let query = sample_query_with_polygon();
+        let mut query = sample_query_with_polygon();
+        query.aoi_geojson = Some(
+            json!({
+                "type": "Feature",
+                "properties": { "name": "beijing" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [116.2, 39.8],
+                        [116.6, 39.8],
+                        [116.6, 40.1],
+                        [116.2, 40.1],
+                        [116.2, 39.8]
+                    ]]
+                }
+            })
+            .as_object()
+            .expect("feature object")
+            .clone(),
+        );
         let request = backend
             .build_search_request(&query)
             .expect("stac request translation");
         assert_eq!(request.collections, vec!["sentinel-2-l2a".to_owned()]);
-        assert!(request.intersects.is_some());
+        let intersects = request.intersects.expect("normalized intersects geometry");
+        assert_eq!(intersects["type"], "Polygon");
+        assert!(intersects.get("properties").is_none());
         assert!(request.bbox.is_none());
         assert_eq!(
             request.datetime.as_deref(),
@@ -837,6 +1232,17 @@ mod tests {
         assert_eq!(request.filter_lang, Some(StacFilterLang::Cql2Json));
         let filter = request.filter.expect("cql2 filter");
         assert_eq!(filter["op"], "and");
+        let args = filter["args"].as_array().expect("and args");
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0]["op"], "in");
+        assert_eq!(args[0]["args"][0]["property"], "product:type");
+        assert_eq!(args[0]["args"][1], json!(["S2MSI2A", "S2MSI1C"]));
+        assert_eq!(args[1]["op"], "in");
+        assert_eq!(args[1]["args"][0]["property"], "platform");
+        assert_eq!(args[1]["args"][1], json!(["sentinel-2a", "sentinel-2b"]));
+        assert_eq!(args[2]["op"], "<=");
+        assert_eq!(args[2]["args"][0]["property"], "eo:cloud_cover");
+        assert_eq!(args[2]["args"][1], json!(20.0));
 
         let err = dyn_backend
             .search_all(&query, &|| false)
@@ -845,7 +1251,125 @@ mod tests {
     }
 
     #[test]
-    fn stac_item_asset_parser_classifies_single_band_cogs_and_thumbnails() {
+    fn stac_search_request_normalizes_feature_collection_aoi_to_multipolygon() {
+        let mut query = sample_query_with_polygon();
+        query.aoi_geojson = Some(
+            json!({
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[116.0, 39.5], [116.2, 39.5], [116.2, 39.7], [116.0, 39.7], [116.0, 39.5]]]
+                        }
+                    },
+                    {
+                        "type": "Feature",
+                        "properties": {},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[116.5, 40.0], [116.7, 40.0], [116.7, 40.2], [116.5, 40.2], [116.5, 40.0]]]
+                        }
+                    }
+                ]
+            })
+            .as_object()
+            .expect("feature collection")
+            .clone(),
+        );
+        let request = StacSearchRequest::from_catalog_query(&query).expect("normalized request");
+        let intersects = request.intersects.expect("normalized multipolygon");
+        assert_eq!(intersects["type"], "MultiPolygon");
+    }
+
+    #[test]
+    fn stac_search_request_fails_closed_on_invalid_filters_and_malformed_datetime() {
+        // Unknown / legacy flat filter keys must fail closed.
+        let mut unknown_filter = sample_query_with_polygon();
+        unknown_filter
+            .filters
+            .insert("start_time".to_owned(), json!("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            StacSearchRequest::from_catalog_query(&unknown_filter)
+                .expect_err("unknown filter must fail closed")
+                .code,
+            "CDSE_STAC_QUERY_INVALID"
+        );
+
+        // Inverted datetime range (start > end) must fail closed.
+        let mut inverted_datetime = sample_query_with_polygon();
+        inverted_datetime.filters.insert(
+            "datetime".to_owned(),
+            json!({
+                "start": "2026-02-01T00:00:00Z",
+                "end": "2026-01-01T00:00:00Z"
+            }),
+        );
+        assert_eq!(
+            StacSearchRequest::from_catalog_query(&inverted_datetime)
+                .expect_err("start > end must fail closed")
+                .code,
+            "CDSE_STAC_QUERY_INVALID"
+        );
+
+        // Slash injection or non-UTC offset in datetime must fail closed.
+        for bad_start in [
+            "2026-01-01T00:00:00Z/2026-01-02T00:00:00Z",
+            "2026-01-01T00:00:00+08:00",
+            "not-a-timestamp",
+        ] {
+            let mut bad_dt = sample_query_with_polygon();
+            bad_dt.filters.insert(
+                "datetime".to_owned(),
+                json!({
+                    "start": bad_start,
+                    "end": "2026-01-31T23:59:59Z"
+                }),
+            );
+            assert_eq!(
+                StacSearchRequest::from_catalog_query(&bad_dt)
+                    .expect_err("malformed datetime must fail closed")
+                    .code,
+                "CDSE_STAC_QUERY_INVALID"
+            );
+        }
+
+        // Dirty product_type values must fail closed instead of silently dropping.
+        for bad_product_type in [json!(123), json!([]), json!(["S2MSI2A", 42]), json!([""])] {
+            let mut bad_pt = sample_query_with_polygon();
+            bad_pt
+                .filters
+                .insert("product_type".to_owned(), bad_product_type);
+            assert_eq!(
+                StacSearchRequest::from_catalog_query(&bad_pt)
+                    .expect_err("dirty product_type must fail closed")
+                    .code,
+                "CDSE_STAC_QUERY_INVALID"
+            );
+        }
+
+        // Unknown spacecraft must fail closed.
+        let mut bad_sc = sample_query_with_polygon();
+        bad_sc
+            .filters
+            .insert("spacecraft".to_owned(), json!(["sentinel_9z"]));
+        assert_eq!(
+            StacSearchRequest::from_catalog_query(&bad_sc)
+                .expect_err("unknown spacecraft must fail closed")
+                .code,
+            "CDSE_STAC_QUERY_INVALID"
+        );
+    }
+
+    #[test]
+    fn stac_item_asset_parser_classifies_assets_and_enforces_href_security() {
+        let unsafe_http = format!("{}://example.test/assets/B02.tif", "http");
+        let unsafe_file = format!("{}:///tmp/fixture.txt", "file");
+        let unsafe_script = format!("{}:void(0)", "javascript");
+        let unsafe_creds = format!("https://{}:{}@example.test/assets/B03.tif", "u", "p");
+        let unsafe_bucket = format!("{}://other-bucket/Sentinel-2/B04.tif", "s3");
         let item: StacItem = serde_json::from_value(json!({
             "id": "S2A_MSIL2A_20260110T030001_N0511_R032_T50TMK_20260110T060000",
             "collection": "sentinel-2-l2a",
@@ -865,11 +1389,17 @@ mod tests {
                     "roles": ["visual"],
                     "gsd": 10.0
                 },
-                "B04_10m": {
-                    "href": "https://example.test/assets/B04.tif",
+                "TCI_60m": {
+                    "href": "s3://eodata/Sentinel-2/MSI/L2A/TCI_60m.jp2",
+                    "type": "image/jp2",
+                    "roles": ["visual", "overview"],
+                    "gsd": 60.0
+                },
+                "B04_60m": {
+                    "href": "https://example.test/assets/B04_60m.tif",
                     "type": "image/tiff; application=geotiff; profile=cloud-optimized",
-                    "roles": ["data"],
-                    "gsd": 10.0,
+                    "roles": ["data", "overview"],
+                    "gsd": 60.0,
                     "eo:bands": [{ "name": "B04", "common_name": "red" }]
                 },
                 "B08": {
@@ -881,6 +1411,30 @@ mod tests {
                 "product": {
                     "href": "https://example.test/archive/product.zip",
                     "type": "application/zip",
+                    "roles": ["data"]
+                },
+                "unsafe_http": {
+                    "href": unsafe_http,
+                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                    "roles": ["data"]
+                },
+                "unsafe_file": {
+                    "href": unsafe_file,
+                    "type": "text/plain",
+                    "roles": ["metadata"]
+                },
+                "unsafe_js": {
+                    "href": unsafe_script,
+                    "roles": ["thumbnail"]
+                },
+                "unsafe_creds": {
+                    "href": unsafe_creds,
+                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                    "roles": ["data"]
+                },
+                "unsafe_s3_bucket": {
+                    "href": unsafe_bucket,
+                    "type": "image/tiff; application=geotiff; profile=cloud-optimized",
                     "roles": ["data"]
                 }
             }
@@ -894,14 +1448,23 @@ mod tests {
         assert!(parsed.iter().any(|asset| {
             asset.asset_key == "TCI_10m" && asset.kind == StacParsedAssetKind::VisualRgbCog
         }));
-        assert!(parsed.iter().any(|asset| {
-            asset.asset_key == "B04_10m"
-                && asset.kind
-                    == StacParsedAssetKind::SingleBandCog {
-                        band_name: "B04".to_owned(),
-                        common_name: Some("red".to_owned()),
-                    }
-        }));
+        assert!(
+            parsed.iter().any(|asset| {
+                asset.asset_key == "TCI_60m" && asset.kind == StacParsedAssetKind::VisualRgbCog
+            }),
+            "downsampled visual COG with overview role must remain VisualRgbCog"
+        );
+        assert!(
+            parsed.iter().any(|asset| {
+                asset.asset_key == "B04_60m"
+                    && asset.kind
+                        == StacParsedAssetKind::SingleBandCog {
+                            band_name: "B04".to_owned(),
+                            common_name: Some("red".to_owned()),
+                        }
+            }),
+            "downsampled single-band COG with overview role must remain SingleBandCog"
+        );
         assert!(parsed.iter().any(|asset| {
             asset.asset_key == "B08"
                 && asset.kind
@@ -913,38 +1476,137 @@ mod tests {
         assert!(parsed.iter().any(|asset| {
             asset.asset_key == "product" && asset.kind == StacParsedAssetKind::Archive
         }));
+        for rejected in [
+            "unsafe_http",
+            "unsafe_file",
+            "unsafe_js",
+            "unsafe_creds",
+            "unsafe_s3_bucket",
+        ] {
+            assert!(
+                !parsed.iter().any(|asset| asset.asset_key == rejected),
+                "unsafe asset {rejected} must be rejected"
+            );
+        }
     }
 
     #[test]
-    fn stac_search_response_extracts_next_token_from_post_body_or_href() {
+    fn stac_search_response_validates_next_token_origin_relative_href_and_bounds() {
+        // Default base endpoint accepts same-origin POST body token.
         let post_response: StacSearchResponse = serde_json::from_value(json!({
             "features": [],
             "numberMatched": 250,
             "numberReturned": 0,
             "links": [{
                 "rel": "next",
-                "href": "https://example.test/v1/search",
+                "href": CDSE_STAC_SEARCH_ENDPOINT,
                 "method": "POST",
                 "body": { "token": "next-cursor-42" }
             }]
         }))
         .expect("post response");
         assert_eq!(
-            post_response.next_page_token().as_deref(),
+            post_response
+                .next_page_token(None)
+                .expect("valid post token")
+                .as_deref(),
             Some("next-cursor-42")
         );
 
-        let get_response: StacSearchResponse = serde_json::from_value(json!({
+        // Relative href resolves against base endpoint and extracts query token.
+        let relative_get: StacSearchResponse = serde_json::from_value(json!({
             "features": [],
             "links": [{
                 "rel": "next",
-                "href": "https://example.test/v1/search?token=get-cursor-7"
+                "href": "/v1/search?token=get-cursor-7"
             }]
         }))
-        .expect("get response");
+        .expect("relative get response");
         assert_eq!(
-            get_response.next_page_token().as_deref(),
+            relative_get
+                .next_page_token(None)
+                .expect("valid relative get token")
+                .as_deref(),
             Some("get-cursor-7")
+        );
+
+        // Cross-origin, non-HTTPS, or credentialed href must fail closed.
+        let cross_origin = format!("https://{}/v1/search?token=stolen", "other.test");
+        let downgrade_http = format!(
+            "{}://stac.dataspace.copernicus.eu/v1/search?token=downgrade",
+            "http"
+        );
+        let embedded_creds = format!(
+            "https://{}:{}@stac.dataspace.copernicus.eu/v1/search?token=creds",
+            "u", "p"
+        );
+        for bad_href in [cross_origin, downgrade_http, embedded_creds] {
+            let bad_origin: StacSearchResponse = serde_json::from_value(json!({
+                "features": [],
+                "links": [{ "rel": "next", "href": bad_href }]
+            }))
+            .expect("bad origin response");
+            assert_eq!(
+                bad_origin
+                    .next_page_token(None)
+                    .expect_err("unsafe next href must fail closed")
+                    .code,
+                "CDSE_STAC_CURSOR_INVALID"
+            );
+        }
+
+        // Multiple conflicting rel="next" links must fail closed.
+        let duplicate_next: StacSearchResponse = serde_json::from_value(json!({
+            "features": [],
+            "links": [
+                { "rel": "next", "href": "/v1/search?token=a" },
+                { "rel": "next", "href": "/v1/search?token=b" }
+            ]
+        }))
+        .expect("duplicate next");
+        assert_eq!(
+            duplicate_next
+                .next_page_token(None)
+                .expect_err("multiple next links must fail closed")
+                .code,
+            "CDSE_STAC_CURSOR_INVALID"
+        );
+
+        // Oversized token (> 4096 bytes) and control characters must fail closed.
+        let oversized: StacSearchResponse = serde_json::from_value(json!({
+            "features": [],
+            "links": [{
+                "rel": "next",
+                "href": CDSE_STAC_SEARCH_ENDPOINT,
+                "method": "POST",
+                "body": { "token": "a".repeat(CDSE_STAC_MAX_PAGE_TOKEN_BYTES + 1) }
+            }]
+        }))
+        .expect("oversized token");
+        assert_eq!(
+            oversized
+                .next_page_token(None)
+                .expect_err("oversized token must fail closed")
+                .code,
+            "CDSE_STAC_CURSOR_INVALID"
+        );
+
+        let control_char: StacSearchResponse = serde_json::from_value(json!({
+            "features": [],
+            "links": [{
+                "rel": "next",
+                "href": CDSE_STAC_SEARCH_ENDPOINT,
+                "method": "POST",
+                "body": { "token": "bad\r\ntoken" }
+            }]
+        }))
+        .expect("control char token");
+        assert_eq!(
+            control_char
+                .next_page_token(None)
+                .expect_err("control char token must fail closed")
+                .code,
+            "CDSE_STAC_CURSOR_INVALID"
         );
     }
 }

@@ -285,7 +285,7 @@ const SENTINEL3_PLATFORMS: [Sentinel2Platform; 2] = [
     },
 ];
 
-fn decode_sentinel3_spacecraft(
+pub(super) fn decode_sentinel3_spacecraft(
     value: Option<&Value>,
 ) -> Result<Vec<Sentinel2Platform>, &'static str> {
     let Some(value) = value else {

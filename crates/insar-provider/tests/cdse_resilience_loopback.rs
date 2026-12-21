@@ -13,33 +13,60 @@ use url::Url;
 struct ScriptedODataServer {
     endpoint: Url,
     requests: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl ScriptedODataServer {
     fn new(responses: Vec<(Duration, Vec<u8>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking loopback listener");
         let addr = listener.local_addr().expect("loopback addr");
         let endpoint = Url::parse(&format!("http://{addr}/odata/v1/")).expect("loopback url");
         let requests = Arc::new(AtomicUsize::new(0));
         let requests_clone = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            for (delay, raw_response) in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                requests_clone.fetch_add(1, Ordering::SeqCst);
-                let _ = drain_http_request(&mut stream);
-                if !delay.is_zero() {
-                    thread::sleep(delay);
+            let mut index = 0;
+            while index < responses.len() && !stop_worker.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        requests_clone.fetch_add(1, Ordering::SeqCst);
+                        let _ = drain_http_request(&mut stream);
+                        let (delay, raw_response) = &responses[index];
+                        if !delay.is_zero() {
+                            let deadline = std::time::Instant::now() + *delay;
+                            while !stop_worker.load(Ordering::Acquire) {
+                                let now = std::time::Instant::now();
+                                if now >= deadline {
+                                    break;
+                                }
+                                let remaining = deadline.saturating_duration_since(now);
+                                thread::sleep(remaining.min(Duration::from_millis(10)));
+                            }
+                        }
+                        if stop_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.write_all(raw_response);
+                        let _ = stream.flush();
+                        index += 1;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
                 }
-                let _ = stream.write_all(&raw_response);
-                let _ = stream.flush();
             }
         });
         Self {
             endpoint,
             requests,
+            stop,
             handle: Some(handle),
         }
     }
@@ -53,6 +80,7 @@ impl ScriptedODataServer {
     }
 
     fn finish(mut self) -> usize {
+        self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -62,6 +90,7 @@ impl ScriptedODataServer {
 
 impl Drop for ScriptedODataServer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -313,15 +342,49 @@ fn cdse_odata_distinguishes_genuine_empty_results_from_503_and_timeout() {
 
 #[test]
 fn cdse_odata_multipage_page_two_failure_is_never_marked_complete() {
+    struct StopOnDrop {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    listener
+        .set_nonblocking(true)
+        .expect("configure nonblocking multipage listener");
     let addr = listener.local_addr().expect("loopback addr");
     let endpoint = Url::parse(&format!("http://{addr}/odata/v1/")).expect("loopback url");
     let origin = format!("http://{addr}");
     let page2_503 = http_response("503 Service Unavailable", &[("Retry-After", "5")], b"{}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+
+    let accept_next = |listener: &TcpListener, stop_flag: &AtomicBool| -> Option<TcpStream> {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    };
 
     let server_handle = thread::spawn(move || {
         // Page 1: echo the incoming query scope with $skip=1 so OData continuation validation passes.
-        if let Ok((mut stream, _)) = listener.accept() {
+        if let Some(mut stream) = accept_next(&listener, &stop_worker) {
             let req = drain_http_request(&mut stream);
             let req_str = String::from_utf8_lossy(&req);
             let target = req_str
@@ -356,12 +419,16 @@ fn cdse_odata_multipage_page_two_failure_is_never_marked_complete() {
             let _ = stream.flush();
         }
         // Page 2: fail with 503 maintenance.
-        if let Ok((mut stream, _)) = listener.accept() {
+        if let Some(mut stream) = accept_next(&listener, &stop_worker) {
             let _ = drain_http_request(&mut stream);
             let _ = stream.write_all(&page2_503);
             let _ = stream.flush();
         }
     });
+    let _server_guard = StopOnDrop {
+        stop,
+        handle: Some(server_handle),
+    };
 
     let client =
         LoopbackODataClient::new(endpoint.as_str(), Duration::from_secs(2)).expect("client");
@@ -370,5 +437,4 @@ fn cdse_odata_multipage_page_two_failure_is_never_marked_complete() {
         .expect_err("page 2 failure must fail and never return a complete result");
     assert_eq!(err.code, "CDSE_ODATA_HTTP_SERVER");
     assert_eq!(err.debug_context.get("status_code"), Some(&json!(503)));
-    server_handle.join().expect("join server");
 }

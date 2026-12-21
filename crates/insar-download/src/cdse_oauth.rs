@@ -1188,53 +1188,101 @@ mod tests {
         );
     }
 
-    fn spawn_oauth_loopback(responses: Vec<Vec<u8>>) -> (Url, std::thread::JoinHandle<usize>) {
+    struct OAuthLoopbackServer {
+        endpoint: Url,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<usize>>,
+    }
+
+    impl OAuthLoopbackServer {
+        fn endpoint(&self) -> Url {
+            self.endpoint.clone()
+        }
+
+        fn finish(mut self) -> usize {
+            self.stop.store(true, Ordering::Release);
+            self.handle
+                .take()
+                .expect("oauth loopback handle")
+                .join()
+                .expect("join oauth server")
+        }
+    }
+
+    impl Drop for OAuthLoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_oauth_loopback(responses: Vec<Vec<u8>>) -> OAuthLoopbackServer {
         use std::io::{Read, Write};
         use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind oauth loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking oauth loopback");
         let addr = listener.local_addr().expect("oauth loopback addr");
         let endpoint = Url::parse(&format!(
             "http://{addr}/auth/realms/CDSE/protocol/openid-connect/token"
         ))
         .expect("oauth loopback url");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             let mut count = 0usize;
-            for raw in responses {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
-                };
-                count += 1;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut req = Vec::new();
-                let mut chunk = [0_u8; 1024];
-                while let Ok(read) = stream.read(&mut chunk) {
-                    if read == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&chunk[..read]);
-                    if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&req[..end]);
-                        let content_len = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (k, v) = line.split_once(':')?;
-                                k.eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        if req.len() >= end + 4 + content_len {
-                            break;
+            let mut index = 0usize;
+            while index < responses.len() && !stop_worker.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        count += 1;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req = Vec::new();
+                        let mut chunk = [0_u8; 1024];
+                        while let Ok(read) = stream.read(&mut chunk) {
+                            if read == 0 {
+                                break;
+                            }
+                            req.extend_from_slice(&chunk[..read]);
+                            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&req[..end]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req.len() >= end + 4 + content_len {
+                                    break;
+                                }
+                            }
                         }
+                        let _ = stream.write_all(&responses[index]);
+                        let _ = stream.flush();
+                        index += 1;
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
                 }
-                let _ = stream.write_all(&raw);
-                let _ = stream.flush();
             }
             count
         });
-        (endpoint, handle)
+        OAuthLoopbackServer {
+            endpoint,
+            stop,
+            handle: Some(handle),
+        }
     }
 
     fn oauth_http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -1259,7 +1307,7 @@ mod tests {
             "expires_in": 600
         }))
         .expect("serialize fixture token payload");
-        let (endpoint, server) = spawn_oauth_loopback(vec![
+        let server = spawn_oauth_loopback(vec![
             oauth_http_response(
                 "503 Service Unavailable",
                 &[("Retry-After", "30")],
@@ -1272,7 +1320,8 @@ mod tests {
                 b"{\"error\":\"maintenance\"}",
             ),
         ]);
-        let http_endpoint = Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(endpoint).unwrap());
+        let http_endpoint =
+            Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(server.endpoint()).unwrap());
         let session = CdseOAuthSession::new(
             ProviderNetworkPolicy::direct(),
             http_endpoint,
@@ -1303,12 +1352,12 @@ mod tests {
             .expect_err("503 refresh");
         assert_eq!(refresh_err, CdseAuthError::Transport);
         assert_ne!(refresh_err, CdseAuthError::Rejected);
-        assert_eq!(server.join().expect("join oauth server"), 3);
+        assert_eq!(server.finish(), 3);
     }
 
     #[test]
     fn cdse_oauth_401_and_403_fail_immediately_without_retry_and_redact_secrets() {
-        let (endpoint, server) = spawn_oauth_loopback(vec![
+        let server = spawn_oauth_loopback(vec![
             oauth_http_response(
                 "401 Unauthorized",
                 &[],
@@ -1320,7 +1369,8 @@ mod tests {
                 b"{\"error\":\"access_denied\",\"token\":\"fixture-token-should-not-leak\"}",
             ),
         ]);
-        let http_endpoint = Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(endpoint).unwrap());
+        let http_endpoint =
+            Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(server.endpoint()).unwrap());
         let session = CdseOAuthSession::new(
             ProviderNetworkPolicy::direct(),
             http_endpoint,
@@ -1338,10 +1388,6 @@ mod tests {
         assert_eq!(err_403, CdseAuthError::Rejected);
         assert!(!format!("{err_403:?} {err_403}").contains("fixture-token-should-not-leak"));
 
-        assert_eq!(
-            server.join().expect("join oauth server"),
-            2,
-            "401/403 must not retry"
-        );
+        assert_eq!(server.finish(), 2, "401/403 must not retry");
     }
 }
