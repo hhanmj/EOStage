@@ -29,10 +29,12 @@ import {
 
 export interface SharedMapLibreViewProps {
   basemapKey: string;
+  basemapVisible?: boolean;
   tiandituToken?: string;
   projection?: MapLibreProjectionType;
   placeLabelMode?: PlaceLabelMode;
   terrainEnabled?: boolean;
+  minTerrainZoom?: number;
   allowGcj02Protocol?: boolean;
   initialBbox?: Bbox | null;
   minHeight?: number;
@@ -54,10 +56,12 @@ export interface SharedMapLibreViewProps {
  */
 export function SharedMapLibreView({
   basemapKey,
+  basemapVisible = true,
   tiandituToken = "",
   projection = "mercator",
   placeLabelMode = "off",
   terrainEnabled = false,
+  minTerrainZoom,
   allowGcj02Protocol = false,
   initialBbox = null,
   minHeight,
@@ -76,6 +80,8 @@ export function SharedMapLibreView({
   const styleReadyRef = useRef(false);
   const projectionRef = useRef<MapLibreProjectionType>(projection);
   const terrainRef = useRef(terrainEnabled);
+  const minTerrainZoomRef = useRef(minTerrainZoom);
+  const basemapVisibleRef = useRef(basemapVisible);
   const placeLabelModeRef = useRef<PlaceLabelMode>(placeLabelMode);
   const basemapKeyRef = useRef(basemapKey);
   const onMapReadyRef = useRef(onMapReady);
@@ -87,6 +93,8 @@ export function SharedMapLibreView({
 
   projectionRef.current = projection;
   terrainRef.current = terrainEnabled;
+  minTerrainZoomRef.current = minTerrainZoom;
+  basemapVisibleRef.current = basemapVisible;
   placeLabelModeRef.current = placeLabelMode;
   basemapKeyRef.current = basemapKey;
   onMapReadyRef.current = onMapReady;
@@ -128,9 +136,13 @@ export function SharedMapLibreView({
           hillshadeLayerId: "globe-hillshade",
           switchProjection,
           reducedMotion,
+          minTerrainZoom: minTerrainZoomRef.current,
         });
         if (projectionRef.current === "globe" && typeof map.setSky === "function") {
           map.setSky(GLOBE_SKY);
+        }
+        if (map.getLayer("globe-basemap")) {
+          map.setLayoutProperty("globe-basemap", "visibility", basemapVisibleRef.current ? "visible" : "none");
         }
       } catch {
         // Projection/terrain transitions must fail softly inside degraded WebGL environments.
@@ -249,7 +261,7 @@ export function SharedMapLibreView({
   useEffect(() => {
     if (!mapApi || !styleReadyRef.current) return;
     syncGuardrails(mapApi, true);
-  }, [mapApi, projection, terrainEnabled, syncGuardrails]);
+  }, [mapApi, projection, terrainEnabled, basemapVisible, syncGuardrails]);
 
   useEffect(() => {
     if (!mapApi || !styleVersion || !styleReadyRef.current) return;
@@ -263,10 +275,22 @@ export function SharedMapLibreView({
       if (!mapApi.getLayer(layerId)) continue;
       mapApi.setLayoutProperty(layerId, "visibility", effectiveMode === mode ? "visible" : "none");
     }
-    onStyleReadyRef.current?.(mapApi, styleVersion);
   }, [mapApi, styleVersion, placeLabelMode, basemapKey]);
 
+  useEffect(() => {
+    if (!mapApi || !styleVersion || !styleReadyRef.current) return;
+    onStyleReadyRef.current?.(mapApi, styleVersion);
+  }, [mapApi, styleVersion]);
+
   const resize = useCallback(() => {
+    const el = containerRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      // Guard against hidden session containers (display:none -> 0x0) causing WebGL 0x0 resize glitches.
+      if (rect.width === 0 && rect.height === 0 && el.clientWidth === 0 && el.clientHeight === 0) {
+        return;
+      }
+    }
     mapApi?.resize();
   }, [mapApi]);
   useDeferredMapResize(mapApi, resize, resizeSuspended);

@@ -42,10 +42,10 @@ test("desktop-controlled Preview data URLs expose only the bounded save action",
 });
 
 test("WorkbenchMap projects only reviewed geographic Preview below vector layers", () => {
-  assert.match(mapSource, /ImageOverlay/);
+  assert.match(mapSource, /<WorkbenchGlobeMap\b/);
   assert.match(mapSource, /preview\?: PreviewRuntimeState/);
   assert.match(mapSource, /previewBbox/);
-  assert.match(mapSource, /MAP_TILE_Z_INDEX\.preview/);
+  assert.match(mapSource, /globeLayers/);
   assert.match(mapSource, /activePreviewProductKey/);
   assert.doesNotMatch(mapSource, /<MapPreviewPanel/);
   assert.doesNotMatch(mapSource, /onClosePreview/);

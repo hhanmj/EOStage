@@ -35,6 +35,7 @@ export interface AoiCommitCallbacks {
   onPointDraw?: (lat: number, lng: number) => void;
   onAreaChange?: (areaSqKm: number) => void;
   onModeChange?: (mode: AoiInteractionMode) => void;
+  onCancel?: () => void;
 }
 
 export interface AoiStateSnapshot {
@@ -660,6 +661,7 @@ export function attachAoiDrawController(
     legacyPointMode?: boolean;
     callbacks: AoiCommitCallbacks;
     isStyleReady: () => boolean;
+    isInteractive?: () => boolean;
   },
 ): AttachedAoiController {
   let legacyPointMode = Boolean(options.legacyPointMode);
@@ -807,6 +809,7 @@ export function attachAoiDrawController(
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (options.isInteractive && !options.isInteractive()) return;
     if (event.key === "Escape") {
       // Only consume Escape while an in-flight sketch/drag is active so idle
       // maps allow parent modals to close normally.
@@ -819,6 +822,7 @@ export function attachAoiDrawController(
         map.getCanvas().style.cursor = "grab";
       }
       syncVisuals();
+      options.callbacks.onCancel?.();
     } else if (event.key === "Enter" && machine.getMode() === "draw_poly" && machine.hasActiveTransient()) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -829,6 +833,7 @@ export function attachAoiDrawController(
   };
 
   const onWindowRelease = (event: Event) => {
+    if (options.isInteractive && !options.isInteractive()) return;
     if (!machine.isDragging()) return;
     if (event.type !== "blur") {
       const target = event.target;

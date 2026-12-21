@@ -14,11 +14,13 @@ export function shouldEnableTerrain(opts: {
   projection: MapLibreProjectionType;
   terrainRequested: boolean;
   zoom: number;
+  minTerrainZoom?: number;
 }): boolean {
   if (!opts.terrainRequested) return false;
   if (opts.projection === "mercator") return false;
   if (!Number.isFinite(opts.zoom)) return false;
-  return opts.zoom >= GLOBE_TERRAIN_MIN_ZOOM;
+  const threshold = opts.minTerrainZoom ?? GLOBE_TERRAIN_MIN_ZOOM;
+  return opts.zoom >= threshold;
 }
 
 export function shouldResetPitchForLowZoomGlobe(opts: {
@@ -45,7 +47,7 @@ export type MapLibreGuardrailTarget = {
 /**
  * Applies EOStage's MapLibre 2D/3D guardrails on a single map instance:
  * - seamless `mercator` <-> `globe` switching via `setProjection`
- * - auto-disable 3D terrain when `zoom < 9` in globe mode (or in mercator)
+ * - auto-disable 3D terrain when `zoom < minTerrainZoom` in globe mode (or in mercator)
  * - smooth pitch reset when entering low-zoom globe (always preserving `bearing`!)
  */
 export function applyProjectionGuardrails(
@@ -57,6 +59,7 @@ export function applyProjectionGuardrails(
     hillshadeLayerId?: string;
     switchProjection?: boolean;
     reducedMotion?: boolean;
+    minTerrainZoom?: number;
   },
 ): { terrainActive: boolean; pitchReset: boolean } {
   if (opts.switchProjection && typeof map.setProjection === "function") {
@@ -68,6 +71,7 @@ export function applyProjectionGuardrails(
     projection: opts.projection,
     terrainRequested: opts.terrainRequested,
     zoom,
+    minTerrainZoom: opts.minTerrainZoom,
   });
   if (typeof map.setTerrain === "function") {
     map.setTerrain(
@@ -81,11 +85,13 @@ export function applyProjectionGuardrails(
       terrainActive ? "visible" : "none",
     );
   }
-  const pitchReset = shouldResetPitchForLowZoomGlobe({
-    projection: opts.projection,
-    zoom,
-    pitch,
-  });
+  const pitchReset =
+    shouldResetPitchForLowZoomGlobe({
+      projection: opts.projection,
+      zoom,
+      pitch,
+    })
+    || (opts.projection === "mercator" && Number.isFinite(pitch) && pitch > 1);
   if (pitchReset && typeof map.easeTo === "function") {
     map.easeTo({
       pitch: 0,

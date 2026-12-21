@@ -481,7 +481,7 @@ test("B5/B6/B8: basemap loading pill sits above bottom-left coordinates and sour
 
   assert.ok(view.getByTestId("btn-toggle-geodata-raster-overlay"));
   assert.ok(view.getByText("GEE：共检索匹配 20 项"));
-  assert.ok(view.container.querySelector(".aoi-overlay-halo"), "bound AOI polygon renders on map");
+  assert.ok(view.container.querySelector('[data-aoi-present="true"]'), "bound AOI polygon renders on map");
 
   const coordBefore = view.getByTestId("map-coordinate-overlay").textContent;
   assert.match(coordBefore ?? "", /104\.0800,\s*30\.6200/);
@@ -490,7 +490,7 @@ test("B5/B6/B8: basemap loading pill sits above bottom-left coordinates and sour
 
   assert.equal(view.queryByTestId("btn-toggle-geodata-raster-overlay"), null, "previous source raster preview cleared");
   assert.equal(view.queryByText("GEE：共检索匹配 20 项"), null, "previous source notice cleared");
-  assert.ok(view.container.querySelector(".aoi-overlay-halo"), "bound AOI polygon remains rendered after source switch");
+  assert.ok(view.container.querySelector('[data-aoi-present="true"]'), "bound AOI polygon remains rendered after source switch");
 
   const coordAfter = view.getByTestId("map-coordinate-overlay").textContent;
   assert.equal(coordAfter, coordBefore, "map center and zoom stay locked across source switch");
@@ -1425,15 +1425,15 @@ test("quick filter filters map footprints in lockstep and static JRC GSW hides t
 
   // All 2 footprints appear in map initially (outside/inside declutter)
   await waitFor(() => {
-    const initialFootprints = view.container.querySelectorAll("path.scene-footprint");
-    assert.equal(initialFootprints.length, 2, "expected 2 initial footprints on map");
+    const mapRoot = view.container.querySelector("[data-scene-count]");
+    assert.equal(mapRoot?.getAttribute("data-scene-count"), "2", "expected 2 initial footprints on map");
   });
 
   // Activate Free filter -> map footprints must filter down to 1 matching scene
   fireEvent.click(within(view.getByTestId("result-quick-filter-declass:free")).getByText(/Free/));
   await waitFor(() => {
-    const filteredFootprints = view.container.querySelectorAll("path.scene-footprint");
-    assert.equal(filteredFootprints.length, 1, "expected only 1 footprint on map after Free filter");
+    const mapRoot = view.container.querySelector("[data-scene-count]");
+    assert.equal(mapRoot?.getAttribute("data-scene-count"), "1", "expected only 1 footprint on map after Free filter");
   });
   view.unmount();
 

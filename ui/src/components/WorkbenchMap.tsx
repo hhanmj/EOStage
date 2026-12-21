@@ -3660,6 +3660,21 @@ function WorkbenchMapComponent({
   );
   const [globeZoomControls, setGlobeZoomControls] = useState<GlobeZoomControls | null>(null);
   const [globeStatus, setGlobeStatus] = useState<GlobeMapStatus | null>(null);
+  const fallbackGlobeStatus = useMemo<GlobeMapStatus>(() => {
+    const centerLng = (displayFitBbox.west + displayFitBbox.east) / 2;
+    const centerLat = (displayFitBbox.south + displayFitBbox.north) / 2;
+    const lat = Number.isFinite(centerLat) ? centerLat : 0;
+    const lng = Number.isFinite(centerLng) ? centerLng : 0;
+    const zoom = 4;
+    return {
+      center: [lng, lat],
+      zoom,
+      pitch: 0,
+      bearing: 0,
+      resolution: metersPerPixel(lat, zoom, 512),
+    };
+  }, [displayFitBbox]);
+  const activeGlobeStatus = globeStatus ?? fallbackGlobeStatus;
   const [leafletScaleResolution, setLeafletScaleResolution] = useState(0);
   const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
   const [uncontrolledTerrainEnabled, setUncontrolledTerrainEnabled] = useState(true);
@@ -3678,7 +3693,9 @@ function WorkbenchMapComponent({
     onClearLayers();
   }, [onClearLayers]);
   const globeBasemapKey = effectiveLayerKey;
-  const globeBasemapFallback = resolveGlobeBasemap(globeBasemapKey) !== globeBasemapKey;
+  // PR2 unified MapLibre engine supports all 17 basemaps (including GCJ-02 via gcj02://) in 2D and 3D.
+  const globeBasemapFallback = false;
+  const [editingVertices, setEditingVertices] = useState(false);
   const [layersOpen, setLayersOpen] = useState(false);
   const [localGeodataRasterOverlay, setLocalGeodataRasterOverlay] =
     useState<GeodataRasterOverlaySpec | null>(null);
@@ -3689,16 +3706,20 @@ function WorkbenchMapComponent({
       setGeodataOverlayVisible(true);
     }
   }, [geodataRasterOverlay]);
+  useEffect(() => {
+    if (drawActive) setEditingVertices(false);
+  }, [drawActive]);
+  useEffect(() => {
+    if (!aoiBbox && !aoiGeometry) setEditingVertices(false);
+  }, [aoiBbox, aoiGeometry]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
   const geeLayerSnap = useSyncExternalStore(
     subscribeGeeLayerStore,
     getGeeLayerStoreSnapshot,
     getGeeLayerStoreSnapshot,
   );
-  const hasVisibleGeeRasterOverlay = geeLayerSnap.layers.some((layer) => layer.visible);
-  const hasGlobeGeeConflict = globeMode && (
-    hasVisibleGeeRasterOverlay || Boolean(swipeLeftLayer || swipeRightLayer)
-  );
+  // PR2 unified WebGL scissor swipe + MapLibre GEE layers work in both 2D and 3D.
+  const hasGlobeGeeConflict = false;
 
   // ------------------------------------------------------------------
   // Unified GIS Layer Store (production Variant A backing model)
@@ -4192,27 +4213,34 @@ function WorkbenchMapComponent({
   const scheduleSceneTooltip = useCallback((next: SceneTooltipState) => {
     pendingSceneTooltipRef.current = next;
     if (sceneTooltipFrameRef.current !== null) return;
-    sceneTooltipFrameRef.current = window.requestAnimationFrame(() => {
+    const flush = () => {
       sceneTooltipFrameRef.current = null;
       const pending = pendingSceneTooltipRef.current;
       pendingSceneTooltipRef.current = null;
       if (pending) setSceneTooltip(pending);
-    });
+    };
+    sceneTooltipFrameRef.current = typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(flush)
+      : window.setTimeout(flush, 0);
   }, []);
   const scheduleAoiTooltip = useCallback((next: AoiTooltipState) => {
     pendingAoiTooltipRef.current = next;
     if (aoiTooltipFrameRef.current !== null) return;
-    aoiTooltipFrameRef.current = window.requestAnimationFrame(() => {
+    const flush = () => {
       aoiTooltipFrameRef.current = null;
       const pending = pendingAoiTooltipRef.current;
       pendingAoiTooltipRef.current = null;
       if (pending) setAoiTooltip(pending);
-    });
+    };
+    aoiTooltipFrameRef.current = typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame(flush)
+      : window.setTimeout(flush, 0);
   }, []);
   const hideSceneTooltip = useCallback(() => {
     pendingSceneTooltipRef.current = null;
     if (sceneTooltipFrameRef.current !== null) {
-      window.cancelAnimationFrame(sceneTooltipFrameRef.current);
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(sceneTooltipFrameRef.current);
+      else window.clearTimeout(sceneTooltipFrameRef.current);
       sceneTooltipFrameRef.current = null;
     }
     setSceneTooltip(null);
@@ -4220,14 +4248,21 @@ function WorkbenchMapComponent({
   const hideAoiTooltip = useCallback(() => {
     pendingAoiTooltipRef.current = null;
     if (aoiTooltipFrameRef.current !== null) {
-      window.cancelAnimationFrame(aoiTooltipFrameRef.current);
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(aoiTooltipFrameRef.current);
+      else window.clearTimeout(aoiTooltipFrameRef.current);
       aoiTooltipFrameRef.current = null;
     }
     setAoiTooltip(null);
   }, []);
   useEffect(() => () => {
-    if (sceneTooltipFrameRef.current !== null) window.cancelAnimationFrame(sceneTooltipFrameRef.current);
-    if (aoiTooltipFrameRef.current !== null) window.cancelAnimationFrame(aoiTooltipFrameRef.current);
+    if (sceneTooltipFrameRef.current !== null) {
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(sceneTooltipFrameRef.current);
+      else window.clearTimeout(sceneTooltipFrameRef.current);
+    }
+    if (aoiTooltipFrameRef.current !== null) {
+      if (typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(aoiTooltipFrameRef.current);
+      else window.clearTimeout(aoiTooltipFrameRef.current);
+    }
   }, []);
   const onSceneSelectRef = useRef(onSceneSelect);
   useEffect(() => {
@@ -4838,7 +4873,6 @@ function WorkbenchMapComponent({
       : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
     : tileUrlWithUserToken(layer.url, effectiveToken);
   const effectiveBaseSubdomains = isCartoLayer && cartoFallbackActive ? [] : layer.subdomains;
-  const globeAttributionLayer = MAP_LAYERS[resolveGlobeBasemap(effectiveLayerKey)];
   const effectiveBaseAttribution =
     isCartoLayer && cartoFallbackActive ? "&copy; Esri" : layer.attribution;
   const effectiveBaseAttributionFull =
@@ -4857,19 +4891,8 @@ function WorkbenchMapComponent({
         .trim();
 
     if (effectiveBaseAttribution) {
-      const cleaned = clean(globeMode ? globeAttributionLayer.attribution : effectiveBaseAttribution);
+      const cleaned = clean(effectiveBaseAttribution);
       if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
-    }
-    if (globeMode) {
-      for (const annotation of MAP_ANNOTATION_PROVIDERS) {
-        const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
-        if (enabled && hasTiandituToken && annotation.attribution) {
-          const cleaned = clean(annotation.attribution);
-          if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
-        }
-      }
-      if (terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) credits.push(TERRAIN_ATTRIBUTION);
-      return credits;
     }
     for (const annotation of MAP_ANNOTATION_PROVIDERS) {
       const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
@@ -4877,6 +4900,9 @@ function WorkbenchMapComponent({
         const cleaned = clean(annotation.attribution);
         if (cleaned && !credits.includes(cleaned)) credits.push(cleaned);
       }
+    }
+    if (globeMode && terrainEnabled && !credits.includes(TERRAIN_ATTRIBUTION)) {
+      credits.push(TERRAIN_ATTRIBUTION);
     }
     if (
       previewTileLayerVisible &&
@@ -4892,7 +4918,6 @@ function WorkbenchMapComponent({
   }, [
     effectiveBaseAttribution,
     globeMode,
-    globeAttributionLayer,
     terrainEnabled,
     effectiveLayerKey,
     effectiveAnnotations,
@@ -4906,23 +4931,21 @@ function WorkbenchMapComponent({
   ]);
 
   const attributionCreditsText = useMemo(() => {
-    const fullBase = (globeMode ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution : effectiveBaseAttributionFull)
+    const fullBase = effectiveBaseAttributionFull
       .replaceAll("&copy;", "©")
       .replaceAll("&amp;", "&")
       .replaceAll("天地图", t("panels.mapAttribution.tianditu"))
       .replaceAll("高德地图", t("panels.mapAttribution.amap"))
       .trim();
     const extraCredits = attributionLayerCredits.slice(1);
-    const parts = [globeMode ? "MapLibre" : "Leaflet", ...(fullBase ? [fullBase] : []), ...extraCredits];
+    const parts = ["MapLibre", ...(fullBase ? [fullBase] : []), ...extraCredits];
     return parts.join(" · ");
-  }, [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits, t]);
+  }, [effectiveBaseAttributionFull, attributionLayerCredits, t]);
 
   const attributionLinks = useMemo(() => uniqueAttributionLinks([
-    globeMode
-      ? globeAttributionLayer.attributionFull || globeAttributionLayer.attribution
-      : effectiveBaseAttributionFull,
+    effectiveBaseAttributionFull,
     ...attributionLayerCredits,
-  ]), [globeMode, globeAttributionLayer, effectiveBaseAttributionFull, attributionLayerCredits]);
+  ]), [effectiveBaseAttributionFull, attributionLayerCredits]);
 
   useEffect(() => {
     if (baseTileRuntime.status === "loading") {
@@ -5155,22 +5178,176 @@ function WorkbenchMapComponent({
         opacity: 0.9,
       });
     }
+    const geeRasterLayers: Array<{ id: string; urlTemplate: string; opacity: number; maxZoom?: number }> = [];
+    const geeVectorLayers: Array<{ id: string; geojson: unknown; opacity: number }> = [];
+    if (geeStoreBridge.enabled) {
+      for (const geeLayer of geeLayerSnap.layers) {
+        if (!geeLayer.visible) continue;
+        const opacity = gisLayerOpacity(`gee:${geeLayer.id}`, geeLayer.opacity ?? 0.9);
+        if (geeLayer.tileUrlTemplate) {
+          geeRasterLayers.push({
+            id: geeLayer.id,
+            urlTemplate: geeLayer.tileUrlTemplate,
+            opacity,
+            maxZoom: 18,
+          });
+        }
+        if (geeLayer.vectorGeoJson) {
+          geeVectorLayers.push({
+            id: geeLayer.id,
+            geojson: geeLayer.vectorGeoJson,
+            opacity,
+          });
+        }
+      }
+    }
+
+    const extraVectorLayers: Array<{
+      id: string;
+      geojson: { type: "FeatureCollection"; features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> };
+      strokeColor: string;
+      fillColor: string;
+      fillOpacity: number;
+      lineWidth?: number;
+      dashArray?: number[];
+      opacity?: number;
+    }> = [];
+    const bboxToGeom = (b: Bbox) => ({
+      type: "Polygon" as const,
+      coordinates: [[[b.west, b.south], [b.east, b.south], [b.east, b.north], [b.west, b.north], [b.west, b.south]]],
+    });
+    if (renderedDemEnvelopeBbox) {
+      extraVectorLayers.push({
+        id: "dem-envelope",
+        geojson: {
+          type: "FeatureCollection",
+          features: [{ type: "Feature", properties: {}, geometry: bboxToGeom(renderedDemEnvelopeBbox) }],
+        },
+        strokeColor: "#d97706",
+        fillColor: "#f59e0b",
+        fillOpacity: 0.08,
+        lineWidth: 3,
+        dashArray: [6, 4],
+      });
+    }
+    if (renderedCandidateBboxes.length > 0) {
+      extraVectorLayers.push({
+        id: "admin-candidates",
+        geojson: {
+          type: "FeatureCollection",
+          features: renderedCandidateBboxes.map((c) => ({
+            type: "Feature" as const,
+            properties: {},
+            geometry: bboxToGeom(c),
+          })),
+        },
+        strokeColor: "#0891b2",
+        fillColor: "#0891b2",
+        fillOpacity: 0.03,
+        lineWidth: 1.5,
+        dashArray: [5, 5],
+      });
+    }
+    for (const extra of extraFootprintLayers) {
+      if (!extra.visible || !gisEffectiveVisible(`agent:${extra.id}`)) continue;
+      const agentOpacity = gisLayerOpacity(`agent:${extra.id}`, 1);
+      const features: Array<{ type: "Feature"; properties: Record<string, unknown>; geometry: any }> = [];
+      if (extra.aoiGeometry && typeof extra.aoiGeometry === "object") {
+        features.push({ type: "Feature", properties: { kind: "agent-aoi" }, geometry: extra.aoiGeometry });
+      } else if (extra.aoiBbox && isValidBbox(extra.aoiBbox)) {
+        features.push({ type: "Feature", properties: { kind: "agent-aoi" }, geometry: bboxToGeom(extra.aoiBbox) });
+      }
+      for (const sc of extra.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT)) {
+        const geom = sc.footprint_geojson ?? (isValidBbox(sc.footprint_bbox) ? bboxToGeom(sc.footprint_bbox) : null);
+        if (geom) features.push({ type: "Feature", properties: { kind: "agent-scene" }, geometry: geom });
+      }
+      if (features.length > 0) {
+        extraVectorLayers.push({
+          id: `synced-agent-${extra.id}`,
+          geojson: { type: "FeatureCollection", features },
+          strokeColor: "#8b5cf6",
+          fillColor: "#8b5cf6",
+          fillOpacity: 0.06,
+          lineWidth: 1.8,
+          dashArray: [4, 3],
+          opacity: agentOpacity,
+        });
+      }
+    }
+
+    const normalizeSwipeBbox = (raw: Bbox | [number, number, number, number] | null | undefined): Bbox | null => {
+      if (!raw) return null;
+      if (Array.isArray(raw) && raw.length === 4) {
+        return { west: raw[0], south: raw[1], east: raw[2], north: raw[3], crs: "EPSG:4326" };
+      }
+      return raw as Bbox;
+    };
+    const activeSwipeEnabled = Boolean(
+      swipeLeftLayer || swipeRightLayer || (geeStoreBridge.enabled && geeLayerSnap.swipe.enabled),
+    );
+    const resolvedSwipeLeft = swipeLeftLayer
+      ? {
+          id: swipeLeftLayer.id,
+          label: swipeLeftLayer.title,
+          url: swipeLeftLayer.previewDataUrl ?? swipeLeftLayer.tileUrlTemplate ?? "",
+          bbox: normalizeSwipeBbox(swipeLeftLayer.bbox),
+          opacity: swipeLeftLayer.opacity ?? 1,
+        }
+      : null;
+    const resolvedSwipeRight = swipeRightLayer
+      ? {
+          id: swipeRightLayer.id,
+          label: swipeRightLayer.title,
+          url: swipeRightLayer.previewDataUrl ?? swipeRightLayer.tileUrlTemplate ?? "",
+          bbox: normalizeSwipeBbox(swipeRightLayer.bbox),
+          opacity: swipeRightLayer.opacity ?? 1,
+        }
+      : null;
+
     const footprintsVisible = gisEffectiveVisible("workbench:scene-footprints");
+    const aoiVisible = gisEffectiveVisible("aoi:active");
     return buildGlobeLayers({
-      aoiGeometry: gisEffectiveVisible("aoi:active") ? aoiGeometry : null,
-      aoiBbox: gisEffectiveVisible("aoi:active") ? aoiBbox : null,
+      aoiGeometry: aoiVisible ? aoiGeometry : null,
+      aoiBbox: aoiVisible ? aoiBbox : null,
       scenes: footprintsVisible ? scenes : [],
       selectedSceneId,
-      hoveredSceneId,
+      hoveredSceneId: effectiveHoveredSceneId ?? hoveredSceneId,
       images,
       externalVectors,
+      geeRasterLayers,
+      geeVectorLayers,
+      extraVectorLayers,
+      localPmTiles: activeLocalPmTiles
+        ? {
+            id: activeLocalPmTiles.path,
+            path: activeLocalPmTiles.path,
+            bounds: activeLocalPmTiles.bounds,
+            minZoom: activeLocalPmTiles.min_zoom,
+            maxZoom: activeLocalPmTiles.max_zoom,
+            opacity: gisLayerOpacity("local:pmtiles", 0.95),
+            visible: localPmTilesVisible && gisEffectiveVisible("local:pmtiles"),
+          }
+        : null,
+      swipe: activeSwipeEnabled
+        ? {
+            enabled: true,
+            leftLayer: resolvedSwipeLeft,
+            rightLayer: resolvedSwipeRight,
+            positionPct: swipePosition ?? geeLayerSnap.swipe.positionPct ?? 50,
+          }
+        : null,
+      aoiVisible,
+      scenesVisible: footprintsVisible,
       aoiOpacity: gisLayerOpacity("aoi:active", 1),
       scenesOpacity: gisLayerOpacity("workbench:scene-footprints", 1),
     });
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
-    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, hoveredSceneId, adminPreviewGeometry]);
+    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
+    adminPreviewGeometry, geeStoreBridge.enabled, geeLayerSnap.layers, geeLayerSnap.swipe,
+    renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
+    activeLocalPmTiles, localPmTilesVisible, swipeLeftLayer, swipeRightLayer, swipePosition]);
 
   return (
     <div
@@ -5178,6 +5355,11 @@ function WorkbenchMapComponent({
       data-base-layer={effectiveLayerKey}
       data-map-mode={globeMode ? "3d" : "2d"}
       data-carto-fallback={isCartoLayer && cartoFallbackActive ? "true" : "false"}
+      data-aoi-present={globeLayers.aoi.features.length > 0 ? "true" : "false"}
+      data-scene-count={String(globeLayers.scenes.features.length)}
+      data-geodata-overlay-active={
+        Boolean(effectiveGeodataOverlay && geodataOverlayVisible) ? "true" : "false"
+      }
       className="relative h-full w-full overflow-hidden bg-[#d9e6e2]"
       onDragEnter={(e) => {
         if (!onVectorAoiImported && !hasLocalPmTilesSupport) return;
@@ -5240,911 +5422,63 @@ function WorkbenchMapComponent({
           });
       }}
     >
-      {globeMode ? (
-        <WorkbenchGlobeMap
-          basemapKey={globeBasemapKey}
-          tiandituToken={effectiveToken}
-          fitBbox={displayFitBbox}
-          layers={globeLayers}
-          onSceneSelect={handleSceneSelect}
-          onZoomControlsChange={setGlobeZoomControls}
-          onStatusChange={setGlobeStatus}
-          onContextMenuChange={setMapContextMenu}
-          terrainEnabled={terrainEnabled}
-          placeLabelMode={effectivePlaceLabelMode}
-          drawMode={drawMode}
-          drawActive={!isVisible || drawDisabled ? false : drawActive}
-          clearEpoch={mapClearEpoch}
-          onRectDraw={onRectDraw}
-          onPolygonDraw={onPolygonDraw}
-          onDrawActiveChange={onDrawActiveChange}
-          loadRuntime={globeRuntimeLoader}
-          loadImage={globeImageLoader}
-          resizeSuspended={resizeSuspended}
-          focusBoundsRequest={effectiveFocusBoundsRequest}
-        />
-      ) : (
-      <MapContainer
-        center={centerFromBbox(fitBbox)}
-        zoom={10}
-        maxZoom={21}
-        scrollWheelZoom
-        zoomControl={false}
-        attributionControl={false}
-        trackResize={false}
-        className={cn("relative z-0 isolate h-full w-full", drawActive && "cursor-crosshair")}
-      >
-        {!declutter && <AttributionControl />}
-        {gisEffectiveVisible("system:basemap") && (
-        <>
-        <TileLayer
-          key={`base:${effectiveLayerKey}:${cartoFallbackActive ? "fallback" : "primary"}`}
-          zIndex={MAP_TILE_Z_INDEX.base}
-          url={effectiveBaseTileUrl}
-          subdomains={effectiveBaseSubdomains}
-          attribution={effectiveBaseAttribution}
-          maxZoom={21}
-          maxNativeZoom={isCartoLayer && cartoFallbackActive ? 16 : layer.maxZoom}
-          bounds={[
-            [-85.05112878, -540],
-            [85.05112878, 540],
-          ]}
-          updateWhenIdle={false}
-          updateWhenZooming={true}
-          keepBuffer={4}
-          detectRetina={false}
-          eventHandlers={{
-            load: () => setBaseTileRuntime((rt) => baseTileOnLoadEvent(rt)),
-            tileload: () => setBaseTileRuntime((rt) => baseTileOnTileload(rt)),
-            tileerror: () => {
-              if (isCartoLayer && !cartoFallbackActive) {
-                setBaseTileRuntime((rt) => {
-                  if (rt.loadedCount === 0) {
-                    setCartoFallbackActive(true);
-                    return initialBaseTileRuntime();
-                  }
-                  return baseTileOnTileerror(rt);
-                });
-                return;
-              }
-              setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
-            },
-          }}
-        />
-        <ParentZoomTilePrewarmer
-          urlTemplate={effectiveBaseTileUrl}
-          subdomains={effectiveBaseSubdomains}
-          maxNativeZoom={isCartoLayer && cartoFallbackActive ? 16 : (layer.maxZoom ?? 18)}
-          skipPrewarm={layer.requiresToken && tiandituToken.trim().length === 0}
-        />
-        {isCartoLayer && cartoFallbackActive && (
-          <TileLayer
-            key={`base-ref:${effectiveLayerKey}`}
-            zIndex={MAP_TILE_Z_INDEX.base + 1}
-            url={
-              effectiveLayerKey === "cartoDark"
-                ? "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
-                : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/{z}/{y}/{x}"
-            }
-            maxZoom={21}
-            maxNativeZoom={16}
-            bounds={[
-              [-85.05112878, -540],
-              [85.05112878, 540],
-            ]}
-            updateWhenIdle={false}
-            updateWhenZooming={true}
-            keepBuffer={4}
-            detectRetina={false}
-          />
-        )}
-        </>
-        )}
-        {pinnedPreviews !== undefined ? (
-          !unsupportedAoiProjection &&
-          pinnedPreviews.length > 0 && (
-            <>
-              {pinnedPreviews.map((entry) => {
-                const previewLayerId = `preview:${entry.identity}`;
-                if (!gisEffectiveVisible(previewLayerId)) return null;
-                const displayEntryBbox = aoiEnvelope
-                  ? shiftBboxToDisplayDomain(entry.bbox, aoiEnvelope)
-                  : entry.bbox;
-                const projectedEntryBbox = isValidBbox(displayEntryBbox)
-                  ? projectBboxForMapProvider(displayEntryBbox, providerCrs)
-                  : null;
-                if (!isValidBbox(projectedEntryBbox)) return null;
-                const entryOpacity = gisLayerOpacity(previewLayerId, 1);
-                return (
-                  <Pane
-                    key={`gis-preview:${entry.identity}`}
-                    name={`gis-preview:${entry.identity}`}
-                    style={{
-                      zIndex: gisPaneZIndex(previewLayerId, MAP_PREVIEW_PANE_Z_INDEX),
-                      pointerEvents: "none",
-                    }}
-                  >
-                    {entry.tileLayer ? (
-                      <TileLayer
-                        key={`pinned-tile:${entry.identity}`}
-                        pane={`gis-preview:${entry.identity}`}
-                        url={entry.tileLayer.urlTemplate}
-                        bounds={boundsFromBbox(projectedEntryBbox)}
-                        attribution={entry.tileLayer.attribution}
-                        maxNativeZoom={
-                          entry.tileLayer.urlTemplate.includes("landsat") || entry.tileLayer.urlTemplate.includes("hls")
-                            ? 13
-                            : 15
-                        }
-                        maxZoom={21}
-                        opacity={entryOpacity}
-                        updateWhenIdle
-                        updateWhenZooming={false}
-                        keepBuffer={2}
-                        detectRetina={false}
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : null}
-                    {entry.url ? (
-                      <PreviewImageOverlay
-                        key={`pinned-img:${entry.identity}`}
-                        identity={entry.identity}
-                        url={entry.url}
-                        bounds={boundsFromBbox(projectedEntryBbox)}
-                        footprintGeojson={
-                          entry.footprintGeojson
-                            ? projectGeometryForMapProvider(
-                                (aoiEnvelope && !isFullWorldDisplayEnvelope(aoiEnvelope)
-                                  ? shiftPolygonalGeojsonToLongitudeReference(entry.footprintGeojson as Json, aoiEnvelope) ??
-                                    (entry.footprintGeojson as Json)
-                                  : (entry.footprintGeojson as Json)) as any,
-                                providerCrs,
-                              )
-                            : null
-                        }
-                        opacity={entryOpacity}
-                        renderImage={({ url, bounds, opacity, className, clipPath, onLoad, onError }) => (
-                          <ImageOverlay
-                            pane={`gis-preview:${entry.identity}`}
-                            url={url}
-                            bounds={bounds}
-                            opacity={opacity}
-                            className={className}
-                            clipPath={clipPath}
-                            zIndex={MAP_TILE_Z_INDEX.preview}
-                            interactive={false}
-                            eventHandlers={{
-                              add: (ev) => applyPreviewPolygonClip(ev.target, clipPath),
-                              load: (ev) => {
-                                applyPreviewPolygonClip(ev.target, clipPath);
-                                onLoad();
-                              },
-                              error: () => {
-                                onError();
-                                onPinnedPreviewError?.(entry.sceneId);
-                              },
-                            }}
-                          />
-                        )}
-                      />
-                    ) : null}
-                  </Pane>
-                );
-              })}
-            </>
-          )
-        ) : (
-          <>
-            {previewTileLayerVisible && previewTileLayer && previewTileStatus !== "failed" && isValidBbox(renderedPreviewBbox) && (
-              <Pane
-                name="catalog-preview-tile-pane"
-                style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX, pointerEvents: "none" }}
-              >
-                <TileLayer
-                  key={`catalog-preview:${previewTileLayer.identity}`}
-                  url={previewTileLayer.urlTemplate}
-                  bounds={boundsFromBbox(renderedPreviewBbox!)}
-                  attribution={previewTileLayer.attribution}
-                  maxNativeZoom={
-                    previewTileLayer.urlTemplate.includes("landsat") || previewTileLayer.urlTemplate.includes("hls")
-                      ? 13
-                      : 15
-                  }
-                  maxZoom={21}
-                  opacity={1}
-                  updateWhenIdle
-                  updateWhenZooming={false}
-                  keepBuffer={2}
-                  detectRetina={false}
-                  referrerPolicy="no-referrer"
-                  eventHandlers={{
-                    load: () => setPreviewTileRuntime((current) => current?.identity === previewTileLayer.identity
-                      ? current.loadedCount > 0
-                        ? { ...current, status: "ready" }
-                        : current.errorCount > 0
-                          ? { ...current, status: "failed" }
-                          : current
-                      : current),
-                    tileload: () => setPreviewTileRuntime((current) => current?.identity === previewTileLayer.identity
-                      ? {
-                          ...current,
-                          status: "ready",
-                          loadedCount: current.loadedCount + 1,
-                        }
-                      : current),
-                    tileerror: () => setPreviewTileRuntime((current) => {
-                      if (current?.identity !== previewTileLayer.identity) return current;
-                      if (current.status === "ready" || current.loadedCount > 0) return current;
-                      const errorCount = current.errorCount + 1;
-                      return {
-                        ...current,
-                        errorCount,
-                        status: errorCount >= 4 ? "failed" : "loading",
-                      };
-                    }),
-                  }}
-                />
-              </Pane>
-            )}
-            {previewMapVisible && preview?.url && isValidBbox(renderedPreviewBbox) && (
-              <Pane
-                name="catalog-preview-image-pane"
-                style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX, pointerEvents: "none" }}
-              >
-                <PreviewImageOverlay
-                  identity={`${preview.product_key}:${preview.url}`}
-                  url={preview.url}
-                  bounds={boundsFromBbox(renderedPreviewBbox)}
-                  footprintGeojson={renderedPreviewGeometry}
-                  renderImage={({ url, bounds, opacity, className, clipPath, onLoad, onError }) => (
-                    <ImageOverlay
-                      pane="catalog-preview-image-pane"
-                      url={url}
-                      bounds={bounds}
-                      opacity={opacity}
-                      className={className}
-                      clipPath={clipPath}
-                      zIndex={MAP_TILE_Z_INDEX.preview}
-                      interactive={false}
-                      eventHandlers={{
-                        add: (ev) => applyPreviewPolygonClip(ev.target, clipPath),
-                        load: (ev) => {
-                          applyPreviewPolygonClip(ev.target, clipPath);
-                          onLoad();
-                        },
-                        error: onError,
-                      }}
-                    />
-                  )}
-                />
-              </Pane>
-            )}
-          </>
-        )}
-        {gisEffectiveVisible("geodata:active") &&
-          geodataOverlayVisible &&
-          hasGeodataOverlayAvailable &&
-          effectiveGeodataOverlay && (
-          <Pane
-            name="geodata-raster-overlay-pane"
-            style={{
-              zIndex: gisPaneZIndex("geodata:active", MAP_PREVIEW_PANE_Z_INDEX + 1),
-              pointerEvents: "none",
-            }}
-          >
-            {effectiveGeodataOverlay.tileUrlTemplate && (
-              <TileLayer
-                key={`geodata-tile:${effectiveGeodataOverlay.id}`}
-                pane="geodata-raster-overlay-pane"
-                zIndex={MAP_TILE_Z_INDEX.preview + 1}
-                url={effectiveGeodataOverlay.tileUrlTemplate}
-                attribution={effectiveGeodataOverlay.attribution}
-                bounds={
-                  isValidBbox(renderedGeodataOverlayBbox)
-                    ? boundsFromBbox(renderedGeodataOverlayBbox)
-                    : [[-85, -180], [85, 180]]
-                }
-                {...({
-                  noWrap: !(
-                    isValidBbox(renderedGeodataOverlayBbox) &&
-                    (renderedGeodataOverlayBbox.west < -180 ||
-                      renderedGeodataOverlayBbox.east > 180)
-                  ),
-                } as Pick<L.TileLayerOptions, "noWrap">)}
-                maxNativeZoom={effectiveGeodataOverlay.maxZoom ?? 20}
-                maxZoom={21}
-                opacity={gisLayerOpacity("geodata:active", 0.88)}
-                updateWhenIdle
-                updateWhenZooming={false}
-                keepBuffer={0}
-                detectRetina={false}
-              />
-            )}
-            {effectiveGeodataOverlay.previewDataUrl &&
-              isValidBbox(renderedGeodataOverlayBbox) && (
-                <ImageOverlay
-                  key={`geodata-img:${effectiveGeodataOverlay.id}`}
-                  pane="geodata-raster-overlay-pane"
-                  url={effectiveGeodataOverlay.previewDataUrl}
-                  bounds={boundsFromBbox(renderedGeodataOverlayBbox)}
-                  opacity={gisLayerOpacity("geodata:active", 0.88)}
-                  zIndex={MAP_TILE_Z_INDEX.preview + 2}
-                  interactive={false}
-                  className="geodata-raster-image-overlay"
-                />
-              )}
-          </Pane>
-        )}
-        <GeodataOverlayPaneClipper
-          bbox={renderedGeodataOverlayBbox}
-          polygons={aoiPolygons}
-          enabled={Boolean(
-            gisEffectiveVisible("geodata:active") &&
-            geodataOverlayVisible &&
-            hasGeodataOverlayAvailable &&
-            effectiveGeodataOverlay,
-          )}
-        />
-        {gisEffectiveVisible("geodata:active") &&
-          geodataOverlayVisible &&
-          hasGeodataOverlayAvailable &&
-          effectiveGeodataOverlay &&
-          isValidBbox(renderedGeodataOverlayBbox) &&
-          renderedGeodataOverlayBbox.east - renderedGeodataOverlayBbox.west < 350 &&
-          renderedGeodataOverlayBbox.north - renderedGeodataOverlayBbox.south < 165 && (
-            <Pane
-              name="geodata-overlay-boundary-pane"
-              style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 3, pointerEvents: "none" }}
-            >
-              <AoiOverlay
-                geometry={aoiGeometry}
-                renderGeometry={renderedAoi}
-                bbox={renderedGeodataOverlayBbox}
-                suppressInteriorFill={true}
-                renderPolygon={({ key, positions }) => (
-                  <Polygon
-                    key={`geodata-boundary:${key}`}
-                    positions={positions!}
-                    pathOptions={{
-                      color: "#f59e0b",
-                      weight: 2.5,
-                      opacity: 0.95,
-                      fill: false,
-                      className: "geodata-preview-boundary-frame",
-                    }}
-                    interactive={false}
-                  />
-                )}
-                renderRectangle={({ key, bounds }) => (
-                  <Rectangle
-                    key={`geodata-boundary:${key}`}
-                    bounds={bounds!}
-                    pathOptions={{
-                      color: "#f59e0b",
-                      weight: 2.5,
-                      opacity: 0.95,
-                      fill: false,
-                      className: "geodata-preview-boundary-frame",
-                    }}
-                    interactive={false}
-                  />
-                )}
-              />
-            </Pane>
-          )}
-        {activeLocalPmTiles &&
-          gisEffectiveVisible("local:pmtiles") &&
-          localPmTilesVisible && (
-            <Pane
-              name="local-pmtiles-pane"
-              style={{
-                zIndex: gisPaneZIndex("local:pmtiles", MAP_PREVIEW_PANE_Z_INDEX + 2),
-                pointerEvents: "none",
-              }}
-            >
-            <LocalPmTilesLeafletLayer
-              archive={activeLocalPmTiles}
-              visible={localPmTilesVisible}
-            />
-          </Pane>
-        )}
-        {MAP_ANNOTATION_PROVIDERS.map((annotation) => {
-          const enabled = effectiveAnnotations[ANNOTATION_PREFERENCE_KEY_BY_ROLE[annotation.z_index_role]];
-          if (!enabled || !hasTiandituToken || !gisEffectiveVisible("system:place-labels")) return null;
-          return (
-          <TileLayer
-            key={`annotation:${annotation.key}`}
-            zIndex={MAP_TILE_Z_INDEX[annotation.z_index_role]}
-            url={tileUrlWithUserToken(annotation.tile_url_template, effectiveToken)}
-            subdomains={annotation.subdomains}
-            attribution={annotation.attribution}
-            maxZoom={21}
-            maxNativeZoom={annotation.max_zoom ?? 18}
-            updateWhenIdle={false}
-            updateWhenZooming={true}
-            keepBuffer={4}
-            detectRetina={false}
-          />
-          );
-        })}
-        <MapApiBridge onReady={setMapApi} />
-        <ResizeMapWithContainer suspended={resizeSuspended} />
-        <FitToData
-          bbox={fitBbox}
-          aoiFocusBbox={aoiFocusBbox}
-          lockViewportOnSceneChange={lockViewportOnSceneChange}
-          focusBoundsRequest={effectiveFocusBoundsRequest}
-        />
-        {subsetFootprintGeometries.map((itemGeometry, index) => (
-          <AoiOverlay
-            key={`subset-footprint:${index}`}
-            geometry={projectGeometryForMapProvider(itemGeometry, providerCrs)}
-            bbox={null}
-            renderPolygon={({ key, positions }) => (
-              <Polygon
-                key={key}
-                positions={positions!}
-                pathOptions={{
-                  color: "#475569",
-                  weight: 1.5,
-                  dashArray: "5 4",
-                  fillColor: "#64748b",
-                  fillOpacity: 0.06,
-                  className: "subset-scene-footprint",
-                }}
-                interactive={false}
-              />
-            )}
-            renderRectangle={({ key, bounds }) => (
-              <Rectangle
-                key={key}
-                bounds={bounds!}
-                pathOptions={{
-                  color: "#475569",
-                  weight: 1.5,
-                  dashArray: "5 4",
-                  fillColor: "#64748b",
-                  fillOpacity: 0.06,
-                  className: "subset-scene-footprint",
-                }}
-                interactive={false}
-              />
-            )}
-          />
-        ))}
-        {subsetPreviewImageUrl && isValidBbox(subsetPreviewImageBbox) && (
-          <Pane
-            name="subset-preview-image-pane"
-            style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX, pointerEvents: "none" }}
-          >
-            <PreviewImageOverlay
-              identity={`subset-preview:${subsetPreviewImageUrl}`}
-              url={subsetPreviewImageUrl}
-              bounds={boundsFromBbox(projectBboxForMapProvider(subsetPreviewImageBbox, providerCrs))}
-              footprintGeojson={
-                subsetPreviewGeometry
-                  ? projectGeometryForMapProvider(subsetPreviewGeometry, providerCrs)
-                  : null
-              }
-              renderImage={({ url, bounds, opacity, className, clipPath, onLoad, onError }) => (
-                <ImageOverlay
-                  pane="subset-preview-image-pane"
-                  url={url}
-                  bounds={bounds}
-                  opacity={opacity}
-                  className={className}
-                  clipPath={clipPath}
-                  zIndex={MAP_TILE_Z_INDEX.preview}
-                  interactive={false}
-                  eventHandlers={{
-                    add: (ev) => applyPreviewPolygonClip(ev.target, clipPath),
-                    load: (ev) => {
-                      applyPreviewPolygonClip(ev.target, clipPath);
-                      onLoad();
-                    },
-                    error: onError,
-                  }}
-                />
-              )}
-            />
-          </Pane>
-        )}
-        {subsetPreviewGeometry && (
-          <AoiOverlay
-            geometry={projectGeometryForMapProvider(subsetPreviewGeometry, providerCrs)}
-            bbox={null}
-            renderPolygon={({ key, positions }) => (
-              <Polygon
-                key={`subset-preview:${key}`}
-                positions={positions!}
-                pathOptions={{
-                  color: "#d97706",
-                  weight: 2.2,
-                  fillColor: "#f59e0b",
-                  fillOpacity: 0.06,
-                  className: "subset-preview-footprint",
-                }}
-                interactive={false}
-              />
-            )}
-            renderRectangle={({ key, bounds }) => (
-              <Rectangle
-                key={`subset-preview:${key}`}
-                bounds={bounds!}
-                pathOptions={{
-                  color: "#d97706",
-                  weight: 2.2,
-                  fillColor: "#f59e0b",
-                  fillOpacity: 0.06,
-                  className: "subset-preview-footprint",
-                }}
-                interactive={false}
-              />
-            )}
-          />
-        )}
-        {subsetEffectiveGeometries.map((itemGeometry, index) => (
-          <Pane
-            key={`subset-effective-pane:${index}`}
-            name={`subset-effective-pane-${index}`}
-            style={{ zIndex: MAP_PREVIEW_PANE_Z_INDEX + 10, pointerEvents: "none" }}
-          >
-            <AoiOverlay
-              geometry={projectGeometryForMapProvider(itemGeometry, providerCrs)}
-              bbox={null}
-              renderPolygon={({ key, positions }) => (
-                <Polygon
-                  key={`subset-effective:${index}:${key}`}
-                  positions={positions!}
-                  pathOptions={{
-                    color: "#059669",
-                    weight: 2.2,
-                    fillColor: "#10b981",
-                    fillOpacity: 0.2,
-                    className: "subset-effective-intersection",
-                  }}
-                  interactive={false}
-                />
-              )}
-              renderRectangle={({ key, bounds }) => (
-                <Rectangle
-                  key={`subset-effective:${index}:${key}`}
-                  bounds={bounds!}
-                  pathOptions={{
-                    color: "#059669",
-                    weight: 2.2,
-                    fillColor: "#10b981",
-                    fillOpacity: 0.2,
-                    className: "subset-effective-intersection",
-                  }}
-                  interactive={false}
-                />
-              )}
-            />
-          </Pane>
-        ))}
-        {renderedCandidateBboxes.map((candidate, index) => (
-          <Rectangle
-            key={"admin-boundary-candidate:" + index + ":" + candidate.west + ":" + candidate.south + ":" + candidate.east + ":" + candidate.north}
-            bounds={boundsFromBbox(candidate)}
-            pathOptions={{
-              color: "#0891b2",
-              weight: 1.5,
-              dashArray: "5 5",
-              fillOpacity: 0.03,
-              className: "admin-boundary-candidate",
-            }}
-            interactive={false}
-          />
-        ))}
-        {isLocalDisplayBbox(renderedSceneBbox) && (
-          <Rectangle
-            bounds={boundsFromBbox(renderedSceneBbox)}
-            pathOptions={{ color: "#f59e0b", weight: 2, dashArray: "8 5", fillOpacity: 0.08 }}
-            interactive={false}
-          />
-        )}
-        {renderedDemEnvelopeBbox && (
-          <Rectangle
-            bounds={boundsFromBbox(renderedDemEnvelopeBbox)}
-            pathOptions={{
-              color: "#d97706",
-              weight: 3,
-              dashArray: "9 6",
-              fillColor: "#f59e0b",
-              fillOpacity: 0.08,
-              className: "dem-download-envelope",
-            }}
-            interactive={false}
-          />
-        )}
-        <Pane
-          name="aoi-boundary-pane"
-          style={{
-            zIndex: MAP_AOI_BOUNDARY_PANE_Z_INDEX,
-            pointerEvents: "none",
-            opacity: gisLayerOpacity("aoi:active", 1),
-          }}
-        >
-          {(() => {
-            const hasActiveRasterOverlay = Boolean(
-              (previewMapVisible && preview?.url) ||
-              (previewTileLayer?.urlTemplate && renderedPreviewBbox) ||
-              (pinnedPreviews && pinnedPreviews.length > 0) ||
-              (hasGeodataOverlayAvailable && geodataOverlayVisible) ||
-              hasVisibleGeeRasterOverlay ||
-              swipeLeftLayer ||
-              swipeRightLayer,
-            );
-            return (
-              <>
-                {adminPreviewGeometry && (
-                  <AoiOverlay
-                    geometry={adminPreviewGeometry}
-                    bbox={null}
-                    suppressInteriorFill={hasActiveRasterOverlay}
-                    renderPolygon={({ key, positions }) => (
-                      <Polygon
-                        key={`admin-preview:${key}`}
-                        positions={positions!}
-                        pathOptions={{
-                          color: "#2563eb",
-                          weight: 2.5,
-                          dashArray: "6 5",
-                          fill: !hasActiveRasterOverlay,
-                          fillColor: "#2563eb",
-                          fillOpacity: 0.12,
-                          className: "admin-boundary-preview",
-                        }}
-                        interactive={false}
-                      />
-                    )}
-                    renderRectangle={() => null}
-                  />
-                )}
-                {gisEffectiveVisible("aoi:active") && (
-                  <AoiOverlay
-                    geometry={aoiGeometry}
-                    renderGeometry={renderedAoi}
-                    bbox={aoiOverlayBbox}
-                    suppressInteriorFill={hasActiveRasterOverlay}
-                    renderPolygon={({ key, positions, pathOptions }) => (
-                    <Fragment key={key}>
-                      <Polygon
-                        positions={positions!}
-                        pathOptions={{
-                          color: "#ffffff",
-                          weight: 5.5,
-                          opacity: 0.85,
-                          fill: false,
-                          className: "aoi-overlay-halo",
-                        }}
-                        interactive={false}
-                      />
-                      <Polygon positions={positions!} pathOptions={pathOptions} interactive={false} />
-                    </Fragment>
-                  )}
-                  renderRectangle={({ key, bounds, pathOptions }) => (
-                    <Fragment key={key}>
-                      <Rectangle
-                        bounds={bounds!}
-                        pathOptions={{
-                          color: "#ffffff",
-                          weight: 5,
-                          opacity: 0.85,
-                          fill: false,
-                          className: "aoi-overlay-halo",
-                        }}
-                        interactive={false}
-                      />
-                      <Rectangle bounds={bounds!} pathOptions={pathOptions} interactive={false} />
-                    </Fragment>
-                  )}
-                />
-                )}
-                {smokeAoiBbox && (
-                  <AoiOverlay
-                    geometry={null}
-                    bbox={smokeAoiBbox}
-                    variant="smoke"
-                    suppressInteriorFill={hasActiveRasterOverlay}
-                    renderPolygon={() => null}
-                    renderRectangle={({ key, bounds, pathOptions }) => (
-                      <Rectangle key={key} bounds={bounds!} pathOptions={pathOptions} interactive={false} />
-                    )}
-                  />
-                )}
-              </>
-            );
-          })()}
-        </Pane>
-        {!drawActive && aoiOverlayRendered && (
-          <AoiOverlay
-            geometry={aoiGeometry}
-            renderGeometry={renderedAoi}
-            bbox={aoiOverlayBbox}
-            renderPolygon={({ key, positions, pathOptions }) => (
-              <Polygon
-                key={`aoi-hover:${key}`}
-                positions={positions!}
-                pathOptions={{
-                  ...pathOptions,
-                  color: "#0f766e",
-                  opacity: 0.01,
-                  weight: 14,
-                  fill: false,
-                  fillOpacity: 0,
-                  className: "aoi-outline-hit-layer",
-                }}
-                bubblingMouseEvents={false}
-                eventHandlers={{
-                  mouseover: handleAoiTooltipShow,
-                  mousemove: handleAoiTooltipShow,
-                  mouseout: handleAoiTooltipHide,
-                }}
-              />
-            )}
-            renderRectangle={({ key, bounds, pathOptions }) => (
-              <Rectangle
-                key={`aoi-hover:${key}`}
-                bounds={bounds!}
-                pathOptions={{
-                  ...pathOptions,
-                  color: "#0f766e",
-                  opacity: 0.01,
-                  weight: 14,
-                  fill: false,
-                  fillOpacity: 0,
-                  className: "aoi-outline-hit-layer",
-                }}
-                bubblingMouseEvents={false}
-                eventHandlers={{
-                  mouseover: handleAoiTooltipShow,
-                  mousemove: handleAoiTooltipShow,
-                  mouseout: handleAoiTooltipHide,
-                }}
-              />
-            )}
-          />
-        )}
-        {gisEffectiveVisible("workbench:scene-footprints") && (
-          <Pane
-            name="gis-scene-footprints"
-            style={{
-              zIndex: gisPaneZIndex("workbench:scene-footprints", MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX),
-            }}
-          >
-            {orderedSceneEntries.map(({ scene, footprint, index }) => {
-              const identity = sceneIdentity(scene);
-              return (
-                <MapSceneFootprintEntry
-                  key={identity}
-                  scene={scene}
-                  footprint={footprint}
-                  index={index}
-                  selected={identity === selectedSceneId}
-                  hovered={identity === effectiveHoveredSceneId || identity === hoveredSceneId}
-                  drawActive={drawActive}
-                  paneName="gis-scene-footprints"
-                  opacityScale={gisLayerOpacity("workbench:scene-footprints", 1)}
-                  onSceneSelect={handleSceneSelect}
-                  onTooltipShow={handleSceneTooltipShow}
-                  onTooltipHide={handleSceneTooltipHide}
-                />
-              );
-            })}
-          </Pane>
-        )}
-        {extraFootprintLayers
-          .filter((layer) => layer.visible && gisEffectiveVisible(`agent:${layer.id}`))
-          .map((layer) => {
-            const agentPaneName = `gis-agent:${layer.id}`;
-            const agentOpacity = gisLayerOpacity(`agent:${layer.id}`, 1);
-            return (
-            <Fragment key={`synced-layer:${layer.id}`}>
-              <Pane
-                name={agentPaneName}
-                style={{ zIndex: gisPaneZIndex(`agent:${layer.id}`, MAP_PREVIEW_PANE_Z_INDEX + 6) }}
-              >
-              {(layer.aoiGeometry || layer.aoiBbox) && (
-                <AoiOverlay
-                  geometry={layer.aoiGeometry ?? null}
-                  bbox={layer.aoiBbox ?? undefined}
-                  variant="normal"
-                  renderPolygon={({ key, positions, pathOptions }) => (
-                    <Polygon
-                      key={`synced-aoi-${layer.id}:${key}`}
-                      positions={positions!}
-                      pathOptions={{
-                        ...pathOptions,
-                        pane: agentPaneName,
-                        color: "#7c3aed",
-                        weight: 2,
-                        dashArray: "6 4",
-                        fillColor: "#8b5cf6",
-                        fillOpacity: 0.04 * agentOpacity,
-                      }}
-                      interactive={false}
-                    />
-                  )}
-                  renderRectangle={({ key, bounds, pathOptions }) => (
-                    <Rectangle
-                      key={`synced-aoi-${layer.id}:${key}`}
-                      bounds={bounds!}
-                      pathOptions={{
-                        ...pathOptions,
-                        pane: agentPaneName,
-                        color: "#7c3aed",
-                        weight: 2,
-                        dashArray: "6 4",
-                        fillColor: "#8b5cf6",
-                        fillOpacity: 0.04 * agentOpacity,
-                      }}
-                      interactive={false}
-                    />
-                  )}
-                />
-              )}
-              {layer.scenes.slice(0, MAP_SCENE_DISPLAY_LIMIT).map((sc) => (
-                <SceneFootprintLayer
-                  key={`synced-scene-${layer.id}:${sceneProductKey(sc)}`}
-                  scene={sc}
-                  selected={false}
-                  drawActive={drawActive}
-                  renderPart={({ key, positions, className }) => (
-                    <Polygon
-                      key={`synced-${layer.id}:${key}`}
-                      positions={positions}
-                      pathOptions={{
-                        pane: agentPaneName,
-                        color: "#8b5cf6",
-                        weight: 1.8,
-                        opacity: 0.85 * agentOpacity,
-                        dashArray: "4 3",
-                        fillColor: "#8b5cf6",
-                        fillOpacity: 0.06 * agentOpacity,
-                        className: cn(className, "synced-agent-footprint"),
-                      }}
-                      interactive={false}
-                    />
-                  )}
-                />
-              ))}
-            </Pane>
-            </Fragment>
-            );
-          })}
-        <GisExternalOverlayLayers
-          overlays={gisExternalOverlays}
-          paneZIndex={gisPaneZIndex}
-        />
-        <DrawLayer
-          mode={drawMode}
-          active={isVisible && !drawDisabled && drawActive}
-          onRect={onRectDraw}
-          onPolygon={onPolygonDraw}
-          onPoint={onPointDraw}
-        />
-        <GeeMapLeafletOverlays
-          swipeLeftLayer={swipeLeftLayer}
-          swipeRightLayer={swipeRightLayer}
-          swipePosition={swipePosition}
-          storeBridge={geeStoreBridge}
-        />
-        <UiSmokeMapChecks aoiOverlayRendered={aoiOverlayRendered} />
-        <MapStatusOverlay chrome={chrome} declutter={declutter} mapStatus={mapStatus} containerWidth={containerWidth} onContextMenuChange={setMapContextMenu} />
-        <LeafletMetricScaleBar onResolutionChange={setLeafletScaleResolution} />
-      </MapContainer>
-      )}
+      <WorkbenchGlobeMap
+        projection={globeMode ? "globe" : "mercator"}
+        basemapKey={globeBasemapKey}
+        basemapVisible={gisEffectiveVisible("system:basemap")}
+        tiandituToken={effectiveToken}
+        allowGcj02Protocol={true}
+        fitBbox={displayFitBbox}
+        layers={globeLayers}
+        onSceneSelect={handleSceneSelect}
+        onSceneHover={(sceneId, point) => {
+          setMapHoveredSceneId(sceneId);
+          if (!sceneId || !point || disableSceneHoverCard) {
+            hideSceneTooltip();
+            return;
+          }
+          const foundIdx = orderedSceneEntries.findIndex((e) => sceneIdentity(e.scene) === sceneId);
+          const found = foundIdx >= 0 ? orderedSceneEntries[foundIdx] : null;
+          if (found) {
+            hideAoiTooltip();
+            scheduleSceneTooltip({ scene: found.scene, index: found.index, anchor: point });
+          }
+        }}
+        onZoomControlsChange={setGlobeZoomControls}
+        onStatusChange={setGlobeStatus}
+        onContextMenuChange={setMapContextMenu}
+        onBaseTileEvent={(kind) => {
+          if (kind === "tileload") setBaseTileRuntime((rt) => baseTileOnTileload(rt));
+          else if (kind === "load") setBaseTileRuntime((rt) => baseTileOnLoadEvent(rt));
+          else setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
+        }}
+        terrainEnabled={terrainEnabled}
+        placeLabelMode={effectivePlaceLabelMode}
+        drawMode={editingVertices ? "edit" : drawMode}
+        drawActive={drawDisabled ? false : (editingVertices || drawActive)}
+        isVisible={isVisible}
+        clearEpoch={mapClearEpoch}
+        onRectDraw={onRectDraw}
+        onPolygonDraw={onPolygonDraw}
+        onPointDraw={onPointDraw}
+        onDrawActiveChange={(next) => {
+          if (!next) setEditingVertices(false);
+          onDrawActiveChange(next);
+        }}
+        loadRuntime={globeRuntimeLoader}
+        loadImage={globeImageLoader}
+        resizeSuspended={resizeSuspended}
+        focusBoundsRequest={effectiveFocusBoundsRequest}
+      />
 
-      {globeMode && globeStatus && <GlobeStatusOverlay status={globeStatus} />}
+
+      {(chrome !== "panel" || declutter) && <GlobeStatusOverlay status={activeGlobeStatus} />}
       {mapContextMenu && (
         <MapContextMenuOverlay
           menu={mapContextMenu}
           onClose={() => setMapContextMenu(null)}
           onCenter={(lat, lng) => {
-            if (globeMode) globeZoomControls?.centerAt(lng, lat);
-            else mapApi?.setView([lat, lng], mapApi.getZoom(), { animate: true });
+            globeZoomControls?.centerAt(lng, lat);
           }}
         />
       )}
@@ -6340,8 +5674,8 @@ function WorkbenchMapComponent({
           globeToggleEnabled={globeToggleEnabled}
           onToggleGlobe={() => {
             if (drawActive) onDrawActiveChange(false);
+            setEditingVertices(false);
             setMapContextMenu(null);
-            if (!globeMode) setGlobeStatus(null);
             setGlobeMode((current) => !current);
           }}
           layersOpen={layersOpen}
@@ -6349,8 +5683,8 @@ function WorkbenchMapComponent({
           onDrawActiveChange={onDrawActiveChange}
           onClearLayers={clearMapLayers}
           onToggleLayers={toggleLayers}
-          onZoomIn={() => globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn()}
-          onZoomOut={() => globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut()}
+          onZoomIn={() => globeZoomControls?.zoomIn()}
+          onZoomOut={() => globeZoomControls?.zoomOut()}
           declutter={declutter}
         />
       )}
@@ -6371,8 +5705,8 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomIn")}
             aria-label={t("panels.map.zoomIn")}
-            disabled={globeMode ? !globeZoomControls : !mapApi}
-            onClick={() => (globeMode ? globeZoomControls?.zoomIn() : mapApi?.zoomIn())}
+            disabled={!globeZoomControls}
+            onClick={() => globeZoomControls?.zoomIn()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4" />
@@ -6381,8 +5715,8 @@ function WorkbenchMapComponent({
             type="button"
             title={t("panels.map.zoomOut")}
             aria-label={t("panels.map.zoomOut")}
-            disabled={globeMode ? !globeZoomControls : !mapApi}
-            onClick={() => (globeMode ? globeZoomControls?.zoomOut() : mapApi?.zoomOut())}
+            disabled={!globeZoomControls}
+            onClick={() => globeZoomControls?.zoomOut()}
             className="w-8 h-8 rounded-sp-sm flex items-center justify-center text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
           >
             <Minus className="w-4 h-4" />
@@ -6657,40 +5991,35 @@ function WorkbenchMapComponent({
         </div>
       )}
 
-      {(declutter || globeMode) && (
-        <div
-          ref={attributionRef}
-          onMouseEnter={() => setAttributionHovered(true)}
-          onMouseLeave={() => setAttributionHovered(false)}
-          className="pointer-events-auto absolute right-3 bottom-3 z-[520] flex max-w-[calc(100%-1.5rem)] items-center justify-end gap-2 select-none"
-        >
-          <div className="pointer-events-auto flex min-w-0 items-center gap-2">
-            {globeMode && globeStatus ? (
-              <GlobeMetricScaleBar status={globeStatus} />
-            ) : !globeMode && leafletScaleResolution > 0 ? (
-              <MetricScaleBar resolution={leafletScaleResolution} />
-            ) : null}
-            {attributionOpen && (
-              <div
-                className={cn(
-                  MAP_CHIP_BASE_CLASS,
-                  "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] select-none",
-                )}
-                title={attributionCreditsText}
+      <div
+        ref={attributionRef}
+        onMouseEnter={() => setAttributionHovered(true)}
+        onMouseLeave={() => setAttributionHovered(false)}
+        className="pointer-events-auto absolute right-3 bottom-3 z-[520] flex max-w-[calc(100%-1.5rem)] items-center justify-end gap-2 select-none"
+      >
+        <div className="pointer-events-auto flex min-w-0 items-center gap-2">
+          <GlobeMetricScaleBar status={activeGlobeStatus} />
+          {attributionOpen && (
+            <div
+              className={cn(
+                MAP_CHIP_BASE_CLASS,
+                "sp-popover-blur-in origin-right flex min-w-0 max-w-[28rem] flex-wrap items-center gap-x-1 gap-y-0.5 text-[11px] select-none",
+              )}
+              title={attributionCreditsText}
+            >
+              <a
+                href="https://maplibre.org/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 text-sp-text hover:underline cursor-pointer"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void openExternalUrl("https://maplibre.org/");
+                }}
               >
-                <a
-                  href={globeMode ? "https://maplibre.org/" : "https://leafletjs.com"}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="shrink-0 text-sp-text hover:underline cursor-pointer"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    void openExternalUrl(globeMode ? "https://maplibre.org/" : "https://leafletjs.com");
-                  }}
-                >
-                  {globeMode ? "MapLibre" : "Leaflet"}
-                </a>
+                MapLibre
+              </a>
                 {attributionLinks.map((link) => (
                   <Fragment key={link.url}>
                     <span aria-hidden="true">·</span>
@@ -6731,7 +6060,6 @@ function WorkbenchMapComponent({
             <Info className="w-4 h-4" />
           </button>
         </div>
-      )}
 
       {layersOpen && (
         <div
@@ -6788,7 +6116,7 @@ function WorkbenchMapComponent({
         >
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
-            swipeSupported={!globeMode && mapWorkspaceId === "manual"}
+            swipeSupported={mapWorkspaceId === "manual"}
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(

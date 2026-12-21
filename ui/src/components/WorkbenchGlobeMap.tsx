@@ -1,126 +1,51 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
+import type { FeatureCollection } from "geojson";
 import type { GeoJSONSource, ImageSource, Map as MapLibreMap } from "maplibre-gl";
-import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
-import { buildGlobeMapStyle, GLOBE_PLACE_LABEL_LAYER_IDS, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
-import { buildGlobeLayers, imageCoordinates, type GlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
-import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
+import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
+import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
-import { canonicalizeLeafletPolygonRing, canonicalizeLeafletRectangle } from "@/lib/antimeridian";
-import { sampleMapLibreMetersPerPixel } from "@/lib/mapScale";
-import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
+import { sampleMapLibreMetersPerPixel as computeMapLibreMetersPerPixel } from "@/lib/mapScale";
+import { markUiSmoke } from "@/lib/uiSmoke";
 import {
-  computeGlobeButtonTargetZoom,
-  configureGlobeZoomHandlers,
-  easeOutCubic,
-  GLOBE_MAP_BEARING_SNAP_DEG,
-  GLOBE_ZOOM_CONFIG,
-  type PendingButtonZoom,
-} from "@/lib/spatial/globeCamera";
-
+  type GlobeExtraVectorLayer,
+  type GlobeGeeRasterLayer,
+  type GlobeLayers,
+  type GlobeLocalPmTilesLayer,
+  type GlobeRasterOverlay,
+  imageCoordinates,
+  unwrapDatelineGeometry,
+} from "@/lib/spatial/globeLayers";
+import {
+  type MapLibreProjectionType,
+} from "@/lib/spatial/globeProtocol";
+import { GLOBE_ZOOM_CONFIG } from "@/lib/spatial/globeCamera";
+import { resolveSceneFocusBbox } from "@/lib/nisarSubsetEstimate";
+import { MAP_GENERAL_FOOTPRINT_COLOR } from "@/lib/sceneFootprintColor";
+import {
+  computeSceneFocusCamera,
+  safeMapPointerLonLat,
+} from "@/lib/spatial/maplibreGuardrails";
+import {
+  AoiDrawStateMachine,
+  AOI_FILL_LAYER_ID,
+  AOI_LINE_LAYER_ID,
+  AOI_MIDPOINTS_LAYER_ID,
+  AOI_VERTICES_LAYER_ID,
+  attachAoiDrawController,
+  type AoiInteractionMode,
+  type AttachedAoiController,
+} from "@/lib/spatial/aoiDrawController";
+import { MapLibreSwipeController } from "@/lib/spatial/maplibreSwipeLayers";
 import {
   loadMapLibreImage,
   loadMapLibreRuntime,
   MAP_DRAG_PAN_OPTIONS,
   type MapLibreRuntime,
 } from "@/lib/spatial/maplibreRuntime";
+import { SharedMapLibreView } from "@/components/map/SharedMapLibreView";
 
-export const GLOBE_DRAG_PAN_OPTIONS = MAP_DRAG_PAN_OPTIONS;
 export type GlobeRuntime = MapLibreRuntime;
-export const loadGlobeRuntime = loadMapLibreRuntime;
-export const loadGlobeImage = loadMapLibreImage;
-
-function validBbox(bbox: Bbox): boolean {
-  return [bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)
-    && bbox.west < bbox.east && bbox.south < bbox.north;
-}
-
-export function resolveGlobeFocusBbox(bbox: Bbox, geojson?: unknown): Bbox | null {
-  const resolved = resolveSceneFocusBbox({
-    footprint_bbox: bbox,
-    footprint_geojson: geojson,
-  });
-  return resolved && validBbox(resolved) ? resolved : null;
-}
-
-function zoomForBbox(bbox: Bbox, width: number): number {
-  const target = resolveGlobeFocusBbox(bbox);
-  if (!target || width <= 0) return 2;
-  const span = Math.max(target.east - target.west, (target.north - target.south) * 1.4);
-  return Math.max(0, Math.min(12, Math.log2(360 * width / (256 * Math.max(span, 0.01))) - 1));
-}
-
-type GlobeDrawState = {
-  start: [number, number] | null;
-  current: [number, number] | null;
-  vertices: [number, number][];
-  hover: [number, number] | null;
-};
-
-function emptyDrawState(): GlobeDrawState {
-  return { start: null, current: null, vertices: [], hover: null };
-}
-
-function drawPreviewData(state: GlobeDrawState, mode: "rect" | "polygon" | "point") {
-  const features: any[] = [];
-  if (mode === "rect" && state.start && state.current) {
-    const [west, south] = state.start;
-    const [east, north] = state.current;
-    const coordinates = [[
-      [west, south], [east, south], [east, north], [west, north], [west, south],
-    ]];
-    features.push({ type: "Feature", properties: { kind: "polygon" }, geometry: { type: "Polygon", coordinates } });
-  }
-  if (mode === "polygon" && state.vertices.length > 0) {
-    const vertices = state.hover ? [...state.vertices, state.hover] : state.vertices;
-    if (vertices.length > 1) {
-      features.push({
-        type: "Feature", properties: { kind: "line" },
-        geometry: { type: "LineString", coordinates: vertices },
-      });
-    }
-    if (state.vertices.length >= 3) {
-      features.push({
-        type: "Feature", properties: { kind: "polygon" },
-        geometry: { type: "Polygon", coordinates: [[...state.vertices, state.vertices[0]]] },
-      });
-    }
-    features.push({
-      type: "Feature", properties: { kind: "vertices" },
-      geometry: { type: "MultiPoint", coordinates: state.vertices },
-    });
-  }
-  return { type: "FeatureCollection", features };
-}
-
-function syncDrawPreview(map: MapLibreMap, state: GlobeDrawState, mode: "rect" | "polygon" | "point") {
-  const source = map.getSource("globe-draw-preview");
-  const data = drawPreviewData(state, mode);
-  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
-  else map.addSource("globe-draw-preview", { type: "geojson", data: data as never });
-  if (!map.getLayer("globe-draw-fill")) {
-    map.addLayer({
-      id: "globe-draw-fill", type: "fill", source: "globe-draw-preview",
-      filter: ["==", ["get", "kind"], "polygon"],
-      paint: { "fill-color": "#eab308", "fill-opacity": 0.12 },
-    });
-  }
-  if (!map.getLayer("globe-draw-line")) {
-    map.addLayer({
-      id: "globe-draw-line", type: "line", source: "globe-draw-preview",
-      filter: ["in", ["get", "kind"], ["literal", ["polygon", "line"]]],
-      paint: { "line-color": "#facc15", "line-width": 3 },
-    });
-  }
-  if (!map.getLayer("globe-draw-vertices")) {
-    map.addLayer({
-      id: "globe-draw-vertices", type: "circle", source: "globe-draw-preview",
-      filter: ["==", ["get", "kind"], "vertices"],
-      paint: { "circle-color": "#facc15", "circle-radius": 5, "circle-stroke-color": "#ffffff", "circle-stroke-width": 1 },
-    });
-  }
-}
 
 export type GlobeZoomControls = {
   zoomIn: () => void;
@@ -129,651 +54,246 @@ export type GlobeZoomControls = {
   resetNorth: () => void;
   centerAt: (lng: number, lat: number) => void;
 };
+
 export type GlobeMapStatus = {
   center: [number, number];
   zoom: number;
   pitch: number;
   bearing: number;
-  resolution?: number;
+  resolution: number;
   pointer?: [number, number] | null;
 };
 
-export function WorkbenchGlobeMap({
-  basemapKey,
-  tiandituToken,
-  fitBbox,
-  layers,
-  onSceneSelect,
-  onZoomControlsChange,
-  onStatusChange,
-  onContextMenuChange,
-  terrainEnabled,
-  placeLabelMode,
-  placeLabelsEnabled,
-  drawMode,
-  drawActive,
-  clearEpoch,
-  onRectDraw,
-  onPolygonDraw,
-  onDrawActiveChange,
-  loadRuntime = loadGlobeRuntime,
-  loadImage = loadGlobeImage,
-  resizeSuspended = false,
-  focusBoundsRequest = null,
-}: {
-  basemapKey: string;
-  tiandituToken: string;
-  fitBbox: Bbox;
-  layers: GlobeLayers;
-  onSceneSelect?: (sceneId: string) => void;
-  onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
-  onStatusChange?: (status: GlobeMapStatus) => void;
-  onContextMenuChange?: (menu: { x: number; y: number; lat: number; lng: number } | null) => void;
-  terrainEnabled: boolean;
-  placeLabelMode?: PlaceLabelMode;
-  placeLabelsEnabled?: boolean;
-  drawMode: "rect" | "polygon" | "point";
-  drawActive: boolean;
-  clearEpoch: number;
-  onRectDraw: (bbox: Bbox) => void;
-  onPolygonDraw: (ring: [number, number][]) => void;
-  onDrawActiveChange: (active: boolean) => void;
-  loadRuntime?: () => Promise<GlobeRuntime>;
-  loadImage?: (url: string) => Promise<HTMLImageElement>;
-  resizeSuspended?: boolean;
-  /** One-shot Zoom-to-Layer fit request keyed by nonce; newer nonces always win. */
-  focusBoundsRequest?: { bbox: Bbox; nonce: number; geojson?: unknown } | null;
-}) {
-  const resolvedPlaceLabelMode: PlaceLabelMode =
-    placeLabelMode ?? (placeLabelsEnabled === false ? "off" : "image");
-  const resolvedPlaceLabelModeRef = useRef(resolvedPlaceLabelMode);
-  resolvedPlaceLabelModeRef.current = resolvedPlaceLabelMode;
-  const { t } = useI18n();
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<MapLibreMap | null>(null);
-  const appliedStyleRef = useRef("");
-  const styleReadyRef = useRef(false);
-  const [mapApi, setMapApi] = useState<MapLibreMap | null>(null);
-  const layersRef = useRef(layers);
-  const appliedFocusRequestRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
-  const selectRef = useRef(onSceneSelect);
-  const zoomControlsCallbackRef = useRef(onZoomControlsChange);
-  const statusCallbackRef = useRef(onStatusChange);
-  const contextMenuCallbackRef = useRef(onContextMenuChange);
-  const drawConfigRef = useRef({ drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange });
-  const drawStateRef = useRef<GlobeDrawState>(emptyDrawState());
-  const resetDrawRef = useRef<() => void>(() => {});
-  const pendingButtonZoomRef = useRef<PendingButtonZoom | null>(null);
-  layersRef.current = layers;
-  selectRef.current = onSceneSelect;
-  zoomControlsCallbackRef.current = onZoomControlsChange;
-  statusCallbackRef.current = onStatusChange;
-  contextMenuCallbackRef.current = onContextMenuChange;
-  drawConfigRef.current = { drawMode, drawActive, onRectDraw, onPolygonDraw, onDrawActiveChange };
-  const [styleVersion, setStyleVersion] = useState(0);
-  const [error, setError] = useState(false);
+export const GLOBE_DRAG_PAN_OPTIONS = MAP_DRAG_PAN_OPTIONS;
+export const loadGlobeImage = loadMapLibreImage;
 
-  useEffect(() => {
-    let disposed = false;
-    let removeDrawListeners = () => {};
-    let removeOrbitListeners = () => {};
-    void loadRuntime().then((runtime) => {
-      if (disposed || !containerRef.current) return;
-      try {
-        const map = new runtime.Map({
-          container: containerRef.current,
-          style: buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelMode: resolvedPlaceLabelModeRef.current }),
-          center: [(fitBbox.west + fitBbox.east) / 2, (fitBbox.south + fitBbox.north) / 2],
-          zoom: zoomForBbox(fitBbox, containerRef.current.clientWidth),
-          minZoom: GLOBE_ZOOM_CONFIG.minZoom,
-          maxZoom: GLOBE_ZOOM_CONFIG.maxZoom,
-          maxPitch: 75,
-          bearingSnap: GLOBE_MAP_BEARING_SNAP_DEG,
-          dragRotate: false,
-          pitchWithRotate: true,
-          touchPitch: true,
-          dragPan: GLOBE_DRAG_PAN_OPTIONS,
-          attributionControl: false,
-          refreshExpiredTiles: false,
-          trackResize: false,
-          canvasContextAttributes: { antialias: true },
-        });
-        configureGlobeZoomHandlers(map);
-        mapRef.current = map;
-        appliedStyleRef.current = `${basemapKey}\u0000${tiandituToken}`;
-        setMapApi(map);
-        const sampleResolution = (centerLat: number, zoom: number): number => {
-          const width = containerRef.current?.clientWidth ?? 0;
-          const height = containerRef.current?.clientHeight ?? 0;
-          const camera = (map as unknown as {
-            _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] };
-          })._camera?.projectedCamera;
-          const checkGlobeRay = Boolean(
-            camera && (
-              camera.projection === "vertical-perspective"
-              || (camera.projection === "globe" && (camera.globeness ?? 0) > 0)
-            ),
-          );
-          return sampleMapLibreMetersPerPixel({
-            width,
-            height,
-            unproject: (point) => {
-              if (checkGlobeRay && !globePointerLonLat(camera, { x: point[0], y: point[1] })) {
-                return null;
-              }
-              return map.unproject(point);
-            },
-            fallbackLatitude: centerLat,
-            fallbackZoom: zoom,
-          });
-        };
-        const reportStatus = (pointer?: [number, number] | null) => {
-          const center = map.getCenter();
-          const zoom = map.getZoom();
-          statusCallbackRef.current?.({
-            center: [center.lng, center.lat],
-            zoom,
-            pitch: map.getPitch(),
-            bearing: map.getBearing(),
-            resolution: sampleResolution(center.lat, zoom),
-            pointer,
-          });
-        };
-        const clearPendingButtonZoom = () => {
-          pendingButtonZoomRef.current = null;
-        };
-        const stepGlobeZoom = (direction: 1 | -1) => {
-          const targetZoom = computeGlobeButtonTargetZoom({
-            currentZoom: map.getZoom(),
-            direction,
-            pendingTarget: pendingButtonZoomRef.current,
-          });
-          const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-          const duration = reducedMotion ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs;
-          pendingButtonZoomRef.current = duration > 0
-            ? { zoom: targetZoom, expiresAt: Date.now() + duration + 80 }
-            : null;
-          map.easeTo({
-            zoom: targetZoom,
-            duration,
-            easing: easeOutCubic,
-          });
-        };
-        zoomControlsCallbackRef.current?.({
-          zoomIn: () => stepGlobeZoom(1),
-          zoomOut: () => stepGlobeZoom(-1),
-          togglePitch: () => {
-            clearPendingButtonZoom();
-            map.easeTo({ pitch: map.getPitch() > 5 ? 0 : 55, duration: 380 });
-          },
-          resetNorth: () => {
-            clearPendingButtonZoom();
-            map.easeTo({ bearing: 0, pitch: 0, duration: 380 });
-          },
-          centerAt: (lng, lat) => {
-            clearPendingButtonZoom();
-            map.easeTo({ center: [lng, lat], duration: 380 });
-          },
-        });
-        reportStatus();
-        map.on("move", () => {
-          if (disposed) return;
-          contextMenuCallbackRef.current?.(null);
-          reportStatus();
-        });
-        map.on("zoom", () => {
-          if (disposed) return;
-          contextMenuCallbackRef.current?.(null);
-          reportStatus();
-        });
-        map.on("rotate", () => { if (!disposed) reportStatus(); });
-        map.on("pitch", () => { if (!disposed) reportStatus(); });
-        map.on("resize", () => { if (!disposed) reportStatus(); });
-        map.on("load", () => { if (!disposed) reportStatus(); });
-        map.on("style.load", () => {
-          if (disposed) return;
-          styleReadyRef.current = true;
-          setStyleVersion((value) => value + 1);
-        });
-        const eventCoordinate = (event: { point: { x: number; y: number } }) => {
-          const camera = (map as unknown as { _camera?: { projectedCamera?: Parameters<typeof globePointerLonLat>[0] } })._camera;
-          return pointerCoordinates(map, camera?.projectedCamera, event.point);
-        };
-        const resetDraw = () => {
-          drawStateRef.current = emptyDrawState();
-          if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
-        };
-        resetDrawRef.current = resetDraw;
-        const appendUnique = (point: [number, number]) => {
-          const vertices = drawStateRef.current.vertices;
-          const last = vertices[vertices.length - 1];
-          if (last) {
-            const a = map.project(last);
-            const b = map.project(point);
-            if (Math.hypot(a.x - b.x, a.y - b.y) < 2) return;
-          }
-          drawStateRef.current.vertices = [...vertices, point];
-        };
-        const finishRect = () => {
-          const state = drawStateRef.current;
-          if (!state.start || !state.current) return;
-          const authoritative = canonicalizeLeafletRectangle(state.start, state.current);
-          resetDraw();
-          if (authoritative?.kind === "bbox") drawConfigRef.current.onRectDraw(authoritative.bbox);
-          if (authoritative?.kind === "polygon") drawConfigRef.current.onPolygonDraw(authoritative.ring);
-        };
-        const finishPolygon = () => {
-          const vertices = drawStateRef.current.vertices;
-          if (vertices.length < 3) {
-            resetDraw();
-            return;
-          }
-          const ring = canonicalizeLeafletPolygonRing(vertices);
-          resetDraw();
-          if (ring) drawConfigRef.current.onPolygonDraw(ring);
-        };
-        let orbit: { x: number; y: number; bearing: number; pitch: number; dragWasEnabled: boolean } | null = null;
-        const endOrbit = () => {
-          if (!orbit) return;
-          const dragWasEnabled = orbit.dragWasEnabled;
-          orbit = null;
-          if (dragWasEnabled) map.dragPan.enable(GLOBE_DRAG_PAN_OPTIONS);
-          else map.dragPan.disable();
-          map.getCanvas().style.cursor = "";
-        };
-        const updateOrbit = (event: MouseEvent | PointerEvent) => {
-          if (!orbit) return;
-          event.preventDefault();
-          const bearing = orbit.bearing + (event.clientX - orbit.x) * 0.26;
-          const pitch = Math.max(0, Math.min(75, orbit.pitch - (event.clientY - orbit.y) * 0.22));
-          map.jumpTo({ bearing, pitch });
-        };
-        const onCanvasMouseDown = (event: MouseEvent) => {
-          clearPendingButtonZoom();
-          if (drawConfigRef.current.drawActive) return;
-          const middle = event.button === 1;
-          const modifiedLeft = event.button === 0 && (event.shiftKey || event.altKey);
-          if (!middle && !modifiedLeft) return;
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          orbit = {
-            x: event.clientX, y: event.clientY,
-            bearing: map.getBearing(), pitch: map.getPitch(),
-            dragWasEnabled: map.dragPan.isEnabled(),
-          };
-          map.dragPan.disable();
-          map.getCanvas().style.cursor = "grabbing";
-        };
-        const onAuxClick = (event: MouseEvent) => {
-          if (event.button === 1) {
-            event.preventDefault();
-            event.stopImmediatePropagation();
-          }
-        };
-        const canvas = map.getCanvas();
-        canvas.addEventListener("mousedown", onCanvasMouseDown, true);
-        canvas.addEventListener("auxclick", onAuxClick, true);
-        canvas.addEventListener("wheel", clearPendingButtonZoom, { capture: true, passive: true });
-        canvas.addEventListener("touchstart", clearPendingButtonZoom, { capture: true, passive: true });
-        window.addEventListener("mousemove", updateOrbit);
-        window.addEventListener("pointermove", updateOrbit);
-        window.addEventListener("mouseup", endOrbit);
-        window.addEventListener("pointerup", endOrbit);
-        window.addEventListener("blur", endOrbit);
-        removeOrbitListeners = () => {
-          canvas.removeEventListener("mousedown", onCanvasMouseDown, true);
-          canvas.removeEventListener("auxclick", onAuxClick, true);
-          canvas.removeEventListener("wheel", clearPendingButtonZoom, true);
-          canvas.removeEventListener("touchstart", clearPendingButtonZoom, true);
-          window.removeEventListener("mousemove", updateOrbit);
-          window.removeEventListener("pointermove", updateOrbit);
-          window.removeEventListener("mouseup", endOrbit);
-          window.removeEventListener("pointerup", endOrbit);
-          window.removeEventListener("blur", endOrbit);
-          endOrbit();
-        };
-        const onKeyDown = (event: KeyboardEvent) => {
-          if (!drawConfigRef.current.drawActive) return;
-          if (event.key === "Escape") {
-            resetDraw();
-            drawConfigRef.current.onDrawActiveChange(false);
-          }
-          if (event.key === "Enter" && drawConfigRef.current.drawMode === "polygon") finishPolygon();
-        };
-        const onWindowPointerUp = (event: PointerEvent) => {
-          if (!drawConfigRef.current.drawActive || drawConfigRef.current.drawMode !== "rect") return;
-          // MapLibre's mouseup owns in-canvas completion so it can ray-check the
-          // final pointer position and use the exact release coordinate.
-          if (event.target instanceof Node && containerRef.current?.contains(event.target)) return;
-          resetDraw();
-        };
-        window.addEventListener("keydown", onKeyDown);
-        window.addEventListener("pointerup", onWindowPointerUp);
-        removeDrawListeners = () => {
-          window.removeEventListener("keydown", onKeyDown);
-          window.removeEventListener("pointerup", onWindowPointerUp);
-        };
-        map.on("mousemove", (event) => {
-          if (disposed) return;
-          const coordinate = eventCoordinate(event);
-          reportStatus(coordinate);
-          const config = drawConfigRef.current;
-          if (config.drawActive && coordinate) {
-            if (config.drawMode === "rect" && drawStateRef.current.start) {
-              drawStateRef.current.current = coordinate;
-            } else if (config.drawMode === "polygon" && drawStateRef.current.vertices.length) {
-              drawStateRef.current.hover = coordinate;
-            }
-            if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
-          }
-          map.getCanvas().style.cursor = coordinate === null
-            ? config.drawActive ? "not-allowed" : "default"
-            : config.drawActive ? "crosshair" : "";
-        });
-        map.on("mouseout", () => { if (!disposed) reportStatus(); });
-        map.on("mousedown", (event) => {
-          const config = drawConfigRef.current;
-          if (!config.drawActive || config.drawMode !== "rect") return;
-          const coordinate = eventCoordinate(event);
-          if (!coordinate) return;
-          event.preventDefault();
-          drawStateRef.current = { start: coordinate, current: coordinate, vertices: [], hover: null };
-          if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
-        });
-        map.on("mouseup", (event) => {
-          const config = drawConfigRef.current;
-          if (!config.drawActive || config.drawMode !== "rect" || !drawStateRef.current.start) return;
-          const coordinate = eventCoordinate(event);
-          if (!coordinate) {
-            resetDraw();
-            return;
-          }
-          drawStateRef.current.current = coordinate;
-          finishRect();
-        });
-        map.on("click", (event) => {
-          const config = drawConfigRef.current;
-          const coordinate = eventCoordinate(event);
-          if (!coordinate) return;
-          if (config.drawActive) {
-            if (config.drawMode === "polygon" && (event.originalEvent?.detail ?? 1) <= 1) {
-              const first = drawStateRef.current.vertices[0];
-              if (first && drawStateRef.current.vertices.length >= 3) {
-                const a = map.project(first);
-                if (Math.hypot(a.x - event.point.x, a.y - event.point.y) <= 10) {
-                  finishPolygon();
-                  return;
-                }
-              }
-              appendUnique(coordinate);
-              drawStateRef.current.hover = null;
-              if (styleReadyRef.current) syncDrawPreview(map, drawStateRef.current, config.drawMode);
-            }
-            return;
-          }
-          if (!map.getLayer("globe-scene-fill")) return;
-          const features = map.queryRenderedFeatures(event.point, { layers: ["globe-scene-fill"] });
-          const sceneId = features[0]?.properties?.sceneId;
-          if (typeof sceneId === "string") selectRef.current?.(sceneId);
-        });
-        map.on("contextmenu", (event) => {
-          event.preventDefault();
-          const coordinate = eventCoordinate(event);
-          if (!coordinate || !containerRef.current) return;
-          const width = containerRef.current.clientWidth;
-          const height = containerRef.current.clientHeight;
-          const x = Math.max(8, Math.min(event.point.x, Math.max(8, width - 242 - 8)));
-          const y = Math.max(8, Math.min(event.point.y, Math.max(8, height - 112 - 8)));
-          contextMenuCallbackRef.current?.({ x, y, lat: coordinate[1], lng: coordinate[0] });
-        });
-        map.on("dblclick", (event) => {
-          const config = drawConfigRef.current;
-          if (!config.drawActive || config.drawMode !== "polygon") return;
-          event.preventDefault();
-          finishPolygon();
-        });
-      } catch {
-        if (!disposed) setError(true);
-      }
-    }).catch(() => { if (!disposed) setError(true); });
-    return () => {
-      disposed = true;
-      removeDrawListeners();
-      removeOrbitListeners();
-      mapRef.current?.remove();
-      mapRef.current = null;
-      styleReadyRef.current = false;
-      zoomControlsCallbackRef.current?.(null);
-    };
-    // The map is created once; style changes are handled below without losing overlays.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+const PMTILES_PROTOCOL_NAME = "eostage-pmtiles";
+const registeredPmTilesRuntimes = new WeakSet<object>();
 
-  useEffect(() => {
-    const signature = `${basemapKey}\u0000${tiandituToken}`;
-    if (!mapApi || appliedStyleRef.current === signature) return;
-    appliedStyleRef.current = signature;
-    styleReadyRef.current = false;
-    mapApi.setStyle(buildGlobeMapStyle({ basemapKey, tiandituToken, placeLabelMode: resolvedPlaceLabelModeRef.current }));
-  }, [basemapKey, tiandituToken, mapApi]);
+function ensurePmTilesProtocol(runtime: MapLibreRuntime): void {
+  const rt = runtime as unknown as {
+    addProtocol?: (
+      name: string,
+      handler: (params: { url: string }) => Promise<{ data: ArrayBuffer }>,
+    ) => void;
+  };
+  if (typeof rt.addProtocol !== "function" || registeredPmTilesRuntimes.has(runtime)) return;
+  registeredPmTilesRuntimes.add(runtime);
+  try {
+    rt.addProtocol(PMTILES_PROTOCOL_NAME, async (params) => {
+      const parsed = new URL(params.url.replace(`${PMTILES_PROTOCOL_NAME}://`, "https://pmtiles.local/"));
+      const path = parsed.searchParams.get("path") ?? "";
+      const z = Number(parsed.searchParams.get("z") ?? "0");
+      const x = Number(parsed.searchParams.get("x") ?? "0");
+      const y = Number(parsed.searchParams.get("y") ?? "0");
+      const readTile = getDesktopShellBridge()?.application?.readLocalPmTilesTile;
+      if (!readTile || !path) return { data: new ArrayBuffer(0) };
+      const res = await readTile(path, z, x, y);
+      if (!res?.data_base64) return { data: new ArrayBuffer(0) };
+      const raw = atob(res.data_base64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+      return { data: bytes.buffer };
+    });
+  } catch {
+    // Protocol may already be registered in shared runtime.
+  }
+}
 
-  useEffect(() => {
-    if (!mapApi || !styleVersion || !styleReadyRef.current) return;
-    const effectiveMode: PlaceLabelMode = basemapKey === "googleHybrid" ? "off" : resolvedPlaceLabelMode;
-    const entries: Array<[string, Exclude<PlaceLabelMode, "off">]> = [
-      [GLOBE_PLACE_LABEL_LAYER_IDS.image, "image"],
-      [GLOBE_PLACE_LABEL_LAYER_IDS.vector, "vector"],
-      [GLOBE_PLACE_LABEL_LAYER_IDS.terrain, "terrain"],
-    ];
-    for (const [layerId, mode] of entries) {
-      if (!mapApi.getLayer(layerId)) continue;
-      mapApi.setLayoutProperty(layerId, "visibility", effectiveMode === mode ? "visible" : "none");
-    }
-  }, [mapApi, styleVersion, basemapKey, resolvedPlaceLabelMode]);
-
-  useEffect(() => {
-    if (!mapApi || !focusBoundsRequest) return;
-    if (appliedFocusRequestRef.current === focusBoundsRequest) return;
-    appliedFocusRequestRef.current = focusBoundsRequest;
-    const targetBbox = resolveGlobeFocusBbox(focusBoundsRequest.bbox, focusBoundsRequest.geojson);
-    if (!targetBbox) return;
-    pendingButtonZoomRef.current = null;
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    mapApi.fitBounds(
-      [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-      { padding: 40, maxZoom: 13, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
-    );
-  }, [mapApi, focusBoundsRequest]);
-
-  useEffect(() => {
-    if (!mapApi || !validBbox(fitBbox)) return;
-    pendingButtonZoomRef.current = null;
-    const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
-    mapApi.fitBounds(
-      [[fitBbox.west, fitBbox.south], [fitBbox.east, fitBbox.north]],
-      { padding: 40, duration: reducedMotion ? 0 : 300, bearing: mapApi.getBearing() },
-    );
-  }, [mapApi, fitBbox.west, fitBbox.south, fitBbox.east, fitBbox.north]);
-
-  useEffect(() => {
-    resetDrawRef.current();
-    if (!mapApi) return;
-    const dragWasEnabled = mapApi.dragPan.isEnabled();
-    const doubleClickWasEnabled = mapApi.doubleClickZoom.isEnabled();
-    if (drawActive && (drawMode === "rect" || drawMode === "polygon")) mapApi.dragPan.disable();
-    if (drawActive && drawMode === "polygon") mapApi.doubleClickZoom.disable();
-    mapApi.getCanvas().style.cursor = drawActive ? "crosshair" : "";
-    return () => {
-      if (dragWasEnabled) mapApi.dragPan.enable(GLOBE_DRAG_PAN_OPTIONS);
-      else mapApi.dragPan.disable();
-      if (doubleClickWasEnabled) mapApi.doubleClickZoom.enable();
-      else mapApi.doubleClickZoom.disable();
-    };
-  }, [mapApi, drawActive, drawMode, clearEpoch]);
-
-  useEffect(() => {
-    const map = mapApi;
-    if (!map || !styleVersion || !styleReadyRef.current) return;
-    try {
-      if (!map.getSource(TERRAIN_SOURCE_ID)) {
-        map.addSource(TERRAIN_SOURCE_ID, {
-          type: "raster-dem",
-          tiles: ["https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"],
-          tileSize: 256,
-          maxzoom: 12,
-          encoding: "terrarium",
-          attribution: "AWS Terrain Tiles",
-        });
-      }
-      map.setTerrain(terrainEnabled ? { source: TERRAIN_SOURCE_ID, exaggeration: 1.0 } : null);
-      if (map.getLayer("globe-hillshade")) {
-        map.setLayoutProperty("globe-hillshade", "visibility", terrainEnabled ? "visible" : "none");
-      }
-      if (typeof map.setSky === "function") map.setSky(GLOBE_SKY);
-    } catch {
-      // Terrain is an enhancement; a blocked or malformed DEM must not break the globe.
-    }
-  }, [mapApi, styleVersion, terrainEnabled]);
-
-  useEffect(() => {
-    const map = mapApi;
-    if (!map || !styleVersion || !styleReadyRef.current) return;
-    const data = layersRef.current;
-    const aoiScale = typeof data.aoiOpacity === "number" ? Math.max(0, Math.min(1, data.aoiOpacity)) : 1;
-    syncCollection(map, "globe-aoi", data.aoi, "globe-aoi-fill", "#facc15", "#eab308", 3, 0.12 * aoiScale, aoiScale);
-    syncSceneCollection(map, "globe-scenes", data.scenes, "globe-scene-fill", data.scenesOpacity);
-    syncSelectedSceneCollection(map, "globe-selected", data.selectedScenes, "globe-selected-fill", data.scenesOpacity);
-    void syncImages(map, data.images, loadImage, () => styleReadyRef.current);
-    syncExternalVectors(map, data.externalVectors ?? []);
-    syncDrawPreview(map, drawStateRef.current, drawConfigRef.current.drawMode);
-    // Style rebuilds create fresh sources; styleVersion re-applies the same frozen data.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layers, styleVersion, mapApi, loadImage]);
-
-  const resizeGlobe = useCallback(() => { mapApi?.resize(); }, [mapApi]);
-  useDeferredMapResize(mapApi, resizeGlobe, resizeSuspended);
-
-  return (
-    <div className={`absolute inset-0 z-0 bg-[#0b1324] ${drawActive ? "cursor-crosshair" : ""}`} data-testid="workbench-globe-map" data-map-mode="3d">
-      <div ref={containerRef} className="h-full w-full" />
-      {error ? (
-        <div role="alert" className="absolute inset-x-4 top-4 rounded-sp-md border border-sp-line bg-sp-surface p-3 text-sm text-sp-text">
-          {t("panels.map.globeUnavailable")}
-        </div>
-      ) : null}
-    </div>
+function validBbox(bbox: Bbox | null | undefined): bbox is Bbox {
+  return Boolean(
+    bbox
+    && [bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)
+    && bbox.west < bbox.east
+    && bbox.south < bbox.north,
   );
 }
 
-function pointerCoordinates(
-  map: MapLibreMap,
-  camera: Parameters<typeof globePointerLonLat>[0],
-  point: { x: number; y: number },
-): [number, number] | null {
-  // At high zoom the globe projection is intentionally flat; unproject is exact there.
-  if (camera?.projection === "globe" && (camera.globeness ?? 0) <= 0) {
-    const coordinate = map.unproject([point.x, point.y]);
-    return [coordinate.lng, coordinate.lat];
+function bboxFromGeometry(geometry: unknown): Bbox | null {
+  let west = Infinity;
+  let east = -Infinity;
+  let south = Infinity;
+  let north = -Infinity;
+  const walk = (node: unknown) => {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      if (node.length >= 2 && typeof node[0] === "number" && typeof node[1] === "number") {
+        west = Math.min(west, node[0]);
+        east = Math.max(east, node[0]);
+        south = Math.min(south, node[1]);
+        north = Math.max(north, node[1]);
+      } else {
+        for (const item of node) walk(item);
+      }
+      return;
+    }
+    if (typeof node === "object" && "coordinates" in (node as Record<string, unknown>)) {
+      walk((node as { coordinates: unknown }).coordinates);
+    }
+  };
+  walk(geometry);
+  if (![west, east, south, north].every(Number.isFinite) || west >= east || south >= north) {
+    return null;
   }
-  return globePointerLonLat(camera, point);
+  return { west, south, east, north, crs: "EPSG:4326" };
+}
+
+function normalizeOrbitBearing(bearing: number): number {
+  let next = bearing;
+  while (next > 180) next -= 360;
+  while (next < -180) next += 360;
+  if (Object.is(next, -0)) next = 0;
+  return next;
+}
+
+function clampOrbitPitch(pitch: number): number {
+  return Math.max(0, Math.min(75, pitch));
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function sampleMapLibreMetersPerPixel(map: MapLibreMap): number {
+  const center = map.getCenter();
+  const container = map.getContainer?.();
+  const width = container?.clientWidth || 0;
+  const height = container?.clientHeight || 0;
+  return computeMapLibreMetersPerPixel({
+    width,
+    height,
+    unproject: (pt) => map.unproject(pt),
+    fallbackLatitude: center.lat,
+    fallbackZoom: map.getZoom(),
+  });
+}
+
+/**
+ * Resolves and normalizes a focus bbox (including antimeridian / split-dateline
+ * geometries) for the unified MapLibre camera.
+ */
+export function resolveGlobeFocusBbox(bbox: Bbox | null | undefined, geojson?: unknown): Bbox | null {
+  if (!bbox) return null;
+  const resolved = resolveSceneFocusBbox({
+    footprint_bbox: bbox,
+    footprint_geojson: geojson,
+  });
+  return resolved && validBbox(resolved) ? resolved : null;
 }
 
 function syncCollection(
   map: MapLibreMap,
   sourceId: string,
-  data: GlobeLayers["aoi"],
   layerId: string,
-  stroke: string,
-  fill: string,
-  width: number,
-  opacity: number,
-  lineOpacity = 1,
+  data: FeatureCollection,
+  style: { fill: string; fillOpacity: number; line: string; width: number },
+  visible = true,
 ) {
-  const source = map.getSource(sourceId);
-  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
-  else map.addSource(sourceId, { type: "geojson", data: data as never });
-  if (!map.getLayer(layerId)) {
-    map.addLayer({
-      id: layerId, type: "fill", source: sourceId,
-      paint: { "fill-color": fill, "fill-opacity": opacity },
-    });
+  const existing = map.getSource(sourceId);
+  if (existing?.type === "geojson") {
+    (existing as GeoJSONSource).setData(data as never);
   } else {
-    map.setPaintProperty(layerId, "fill-opacity", opacity);
+    map.addSource(sourceId, { type: "geojson", data: data as never });
   }
-  const lineId = `${layerId}-outline`;
-  if (!map.getLayer(lineId)) {
-    map.addLayer({
-      id: lineId, type: "line", source: sourceId,
-      paint: { "line-color": stroke, "line-width": width, "line-opacity": lineOpacity },
-    });
-  } else {
-    map.setPaintProperty(lineId, "line-opacity", lineOpacity);
-  }
-}
-
-function syncSceneCollection(
-  map: MapLibreMap,
-  sourceId: string,
-  data: GlobeLayers["scenes"],
-  layerId: string,
-  scenesOpacity?: number,
-) {
-  const source = map.getSource(sourceId);
-  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
-  else map.addSource(sourceId, { type: "geojson", data: data as never });
-  const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
-  const sceneScale = typeof scenesOpacity === "number" ? Math.max(0, Math.min(1, scenesOpacity)) : 1;
+  const outlineId = `${layerId}-outline`;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
       type: "fill",
       source: sourceId,
+      layout: { visibility: visible ? "visible" : "none" },
+      paint: { "fill-color": style.fill, "fill-opacity": style.fillOpacity },
+    });
+  } else {
+    map.setLayoutProperty(layerId, "visibility", visible ? "visible" : "none");
+    map.setPaintProperty(layerId, "fill-opacity", style.fillOpacity);
+  }
+  if (!map.getLayer(outlineId)) {
+    map.addLayer({
+      id: outlineId,
+      type: "line",
+      source: sourceId,
+      layout: { visibility: visible ? "visible" : "none" },
+      paint: { "line-color": style.line, "line-width": style.width },
+    });
+  } else {
+    map.setLayoutProperty(outlineId, "visibility", visible ? "visible" : "none");
+    map.setPaintProperty(outlineId, "line-opacity", visible ? 1 : 0);
+  }
+}
+
+function syncSceneCollection(
+  map: MapLibreMap,
+  data: FeatureCollection,
+  opacityScale = 1,
+  visible = true,
+) {
+  const sourceId = "globe-scenes";
+  const layerId = "globe-scene-fill";
+  const outlineId = `${layerId}-outline`;
+  const hoveredHaloId = "globe-hovered-halo";
+  const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
+  const sceneScale = Math.max(0, Math.min(1, opacityScale));
+  const vis = visible ? "visible" : "none";
+
+  const existing = map.getSource(sourceId);
+  if (existing?.type === "geojson") {
+    (existing as GeoJSONSource).setData(data as never);
+  } else {
+    map.addSource(sourceId, { type: "geojson", data: data as never });
+  }
+  const fillOpacityExpr = [
+    "case",
+    ["boolean", ["get", "selected"], false],
+    0 * sceneScale,
+    ["boolean", ["get", "isGeneral"], false],
+    ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
+    0 * sceneScale,
+  ];
+  if (!map.getLayer(layerId)) {
+    map.addLayer({
+      id: layerId,
+      type: "fill",
+      source: sourceId,
+      layout: { visibility: vis },
       paint: {
         "fill-color": colorExpr as never,
-        "fill-opacity": [
-          "case",
-          ["boolean", ["get", "selected"], false],
-          0 * sceneScale,
-          ["boolean", ["get", "isGeneral"], false],
-          ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
-          0 * sceneScale,
-        ] as never,
+        "fill-opacity": fillOpacityExpr as never,
       },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
-    map.setPaintProperty(layerId, "fill-opacity", [
-      "case",
-      ["boolean", ["get", "selected"], false],
-      0 * sceneScale,
-      ["boolean", ["get", "isGeneral"], false],
-      ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
-      0 * sceneScale,
-    ] as never);
+    map.setLayoutProperty(layerId, "visibility", vis);
+    map.setPaintProperty(layerId, "fill-opacity", fillOpacityExpr as never);
   }
-  const hoverHaloId = "globe-hovered-halo";
-  if (!map.getLayer(hoverHaloId)) {
+  if (!map.getLayer(hoveredHaloId)) {
     map.addLayer({
-      id: hoverHaloId,
+      id: hoveredHaloId,
       type: "line",
       source: sourceId,
       filter: ["all", ["==", ["get", "hovered"], true], ["!=", ["get", "selected"], true]],
-      paint: {
-        "line-color": "#fde047",
-        "line-width": 7,
-        "line-opacity": 0.9 * sceneScale,
-      },
+      layout: { visibility: vis },
+      paint: { "line-color": "#fde047", "line-width": 7, "line-opacity": 0.9 * sceneScale },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
-    map.setPaintProperty(hoverHaloId, "line-opacity", 0.9 * sceneScale);
+    map.setLayoutProperty(hoveredHaloId, "visibility", vis);
+    map.setPaintProperty(hoveredHaloId, "line-opacity", 0.9 * sceneScale);
   }
-  const lineId = `${layerId}-outline`;
-  if (!map.getLayer(lineId)) {
+  const lineOpacityExpr = [
+    "case",
+    ["boolean", ["get", "hovered"], false],
+    0.95 * sceneScale,
+    ["boolean", ["get", "isGeneral"], false],
+    0.92 * sceneScale,
+    0.82 * sceneScale,
+  ];
+  if (!map.getLayer(outlineId)) {
     map.addLayer({
-      id: lineId,
+      id: outlineId,
       type: "line",
       source: sourceId,
+      layout: { visibility: vis },
       paint: {
         "line-color": colorExpr as never,
         "line-width": [
@@ -784,87 +304,74 @@ function syncSceneCollection(
           2.2,
           1.8,
         ] as never,
-        "line-opacity": [
-          "case",
-          ["boolean", ["get", "hovered"], false],
-          0.95 * sceneScale,
-          ["boolean", ["get", "isGeneral"], false],
-          0.92 * sceneScale,
-          0.82 * sceneScale,
-        ] as never,
+        "line-opacity": lineOpacityExpr as never,
       },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
-    map.setPaintProperty(lineId, "line-opacity", [
-      "case",
-      ["boolean", ["get", "hovered"], false],
-      0.95 * sceneScale,
-      ["boolean", ["get", "isGeneral"], false],
-      0.92 * sceneScale,
-      0.82 * sceneScale,
-    ] as never);
+    map.setLayoutProperty(outlineId, "visibility", vis);
+    map.setPaintProperty(outlineId, "line-opacity", lineOpacityExpr as never);
   }
 }
 
 function syncSelectedSceneCollection(
   map: MapLibreMap,
-  sourceId: string,
-  data: GlobeLayers["selectedScenes"],
-  layerId: string,
-  scenesOpacity?: number,
+  data: FeatureCollection,
+  opacityScale = 1,
+  visible = true,
 ) {
-  const source = map.getSource(sourceId);
-  if (source?.type === "geojson") (source as GeoJSONSource).setData(data as never);
-  else map.addSource(sourceId, { type: "geojson", data: data as never });
+  const sourceId = "globe-selected";
+  const layerId = "globe-selected-fill";
+  const haloId = "globe-selected-halo";
+  const outlineId = `${layerId}-outline`;
   const colorExpr = ["coalesce", ["get", "color"], MAP_GENERAL_FOOTPRINT_COLOR];
-  const sceneScale = typeof scenesOpacity === "number" ? Math.max(0, Math.min(1, scenesOpacity)) : 1;
+  const sceneScale = Math.max(0, Math.min(1, opacityScale));
+  const vis = visible ? "visible" : "none";
+
+  const existing = map.getSource(sourceId);
+  if (existing?.type === "geojson") {
+    (existing as GeoJSONSource).setData(data as never);
+  } else {
+    map.addSource(sourceId, { type: "geojson", data: data as never });
+  }
+  const selectedFillOpacity = [
+    "case",
+    ["boolean", ["get", "isGeneral"], false],
+    0.14 * sceneScale,
+    0 * sceneScale,
+  ];
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
       type: "fill",
       source: sourceId,
+      layout: { visibility: vis },
       paint: {
         "fill-color": colorExpr as never,
-        "fill-opacity": [
-          "case",
-          ["boolean", ["get", "isGeneral"], false],
-          0.14 * sceneScale,
-          0 * sceneScale,
-        ] as never,
+        "fill-opacity": selectedFillOpacity as never,
       },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the fill
-    map.setPaintProperty(layerId, "fill-opacity", [
-      "case",
-      ["boolean", ["get", "isGeneral"], false],
-      0.14 * sceneScale,
-      0 * sceneScale,
-    ] as never);
+    map.setLayoutProperty(layerId, "visibility", vis);
+    map.setPaintProperty(layerId, "fill-opacity", selectedFillOpacity as never);
   }
-  const haloId = "globe-selected-halo";
   if (!map.getLayer(haloId)) {
     map.addLayer({
       id: haloId,
       type: "line",
       source: sourceId,
-      paint: {
-        "line-color": "#ffffff",
-        "line-width": 9,
-        "line-opacity": 0.92 * sceneScale,
-      },
+      layout: { visibility: vis },
+      paint: { "line-color": "#ffffff", "line-width": 9, "line-opacity": 0.92 * sceneScale },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides the halo
+    map.setLayoutProperty(haloId, "visibility", vis);
     map.setPaintProperty(haloId, "line-opacity", 0.92 * sceneScale);
   }
-  const lineId = `${layerId}-outline`;
-  if (!map.getLayer(lineId)) {
+  if (!map.getLayer(outlineId)) {
     map.addLayer({
-      id: lineId,
+      id: outlineId,
       type: "line",
       source: sourceId,
+      layout: { visibility: vis },
       paint: {
         "line-color": colorExpr as never,
         "line-width": 4.8,
@@ -872,154 +379,1074 @@ function syncSelectedSceneCollection(
       },
     });
   } else {
-    // Always update so 100% -> 20% -> 100% restores full opacity and 0% hides outlines
-    map.setPaintProperty(lineId, "line-opacity", sceneScale);
+    map.setLayoutProperty(outlineId, "visibility", vis);
+    map.setPaintProperty(outlineId, "line-opacity", sceneScale);
   }
 }
 
-const activeImageLayers = new WeakMap<MapLibreMap, Set<string>>();
+function normalizeVectorGeoJson(raw: unknown): FeatureCollection {
+  if (!raw || typeof raw !== "object") return { type: "FeatureCollection", features: [] };
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return {
+      type: "FeatureCollection",
+      features: obj.features.map((f: any) => (
+        f?.geometry ? { ...f, geometry: unwrapDatelineGeometry(f.geometry) } : f
+      )),
+    };
+  }
+  if (obj.type === "Feature" && obj.geometry) {
+    return {
+      type: "FeatureCollection",
+      features: [{ ...(obj as any), geometry: unwrapDatelineGeometry(obj.geometry as any) }],
+    };
+  }
+  if (typeof obj.type === "string" && "coordinates" in obj) {
+    return {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: unwrapDatelineGeometry(obj as any) }],
+    };
+  }
+  return { type: "FeatureCollection", features: [] };
+}
 
-/**
- * Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in
- * 3D by the live store order; later entries stack above earlier ones.
- */
-const externalVectorState = new WeakMap<MapLibreMap, Map<string, { opacity: number; fillOpacity: number; data: unknown }>>();
+function syncExternalVectors(
+  map: MapLibreMap,
+  vectors: readonly { id: string; geojson: unknown; opacity: number }[],
+  activeIds: Set<string>,
+  prefix = "globe-external-vector:",
+  colors = { fill: "#8b5cf6", line: "#8b5cf6", point: "#8b5cf6" },
+) {
+  const nextIds = new Set<string>();
+  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
 
-function syncExternalVectors(map: MapLibreMap, vectors: readonly { id: string; geojson: unknown; opacity: number }[]) {
-  const desiredFillIds = new Set(vectors.map((entry) => `globe-external-vector:${entry.id}`));
-  // Real MapLibre refuses removeSource while any layer still references it, so
-  // remove ALL dependent layers (fill + outline) before removing sources.
-  const removedSourceIds = new Set<string>();
-  for (const layer of map.getStyle().layers) {
-    if (!layer.id.startsWith("globe-external-vector:")) continue;
-    const isOutline = layer.id.endsWith("-outline");
-    const baseId = isOutline ? layer.id.slice(0, -"-outline".length) : layer.id;
-    if (!desiredFillIds.has(baseId)) {
-      map.removeLayer(layer.id);
-      if (!isOutline) removedSourceIds.add(layer.id);
+  for (const vec of vectors) {
+    const sourceId = `${prefix}${vec.id}`;
+    const fillId = sourceId;
+    const outlineId = `${sourceId}-outline`;
+    const pointId = `${sourceId}-point`;
+    nextIds.add(sourceId);
+    const data = normalizeVectorGeoJson(vec.geojson);
+    const opacity = Math.max(0, Math.min(1, vec.opacity ?? 1));
+    const fillOpacity = opacity * 0.35;
+
+    const existing = map.getSource(sourceId);
+    if (existing?.type === "geojson") {
+      (existing as GeoJSONSource).setData(data as never);
+    } else {
+      map.addSource(sourceId, { type: "geojson", data: data as never });
+    }
+    if (!map.getLayer(fillId)) {
+      map.addLayer(
+        {
+          id: fillId,
+          type: "fill",
+          source: sourceId,
+          paint: { "fill-color": colors.fill, "fill-opacity": fillOpacity },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(fillId, "fill-opacity", fillOpacity);
+    }
+    if (!map.getLayer(outlineId)) {
+      map.addLayer(
+        {
+          id: outlineId,
+          type: "line",
+          source: sourceId,
+          paint: { "line-color": colors.line, "line-width": 2, "line-opacity": opacity },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(outlineId, "line-opacity", opacity);
+    }
+    if (!map.getLayer(pointId)) {
+      map.addLayer(
+        {
+          id: pointId,
+          type: "circle",
+          source: sourceId,
+          filter: ["==", ["geometry-type"], "Point"],
+          paint: {
+            "circle-radius": 5,
+            "circle-color": colors.point,
+            "circle-opacity": opacity,
+            "circle-stroke-color": "#ffffff",
+            "circle-stroke-width": 1.5,
+          },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(pointId, "circle-opacity", opacity);
     }
   }
-  for (const sourceId of removedSourceIds) {
-    if (map.getSource(sourceId)) map.removeSource(sourceId);
+
+  for (const staleId of Array.from(activeIds)) {
+    if (nextIds.has(staleId)) continue;
+    for (const lid of [`${staleId}-point`, `${staleId}-outline`, staleId]) {
+      if (map.getLayer(lid)) map.removeLayer(lid);
+    }
+    if (map.getSource(staleId)) map.removeSource(staleId);
+    activeIds.delete(staleId);
   }
-  let state = externalVectorState.get(map);
-  if (!state) {
-    state = new Map();
-    externalVectorState.set(map, state);
+  for (const id of nextIds) activeIds.add(id);
+}
+
+function syncExtraVectorLayers(
+  map: MapLibreMap,
+  layers: readonly GlobeExtraVectorLayer[],
+  activeIds: Set<string>,
+) {
+  const nextIds = new Set<string>();
+  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+
+  for (const layer of layers) {
+    const sourceId = `globe-extra-${layer.id}`;
+    const fillId = `${sourceId}-fill`;
+    const lineId = `${sourceId}-line`;
+    nextIds.add(sourceId);
+    const data = normalizeVectorGeoJson(layer.geojson);
+    const opacity = Math.max(0, Math.min(1, layer.opacity ?? 1));
+
+    const existing = map.getSource(sourceId);
+    if (existing?.type === "geojson") {
+      (existing as GeoJSONSource).setData(data as never);
+    } else {
+      map.addSource(sourceId, { type: "geojson", data: data as never });
+    }
+    if (!map.getLayer(fillId)) {
+      map.addLayer(
+        {
+          id: fillId,
+          type: "fill",
+          source: sourceId,
+          paint: {
+            "fill-color": layer.fillColor,
+            "fill-opacity": layer.fillOpacity * opacity,
+          },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(fillId, "fill-opacity", layer.fillOpacity * opacity);
+    }
+    if (!map.getLayer(lineId)) {
+      map.addLayer(
+        {
+          id: lineId,
+          type: "line",
+          source: sourceId,
+          paint: {
+            "line-color": layer.strokeColor,
+            "line-width": layer.lineWidth ?? 2,
+            "line-opacity": opacity,
+            ...(layer.dashArray ? { "line-dasharray": layer.dashArray } : {}),
+          },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(lineId, "line-opacity", opacity);
+    }
   }
-  for (const entry of vectors) {
-    const sourceId = `globe-external-vector:${entry.id}`;
-    const fillOpacity = entry.opacity * 0.35;
-    const prev = state.get(sourceId);
+
+  for (const staleId of Array.from(activeIds)) {
+    if (nextIds.has(staleId)) continue;
+    for (const lid of [`${staleId}-line`, `${staleId}-fill`]) {
+      if (map.getLayer(lid)) map.removeLayer(lid);
+    }
+    if (map.getSource(staleId)) map.removeSource(staleId);
+    activeIds.delete(staleId);
+  }
+  for (const id of nextIds) activeIds.add(id);
+}
+
+function syncGeeRasterLayers(
+  map: MapLibreMap,
+  layers: readonly GlobeGeeRasterLayer[],
+  activeIds: Set<string>,
+) {
+  const nextIds = new Set<string>();
+  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+
+  for (const layer of layers) {
+    const sourceId = `globe-gee-raster-${layer.id}`;
+    nextIds.add(sourceId);
+    const opacity = Math.max(0, Math.min(1, layer.opacity ?? 0.9));
+
     if (!map.getSource(sourceId)) {
-      map.addSource(sourceId, { type: "geojson", data: entry.geojson as never });
-    } else if (prev && prev.data !== entry.geojson) {
-      (map.getSource(sourceId) as GeoJSONSource | undefined)?.setData(entry.geojson as never);
+      map.addSource(sourceId, {
+        type: "raster",
+        tiles: [layer.urlTemplate],
+        tileSize: 256,
+        maxzoom: layer.maxZoom ?? 18,
+      });
     }
     if (!map.getLayer(sourceId)) {
-      map.addLayer({
+      map.addLayer(
+        {
+          id: sourceId,
+          type: "raster",
+          source: sourceId,
+          paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+        },
+        anchor,
+      );
+    } else {
+      map.setPaintProperty(sourceId, "raster-opacity", opacity);
+    }
+  }
+
+  for (const staleId of Array.from(activeIds)) {
+    if (nextIds.has(staleId)) continue;
+    if (map.getLayer(staleId)) map.removeLayer(staleId);
+    if (map.getSource(staleId)) map.removeSource(staleId);
+    activeIds.delete(staleId);
+  }
+  for (const id of nextIds) activeIds.add(id);
+}
+
+function syncLocalPmTilesLayer(
+  map: MapLibreMap,
+  pmtiles: GlobeLocalPmTilesLayer | null | undefined,
+  activeSignatureRef: { current: string },
+) {
+  const sourceId = "globe-local-pmtiles";
+  if (!pmtiles || !pmtiles.visible) {
+    if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+    if (map.getSource(sourceId)) map.removeSource(sourceId);
+    activeSignatureRef.current = "";
+    return;
+  }
+  const sig = `${pmtiles.id}\u0000${pmtiles.path}`;
+  const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+  const opacity = Math.max(0, Math.min(1, pmtiles.opacity ?? 0.95));
+
+  if (activeSignatureRef.current !== sig || !map.getSource(sourceId)) {
+    if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+    if (map.getSource(sourceId)) map.removeSource(sourceId);
+    const encodedPath = encodeURIComponent(pmtiles.path);
+    map.addSource(sourceId, {
+      type: "raster",
+      tiles: [`${PMTILES_PROTOCOL_NAME}://tile?path=${encodedPath}&z={z}&x={x}&y={y}`],
+      tileSize: 256,
+      bounds: pmtiles.bounds,
+      minzoom: Math.max(0, pmtiles.minZoom),
+      maxzoom: Math.min(22, pmtiles.maxZoom),
+    });
+    activeSignatureRef.current = sig;
+  }
+  if (!map.getLayer(sourceId)) {
+    map.addLayer(
+      {
         id: sourceId,
-        type: "fill",
+        type: "raster",
         source: sourceId,
-        paint: { "fill-color": "#8b5cf6", "fill-opacity": fillOpacity },
-      });
-    } else if (prev && prev.fillOpacity !== fillOpacity) {
-      map.setPaintProperty(sourceId, "fill-opacity", fillOpacity);
-    }
-    if (!map.getLayer(`${sourceId}-outline`)) {
-      map.addLayer({
-        id: `${sourceId}-outline`,
-        type: "line",
-        source: sourceId,
-        paint: { "line-color": "#8b5cf6", "line-width": 1.5, "line-opacity": entry.opacity },
-      });
-    } else if (prev && prev.opacity !== entry.opacity) {
-      map.setPaintProperty(`${sourceId}-outline`, "line-opacity", entry.opacity);
-    }
-    state.set(sourceId, { opacity: entry.opacity, fillOpacity, data: entry.geojson });
-    if (map.getLayer("globe-aoi-fill")) {
-      map.moveLayer(sourceId, "globe-aoi-fill");
-      map.moveLayer(`${sourceId}-outline`, "globe-aoi-fill");
+        paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+      },
+      anchor,
+    );
+  } else {
+    map.setPaintProperty(sourceId, "raster-opacity", opacity);
+  }
+}
+
+function ensureAoiOnTop(map: MapLibreMap): void {
+  const topOrder = [
+    "globe-aoi-fill",
+    "globe-aoi-fill-outline",
+    AOI_FILL_LAYER_ID,
+    AOI_LINE_LAYER_ID,
+    AOI_MIDPOINTS_LAYER_ID,
+    AOI_VERTICES_LAYER_ID,
+  ];
+  for (const id of topOrder) {
+    if (map.getLayer(id)) {
+      try {
+        map.moveLayer(id);
+      } catch {
+        // Ignore ordering errors during style transitions.
+      }
     }
   }
 }
 
-async function syncImages(
-  map: MapLibreMap,
-  images: readonly GlobeRasterOverlay[],
-  loadImage: (url: string) => Promise<HTMLImageElement>,
-  isStyleReady: () => boolean,
-) {
-  if (!isStyleReady()) return;
-  const layerIdFor = (image: GlobeRasterOverlay) => {
-    const signature = JSON.stringify([image.url, image.tileUrlTemplate, image.bbox, image.maxZoom]);
-    let hash = 2166136261;
-    for (let index = 0; index < signature.length; index += 1) {
-      hash = Math.imul(hash ^ signature.charCodeAt(index), 16777619);
-    }
-    return `globe-image-${image.id}-${(hash >>> 0).toString(36)}`;
-  };
-  const desired = new Set(images.map(layerIdFor));
-  activeImageLayers.set(map, desired);
-  for (const layer of map.getStyle().layers) {
-    if (layer.id.startsWith("globe-image-") && !desired.has(layer.id)) {
-      map.removeLayer(layer.id);
-      if (map.getSource(layer.id)) map.removeSource(layer.id);
-    }
-  }
-  for (const image of images) {
-    const layerId = layerIdFor(image);
-    const sourceId = layerId;
-    const rasterOpacity =
-      typeof image.opacity === "number" && Number.isFinite(image.opacity)
-        ? Math.max(0, Math.min(1, image.opacity))
-        : 1;
-    if (map.getLayer(layerId)) {
-      map.setPaintProperty(layerId, "raster-opacity", rasterOpacity);
-      if (map.getLayer("globe-aoi-fill")) {
-        map.moveLayer(layerId, "globe-aoi-fill");
-      }
-      continue;
-    }
-    const geometry = { type: "Polygon" as const, coordinates: imageCoordinates(image.bbox) };
-    if (image.tileUrlTemplate) {
-      if (!map.getSource(sourceId)) {
-        map.addSource(sourceId, {
-          type: "raster", tiles: [image.tileUrlTemplate], tileSize: 256,
-          bounds: [image.bbox.west, image.bbox.south, image.bbox.east, image.bbox.north],
-          minzoom: 0, maxzoom: image.maxZoom ?? 18, attribution: image.attribution,
-        });
-      }
-    } else if (image.url) {
-      let loaded: HTMLImageElement;
-      try {
-        loaded = await loadImage(image.url);
-      } catch {
-        continue;
-      }
-      if (!activeImageLayers.get(map)?.has(layerId) || !isStyleReady() || map.getLayer(layerId)) continue;
-      const existing = map.getSource(sourceId);
-      if (existing?.type === "image") {
-        (existing as ImageSource).updateImage({ image: loaded });
-      } else if (!existing) {
-        map.addSource(sourceId, {
-          type: "image", coordinates: geometry.coordinates[0]!.slice(0, 4) as never,
-        });
-        (map.getSource(sourceId) as ImageSource | undefined)?.updateImage({ image: loaded });
-      }
-    }
-    if (map.getSource(sourceId)) {
-      map.addLayer({
-        id: layerId,
-        type: "raster",
-        source: sourceId,
-        paint: { "raster-opacity": rasterOpacity },
+function drawModeToInteraction(
+  drawMode: "rect" | "polygon" | "point" | "edit",
+  drawActive: boolean,
+): AoiInteractionMode {
+  if (!drawActive) return "idle";
+  if (drawMode === "edit") return "edit_vertex";
+  if (drawMode === "rect") return "draw_rect";
+  if (drawMode === "polygon") return "draw_poly";
+  return "idle";
+}
+
+export function WorkbenchGlobeMap({
+  projection = "globe",
+  basemapKey,
+  basemapVisible = true,
+  tiandituToken = "",
+  allowGcj02Protocol = true,
+  fitBbox,
+  layers,
+  onSceneSelect,
+  onSceneDoubleClick,
+  onSceneHover,
+  onZoomControlsChange,
+  onStatusChange,
+  onContextMenuChange,
+  onBaseTileEvent,
+  terrainEnabled = true,
+  placeLabelMode = "image",
+  drawMode = "rect",
+  drawActive = false,
+  clearEpoch = 0,
+  onRectDraw,
+  onPolygonDraw,
+  onPointDraw,
+  onDrawActiveChange,
+  loadRuntime = loadMapLibreRuntime,
+  loadImage = loadMapLibreImage,
+  isVisible = true,
+  resizeSuspended = false,
+  focusBoundsRequest = null,
+  onError,
+}: {
+  projection?: MapLibreProjectionType;
+  basemapKey: string;
+  basemapVisible?: boolean;
+  tiandituToken?: string;
+  allowGcj02Protocol?: boolean;
+  fitBbox?: Bbox | null;
+  layers: GlobeLayers;
+  onSceneSelect?: (sceneId: string) => void;
+  onSceneDoubleClick?: (sceneId: string) => void;
+  onSceneHover?: (sceneId: string | null, point: { x: number; y: number } | null) => void;
+  onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
+  onStatusChange?: (status: GlobeMapStatus | null) => void;
+  onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
+  onBaseTileEvent?: (kind: "tileload" | "load" | "tileerror") => void;
+  terrainEnabled?: boolean;
+  placeLabelMode?: PlaceLabelMode;
+  drawMode?: "rect" | "polygon" | "point" | "edit";
+  drawActive?: boolean;
+  clearEpoch?: number;
+  onRectDraw?: (bbox: Bbox) => void;
+  onPolygonDraw?: (ring: [number, number][]) => void;
+  onPointDraw?: (lat: number, lng: number) => void;
+  onDrawActiveChange?: (active: boolean) => void;
+  loadRuntime?: () => Promise<GlobeRuntime>;
+  loadImage?: (url: string) => Promise<HTMLImageElement>;
+  isVisible?: boolean;
+  resizeSuspended?: boolean;
+  focusBoundsRequest?: { bbox: Bbox; nonce?: number; seq?: number } | null;
+  onError?: () => void;
+}) {
+  const mapRef = useRef<MapLibreMap | null>(null);
+  const styleReadyRef = useRef(false);
+  const [styleVersion, setStyleVersion] = useState(0);
+
+  const projectionRef = useRef<MapLibreProjectionType>(projection);
+  const isVisibleRef = useRef(isVisible);
+  const layersRef = useRef(layers);
+  const drawModeRef = useRef(drawMode);
+  const drawActiveRef = useRef(drawActive);
+  const pointerRef = useRef<[number, number] | null | undefined>(undefined);
+  const onSceneSelectRef = useRef(onSceneSelect);
+  const onSceneDoubleClickRef = useRef(onSceneDoubleClick);
+  const onSceneHoverRef = useRef(onSceneHover);
+  const onStatusChangeRef = useRef(onStatusChange);
+  const onContextMenuChangeRef = useRef(onContextMenuChange);
+  const onBaseTileEventRef = useRef(onBaseTileEvent);
+  const onRectDrawRef = useRef(onRectDraw);
+  const onPolygonDrawRef = useRef(onPolygonDraw);
+  const onPointDrawRef = useRef(onPointDraw);
+  const onDrawActiveChangeRef = useRef(onDrawActiveChange);
+  const onZoomControlsChangeRef = useRef(onZoomControlsChange);
+
+  const machineRef = useRef<AoiDrawStateMachine>(new AoiDrawStateMachine());
+  const aoiControllerRef = useRef<AttachedAoiController | null>(null);
+  const swipeControllerRef = useRef<MapLibreSwipeController | null>(null);
+
+  const activeImageIdsRef = useRef<Map<string, string>>(new Map());
+  const imageSeqRef = useRef(0);
+  const activeExtVectorIdsRef = useRef<Set<string>>(new Set());
+  const activeGeeVectorIdsRef = useRef<Set<string>>(new Set());
+  const activeExtraVectorIdsRef = useRef<Set<string>>(new Set());
+  const activeGeeRasterIdsRef = useRef<Set<string>>(new Set());
+  const activePmTilesSigRef = useRef("");
+  const lastFitSigRef = useRef("");
+  const lastFocusSeqRef = useRef(-1);
+  const pendingZoomTargetRef = useRef<number | null>(null);
+  const cleanupListenersRef = useRef<(() => void) | null>(null);
+
+  projectionRef.current = projection;
+  isVisibleRef.current = isVisible;
+  layersRef.current = layers;
+  drawModeRef.current = drawMode;
+  drawActiveRef.current = drawActive;
+  onSceneSelectRef.current = onSceneSelect;
+  onSceneDoubleClickRef.current = onSceneDoubleClick;
+  onSceneHoverRef.current = onSceneHover;
+  onStatusChangeRef.current = onStatusChange;
+  onContextMenuChangeRef.current = onContextMenuChange;
+  onBaseTileEventRef.current = onBaseTileEvent;
+  onRectDrawRef.current = onRectDraw;
+  onPolygonDrawRef.current = onPolygonDraw;
+  onPointDrawRef.current = onPointDraw;
+  onDrawActiveChangeRef.current = onDrawActiveChange;
+  onZoomControlsChangeRef.current = onZoomControlsChange;
+
+  const wrappedLoadRuntime = useCallback(async () => {
+    const rt = await loadRuntime();
+    ensurePmTilesProtocol(rt);
+    return rt;
+  }, [loadRuntime]);
+
+  const emitStatus = useCallback((map: MapLibreMap) => {
+    const center = map.getCenter();
+    const zoom = map.getZoom();
+    const pitch = map.getPitch();
+    const bearing = map.getBearing();
+    onStatusChangeRef.current?.({
+      center: [center.lng, center.lat],
+      zoom,
+      pitch,
+      bearing,
+      resolution: sampleMapLibreMetersPerPixel(map),
+      pointer: pointerRef.current,
+    });
+  }, []);
+
+  const applyCameraFocus = useCallback((map: MapLibreMap, targetBbox: Bbox, geojson?: unknown, durationOverride?: number) => {
+    const container = map.getContainer?.();
+    const width = container?.clientWidth || 640;
+    const cmd = computeSceneFocusCamera({
+      bbox: targetBbox,
+      geojson,
+      currentBearing: map.getBearing(),
+      width,
+      maxZoom: 13,
+      padding: 40,
+      reducedMotion: durationOverride === 0 || prefersReducedMotion(),
+    });
+    if (!cmd) return;
+    if (cmd.kind === "flyTo" && typeof map.flyTo === "function") {
+      map.flyTo({
+        center: cmd.center,
+        zoom: cmd.zoom,
+        bearing: cmd.bearing,
+        duration: durationOverride ?? cmd.duration,
       });
+    } else if (cmd.kind === "fitBounds") {
+      map.fitBounds(cmd.bounds, {
+        padding: cmd.padding,
+        maxZoom: cmd.maxZoom,
+        bearing: cmd.bearing,
+        duration: durationOverride ?? cmd.duration,
+      });
+    } else {
+      map.fitBounds(
+        [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
+        { padding: 40, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
+      );
     }
-    // Enforce store z-order (bottom-up list order) among image overlays
-    // and keep all imagery beneath the AOI fill layer.
-    if (map.getLayer(layerId) && map.getLayer("globe-aoi-fill")) {
-      map.moveLayer(layerId, "globe-aoi-fill");
+    const center = map.getCenter();
+    defaultMapFitReporter.reportFit({
+      center: { lat: center.lat, lng: center.lng },
+      zoom: map.getZoom(),
+      bbox: {
+        west: targetBbox.west,
+        south: targetBbox.south,
+        east: targetBbox.east,
+        north: targetBbox.north,
+      },
+    });
+  }, []);
+
+  const syncRasterImages = useCallback(
+    (map: MapLibreMap, images: readonly GlobeRasterOverlay[]) => {
+      const seq = ++imageSeqRef.current;
+      const desired = new Map<string, GlobeRasterOverlay>();
+      for (const img of images) {
+        const key = `globe-image-${img.id}-${img.tileUrlTemplate ?? img.url ?? ""}`;
+        desired.set(key, img);
+      }
+
+      // Remove stale image/tile sources & layers.
+      for (const [sourceId] of Array.from(activeImageIdsRef.current.entries())) {
+        if (desired.has(sourceId)) continue;
+        if (map.getLayer(sourceId)) map.removeLayer(sourceId);
+        if (map.getSource(sourceId)) map.removeSource(sourceId);
+        activeImageIdsRef.current.delete(sourceId);
+      }
+
+      const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+
+      // Sync desired overlays in exact store order.
+      for (const [sourceId, img] of desired.entries()) {
+        const opacity = Math.max(0, Math.min(1, img.opacity ?? 0.92));
+        if (img.tileUrlTemplate) {
+          if (!map.getSource(sourceId)) {
+            map.addSource(sourceId, {
+              type: "raster",
+              tiles: [img.tileUrlTemplate],
+              tileSize: 256,
+              bounds: [img.bbox.west, img.bbox.south, img.bbox.east, img.bbox.north],
+              maxzoom: img.maxZoom ?? 18,
+              attribution: img.attribution,
+            });
+          }
+          if (!map.getLayer(sourceId)) {
+            map.addLayer(
+              {
+                id: sourceId,
+                type: "raster",
+                source: sourceId,
+                paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+              },
+              anchor,
+            );
+          } else {
+            map.setPaintProperty(sourceId, "raster-opacity", opacity);
+            if (anchor && map.getLayer(anchor)) {
+              try {
+                map.moveLayer(sourceId, anchor);
+              } catch {
+                // Ignore ordering race.
+              }
+            }
+          }
+          activeImageIdsRef.current.set(sourceId, img.tileUrlTemplate);
+          continue;
+        }
+
+        if (!img.url) continue;
+        const coords = imageCoordinates(img.bbox)[0]!.slice(0, 4);
+        if (activeImageIdsRef.current.get(sourceId) === img.url && map.getSource(sourceId)) {
+          if (map.getLayer(sourceId)) {
+            map.setPaintProperty(sourceId, "raster-opacity", opacity);
+            if (anchor && map.getLayer(anchor)) {
+              try {
+                map.moveLayer(sourceId, anchor);
+              } catch {
+                // Ignore ordering race.
+              }
+            }
+          }
+          continue;
+        }
+
+        activeImageIdsRef.current.set(sourceId, img.url);
+        void loadImage(img.url)
+          .then((loaded) => {
+            if (seq !== imageSeqRef.current || !styleReadyRef.current || !mapRef.current) return;
+            if (!activeImageIdsRef.current.has(sourceId)) return;
+            const live = mapRef.current;
+            const liveAnchor = live.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+            const existing = live.getSource(sourceId);
+            if (existing?.type === "image") {
+              (existing as ImageSource).updateImage({ image: loaded, coordinates: coords as never });
+            } else {
+              live.addSource(sourceId, {
+                type: "image",
+                coordinates: coords as never,
+              });
+              (live.getSource(sourceId) as ImageSource | undefined)?.updateImage({ image: loaded });
+            }
+            if (!live.getLayer(sourceId)) {
+              live.addLayer(
+                {
+                  id: sourceId,
+                  type: "raster",
+                  source: sourceId,
+                  paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+                },
+                liveAnchor,
+              );
+            } else {
+              live.setPaintProperty(sourceId, "raster-opacity", opacity);
+              if (liveAnchor && live.getLayer(liveAnchor)) {
+                try {
+                  live.moveLayer(sourceId, liveAnchor);
+                } catch {
+                  // Ignore ordering race.
+                }
+              }
+            }
+            ensureAoiOnTop(live);
+          })
+          .catch(() => {
+            // Leave footprints visible if preview image fails to load.
+          });
+      }
+    },
+    [loadImage],
+  );
+
+  const syncAllLayers = useCallback(
+    (map: MapLibreMap) => {
+      if (!styleReadyRef.current) return;
+      const cur = layersRef.current;
+      const aoiOpacity = Math.max(0, Math.min(1, cur.aoiOpacity ?? 1));
+      const aoiVisible = cur.aoiVisible !== false;
+      const scenesVisible = cur.scenesVisible !== false;
+      const scenesOpacity = cur.scenesOpacity ?? 1;
+
+      syncCollection(
+        map,
+        "globe-aoi",
+        "globe-aoi-fill",
+        cur.aoi,
+        {
+          fill: "#eab308",
+          fillOpacity: 0.14 * aoiOpacity,
+          line: "#facc15",
+          width: 2.5,
+        },
+        aoiVisible,
+      );
+      syncSceneCollection(map, cur.scenes, scenesOpacity, scenesVisible);
+      syncSelectedSceneCollection(map, cur.selectedScenes, scenesOpacity, scenesVisible);
+      syncRasterImages(map, cur.images);
+      syncGeeRasterLayers(map, cur.geeRasterLayers ?? [], activeGeeRasterIdsRef.current);
+      syncLocalPmTilesLayer(map, cur.localPmTiles, activePmTilesSigRef);
+      syncExternalVectors(map, cur.externalVectors ?? [], activeExtVectorIdsRef.current);
+      syncExternalVectors(
+        map,
+        cur.geeVectorLayers ?? [],
+        activeGeeVectorIdsRef.current,
+        "globe-gee-vec-",
+        { fill: "#38bdf8", line: "#0284c7", point: "#0ea5e9" },
+      );
+      syncExtraVectorLayers(map, cur.extraVectorLayers ?? [], activeExtraVectorIdsRef.current);
+
+      if (swipeControllerRef.current) {
+        const swipe = cur.swipe;
+        swipeControllerRef.current.sync({
+          enabled: Boolean(swipe?.enabled),
+          leftLayer: swipe?.leftLayer ?? null,
+          rightLayer: swipe?.rightLayer ?? null,
+          positionPct: swipe?.positionPct ?? 50,
+          beforeLayerId: "globe-aoi-fill",
+        });
+      }
+
+      // Keep AOI draw/edit handles synced when active.
+      if (drawActiveRef.current) {
+        aoiControllerRef.current?.syncVisuals();
+      }
+      ensureAoiOnTop(map);
+      markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
+    },
+    [syncRasterImages],
+  );
+
+  const handleMapReady = useCallback(
+    (map: MapLibreMap) => {
+      mapRef.current = map;
+      activeImageIdsRef.current.clear();
+      activeExtVectorIdsRef.current.clear();
+      activeGeeVectorIdsRef.current.clear();
+      activeExtraVectorIdsRef.current.clear();
+      activeGeeRasterIdsRef.current.clear();
+      activePmTilesSigRef.current = "";
+
+      markUiSmoke("leaflet_initialized", true);
+      const container = map.getContainer?.();
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        markUiSmoke("map_width", Math.round(rect.width || container.clientWidth || 0));
+        markUiSmoke("map_height", Math.round(rect.height || container.clientHeight || 0));
+      }
+
+      swipeControllerRef.current?.dispose();
+      swipeControllerRef.current = new MapLibreSwipeController(map, { loadImage });
+
+      aoiControllerRef.current?.detach();
+      aoiControllerRef.current = attachAoiDrawController(map, machineRef.current, {
+        getProjection: () => projectionRef.current,
+        legacyPointMode: drawActiveRef.current && drawModeRef.current === "point",
+        isStyleReady: () => styleReadyRef.current,
+        isInteractive: () => isVisibleRef.current,
+        callbacks: {
+          onRectDraw: (bbox) => {
+            onRectDrawRef.current?.(bbox);
+            onDrawActiveChangeRef.current?.(false);
+          },
+          onPolygonDraw: (ring) => {
+            onPolygonDrawRef.current?.(ring);
+            if (drawModeRef.current !== "edit") {
+              onDrawActiveChangeRef.current?.(false);
+            }
+          },
+          onPointDraw: (lat, lng) => {
+            onPointDrawRef.current?.(lat, lng);
+            onDrawActiveChangeRef.current?.(false);
+          },
+          onCancel: () => {
+            onDrawActiveChangeRef.current?.(false);
+          },
+        },
+      });
+
+      const stepZoom = (direction: 1 | -1) => {
+        const step = projectionRef.current === "globe" ? GLOBE_ZOOM_CONFIG.buttonStep : 1;
+        const base = pendingZoomTargetRef.current ?? map.getZoom();
+        const nextZoom = Math.max(
+          GLOBE_ZOOM_CONFIG.minZoom,
+          Math.min(21, Number((base + direction * step).toFixed(4))),
+        );
+        pendingZoomTargetRef.current = nextZoom;
+        map.easeTo({
+          zoom: nextZoom,
+          duration: prefersReducedMotion() ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs,
+        });
+      };
+
+      onZoomControlsChangeRef.current?.({
+        zoomIn: () => stepZoom(1),
+        zoomOut: () => stepZoom(-1),
+        togglePitch: () => {
+          const nextPitch = map.getPitch() > 5 ? 0 : 55;
+          map.easeTo({
+            pitch: nextPitch,
+            duration: prefersReducedMotion() ? 0 : 380,
+          });
+        },
+        resetNorth: () => {
+          map.easeTo({
+            bearing: 0,
+            pitch: 0,
+            duration: prefersReducedMotion() ? 0 : 380,
+          });
+        },
+        centerAt: (lng: number, lat: number) => {
+          map.easeTo({
+            center: [lng, lat],
+            duration: prefersReducedMotion() ? 0 : 380,
+          });
+        },
+      });
+
+      const onMoveOrZoom = () => emitStatus(map);
+      const onMouseMove = (event: { point: { x: number; y: number } }) => {
+        const coord = safeMapPointerLonLat({
+          map: map as never,
+          projection: projectionRef.current,
+          point: event.point,
+        });
+        pointerRef.current = coord ? [coord[0], coord[1]] : null;
+        emitStatus(map);
+
+        if (!drawActiveRef.current && coord && styleReadyRef.current && map.getLayer("globe-scene-fill")) {
+          const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+          const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
+          onSceneHoverRef.current?.(typeof sceneId === "string" ? sceneId : null, event.point);
+        } else if (!coord) {
+          onSceneHoverRef.current?.(null, null);
+        }
+      };
+
+      const onMouseOut = () => {
+        pointerRef.current = undefined;
+        onSceneHoverRef.current?.(null, null);
+        emitStatus(map);
+      };
+
+      const onClick = (event: { point: { x: number; y: number } }) => {
+        if (drawActiveRef.current) return;
+        const coord = safeMapPointerLonLat({
+          map: map as never,
+          projection: projectionRef.current,
+          point: event.point,
+        });
+        if (!coord) return;
+        if (!styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
+        const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+        const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
+        if (typeof sceneId === "string" && sceneId) {
+          onSceneSelectRef.current?.(sceneId);
+        }
+      };
+
+      // Scene footprint double-click zoom-to-focus (preserved alongside AOI vertex drag-edit!)
+      const onDblClick = (event: { point: { x: number; y: number }; preventDefault?: () => void }) => {
+        if (drawActiveRef.current && drawModeRef.current === "polygon") return;
+        const coord = safeMapPointerLonLat({
+          map: map as never,
+          projection: projectionRef.current,
+          point: event.point,
+        });
+        if (!coord || !styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
+        const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+        const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
+        if (typeof sceneId !== "string" || !sceneId) return;
+
+        event.preventDefault?.();
+        const feature = layersRef.current.scenes.features.find(
+          (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
+        );
+        const propBbox = (feature?.properties as Record<string, unknown> | undefined)?.bbox as
+          | [number, number, number, number]
+          | null
+          | undefined;
+        const targetBbox: Bbox | null =
+          Array.isArray(propBbox) && propBbox.length === 4
+            ? { west: propBbox[0], south: propBbox[1], east: propBbox[2], north: propBbox[3], crs: "EPSG:4326" }
+            : bboxFromGeometry(feature?.geometry);
+        if (targetBbox) {
+          applyCameraFocus(map, targetBbox, feature?.geometry);
+        }
+        onSceneDoubleClickRef.current?.(sceneId);
+      };
+
+      const onContextMenu = (event: {
+        point: { x: number; y: number };
+        preventDefault?: () => void;
+        originalEvent?: { clientX?: number; clientY?: number; preventDefault?: () => void };
+      }) => {
+        const coord = safeMapPointerLonLat({
+          map: map as never,
+          projection: projectionRef.current,
+          point: event.point,
+        });
+        if (!coord) return;
+        event.preventDefault?.();
+        event.originalEvent?.preventDefault?.();
+        onContextMenuChangeRef.current?.({
+          lat: coord[1],
+          lng: coord[0],
+          x: event.originalEvent?.clientX ?? event.point.x,
+          y: event.originalEvent?.clientY ?? event.point.y,
+        });
+      };
+
+      const onSourceData = (event: { sourceId?: string; isSourceLoaded?: boolean; tile?: unknown }) => {
+        if (event?.sourceId === "basemap") {
+          if (event.tile || event.isSourceLoaded) {
+            onBaseTileEventRef.current?.("tileload");
+          }
+          if (event.isSourceLoaded) {
+            onBaseTileEventRef.current?.("load");
+          }
+        }
+      };
+
+      const onMapError = (event: { sourceId?: string }) => {
+        if (!event?.sourceId || event.sourceId === "basemap") {
+          markUiSmoke("tile_error_handled", true);
+          onBaseTileEventRef.current?.("tileerror");
+        }
+      };
+
+      // Middle-mouse or Shift/Alt+left-click direct orbit in 3D globe mode
+      const canvas = map.getCanvas();
+      let orbitStart: { x: number; y: number; bearing: number; pitch: number; dragWasEnabled: boolean } | null = null;
+      const onWheelReset = () => {
+        pendingZoomTargetRef.current = null;
+      };
+      const onCanvasPointerDown = (e: MouseEvent) => {
+        if (projectionRef.current !== "globe") return;
+        const isMiddle = e.button === 1;
+        const isModifiedLeft = e.button === 0 && (e.shiftKey || e.altKey);
+        if (!isMiddle && !isModifiedLeft) return;
+        e.preventDefault?.();
+        e.stopImmediatePropagation?.();
+        const dragWasEnabled = Boolean(map.dragPan?.isEnabled?.());
+        if (dragWasEnabled) map.dragPan?.disable?.();
+        orbitStart = {
+          x: e.clientX,
+          y: e.clientY,
+          bearing: map.getBearing(),
+          pitch: map.getPitch(),
+          dragWasEnabled,
+        };
+      };
+      const onCanvasAuxClick = (e: MouseEvent) => {
+        if (e.button === 1) {
+          e.preventDefault?.();
+          e.stopImmediatePropagation?.();
+        }
+      };
+      const onWindowPointerMove = (e: MouseEvent) => {
+        if (!orbitStart) return;
+        const dx = e.clientX - orbitStart.x;
+        const dy = e.clientY - orbitStart.y;
+        map.jumpTo({
+          bearing: normalizeOrbitBearing(orbitStart.bearing + dx * 0.26),
+          pitch: clampOrbitPitch(orbitStart.pitch - dy * 0.22),
+        });
+      };
+      const onWindowPointerUp = () => {
+        if (!orbitStart) return;
+        const restoreDrag = orbitStart.dragWasEnabled;
+        orbitStart = null;
+        if (restoreDrag && !drawActiveRef.current) {
+          map.dragPan?.enable?.(GLOBE_DRAG_PAN_OPTIONS);
+        }
+      };
+
+      map.on("move", onMoveOrZoom as never);
+      map.on("zoom", onMoveOrZoom as never);
+      map.on("rotate", onMoveOrZoom as never);
+      map.on("pitch", onMoveOrZoom as never);
+      map.on("mousemove", onMouseMove as never);
+      map.on("mouseout", onMouseOut as never);
+      map.on("click", onClick as never);
+      map.on("dblclick", onDblClick as never);
+      map.on("contextmenu", onContextMenu as never);
+      map.on("sourcedata", onSourceData as never);
+      map.on("error", onMapError as never);
+      canvas?.addEventListener("wheel", onWheelReset, { passive: true } as AddEventListenerOptions);
+      canvas?.addEventListener("mousedown", onCanvasPointerDown as EventListener);
+      canvas?.addEventListener("auxclick", onCanvasAuxClick as EventListener);
+      window.addEventListener("mousemove", onWindowPointerMove);
+      window.addEventListener("mouseup", onWindowPointerUp);
+      window.addEventListener("pointerup", onWindowPointerUp);
+
+      emitStatus(map);
+
+      cleanupListenersRef.current = () => {
+        map.off?.("move", onMoveOrZoom as never);
+        map.off?.("zoom", onMoveOrZoom as never);
+        map.off?.("rotate", onMoveOrZoom as never);
+        map.off?.("pitch", onMoveOrZoom as never);
+        map.off?.("mousemove", onMouseMove as never);
+        map.off?.("mouseout", onMouseOut as never);
+        map.off?.("click", onClick as never);
+        map.off?.("dblclick", onDblClick as never);
+        map.off?.("contextmenu", onContextMenu as never);
+        map.off?.("sourcedata", onSourceData as never);
+        map.off?.("error", onMapError as never);
+        canvas?.removeEventListener("wheel", onWheelReset);
+        canvas?.removeEventListener("mousedown", onCanvasPointerDown as EventListener);
+        canvas?.removeEventListener("auxclick", onCanvasAuxClick as EventListener);
+        window.removeEventListener("mousemove", onWindowPointerMove);
+        window.removeEventListener("mouseup", onWindowPointerUp);
+        window.removeEventListener("pointerup", onWindowPointerUp);
+      };
+    },
+    [applyCameraFocus, emitStatus, loadImage],
+  );
+
+  const handleStyleReady = useCallback(
+    (map: MapLibreMap, nextStyleVersion: number) => {
+      styleReadyRef.current = true;
+      activeImageIdsRef.current.clear();
+      activeExtVectorIdsRef.current.clear();
+      activeGeeVectorIdsRef.current.clear();
+      activeExtraVectorIdsRef.current.clear();
+      activeGeeRasterIdsRef.current.clear();
+      activePmTilesSigRef.current = "";
+      syncAllLayers(map);
+      emitStatus(map);
+      setStyleVersion(nextStyleVersion);
+    },
+    [syncAllLayers, emitStatus],
+  );
+
+  const handleMapDispose = useCallback(() => {
+    cleanupListenersRef.current?.();
+    cleanupListenersRef.current = null;
+    aoiControllerRef.current?.detach();
+    aoiControllerRef.current = null;
+    swipeControllerRef.current?.dispose();
+    swipeControllerRef.current = null;
+    onZoomControlsChangeRef.current?.(null);
+    onStatusChangeRef.current?.(null);
+    mapRef.current = null;
+    styleReadyRef.current = false;
+  }, []);
+
+  // Re-sync layers whenever `layers` or `styleVersion` changes.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    syncAllLayers(map);
+  }, [layers, styleVersion, syncAllLayers]);
+
+  // Fast-path swipe split slider update without rebuilding sources.
+  useEffect(() => {
+    if (!swipeControllerRef.current || !layers.swipe?.enabled) return;
+    swipeControllerRef.current.setSplitPosition(layers.swipe.positionPct);
+  }, [layers.swipe?.enabled, layers.swipe?.positionPct]);
+
+  // Sync AOI draw / edit mode onto PR1's `aoiDrawController`.
+  useEffect(() => {
+    const controller = aoiControllerRef.current;
+    if (!controller) return;
+    if (drawActive && drawMode === "edit") {
+      const aoiFeature = layersRef.current.aoi.features[0];
+      if (aoiFeature?.geometry) {
+        machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+      }
+    } else if (!drawActive) {
+      machineRef.current.clear();
     }
-  }
+    controller.setMode(drawModeToInteraction(drawMode, drawActive));
+    controller.setLegacyPointMode(drawActive && drawMode === "point");
+    if (mapRef.current && styleReadyRef.current) {
+      ensureAoiOnTop(mapRef.current);
+    }
+  }, [drawMode, drawActive, styleVersion]);
+
+  // Update projection in AOI controller when toggling 2D <-> 3D.
+  useEffect(() => {
+    aoiControllerRef.current?.setProjection(projection);
+    pendingZoomTargetRef.current = null;
+    if (mapRef.current) emitStatus(mapRef.current);
+  }, [projection, emitStatus]);
+
+  // Clear transient drawing when clearEpoch increments.
+  useEffect(() => {
+    if (clearEpoch <= 0) return;
+    machineRef.current.clear();
+    aoiControllerRef.current?.syncVisuals();
+  }, [clearEpoch]);
+
+  // Focus camera when `fitBbox` or `focusBoundsRequest` updates.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReadyRef.current) return;
+    const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
+    if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
+      lastFocusSeqRef.current = focusToken;
+      applyCameraFocus(map, focusBoundsRequest.bbox);
+      return;
+    }
+    if (validBbox(fitBbox)) {
+      const sig = `${fitBbox.west.toFixed(6)},${fitBbox.south.toFixed(6)},${fitBbox.east.toFixed(6)},${fitBbox.north.toFixed(6)}`;
+      if (sig !== lastFitSigRef.current) {
+        lastFitSigRef.current = sig;
+        applyCameraFocus(map, fitBbox);
+      }
+    }
+  }, [fitBbox, focusBoundsRequest, styleVersion, applyCameraFocus]);
+
+  return (
+    <SharedMapLibreView
+      basemapKey={basemapKey}
+      basemapVisible={basemapVisible}
+      tiandituToken={tiandituToken}
+      projection={projection}
+      placeLabelMode={placeLabelMode}
+      terrainEnabled={terrainEnabled}
+      minTerrainZoom={0}
+      allowGcj02Protocol={allowGcj02Protocol}
+      initialBbox={resolveGlobeFocusBbox(focusBoundsRequest?.bbox ?? fitBbox)}
+      className="relative z-0 isolate h-full w-full"
+      resizeSuspended={resizeSuspended}
+      loadRuntime={wrappedLoadRuntime}
+      onMapReady={handleMapReady}
+      onStyleReady={handleStyleReady}
+      onMapDispose={handleMapDispose}
+      onError={onError}
+      testId={projection === "globe" ? "workbench-globe-map" : "workbench-maplibre-map"}
+    />
+  );
 }
