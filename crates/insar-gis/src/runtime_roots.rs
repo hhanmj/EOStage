@@ -344,12 +344,63 @@ impl RuntimeRootInputs {
     }
 }
 
+/// True when `grid_dir` has no `manifest.json` and contains only empty
+/// subdirectories or benign OS metadata files (`.DS_Store`, `Thumbs.db`,
+/// `desktop.ini`, AppleDouble `._*`). Prevents leftover Finder detritus after
+/// uninstalling the last optional grid from locking out a valid bundled
+/// `runtime/gis/vertical-grids` directory.
+pub fn is_empty_or_benign_grid_shell(grid_dir: &Path) -> bool {
+    fn visit(dir: &Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() {
+                return false;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if ft.is_dir() {
+                if !visit(&entry.path()) {
+                    return false;
+                }
+            } else if ft.is_file() {
+                if !is_benign_os_metadata_file(&name_str) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    if !grid_dir.is_dir() || grid_dir.join("manifest.json").exists() {
+        return false;
+    }
+    visit(grid_dir)
+}
+
+pub fn is_benign_os_metadata_file(name: &str) -> bool {
+    name == ".DS_Store"
+        || name.starts_with("._")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
 /// Validate adjacent vertical-grid directories for a selected GIS root and
-/// return the validated vertical-grid root. Any existing adjacent (`sibling`
-/// or `child`) grid directory must pass [`validate_vertical_grid_dir`] (fail
-/// closed on tampered payloads or corrupt/missing manifests). If no adjacent
-/// grid directory exists, existing fallback candidates are validated in order;
-/// if no grid directory exists anywhere, returns the default expected path.
+/// return the highest-priority validated vertical-grid root. Any existing
+/// non-shell adjacent (`sibling` or `child`) grid directory must pass
+/// [`validate_vertical_grid_dir`] (fail closed on tampered payloads or
+/// corrupt/missing manifests). Leftover empty/`.DS_Store`-only shell dirs are
+/// skipped so uninstalling an optional grid never bricks a valid bundled
+/// `runtime/gis/vertical-grids`.
 pub fn validate_and_select_grid_root(
     selected_gis_root: &Path,
     extra_candidates: &[PathBuf],
@@ -362,7 +413,7 @@ pub fn validate_and_select_grid_root(
         .into_iter()
         .flatten()
     {
-        if adj.is_dir() {
+        if adj.is_dir() && !is_empty_or_benign_grid_shell(adj) {
             validate_vertical_grid_dir(adj)?;
             if chosen.is_none() {
                 chosen = Some(adj.clone());
@@ -374,7 +425,7 @@ pub fn validate_and_select_grid_root(
     }
 
     for cand in extra_candidates {
-        if cand.is_dir() {
+        if cand.is_dir() && !is_empty_or_benign_grid_shell(cand) {
             validate_vertical_grid_dir(cand)?;
             return Ok(cand.clone());
         }

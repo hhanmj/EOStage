@@ -13,6 +13,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::os::windows::ffi::OsStrExt;
 
 pub const SUPPORTED_GIS_DRIVERS: &[&str] = &["GTiff", "ENVI"];
+/// Full driver capability set verified during runtime probing of self-contained
+/// macOS bundles (manifest `drivers` stays bounded to `GTiff`/`ENVI` for
+/// cross-platform manifest compatibility).
+pub const REQUIRED_EXTENDED_GIS_DRIVERS: &[&str] = &[
+    "GTiff",
+    "COG",
+    "ENVI",
+    "VRT",
+    "MEM",
+    "JP2OpenJPEG",
+    "HFA",
+    "PNG",
+    "JPEG",
+    "GeoJSON",
+    "ESRI Shapefile",
+    "KML",
+];
+#[cfg(target_os = "macos")]
+pub const MACOS_SYSTEM_CA_BUNDLE: &str = "/etc/ssl/cert.pem";
 #[cfg(windows)]
 const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
@@ -160,9 +179,37 @@ impl NativeGisRuntimeIdentity {
 
 type GdalAllRegisterFn = unsafe extern "C" fn();
 type CplSetConfigOptionFn = unsafe extern "C" fn(*const c_char, *const c_char);
+type OsrSetProjSearchPathsFn = unsafe extern "C" fn(*const *const c_char);
+type GdalGetDriverByNameFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+type OgrGCreateFromWktFn =
+    unsafe extern "C" fn(*mut *mut c_char, *mut c_void, *mut *mut c_void) -> c_int;
+type OgrGBufferFn = unsafe extern "C" fn(*mut c_void, f64, c_int) -> *mut c_void;
+type OgrGDestroyGeometryFn = unsafe extern "C" fn(*mut c_void);
 type CplGetThreadLocalConfigOptionFn =
     unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char;
 type CplSetThreadLocalConfigOptionFn = unsafe extern "C" fn(*const c_char, *const c_char);
+
+/// Pure helper returning the mandatory in-process GDAL config options pinned
+/// before `GDALAllRegister()` so host QGIS/Homebrew env vars can never leak in.
+fn core_pinned_gdal_options() -> Vec<(&'static str, &'static str)> {
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            ("PROJ_NETWORK", "OFF"),
+            ("CPL_CURL_VERBOSE", "NO"),
+            ("GDAL_DRIVER_PATH", ""),
+            ("CURL_CA_BUNDLE", MACOS_SYSTEM_CA_BUNDLE),
+        ]
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![
+            ("PROJ_NETWORK", "OFF"),
+            ("CPL_CURL_VERBOSE", "NO"),
+            ("GDAL_DRIVER_PATH", ""),
+        ]
+    }
+}
 
 pub(crate) struct ThreadLocalGdalConfigGuard {
     set_tl: CplSetThreadLocalConfigOptionFn,
@@ -311,7 +358,76 @@ fn load_proj_only_library(proj_path: &Path) -> Result<LoadedGisLibraries, Librar
     })
 }
 
-type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), Arc<LoadedGisLibraries>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    primary: u64,
+    secondary: u64,
+}
+
+impl FileIdentity {
+    fn from_path(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                primary: meta.dev(),
+                secondary: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            Some(Self {
+                primary: meta.len(),
+                secondary: modified_ns,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheMatchState {
+    Match,
+    HotSwappedNeedsRestart,
+}
+
+fn evaluate_loaded_library_cache_state(
+    cached_manifest_sha: &str,
+    requested_manifest_sha: &str,
+    cached_ids: (Option<FileIdentity>, Option<FileIdentity>),
+    current_ids: (Option<FileIdentity>, Option<FileIdentity>),
+) -> CacheMatchState {
+    if !cached_manifest_sha.is_empty()
+        && !requested_manifest_sha.is_empty()
+        && !cached_manifest_sha.eq_ignore_ascii_case(requested_manifest_sha)
+    {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    if cached_ids.0.is_some() && current_ids.0.is_some() && cached_ids.0 != current_ids.0 {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    if cached_ids.1.is_some() && current_ids.1.is_some() && cached_ids.1 != current_ids.1 {
+        return CacheMatchState::HotSwappedNeedsRestart;
+    }
+    CacheMatchState::Match
+}
+
+const HOT_SWAP_RESTART_MESSAGE: &str =
+    "NATIVE_GIS_RESTART_REQUIRED: 检测到新版本 Native GIS 引擎已安装，当前进程仍驻留旧版动态库，请重启 EOStage 以完成切换";
+
+struct CachedGisLibraryEntry {
+    libraries: Arc<LoadedGisLibraries>,
+    manifest_sha256: String,
+    file_identities: (Option<FileIdentity>, Option<FileIdentity>),
+}
+
+type LoadedGisLibraryCache = HashMap<(Option<PathBuf>, PathBuf), CachedGisLibraryEntry>;
 
 static LOADED_GIS_LIBRARIES: OnceLock<Mutex<LoadedGisLibraryCache>> = OnceLock::new();
 static GDAL_REGISTERED_HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
@@ -334,18 +450,38 @@ impl NativeGisRuntime {
             Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
             fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
         );
+        let current_ids = (
+            FileIdentity::from_path(&gdal_path),
+            FileIdentity::from_path(&proj_path),
+        );
         let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
-            Arc::clone(existing)
+            if evaluate_loaded_library_cache_state(
+                &existing.manifest_sha256,
+                identity.manifest_sha256(),
+                existing.file_identities,
+                current_ids,
+            ) == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(unavailable(HOT_SWAP_RESTART_MESSAGE));
+            }
+            Arc::clone(&existing.libraries)
         } else {
             let loaded = Arc::new(
                 load_gdal_and_proj_libraries(&gdal_path, &proj_path)
                     .map_err(LibraryLoadFailure::into_native_error)?,
             );
-            guard.insert(canonical_key, Arc::clone(&loaded));
+            guard.insert(
+                canonical_key,
+                CachedGisLibraryEntry {
+                    libraries: Arc::clone(&loaded),
+                    manifest_sha256: identity.manifest_sha256().to_owned(),
+                    file_identities: current_ids,
+                },
+            );
             loaded
         };
         drop(guard);
@@ -368,18 +504,35 @@ impl NativeGisRuntime {
             None,
             fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
         );
+        let current_ids = (None, FileIdentity::from_path(&proj_path));
         let cache = LOADED_GIS_LIBRARIES.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let libraries = if let Some(existing) = guard.get(&canonical_key) {
-            Arc::clone(existing)
+            if evaluate_loaded_library_cache_state(
+                &existing.manifest_sha256,
+                identity.manifest_sha256(),
+                existing.file_identities,
+                current_ids,
+            ) == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(unavailable(HOT_SWAP_RESTART_MESSAGE));
+            }
+            Arc::clone(&existing.libraries)
         } else {
             let loaded = Arc::new(
                 load_proj_only_library(&proj_path)
                     .map_err(LibraryLoadFailure::into_native_error)?,
             );
-            guard.insert(canonical_key, Arc::clone(&loaded));
+            guard.insert(
+                canonical_key,
+                CachedGisLibraryEntry {
+                    libraries: Arc::clone(&loaded),
+                    manifest_sha256: identity.manifest_sha256().to_owned(),
+                    file_identities: current_ids,
+                },
+            );
             loaded
         };
         drop(guard);
@@ -470,6 +623,59 @@ impl NativeGisRuntime {
         })
     }
 
+    fn data_dir_cstrings(&self) -> Result<(CString, CString), NativeGisError> {
+        let proj_data = CString::new(
+            self.root
+                .join(&self.manifest.proj_data_dir)
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .map_err(|_| unavailable("PROJ data directory path encoding is invalid"))?;
+        let gdal_data = CString::new(
+            self.root
+                .join(&self.manifest.gdal_data_dir)
+                .to_string_lossy()
+                .as_bytes(),
+        )
+        .map_err(|_| unavailable("GDAL data directory path encoding is invalid"))?;
+        Ok((proj_data, gdal_data))
+    }
+
+    /// Apply mandatory in-process GDAL/PROJ config pinning (never mutating the
+    /// multi-threaded process environment). Caller must hold
+    /// `GDAL_REGISTERED_HANDLES`.
+    unsafe fn pin_gdal_and_proj_options_locked(
+        &self,
+        extra_options: &[(&str, &str)],
+        proj_data: &std::ffi::CStr,
+        gdal_data: &std::ffi::CStr,
+    ) -> Result<(), NativeGisError> {
+        let set_config = *self.gdal_symbol::<CplSetConfigOptionFn>(b"CPLSetConfigOption\0")?;
+        for &(key, value) in extra_options {
+            let key_c = CString::new(key).expect("static config key");
+            let val_c = CString::new(value).expect("static config value");
+            set_config(key_c.as_ptr(), val_c.as_ptr());
+        }
+        // Core pinned isolation keys always win over caller-supplied options.
+        for (key, value) in core_pinned_gdal_options() {
+            let key_c = CString::new(key).expect("static config key");
+            let val_c = CString::new(value).expect("static config value");
+            set_config(key_c.as_ptr(), val_c.as_ptr());
+        }
+        let proj_key = CString::new("PROJ_DATA").expect("static config key");
+        set_config(proj_key.as_ptr(), proj_data.as_ptr());
+        let gdal_key = CString::new("GDAL_DATA").expect("static config key");
+        set_config(gdal_key.as_ptr(), gdal_data.as_ptr());
+
+        if let Ok(set_osr_paths) =
+            self.gdal_symbol::<OsrSetProjSearchPathsFn>(b"OSRSetPROJSearchPaths\0")
+        {
+            let paths = [proj_data.as_ptr(), std::ptr::null()];
+            set_osr_paths(paths.as_ptr());
+        }
+        Ok(())
+    }
+
     pub(crate) fn configure_gdal_options(
         &self,
         options: &[(&str, &str)],
@@ -480,35 +686,12 @@ impl NativeGisRuntime {
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        unsafe {
-            let set_config = *self.gdal_symbol::<CplSetConfigOptionFn>(b"CPLSetConfigOption\0")?;
-            for &(key, value) in options {
-                let key_c = CString::new(key).expect("static config key");
-                let val_c = CString::new(value).expect("static config value");
-                set_config(key_c.as_ptr(), val_c.as_ptr());
-            }
-            let proj_key = CString::new("PROJ_DATA").expect("static config key");
-            set_config(proj_key.as_ptr(), proj_data.as_ptr());
-            let gdal_key = CString::new("GDAL_DATA").expect("static config key");
-            set_config(gdal_key.as_ptr(), gdal_data.as_ptr());
-        }
-        Ok(())
+        unsafe { self.pin_gdal_and_proj_options_locked(options, proj_data, gdal_data) }
     }
 
     pub(crate) fn ensure_gdal_registered(&self) -> Result<(), NativeGisError> {
-        let lock = GDAL_REGISTERED_HANDLES.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut registered = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let handle_key = Arc::as_ptr(&self.libraries) as usize;
-        if !registered.contains(&handle_key) {
-            unsafe {
-                let register = *self.gdal_symbol::<GdalAllRegisterFn>(b"GDALAllRegister\0")?;
-                register();
-            }
-            registered.insert(handle_key);
-        }
-        Ok(())
+        let (proj_data, gdal_data) = self.data_dir_cstrings()?;
+        self.ensure_gdal_registered_with_data_dirs(&proj_data, &gdal_data)
     }
 
     pub(crate) fn configure_and_register_gdal(
@@ -522,16 +705,7 @@ impl NativeGisRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
-            let set_config = *self.gdal_symbol::<CplSetConfigOptionFn>(b"CPLSetConfigOption\0")?;
-            for &(key, value) in options {
-                let key_c = CString::new(key).expect("static config key");
-                let val_c = CString::new(value).expect("static config value");
-                set_config(key_c.as_ptr(), val_c.as_ptr());
-            }
-            let proj_key = CString::new("PROJ_DATA").expect("static config key");
-            set_config(proj_key.as_ptr(), proj_data.as_ptr());
-            let gdal_key = CString::new("GDAL_DATA").expect("static config key");
-            set_config(gdal_key.as_ptr(), gdal_data.as_ptr());
+            self.pin_gdal_and_proj_options_locked(options, proj_data, gdal_data)?;
             let handle_key = Arc::as_ptr(&self.libraries) as usize;
             if !registered.contains(&handle_key) {
                 let register = *self.gdal_symbol::<GdalAllRegisterFn>(b"GDALAllRegister\0")?;
@@ -554,21 +728,7 @@ impl NativeGisRuntime {
         let handle_key = Arc::as_ptr(&self.libraries) as usize;
         if !registered.contains(&handle_key) {
             unsafe {
-                let set_config =
-                    *self.gdal_symbol::<CplSetConfigOptionFn>(b"CPLSetConfigOption\0")?;
-                for &(key, value) in &[
-                    ("PROJ_NETWORK", "OFF"),
-                    ("CPL_CURL_VERBOSE", "NO"),
-                    ("GDAL_DRIVER_PATH", ""),
-                ] {
-                    let key_c = CString::new(key).expect("static config key");
-                    let val_c = CString::new(value).expect("static config value");
-                    set_config(key_c.as_ptr(), val_c.as_ptr());
-                }
-                let proj_key = CString::new("PROJ_DATA").expect("static config key");
-                set_config(proj_key.as_ptr(), proj_data.as_ptr());
-                let gdal_key = CString::new("GDAL_DATA").expect("static config key");
-                set_config(gdal_key.as_ptr(), gdal_data.as_ptr());
+                self.pin_gdal_and_proj_options_locked(&[], proj_data, gdal_data)?;
                 let register = *self.gdal_symbol::<GdalAllRegisterFn>(b"GDALAllRegister\0")?;
                 register();
             }
@@ -721,7 +881,31 @@ unsafe fn load_library_with_product_search_path(path: &Path) -> Result<Library, 
 }
 
 fn sanitized_loader_failure(label: &str, error: &libloading::Error) -> String {
-    let raw = error.to_string();
+    classify_loader_failure(label, &error.to_string())
+}
+
+fn classify_loader_failure(label: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("quarantine") || lower.contains("com.apple.quarantine") {
+        return format!(
+            "{label} 动态库被 macOS 隔离属性拦截（quarantine），请前往「设置 → 运行环境与工具」重新安装 Native GIS 引擎"
+        );
+    }
+    if lower.contains("code signature")
+        || lower.contains("team id")
+        || lower.contains("library validation")
+        || lower.contains("mapping process and mapped file")
+    {
+        return format!(
+            "{label} 动态库签名或 Team ID 校验未通过（macOS Library Validation），请确认宿主与 Native GIS 引擎签名来源一致或重新安装"
+        );
+    }
+    if lower.contains("built for macos") {
+        return format!(
+            "{label} 动态库要求的 macOS 系统版本高于当前系统，请升级至 macOS 12.0 及以上或重新安装适配版本"
+        );
+    }
+
     // Search after common OS loader missing-dependency markers first so we
     // surface the missing dependency basename (e.g. libsimdjson.36.dylib)
     // rather than the top-level library being opened, and never emit full
@@ -774,17 +958,116 @@ pub fn probe_runtime_libraries(
         Some(fs::canonicalize(&gdal_path).unwrap_or_else(|_| gdal_path.clone())),
         fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
     );
+    let current_ids = (
+        FileIdentity::from_path(&gdal_path),
+        FileIdentity::from_path(&proj_path),
+    );
     if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
         let guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.contains_key(&canonical_key) {
+        if let Some(existing) = guard.get(&canonical_key) {
+            if evaluate_loaded_library_cache_state("", "", existing.file_identities, current_ids)
+                == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(HOT_SWAP_RESTART_MESSAGE.to_owned());
+            }
             return Ok(());
         }
     }
     let loaded = load_gdal_and_proj_libraries(&gdal_path, &proj_path)
         .map_err(LibraryLoadFailure::into_sanitized_message)?;
     drop(loaded);
+    Ok(())
+}
+
+/// Strictly probe a native GIS runtime bundle by loading GDAL + PROJ, pinning
+/// `GDAL_DATA`, `PROJ_DATA`, `GDAL_DRIVER_PATH`, `PROJ_NETWORK=OFF`, macOS
+/// `CURL_CA_BUNDLE`, and `OSRSetPROJSearchPaths`, registering drivers, verifying
+/// all required drivers and (when `require_extended_capabilities` is true) GEOS
+/// geometry buffering, and verifying `proj_info` + pinned `proj.db` context.
+///
+/// Intended to be invoked inside an isolated child process before swapping a
+/// newly downloaded bundle into live `runtime/gis`.
+pub fn probe_runtime_capabilities(
+    root: &Path,
+    manifest: &NativeGisRuntimeManifest,
+    require_extended_capabilities: bool,
+) -> Result<(), String> {
+    validate_manifest(root, manifest).map_err(|e| e.to_string())?;
+    let gdal_path = root.join(&manifest.gdal_library);
+    let proj_path = root.join(&manifest.proj_library);
+    let loaded = Arc::new(
+        load_gdal_and_proj_libraries(&gdal_path, &proj_path)
+            .map_err(LibraryLoadFailure::into_sanitized_message)?,
+    );
+    let runtime = NativeGisRuntime {
+        root: root.to_path_buf(),
+        manifest: manifest.clone(),
+        manifest_sha256: String::new(),
+        libraries: loaded,
+    };
+
+    runtime.verify_proj_version().map_err(|e| e.to_string())?;
+    let _proj_ctx = runtime.create_proj_context().map_err(|e| e.to_string())?;
+    runtime
+        .ensure_gdal_registered()
+        .map_err(|e| e.to_string())?;
+
+    let get_driver = unsafe {
+        *runtime
+            .gdal_symbol::<GdalGetDriverByNameFn>(b"GDALGetDriverByName\0")
+            .map_err(|e| e.to_string())?
+    };
+    let required_drivers: &[&str] = if require_extended_capabilities {
+        REQUIRED_EXTENDED_GIS_DRIVERS
+    } else {
+        SUPPORTED_GIS_DRIVERS
+    };
+    let mut missing = Vec::new();
+    for driver in required_drivers {
+        let name_c = CString::new(*driver).map_err(|_| "invalid driver name".to_owned())?;
+        let drv = unsafe { get_driver(name_c.as_ptr()) };
+        if drv.is_null() {
+            missing.push(*driver);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "NATIVE_GIS_PROBE_MISSING_DRIVERS: 缺少必需驱动: {}",
+            missing.join(", ")
+        ));
+    }
+
+    if require_extended_capabilities {
+        unsafe {
+            let from_wkt = *runtime
+                .gdal_symbol::<OgrGCreateFromWktFn>(b"OGR_G_CreateFromWkt\0")
+                .map_err(|e| e.to_string())?;
+            let buffer_fn = *runtime
+                .gdal_symbol::<OgrGBufferFn>(b"OGR_G_Buffer\0")
+                .map_err(|e| e.to_string())?;
+            let destroy_fn = *runtime
+                .gdal_symbol::<OgrGDestroyGeometryFn>(b"OGR_G_DestroyGeometry\0")
+                .map_err(|e| e.to_string())?;
+            let mut wkt_bytes = b"POINT (120.0 30.0)\0".to_vec();
+            let mut wkt_ptr = wkt_bytes.as_mut_ptr().cast::<c_char>();
+            let mut geom: *mut c_void = std::ptr::null_mut();
+            let rc = from_wkt(&mut wkt_ptr, std::ptr::null_mut(), &mut geom);
+            if rc != 0 || geom.is_null() {
+                return Err("NATIVE_GIS_PROBE_GEOS_FAILED: OGR_G_CreateFromWkt 失败".to_owned());
+            }
+            let buffered = buffer_fn(geom, 0.5, 8);
+            destroy_fn(geom);
+            if buffered.is_null() {
+                return Err(
+                    "NATIVE_GIS_PROBE_GEOS_FAILED: OGR_G_Buffer 返回空指针（GEOS 不可用）"
+                        .to_owned(),
+                );
+            }
+            destroy_fn(buffered);
+        }
+    }
     Ok(())
 }
 
@@ -801,11 +1084,17 @@ pub fn probe_runtime_proj_library(
         None,
         fs::canonicalize(&proj_path).unwrap_or_else(|_| proj_path.clone()),
     );
+    let current_ids = (None, FileIdentity::from_path(&proj_path));
     if let Some(cache) = LOADED_GIS_LIBRARIES.get() {
         let guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.contains_key(&canonical_key) {
+        if let Some(existing) = guard.get(&canonical_key) {
+            if evaluate_loaded_library_cache_state("", "", existing.file_identities, current_ids)
+                == CacheMatchState::HotSwappedNeedsRestart
+            {
+                return Err(HOT_SWAP_RESTART_MESSAGE.to_owned());
+            }
             return Ok(());
         }
     }
@@ -1760,5 +2049,121 @@ mod tests {
         assert_eq!(outcome.status_code, Some(0));
         assert!(String::from_utf8_lossy(&outcome.stdout).contains("silent_ok"));
         let _ = fs::remove_dir_all(scratch);
+    }
+
+    #[test]
+    fn core_pinned_gdal_options_pins_isolation_keys_and_macos_ca_bundle() {
+        let opts = super::core_pinned_gdal_options();
+        assert!(opts.contains(&("PROJ_NETWORK", "OFF")));
+        assert!(opts.contains(&("CPL_CURL_VERBOSE", "NO")));
+        assert!(opts.contains(&("GDAL_DRIVER_PATH", "")));
+        #[cfg(target_os = "macos")]
+        assert!(opts.contains(&("CURL_CA_BUNDLE", super::MACOS_SYSTEM_CA_BUNDLE)));
+    }
+
+    #[test]
+    fn required_extended_gis_drivers_covers_all_eostage_drivers() {
+        for expected in [
+            "GTiff",
+            "COG",
+            "ENVI",
+            "VRT",
+            "MEM",
+            "JP2OpenJPEG",
+            "HFA",
+            "PNG",
+            "JPEG",
+            "GeoJSON",
+            "ESRI Shapefile",
+            "KML",
+        ] {
+            assert!(
+                super::REQUIRED_EXTENDED_GIS_DRIVERS.contains(&expected),
+                "missing required extended driver: {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_loader_failure_classifies_macos_dyld_reasons_without_leaking_paths() {
+        let sig = super::classify_loader_failure(
+            "GDAL",
+            "dlopen(/Users/alice/secret/libgdal.dylib, 0x0001): code signature in (/Users/alice/secret/libgdal.dylib) not valid for use in process: mapping process and mapped file (non-platform) have different Team IDs",
+        );
+        assert!(sig.contains("Team ID") || sig.contains("签名"));
+        assert!(!sig.contains("/Users/alice"));
+
+        let quar = super::classify_loader_failure(
+            "GDAL",
+            "dlopen(/Users/alice/libgdal.dylib): blocked by com.apple.quarantine",
+        );
+        assert!(quar.contains("quarantine") || quar.contains("隔离"));
+        assert!(!quar.contains("/Users/alice"));
+
+        let osver = super::classify_loader_failure(
+            "PROJ",
+            "dlopen(/Users/alice/libproj.dylib): tried: '/Users/alice/libproj.dylib' (mach-o file, but is built for macOS 14.0)",
+        );
+        assert!(osver.contains("macOS 12.0"));
+        assert!(!osver.contains("/Users/alice"));
+
+        let missing = super::classify_loader_failure(
+            "GDAL",
+            "Library not loaded: /opt/homebrew/opt/simdjson/lib/libsimdjson.36.dylib",
+        );
+        assert!(missing.contains("libsimdjson.36.dylib"));
+        assert!(!missing.contains("/opt/homebrew"));
+    }
+
+    #[test]
+    fn loaded_library_cache_state_detects_hot_swap_by_manifest_sha_or_file_identity() {
+        let id_a = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 100,
+        });
+        let id_b = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 200,
+        });
+        let id_p = Some(super::FileIdentity {
+            primary: 1,
+            secondary: 300,
+        });
+
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "aaa", (id_a, id_p), (id_a, id_p)),
+            super::CacheMatchState::Match
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "bbb", (id_a, id_p), (id_a, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("aaa", "aaa", (id_a, id_p), (id_b, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
+        assert_eq!(
+            super::evaluate_loaded_library_cache_state("", "", (id_a, id_p), (id_b, id_p)),
+            super::CacheMatchState::HotSwappedNeedsRestart
+        );
+    }
+
+    #[test]
+    fn probe_runtime_capabilities_fails_closed_on_missing_or_invalid_runtime() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-studio-gis-probe-fail-closed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("share/proj")).expect("proj dir");
+        fs::create_dir_all(root.join("share/gdal")).expect("gdal dir");
+        let err = super::probe_runtime_capabilities(
+            &root,
+            &manifest(vec!["GTiff".to_owned(), "ENVI".to_owned()]),
+            true,
+        )
+        .expect_err("probe must fail closed when proj.db and libraries are missing");
+        assert!(!err.is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 }

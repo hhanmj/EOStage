@@ -1,0 +1,149 @@
+name: Build macOS Native GIS Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_version:
+        description: "Runtime bundle version (e.g. 0.1.3)"
+        required: false
+        type: string
+        default: "0.1.3"
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64-gis-runtime:
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Verify Apple Silicon runner architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "Runner architecture: $ARCH"
+          if [ "$ARCH" != "arm64" ]; then
+            echo "Expected arm64 runner, got: $ARCH" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate script syntax and hygiene
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash -n scripts/verify_macos_gis_runtime.sh
+          python3 -m py_compile scripts/build_macos_native_gis_runtime.py scripts/build_unix_native_gis_runtime.py
+          python3 scripts/check_ascii_quotes.py
+          python3 scripts/check_public_hygiene.py
+
+      - name: Configure optional Developer ID signing identity
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERTIFICATE_P12_BASE64:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/eostage-gis-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+            echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            rm -f "$CERT_PATH"
+            echo "identity=${APPLE_SIGNING_IDENTITY}" >> "$GITHUB_OUTPUT"
+            echo "team_id=${APPLE_TEAM_ID:-}" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=developer_id" >> "$GITHUB_OUTPUT"
+            echo "Using Developer ID signing identity (Team ID: ${APPLE_TEAM_ID:-<unset>})."
+          else
+            echo "identity=-" >> "$GITHUB_OUTPUT"
+            echo "team_id=" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=adhoc_dev_only" >> "$GITHUB_OUTPUT"
+            echo "::warning::No Developer ID certificate configured; producing ad-hoc signed runtime (non-notarized development hosts only)."
+          fi
+
+      - name: Build, relocate, sign, and verify self-contained macOS GIS runtime
+        shell: bash
+        env:
+          RUNTIME_VERSION: ${{ inputs.runtime_version }}
+          SIGNING_IDENTITY: ${{ steps.signing.outputs.identity }}
+          EXPECTED_TEAM_ID: ${{ steps.signing.outputs.team_id }}
+          SIGNING_MODE: ${{ steps.signing.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/eostage-macos-gis-build"
+          BUILD_ARGS=(
+            --work-dir "$WORK_DIR"
+            --runtime-version "$RUNTIME_VERSION"
+            --signing-identity "$SIGNING_IDENTITY"
+          )
+          if [ -n "$EXPECTED_TEAM_ID" ]; then
+            BUILD_ARGS+=(--team-id "$EXPECTED_TEAM_ID")
+          fi
+          python3 scripts/build_macos_native_gis_runtime.py "${BUILD_ARGS[@]}"
+
+          DIST_DIR="${WORK_DIR}/dist"
+          ARCHIVE_NAME="native-gis-runtime-${RUNTIME_VERSION}-macos-aarch64.zip"
+          mkdir -p dist-macos-gis
+          cp "${DIST_DIR}/${ARCHIVE_NAME}" dist-macos-gis/
+          cp "${DIST_DIR}/${ARCHIVE_NAME}.sha256" dist-macos-gis/
+          cp "${DIST_DIR}/gis/licenses/BINARY-PROVENANCE.json" dist-macos-gis/
+          cp "${DIST_DIR}/gis/licenses/NOTICE-NATIVE-GIS.md" dist-macos-gis/
+          python3 - "$SIGNING_MODE" "$EXPECTED_TEAM_ID" "$ARCHIVE_NAME" <<'PY'
+          import json, sys
+          from pathlib import Path
+          mode, team_id, archive_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          meta = {
+              "archive": archive_name,
+              "signing_mode": mode,
+              "team_id": team_id or None,
+              "notarized_distribution_ready": mode == "developer_id",
+              "note": (
+                  "Signed with Developer ID Application identity."
+                  if mode == "developer_id"
+                  else "Ad-hoc signed only: intended for non-notarized development hosts, NOT Hardened Runtime / notarized distribution."
+              ),
+          }
+          Path("dist-macos-gis/SIGNING-METADATA.json").write_text(
+              json.dumps(meta, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+          if [ "$SIGNING_MODE" != "developer_id" ]; then
+            echo "### WARNING: Ad-Hoc Signed Artifact" >> "$GITHUB_STEP_SUMMARY"
+            echo "Archive \`${ARCHIVE_NAME}\` is ad-hoc signed and is valid **only for non-notarized development hosts**." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Developer ID Signed Artifact" >> "$GITHUB_STEP_SUMMARY"
+            echo "Archive \`${ARCHIVE_NAME}\` is signed with Team ID \`${EXPECTED_TEAM_ID:-<unset>}\`." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          (cd dist-macos-gis && shasum -a 256 -c "${ARCHIVE_NAME}.sha256")
+          ls -lh dist-macos-gis/
+
+      - name: Cleanup temporary signing keychain
+        if: always()
+        shell: bash
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/eostage-gis-signing.keychain-db"
+          if [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+
+      - name: Upload verified macOS GIS runtime artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: eostage-macos-aarch64-gis-runtime
+          path: dist-macos-gis/
+          if-no-files-found: error
+          retention-days: 14

@@ -1311,6 +1311,25 @@ pub fn s1_live_acceptance_payload() -> Result<serde_json::Value, String> {
     }))
 }
 
+/// Isolated subprocess probe entrypoint for validating a staged native GIS
+/// runtime bundle before atomically swapping it into live `runtime/gis`.
+/// Constructs no Store, Scheduler, Dispatcher, Provider, or window.
+pub fn probe_gis_runtime_payload(
+    runtime_root: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let identity = insar_gis::validate_gis_runtime_dir(runtime_root)
+        .map_err(|error| format!("NATIVE_GIS_PROBE_MANIFEST_INVALID: {error}"))?;
+    let require_extended = cfg!(target_os = "macos");
+    insar_gis::probe_runtime_capabilities(runtime_root, identity.manifest(), require_extended)?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "runtime_id": identity.runtime_id(),
+        "gdal_version": identity.manifest().gdal_version,
+        "proj_version": identity.manifest().proj_version,
+        "extended_capabilities_verified": require_extended,
+    }))
+}
+
 /// Explicit, offline packaged smoke for the product-owned native GIS runtime.
 /// This path is a test hook only: it constructs no Store, Scheduler,
 /// Dispatcher, Provider, credentials, or compatibility Worker.
@@ -1749,6 +1768,7 @@ pub fn smoke_test_payload() -> Result<serde_json::Value, String> {
 }
 
 pub fn run() -> tauri::Result<()> {
+    application::recover_interrupted_runtime_swaps(&insar_gis::default_user_runtime_root());
     let native_gis = insar_gis::LazyNativeGisEngine::discover_product();
     let capability_observations = application::native_gis_capability_observations(&native_gis);
     run_desktop_with_application_service(
