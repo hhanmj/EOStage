@@ -482,30 +482,12 @@ test("switching back to an old conversation restores its model instead of the la
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react-leaflet" ||
-        specifier === "@/components/map/leafletBindings" ||
-        specifier.includes("leafletBindings")
-      ) {
-        return {
-          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-          shortCircuit: true,
-        };
-      }
-      if (specifier === "leaflet") {
-        return {
-          url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-          shortCircuit: true,
-        };
-      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
       if (
         url.endsWith("/DesktopAgentWorkbench.tsx") ||
-        url.endsWith("/WorkbenchMap.tsx") ||
-        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-        url.endsWith("/leafletBoundaryStub.ts")
+        url.endsWith("/WorkbenchMap.tsx")
       ) {
         return {
           format: "module",
@@ -673,27 +655,12 @@ test("first visit to a persisted conversation publishes its stored choice, not a
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react-leaflet" ||
-        specifier === "@/components/map/leafletBindings" ||
-        specifier.includes("leafletBindings")
-      ) {
-        return {
-          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-          shortCircuit: true,
-        };
-      }
-      if (specifier === "leaflet") {
-        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
-      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
       if (
         url.endsWith("/DesktopAgentWorkbench.tsx") ||
-        url.endsWith("/WorkbenchMap.tsx") ||
-        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-        url.endsWith("/leafletBoundaryStub.ts")
+        url.endsWith("/WorkbenchMap.tsx")
       ) {
         return {
           format: "module",
@@ -830,27 +797,12 @@ test("a disabled remembered free model blocks send until the user switches", asy
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react-leaflet" ||
-        specifier === "@/components/map/leafletBindings" ||
-        specifier.includes("leafletBindings")
-      ) {
-        return {
-          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-          shortCircuit: true,
-        };
-      }
-      if (specifier === "leaflet") {
-        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
-      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
       if (
         url.endsWith("/DesktopAgentWorkbench.tsx") ||
-        url.endsWith("/WorkbenchMap.tsx") ||
-        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-        url.endsWith("/leafletBoundaryStub.ts")
+        url.endsWith("/WorkbenchMap.tsx")
       ) {
         return {
           format: "module",
@@ -1169,27 +1121,12 @@ async function mountWorkbenchBridge() {
     `import.meta.env ??= { DEV: true };\n${readFileSync(fileURLToPath(url), "utf8")}`;
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react-leaflet" ||
-        specifier === "@/components/map/leafletBindings" ||
-        specifier.includes("leafletBindings")
-      ) {
-        return {
-          url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-          shortCircuit: true,
-        };
-      }
-      if (specifier === "leaflet") {
-        return { url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
-      }
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
       if (
         url.endsWith("/DesktopAgentWorkbench.tsx") ||
-        url.endsWith("/WorkbenchMap.tsx") ||
-        url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-        url.endsWith("/leafletBoundaryStub.ts")
+        url.endsWith("/WorkbenchMap.tsx")
       ) {
         return {
           format: "module",

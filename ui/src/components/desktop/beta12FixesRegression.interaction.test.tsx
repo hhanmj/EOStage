@@ -48,31 +48,13 @@ const scopedSource = (url: string) =>
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (
-      specifier === "react-leaflet" ||
-      specifier === "@/components/map/leafletBindings" ||
-      specifier.includes("leafletBindings")
-    ) {
-      return {
-        url: new URL("../../../tests/reactLeafletBoundaryStub.tsx", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
-    if (specifier === "leaflet") {
-      return {
-        url: new URL("../../../tests/leafletBoundaryStub.ts", import.meta.url).href,
-        shortCircuit: true,
-      };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (
       url.endsWith("/DesktopAgentWorkbench.tsx") ||
       url.endsWith("/WorkbenchMap.tsx") ||
-      url.endsWith("/ModelChannelsSettingsTab.tsx") ||
-      url.endsWith("/reactLeafletBoundaryStub.tsx") ||
-      url.endsWith("/leafletBoundaryStub.ts")
+      url.endsWith("/ModelChannelsSettingsTab.tsx")
     ) {
       return {
         format: "module",

@@ -26,8 +26,7 @@ import {
   setGeeSwipeState,
 } from "../../lib/geeCloudSuiteClient";
 import { GeeScriptConfirmCard } from "./GeeScriptConfirmCard";
-import { GeeLayerStackHud, GeeMapViewportAndSwipeSync } from "./GeeLayerStackAndSwipe";
-import { MapScopeContext } from "../map/leafletBindings";
+import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
 import { GeeWorkbenchPanel, extractGeeErrorMessage } from "./GeeCatalogAutocomplete";
 import { updateWorkbenchToolOptions, getWorkbenchToolOptions } from "./ManualConditionsPanel";
 
@@ -706,43 +705,6 @@ test("8. All GEE desktop UI surfaces comply 100% with Settings Token Rules A-J",
   );
 
   assert.deepEqual(violations, []);
-});
-
-test("9. GeeMapViewportAndSwipeSync clears both clip and clipPath when swipe is disabled or unmounted", () => {
-  const leftPane = document.createElement("div");
-  const rightPane = document.createElement("div");
-  const fakeMap = {
-    getPane: (name: string) => {
-      if (name === "gee-swipe-left-pane") return leftPane;
-      if (name === "gee-swipe-right-pane") return rightPane;
-      return null;
-    },
-    getSize: () => {
-      throw new Error("headless-dom-fallback");
-    },
-    on: () => {},
-    off: () => {},
-  };
-
-  const view = render(
-    <MapScopeContext.Provider value={{ map: fakeMap as any }}>
-      <GeeMapViewportAndSwipeSync swipeEnabled={true} positionPct={40} zoomTarget={null} />
-    </MapScopeContext.Provider>
-  );
-
-  assert.equal(leftPane.style.clipPath, "inset(0 60% 0 0)");
-  assert.equal(rightPane.style.clipPath, "inset(0 0 0 40%)");
-
-  view.rerender(
-    <MapScopeContext.Provider value={{ map: fakeMap as any }}>
-      <GeeMapViewportAndSwipeSync swipeEnabled={false} positionPct={40} zoomTarget={null} />
-    </MapScopeContext.Provider>
-  );
-
-  assert.equal(leftPane.style.clip, "");
-  assert.equal(rightPane.style.clip, "");
-  assert.equal(leftPane.style.clipPath, "");
-  assert.equal(rightPane.style.clipPath, "");
 });
 
 test("10. AccountsSettingsTab (#account-card-gee) renders cardless Community 150h badge, local EECU ledger, and live refresh", async () => {

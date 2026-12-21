@@ -1,9 +1,7 @@
 import { formatByteSize } from "@/lib/formatByteSize";
-import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
 import { metersPerPixel, resolveMetricScale } from "@/lib/mapScale";
 import { uniqueAttributionLinks } from "@/lib/mapAttribution";
 import { formatSignedLat, formatSignedLon } from "@/lib/geoCoords";
-import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
 import {
   initialBaseTileRuntime,
   baseTileOnTileload,
@@ -12,28 +10,6 @@ import {
   type BaseTileRuntime,
 } from "@/shell/api/mapTileStatus";
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
-import type {
-  LatLng,
-  LatLngBoundsExpression,
-  LatLngExpression,
-  LeafletMouseEvent,
-  Map as LeafletMap,
-} from "leaflet";
-import * as LeafletNs from "leaflet";
-const { DomEvent } = LeafletNs;
-import {
-  AttributionControl,
-  MapContainer,
-  Pane,
-  CircleMarker,
-  ImageOverlay,
-  Polyline,
-  Polygon,
-  Rectangle,
-  TileLayer,
-  useMap,
-  useMapEvents,
-} from "@/components/map/leafletBindings";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -94,10 +70,6 @@ import {
   type PreviewRuntimeState,
 } from "@/lib/catalogPreview";
 import {
-  MAP_AOI_BOUNDARY_PANE_Z_INDEX,
-  MAP_PREVIEW_PANE_Z_INDEX,
-  MAP_SCENE_FOOTPRINTS_PANE_Z_INDEX,
-  MAP_TILE_Z_INDEX,
   effectiveAnnotationOverlays,
   mapSummaryBbox,
   type AnnotationOverlayPreference,
@@ -120,7 +92,6 @@ import {
 } from "@/lib/geeCloudSuiteClient";
 import {
   MAP_ANNOTATION_PROVIDERS,
-  type MapAnnotationProviderKey,
   type MapAnnotationZIndexRole,
 } from "@/lib/mapAnnotationProviders";
 import {
@@ -138,9 +109,6 @@ import { describeSceneStack } from "@/shell/api/mapLinkLogic";
 import { sceneFootprintRenderModel, type SceneFootprintRenderModel } from "@/lib/sceneFootprint";
 import type { CoreAoiDisplayAuthorityProjection } from "@/lib/coreRestoreProjection";
 import {
-  canonicalLeafletLongitude,
-  canonicalizeLeafletPolygonRing,
-  canonicalizeLeafletRectangle,
   continuousDisplayBbox,
   deriveWrappedAoiEnvelope,
   expandedDemDisplayBbox,
@@ -156,16 +124,12 @@ import { emitTopToast } from "@/components/ui/TopCenterToast";
 import { geometryAreaKm2 } from "@/lib/geometryArea";
 import { GOLDEN_MAP_SCENE_LIMIT } from "@/lib/workbenchMapProjection";
 import { SEARCH_RESULT_CEILING } from "@/shell/api/batchDeliveryLogic";
-import { isUiSmokeMode, markUiSmoke } from "@/lib/uiSmoke";
+import { isUiSmokeMode } from "@/lib/uiSmoke";
 import { cn } from "@/lib/utils";
 import { t as translateNow, useI18n } from "@/i18n";
-import { SceneFootprintLayer } from "./SceneFootprintLayer";
-import { AoiOverlay } from "./AoiOverlay";
-import { applyPreviewPolygonClip, PreviewImageOverlay } from "./PreviewImageOverlay";
 import type { PinnedMapPreviewEntry } from "@/hooks/useWorkbenchMapPreview";
 import {
   GeeLayerStackHud,
-  GeeMapLeafletOverlays,
   type MapSwipeLayerSpec,
 } from "./desktop/GeeLayerStackAndSwipe";
 
@@ -190,15 +154,13 @@ function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boo
   });
   return unwrapped.type === "Polygon" && Array.isArray(unwrapped.coordinates) && unwrapped.coordinates.length === 1;
 }
-import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
+import { TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
   isOpticalScene,
   MAP_ASC_COLOR,
   MAP_DESC_COLOR,
   MAP_GENERAL_FOOTPRINT_COLOR,
-  orbitDirectionColor,
-  sceneFootprintColor,
 } from "@/lib/sceneFootprintColor";
 import { GisLayerManagerPanel } from "@/components/map/GisLayerManagerPanel";
 import {
@@ -231,378 +193,6 @@ export interface GeodataRasterOverlaySpec {
   bbox?: Bbox | null;
   attribution?: string;
   maxZoom?: number;
-}
-
-function GeoJsonOverlay({
-  id,
-  geojson,
-  opacity,
-  paneName,
-}: {
-  id: string;
-  geojson: unknown;
-  opacity: number;
-  paneName: string;
-}) {
-  const map = useMap();
-  useEffect(() => {
-    if (!map || !geojson) return;
-    const L = ((LeafletNs as any).default ?? LeafletNs) as any;
-    const layer = L.geoJson(geojson, {
-      pane: paneName,
-      style: { opacity, fillOpacity: opacity * 0.5 },
-    });
-    layer.addTo(map);
-    return () => {
-      map.removeLayer(layer);
-    };
-  }, [map, geojson, opacity, paneName, id]);
-  return null;
-}
-
-/**
- * Declarative external overlays (e.g. InSAR LOS velocity): rasters render as
- * image/tile overlays, vectors as GeoJSON — both honoring store visibility,
- * opacity and z-order in the live 2D renderer.
- */
-function GisExternalOverlayLayers({
-  overlays,
-  paneZIndex,
-}: {
-  overlays: readonly MapLayerRecord[];
-  paneZIndex: (layerId: string, fallback: number) => number | undefined;
-}) {
-  return (
-    <>
-      {overlays.map((layer) => {
-        if (layer.kind === "external_vector") {
-          if (!layer.source.geojson) return null;
-          return (
-            <Pane
-              key={`gis-external-vector:${layer.id}`}
-              name={`gis-external-vector:${layer.id}`}
-              style={{
-                zIndex: paneZIndex(layer.id, MAP_PREVIEW_PANE_Z_INDEX + 8),
-              }}
-            >
-              <GeoJsonOverlay
-                id={layer.id}
-                geojson={layer.source.geojson}
-                opacity={layer.opacity}
-                paneName={`gis-external-vector:${layer.id}`}
-              />
-            </Pane>
-          );
-        }
-        if (!layer.source.bbox) return null;
-        const projectedBbox = isValidBbox(layer.source.bbox)
-          ? projectBboxForMapProvider(layer.source.bbox, "EPSG:4326")
-          : null;
-        if (!isValidBbox(projectedBbox)) return null;
-        return (
-          <Pane
-            key={`gis-external-raster:${layer.id}`}
-            name={`gis-external-raster:${layer.id}`}
-            style={{
-              zIndex: paneZIndex(layer.id, MAP_PREVIEW_PANE_Z_INDEX + 7),
-            }}
-          >
-            {layer.source.tileUrlTemplate ? (
-              <TileLayer
-                key={`external-tile:${layer.id}`}
-                pane={`gis-external-raster:${layer.id}`}
-                url={layer.source.tileUrlTemplate}
-                bounds={boundsFromBbox(projectedBbox)}
-                maxZoom={layer.source.maxZoom ?? 21}
-                opacity={layer.opacity}
-                updateWhenIdle
-                updateWhenZooming={false}
-                detectRetina={false}
-              />
-            ) : null}
-            {layer.source.imageUrl ? (
-              <ImageOverlay
-                key={`external-img:${layer.id}`}
-                pane={`gis-external-raster:${layer.id}`}
-                url={layer.source.imageUrl}
-                bounds={boundsFromBbox(projectedBbox)}
-                opacity={layer.opacity}
-                interactive={false}
-              />
-            ) : null}
-          </Pane>
-        );
-      })}
-    </>
-  );
-}
-
-function LocalPmTilesLeafletLayer({
-  archive,
-  visible,
-}: {
-  archive: LocalPmTilesInfo | null;
-  visible: boolean;
-}) {
-  const map = useMap();
-
-  useEffect(() => {
-    if (!map || !archive || !visible) return;
-    const L = ((LeafletNs as any).default ?? LeafletNs) as any;
-    if (typeof L?.GridLayer?.extend !== "function") return;
-
-    let bridge: DesktopShellBridge | null = null;
-    try {
-      bridge = getDesktopShellBridge();
-    } catch {
-      bridge = null;
-    }
-    const readTile = bridge?.application?.readLocalPmTilesTile;
-    if (typeof readTile !== "function") return;
-
-    let disposed = false;
-    const PmTilesLayer = L.GridLayer.extend({
-      createTile(
-        coords: { x: number; y: number; z: number },
-        done: (err?: Error | null, tile?: HTMLElement) => void,
-      ) {
-        const img = document.createElement("img");
-        img.alt = "";
-        img.setAttribute("role", "presentation");
-        img.style.width = "256px";
-        img.style.height = "256px";
-        img.style.pointerEvents = "none";
-        (img as any)._pmtActive = true;
-
-        const finishWithSrc = (src: string) => {
-          if (disposed || !(img as any)._pmtActive) {
-            done(null, img);
-            return;
-          }
-          img.onload = () => done(null, img);
-          img.onerror = () => {
-            img.onload = null;
-            img.onerror = null;
-            img.src = TRANSPARENT_1X1_PNG_DATA_URL;
-            done(null, img);
-          };
-          img.src = src;
-        };
-
-        const z = coords.z;
-        const x = coords.x;
-        const y = coords.y;
-        const maxTile = Math.pow(2, z);
-        if (
-          z < archive.min_zoom ||
-          z > archive.max_zoom ||
-          x < 0 ||
-          y < 0 ||
-          x >= maxTile ||
-          y >= maxTile
-        ) {
-          img.src = TRANSPARENT_1X1_PNG_DATA_URL;
-          queueMicrotask(() => done(null, img));
-          return img;
-        }
-
-        void readTile(archive.archive_id, z, x, y)
-          .then((tile) => {
-            if (disposed || !(img as any)._pmtActive) {
-              done(null, img);
-              return;
-            }
-            if (tile && tile.data_base64) {
-              const ct =
-                tile.content_type && tile.content_type.startsWith("image/")
-                  ? tile.content_type
-                  : "image/png";
-              finishWithSrc(`data:${ct};base64,${tile.data_base64}`);
-            } else {
-              finishWithSrc(TRANSPARENT_1X1_PNG_DATA_URL);
-            }
-          })
-          .catch(() => {
-            finishWithSrc(TRANSPARENT_1X1_PNG_DATA_URL);
-          });
-
-        return img;
-      },
-    });
-
-    const [w, s, e, n] = archive.bounds;
-    const layerOpts: Record<string, unknown> = {
-      pane: "local-pmtiles-pane",
-      tileSize: 256,
-      minNativeZoom: archive.min_zoom,
-      maxNativeZoom: archive.max_zoom,
-      minZoom: 0,
-      maxZoom: 22,
-      opacity: 1,
-    };
-    if (
-      [w, s, e, n].every((v) => typeof v === "number" && Number.isFinite(v)) &&
-      e > w &&
-      n > s
-    ) {
-      layerOpts.bounds = [
-        [s, w],
-        [n, e],
-      ];
-    }
-
-    const gridLayer = new PmTilesLayer(layerOpts);
-    gridLayer.on("tileunload", (ev: any) => {
-      if (ev?.tile) {
-        ev.tile._pmtActive = false;
-        ev.tile.onload = null;
-        ev.tile.onerror = null;
-      }
-    });
-    gridLayer.addTo(map);
-
-    return () => {
-      disposed = true;
-      try {
-        gridLayer.remove();
-      } catch {
-        // ignore map teardown races
-      }
-    };
-  }, [map, archive, visible]);
-
-  return null;
-}
-
-function GeodataOverlayPaneClipper({
-  bbox,
-  polygons,
-  enabled,
-}: {
-  bbox: Bbox | null;
-  polygons: LatLngExpression[][][];
-  enabled: boolean;
-}) {
-  const map = useMap();
-  const clipPathRef = useRef<SVGPathElement | null>(null);
-  const clipId = `sp-geodata-overlay-clip-${useId().replace(/:/g, "_")}`;
-
-  useEffect(() => {
-    if (
-      !map ||
-      typeof map.getPane !== "function" ||
-      typeof map.latLngToLayerPoint !== "function" ||
-      typeof map.on !== "function"
-    ) {
-      return;
-    }
-    const pane = map.getPane("geodata-raster-overlay-pane");
-    const clearClip = () => {
-      if (pane) {
-        pane.style.clipPath = "";
-        (pane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = "";
-      }
-      if (clipPathRef.current) {
-        clipPathRef.current.removeAttribute("d");
-      }
-    };
-
-    const isBounded = Boolean(
-      enabled &&
-        isValidBbox(bbox) &&
-        bbox.east - bbox.west < 350 &&
-        bbox.north - bbox.south < 165,
-    );
-    if (!pane || !isBounded || !bbox) {
-      clearClip();
-      return;
-    }
-
-    const buildRings = (): [number, number][][] => {
-      if (polygons.length > 0) {
-        const rings: [number, number][][] = [];
-        for (const poly of polygons) {
-          for (const r of poly) {
-            if (Array.isArray(r) && r.length >= 3) {
-              rings.push(r as [number, number][]);
-            }
-          }
-        }
-        if (rings.length > 0) return rings;
-      }
-      return [
-        [
-          [bbox.south, bbox.west],
-          [bbox.north, bbox.west],
-          [bbox.north, bbox.east],
-          [bbox.south, bbox.east],
-        ],
-      ];
-    };
-
-    const rings = buildRings();
-    const updateClip = () => {
-      const targetPane = map.getPane("geodata-raster-overlay-pane");
-      if (!targetPane) return;
-      if (rings.length === 1) {
-        const pts = rings[0]!.map(([lat, lng]) => {
-          const p = map.latLngToLayerPoint([lat, lng]);
-          return `${p.x.toFixed(1)}px ${p.y.toFixed(1)}px`;
-        });
-        const polyCss = `polygon(${pts.join(", ")})`;
-        targetPane.style.clipPath = polyCss;
-        (targetPane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = polyCss;
-        if (clipPathRef.current) {
-          clipPathRef.current.removeAttribute("d");
-        }
-      } else {
-        const dParts: string[] = [];
-        for (const r of rings) {
-          const coords = r.map(([lat, lng]) => map.latLngToLayerPoint([lat, lng]));
-          if (coords.length < 3) continue;
-          const cmd = coords
-            .map((p, idx) => `${idx === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`)
-            .join(" ");
-          dParts.push(`${cmd} Z`);
-        }
-        if (dParts.length > 0) {
-          if (clipPathRef.current) {
-            clipPathRef.current.setAttribute("d", dParts.join(" "));
-          }
-          const urlCss = `url(#${clipId})`;
-          targetPane.style.clipPath = urlCss;
-          (targetPane.style as CSSStyleDeclaration & { webkitClipPath?: string }).webkitClipPath = urlCss;
-        }
-      }
-    };
-
-    updateClip();
-    const rafId = typeof requestAnimationFrame === "function" ? requestAnimationFrame(updateClip) : 0;
-    map.on("viewreset zoomend move moveend resize zoom", updateClip);
-    return () => {
-      if (rafId && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafId);
-      }
-      map.off("viewreset zoomend move moveend resize zoom", updateClip);
-      clearClip();
-    };
-  }, [map, bbox, polygons, enabled, clipId]);
-
-  if (!enabled) return null;
-  return (
-    <svg
-      width={0}
-      height={0}
-      aria-hidden="true"
-      style={{ position: "absolute", width: 0, height: 0, overflow: "hidden", pointerEvents: "none" }}
-    >
-      <defs>
-        <clipPath id={clipId} clipPathUnits="userSpaceOnUse">
-          <path ref={clipPathRef} clipRule="evenodd" />
-        </clipPath>
-      </defs>
-    </svg>
-  );
 }
 
 export const MAP_CHIP_BASE_CLASS =
@@ -655,9 +245,6 @@ export interface SyncedAgentMapLayer {
   syncedAtMs: number;
 }
 
-const TRANSPARENT_1X1_PNG_DATA_URL =
-  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-
 type MapLayerConfig = {
   label: string;
   desc: string;
@@ -691,12 +278,6 @@ const BASEMAP_LABEL_KEYS: Record<MapProviderKey, Parameters<typeof translateNow>
   tiandituTerrain: "panels.map.basemapLabelTiandituTerrain",
   eoxSentinel2: "panels.map.basemapLabelEoxSentinel2",
   nasaBlueMarble: "panels.map.basemapLabelNasaBlueMarble",
-};
-
-const ANNOTATION_LABEL_KEYS: Record<MapAnnotationProviderKey, Parameters<typeof translateNow>[0]> = {
-  tiandituImageLabels: "panels.map.annotationLabelTiandituImage",
-  tiandituVectorLabels: "panels.map.annotationLabelTiandituVector",
-  tiandituTerrainLabels: "panels.map.annotationLabelTiandituTerrain",
 };
 
 const BASEMAP_CATEGORY_NOTE_KEYS: Partial<Record<MapProviderKey, Parameters<typeof translateNow>[0]>> = {
@@ -808,17 +389,6 @@ function fmt(v: number): string {
 
 function sceneIdentity(scene: SceneRow): string {
   return sceneProductKey(scene);
-}
-
-function boundsFromBbox(bbox: Bbox): LatLngBoundsExpression {
-  return [
-    [bbox.south, bbox.west],
-    [bbox.north, bbox.east],
-  ];
-}
-
-function centerFromBbox(bbox: Bbox): [number, number] {
-  return [(bbox.south + bbox.north) / 2, (bbox.west + bbox.east) / 2];
 }
 
 function isValidBbox(bbox: Bbox | null | undefined): bbox is Bbox {
@@ -1024,9 +594,9 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function ringToLatLngs(value: unknown): LatLngExpression[] | null {
+function ringToLatLngs(value: unknown): [number, number][] | null {
   if (!Array.isArray(value)) return null;
-  const ring: LatLngExpression[] = [];
+  const ring: [number, number][] = [];
   for (const item of value) {
     if (
       Array.isArray(item) &&
@@ -1040,13 +610,13 @@ function ringToLatLngs(value: unknown): LatLngExpression[] | null {
   return ring.length >= 3 ? ring : null;
 }
 
-function polygonFromCoordinates(value: unknown): LatLngExpression[][] | null {
+function polygonFromCoordinates(value: unknown): [number, number][][] | null {
   if (!Array.isArray(value)) return null;
-  const rings = value.map(ringToLatLngs).filter((ring): ring is LatLngExpression[] => !!ring);
+  const rings = value.map(ringToLatLngs).filter((ring): ring is [number, number][] => !!ring);
   return rings.length ? rings : null;
 }
 
-function geometryPolygons(value: unknown): LatLngExpression[][][] {
+function geometryPolygons(value: unknown): [number, number][][][] {
   const geometry = asRecord(value);
   if (!geometry) return [];
   const type = String(geometry.type || "");
@@ -1058,7 +628,7 @@ function geometryPolygons(value: unknown): LatLngExpression[][][] {
   if (type === "MultiPolygon" && Array.isArray(coordinates)) {
     return coordinates
       .map(polygonFromCoordinates)
-      .filter((polygon): polygon is LatLngExpression[][] => !!polygon);
+      .filter((polygon): polygon is [number, number][][] => !!polygon);
   }
   if (type === "Feature") {
     return geometryPolygons(geometry.geometry);
@@ -1362,105 +932,6 @@ type AoiTooltipState = {
   anchor: { x: number; y: number };
 };
 
-const MapSceneFootprintEntry = memo(function MapSceneFootprintEntry({
-  scene,
-  footprint,
-  index,
-  selected,
-  hovered = false,
-  drawActive,
-  opacityScale = 1,
-  paneName,
-  onSceneSelect,
-  onTooltipShow,
-  onTooltipHide,
-}: {
-  scene: SceneRow;
-  footprint: SceneFootprintRenderModel;
-  index: number;
-  selected: boolean;
-  hovered?: boolean;
-  drawActive: boolean;
-  opacityScale?: number;
-  /** Optional dedicated Leaflet pane so the unified layer store controls z-order. */
-  paneName?: string;
-  onSceneSelect: (sceneId: string) => void;
-  onTooltipShow: (
-    scene: SceneRow,
-    index: number,
-    footprint: SceneFootprintRenderModel,
-    event: LeafletMouseEvent,
-  ) => void;
-  onTooltipHide: () => void;
-}) {
-  const footprintColor = sceneFootprintColor(scene);
-  return (
-    <SceneFootprintLayer
-      scene={scene}
-      footprint={footprint}
-      selected={selected}
-      drawActive={drawActive}
-      onSceneSelect={onSceneSelect}
-      renderPart={({ key, positions, className, selected: partSelected, onClick }) => {
-        const isHovered = Boolean(hovered && !partSelected);
-        const isSelectedAndHovered = Boolean(hovered && partSelected);
-        const isGeneralFootprint =
-          !isOpticalScene(scene) && footprintColor === MAP_GENERAL_FOOTPRINT_COLOR;
-        const options = {
-          pane: paneName,
-          color: footprintColor,
-          weight: partSelected ? 4.8 : isHovered ? 3.2 : isGeneralFootprint ? 2.2 : 1.8,
-          opacity: (partSelected ? 1 : isHovered ? 0.95 : isGeneralFootprint ? 0.92 : 0.82) * opacityScale,
-          fillColor: footprintColor,
-          fillOpacity: (isGeneralFootprint ? (partSelected || isHovered ? 0.14 : 0.08) : 0) * opacityScale,
-          className: cn(className, isHovered && "scene-footprint--hovered"),
-        };
-        const haloOptions = {
-          pane: paneName,
-          color: "#ffffff",
-          weight: 9,
-          opacity: 0.92 * opacityScale,
-          fillOpacity: 0,
-          className: "scene-footprint scene-footprint--selected",
-        };
-        const hoverHaloOptions = {
-          pane: paneName,
-          color: "#fde047",
-          weight: 7,
-          opacity: 0.9 * opacityScale,
-          fillOpacity: 0,
-          className: "scene-footprint scene-footprint--hover-halo",
-        };
-        const handleSceneClick = (event: LeafletMouseEvent) => {
-          event.originalEvent.preventDefault();
-          event.originalEvent.stopPropagation();
-          onClick();
-        };
-        const showSceneTooltip = (event: LeafletMouseEvent) => {
-          onTooltipShow(scene, index, footprint, event);
-        };
-        return (
-          <Fragment key={key}>
-            {partSelected && <Polygon positions={positions} pathOptions={haloOptions} interactive={false} />}
-            {isHovered && <Polygon positions={positions} pathOptions={hoverHaloOptions} interactive={false} />}
-            <Polygon
-              positions={positions}
-              pathOptions={options}
-              interactive={!drawActive}
-              eventHandlers={{
-                click: handleSceneClick,
-                mouseover: showSceneTooltip,
-                mousemove: showSceneTooltip,
-                mouseout: onTooltipHide,
-              }}
-            />
-          </Fragment>
-        );
-      }}
-    />
-  );
-});
-
 function BoundedSceneTooltip({
   containerRef,
   state,
@@ -1582,309 +1053,6 @@ function BoundedAoiTooltip({
   );
 }
 
-function FitToData({
-  bbox,
-  aoiFocusBbox,
-  lockViewportOnSceneChange = false,
-  focusBoundsRequest = null,
-}: {
-  bbox: Bbox;
-  aoiFocusBbox?: Bbox | null;
-  lockViewportOnSceneChange?: boolean;
-  focusBoundsRequest?: { bbox: Bbox; nonce: number } | null;
-}) {
-  const map = useMap();
-  const prevAoiKeyRef = useRef<string | null>(null);
-  const isFirstAoiRenderRef = useRef<boolean>(true);
-  const hasInitialFitRef = useRef<boolean>(false);
-  const lastFocusRequestRef = useRef<{ bbox: Bbox; nonce: number } | null>(null);
-
-  useEffect(() => {
-    if (hasInitialFitRef.current && lockViewportOnSceneChange) {
-      return;
-    }
-    hasInitialFitRef.current = true;
-    map.fitBounds(boundsFromBbox(bbox), {
-      animate: false,
-      maxZoom: 12,
-      padding: [36, 36],
-    });
-    // fitBounds with animate:false does not always emit moveend; the centre readout listens for it.
-    // The interaction-test map double has no fire().
-    if (typeof (map as { fire?: unknown }).fire === "function") {
-      map.fire("moveend");
-    }
-    const center = map.getCenter();
-    defaultMapFitReporter.reportFit({
-      center: { lat: center.lat, lng: center.lng },
-      zoom: map.getZoom(),
-      bbox,
-    });
-  }, [bbox.east, bbox.north, bbox.south, bbox.west, lockViewportOnSceneChange, map]);
-
-  useEffect(() => {
-    const nextKey = aoiFocusBbox
-      ? `${aoiFocusBbox.west.toFixed(5)}:${aoiFocusBbox.south.toFixed(5)}:${aoiFocusBbox.east.toFixed(5)}:${aoiFocusBbox.north.toFixed(5)}`
-      : null;
-    const prevKey = prevAoiKeyRef.current;
-    prevAoiKeyRef.current = nextKey;
-    if (isFirstAoiRenderRef.current) {
-      isFirstAoiRenderRef.current = false;
-      return;
-    }
-    if (!aoiFocusBbox || !nextKey || prevKey === nextKey) return;
-    map.fitBounds(boundsFromBbox(aoiFocusBbox), {
-      animate: false,
-      maxZoom: 12,
-      padding: [36, 36],
-    });
-    if (typeof (map as { fire?: unknown }).fire === "function") {
-      map.fire("moveend");
-    }
-    const center = map.getCenter();
-    defaultMapFitReporter.reportFit({
-      center: { lat: center.lat, lng: center.lng },
-      zoom: map.getZoom(),
-      bbox: aoiFocusBbox,
-    });
-  }, [aoiFocusBbox, map]);
-
-  useEffect(() => {
-    if (!focusBoundsRequest || focusBoundsRequest === lastFocusRequestRef.current) return;
-    lastFocusRequestRef.current = focusBoundsRequest;
-    const targetBbox = focusBoundsRequest.bbox;
-    const applyFocusFit = () => {
-      try {
-        if (typeof map.invalidateSize === "function") {
-          map.invalidateSize({ animate: false });
-        }
-        const size = typeof map.getSize === "function" ? map.getSize() : null;
-        if (size && (size.x <= 0 || size.y <= 0)) {
-          return false;
-        }
-        map.fitBounds(boundsFromBbox(targetBbox), {
-          padding: [36, 36],
-          maxZoom: 13,
-          animate: false,
-        });
-        if (typeof (map as { fire?: unknown }).fire === "function") {
-          map.fire("moveend");
-        }
-        const center = map.getCenter();
-        defaultMapFitReporter.reportFit({
-          center: { lat: center.lat, lng: center.lng },
-          zoom: map.getZoom(),
-          bbox: targetBbox,
-        });
-        return true;
-      } catch {
-        return true;
-      }
-    };
-    const fittedNow = applyFocusFit();
-    if (typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
-      return;
-    }
-    let raf2 = 0;
-    const raf1 = window.requestAnimationFrame(() => {
-      if (!applyFocusFit() || !fittedNow) {
-        raf2 = window.requestAnimationFrame(() => {
-          applyFocusFit();
-        });
-      }
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [focusBoundsRequest, map]);
-
-  return null;
-}
-
-function MapApiBridge({ onReady }: { onReady: (map: LeafletMap | null) => void }) {
-  const map = useMap();
-
-  useEffect(() => {
-    onReady(map);
-    markUiSmoke("leaflet_initialized", true);
-    const rect = map.getContainer().getBoundingClientRect();
-    markUiSmoke("map_width", Math.round(rect.width));
-    markUiSmoke("map_height", Math.round(rect.height));
-    return () => onReady(null);
-  }, [map, onReady]);
-
-  return null;
-}
-
-function ResizeMapWithContainer({ suspended = false }: { suspended?: boolean }) {
-  const map = useMap();
-  const invalidate = useCallback(() => {
-    map.invalidateSize({ animate: false, pan: true });
-    const rect = map.getContainer().getBoundingClientRect();
-    markUiSmoke("map_width", Math.round(rect.width));
-    markUiSmoke("map_height", Math.round(rect.height));
-    markUiSmoke("map_resized", true);
-  }, [map]);
-  useDeferredMapResize(map, invalidate, suspended);
-  return null;
-}
-
-const PREWARM_MAX_TILES_PER_WAVE = 16;
-const PREWARM_SEEN_URL_LIMIT = 320;
-
-function lonToTileX(lon: number, zoom: number): number {
-  const n = Math.pow(2, zoom);
-  const clamped = Math.max(-179.9999, Math.min(179.9999, lon));
-  return Math.max(0, Math.min(n - 1, Math.floor(((clamped + 180) / 360) * n)));
-}
-
-function latToTileY(lat: number, zoom: number): number {
-  const n = Math.pow(2, zoom);
-  const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
-  const rad = (clamped * Math.PI) / 180;
-  const val = (1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2;
-  return Math.max(0, Math.min(n - 1, Math.floor(val * n)));
-}
-
-export function ParentZoomTilePrewarmer({
-  urlTemplate,
-  subdomains,
-  maxNativeZoom,
-  skipPrewarm,
-}: {
-  urlTemplate: string;
-  subdomains: readonly string[];
-  maxNativeZoom: number;
-  skipPrewarm: boolean;
-}) {
-  const map = useMap();
-  const seenUrlsRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    if (
-      skipPrewarm ||
-      typeof window === "undefined" ||
-      typeof Image !== "function" ||
-      typeof map.getBounds !== "function" ||
-      typeof map.getZoom !== "function" ||
-      typeof map.on !== "function" ||
-      typeof map.off !== "function"
-    ) {
-      return;
-    }
-
-    let timerId: number | null = null;
-    let disposed = false;
-    const PREWARM_MAX_CONCURRENT = 8;
-    const activeImages = new Set<HTMLImageElement>();
-    const cancelActiveImages = () => {
-      for (const img of activeImages) {
-        img.onload = null;
-        img.onerror = null;
-        img.src = "";
-      }
-      activeImages.clear();
-    };
-
-    const schedulePrewarm = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-      }
-      timerId = window.setTimeout(() => {
-        timerId = null;
-        if (disposed) return;
-        const currentZoom = Math.round(map.getZoom());
-        if (!Number.isFinite(currentZoom) || currentZoom < 4) return;
-        const bounds = map.getBounds();
-        if (!bounds || typeof bounds.getWest !== "function") return;
-        const west = bounds.getWest();
-        const east = bounds.getEast();
-        const south = bounds.getSouth();
-        const north = bounds.getNorth();
-        if (
-          ![west, east, south, north].every(Number.isFinite) ||
-          west >= east ||
-          south >= north
-        ) {
-          return;
-        }
-
-        cancelActiveImages();
-        const waveCap = Math.min(PREWARM_MAX_TILES_PER_WAVE, PREWARM_MAX_CONCURRENT);
-        const waveSeen = new Set<string>();
-        const urls: string[] = [];
-        for (const dz of [1, 2]) {
-          if (urls.length >= waveCap) break;
-          const targetZoom = Math.min(maxNativeZoom, currentZoom - dz);
-          if (targetZoom < 1 || targetZoom >= currentZoom) continue;
-          const xMin = lonToTileX(west, targetZoom);
-          const xMax = lonToTileX(east, targetZoom);
-          const yMin = latToTileY(north, targetZoom);
-          const yMax = latToTileY(south, targetZoom);
-          for (let x = xMin; x <= xMax && urls.length < waveCap; x++) {
-            for (let y = yMin; y <= yMax && urls.length < waveCap; y++) {
-              let resolved = urlTemplate
-                .replaceAll("{z}", String(targetZoom))
-                .replaceAll("{x}", String(x))
-                .replaceAll("{y}", String(y))
-                .replaceAll("{r}", "");
-              if (resolved.includes("{s}") && subdomains.length > 0) {
-                const sub = subdomains[(Math.abs(x) + Math.abs(y)) % subdomains.length]!;
-                resolved = resolved.replaceAll("{s}", sub);
-              }
-              if (!resolved.startsWith("https://")) continue;
-              if (seenUrlsRef.current.has(resolved) || waveSeen.has(resolved)) continue;
-              waveSeen.add(resolved);
-              urls.push(resolved);
-            }
-          }
-        }
-
-        for (const url of urls) {
-          const img = new Image();
-          img.referrerPolicy = "no-referrer";
-          img.decoding = "async";
-          activeImages.add(img);
-          const clear = () => {
-            activeImages.delete(img);
-            img.onload = null;
-            img.onerror = null;
-          };
-          img.onload = () => {
-            if (!disposed) {
-              if (seenUrlsRef.current.size >= PREWARM_SEEN_URL_LIMIT) {
-                const oldest = seenUrlsRef.current.values().next().value;
-                if (typeof oldest === "string") seenUrlsRef.current.delete(oldest);
-              }
-              seenUrlsRef.current.add(url);
-            }
-            clear();
-          };
-          img.onerror = clear;
-          img.src = url;
-        }
-      }, 180);
-    };
-
-    map.on("moveend", schedulePrewarm);
-    map.on("zoomend", schedulePrewarm);
-    schedulePrewarm();
-
-    return () => {
-      disposed = true;
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-      }
-      cancelActiveImages();
-      map.off("moveend", schedulePrewarm);
-      map.off("zoomend", schedulePrewarm);
-    };
-  }, [map, urlTemplate, subdomains, maxNativeZoom, skipPrewarm]);
-
-  return null;
-}
-
 function MapToolButton({
   active,
   ariaPressed,
@@ -1964,7 +1132,6 @@ function MapToolButton({
 }
 
 function MapToolbar({
-  map,
   drawMode,
   drawActive,
   drawDisabled = false,
@@ -1984,7 +1151,6 @@ function MapToolbar({
   declutter = false,
 }: {
   declutter?: boolean;
-  map: LeafletMap | null;
   drawMode: WorkbenchDrawMode;
   drawActive: boolean;
   drawDisabled?: boolean;
@@ -2046,12 +1212,6 @@ function MapToolbar({
     onDrawModeChange(mode);
     onDrawActiveChange(true);
   };
-
-  useEffect(() => {
-    if (!toolbarRef.current) return;
-    DomEvent.disableClickPropagation(toolbarRef.current);
-    DomEvent.disableScrollPropagation(toolbarRef.current);
-  }, []);
 
   return (
     <div
@@ -2276,212 +1436,6 @@ function MapToolbar({
   );
 }
 
-function DrawLayer({
-  mode,
-  active,
-  onRect,
-  onPolygon,
-  onPoint,
-}: {
-  mode: WorkbenchDrawMode;
-  active: boolean;
-  onRect: (bbox: Bbox) => void;
-  onPolygon: (ring: [number, number][]) => void;
-  onPoint: (lat: number, lng: number) => void;
-}) {
-  const map = useMap();
-  const [start, setStart] = useState<LatLng | null>(null);
-  const [current, setCurrent] = useState<LatLng | null>(null);
-  const [sketch, setSketch] = useState<LatLng[]>([]);
-  const [hover, setHover] = useState<LatLng | null>(null);
-  const [lastPoint, setLastPoint] = useState<LatLng | null>(null);
-
-  const isFinishedRef = useRef(false);
-  const startRef = useRef<LatLng | null>(null);
-  const currentRef = useRef<LatLng | null>(null);
-  startRef.current = start;
-  currentRef.current = current;
-
-  const appendUniquePoint = useCallback((points: LatLng[], point: LatLng) => {
-    const last = points[points.length - 1];
-    if (last && last.distanceTo(point) < 0.5) return points;
-    return [...points, point];
-  }, []);
-
-  const finishPolygon = useCallback(
-    (extra?: LatLng) => {
-      const points = extra ? appendUniquePoint(sketch, extra) : sketch;
-      if (points.length < 3) {
-        setSketch([]);
-        setHover(null);
-        return;
-      }
-      const ring = canonicalizeLeafletPolygonRing(points.map((point) => [point.lng, point.lat]));
-      if (!ring) {
-        setSketch([]);
-        setHover(null);
-        return;
-      }
-      onPolygon(ring);
-      setSketch([]);
-      setHover(null);
-    },
-    [appendUniquePoint, onPolygon, sketch],
-  );
-
-  useEffect(() => {
-    if (!active) return;
-    const dragWasEnabled = map.dragging.enabled();
-    const dblClickWasEnabled = map.doubleClickZoom.enabled();
-    if (mode === "rect" || mode === "polygon") map.dragging.disable();
-    if (mode === "polygon") map.doubleClickZoom.disable();
-    return () => {
-      if (dragWasEnabled) map.dragging.enable();
-      else map.dragging.disable();
-      if (dblClickWasEnabled) map.doubleClickZoom.enable();
-      else map.doubleClickZoom.disable();
-    };
-  }, [active, map, mode]);
-
-  const finishRect = useCallback(
-    (lastPos?: LatLng | null) => {
-      if (isFinishedRef.current) return;
-      isFinishedRef.current = true;
-      const s = startRef.current;
-      const c = lastPos ?? currentRef.current;
-      if (s && c) {
-        const authoritative = canonicalizeLeafletRectangle(
-          [s.lng, s.lat],
-          [c.lng, c.lat],
-        );
-        if (authoritative?.kind === "bbox") onRect(authoritative.bbox);
-        if (authoritative?.kind === "polygon") onPolygon(authoritative.ring);
-      }
-      setStart(null);
-      setCurrent(null);
-    },
-    [onPolygon, onRect],
-  );
-
-  useEffect(() => {
-    isFinishedRef.current = false;
-    setStart(null);
-    setCurrent(null);
-    setSketch([]);
-    setHover(null);
-  }, [mode]);
-
-  useEffect(() => {
-    if (!active || mode !== "polygon") return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Enter") finishPolygon();
-      if (event.key === "Escape") {
-        setSketch([]);
-        setHover(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, finishPolygon, mode]);
-
-  useEffect(() => {
-    if (!active || mode !== "rect" || !start) return;
-
-    const handleWindowPointerUp = () => {
-      finishRect(currentRef.current);
-    };
-
-    const handleWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        isFinishedRef.current = true;
-        setStart(null);
-        setCurrent(null);
-      }
-    };
-
-    window.addEventListener("pointerup", handleWindowPointerUp);
-    window.addEventListener("mouseup", handleWindowPointerUp);
-    window.addEventListener("keydown", handleWindowKeyDown);
-
-    return () => {
-      window.removeEventListener("pointerup", handleWindowPointerUp);
-      window.removeEventListener("mouseup", handleWindowPointerUp);
-      window.removeEventListener("keydown", handleWindowKeyDown);
-    };
-  }, [active, finishRect, mode, start]);
-
-  useMapEvents({
-    mousedown(e) {
-      if (!active || mode !== "rect") return;
-      e.originalEvent.preventDefault();
-      isFinishedRef.current = false;
-      setStart(e.latlng);
-      setCurrent(e.latlng);
-    },
-    mousemove(e) {
-      if (!active) return;
-      if (mode === "rect" && start) setCurrent(e.latlng);
-      if (mode === "polygon" && sketch.length) setHover(e.latlng);
-    },
-    mouseup() {
-      if (!active || mode !== "rect") return;
-      finishRect(currentRef.current);
-    },
-    click(e: LeafletMouseEvent) {
-      if (!active) return;
-      if (mode === "point") {
-        setLastPoint(e.latlng);
-        const longitude = canonicalLeafletLongitude(e.latlng.lng);
-        if (longitude !== null) onPoint(e.latlng.lat, longitude);
-      }
-      if (mode === "polygon") {
-        setSketch((prev) => appendUniquePoint(prev, e.latlng));
-        setHover(null);
-      }
-    },
-    dblclick(e: LeafletMouseEvent) {
-      if (!active || mode !== "polygon") return;
-      e.originalEvent.preventDefault();
-      finishPolygon(e.latlng);
-    },
-  });
-
-  if (mode === "rect" && start && current) {
-    const south = Math.min(start.lat, current.lat);
-    const north = Math.max(start.lat, current.lat);
-    const west = Math.min(start.lng, current.lng);
-    const east = Math.max(start.lng, current.lng);
-    return (
-      <Rectangle
-        bounds={[
-          [south, west],
-          [north, east],
-        ]}
-        pathOptions={{ color: "#22c55e", weight: 2, dashArray: "6 4", fillOpacity: 0.12 }}
-      />
-    );
-  }
-
-  const polygonPreview = hover ? [...sketch, hover] : sketch;
-  return (
-    <>
-      {mode === "polygon" && polygonPreview.length > 1 && (
-        <Polyline
-          positions={polygonPreview.map((p) => [p.lat, p.lng])}
-          pathOptions={{ color: "#22c55e", weight: 2.5 }}
-        />
-      )}
-      {lastPoint && (
-        <CircleMarker
-          center={[lastPoint.lat, lastPoint.lng]}
-          radius={6}
-          pathOptions={{ color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.85 }}
-        />
-      )}
-    </>
-  );
-}
-
 type MapContextMenuState = { x: number; y: number; lat: number; lng: number };
 
 function MapContextMenuOverlay({
@@ -2574,179 +1528,6 @@ function MapContextMenuOverlay({
         </button>
       </div>
     </div>
-  );
-}
-
-function MapStatusOverlay({
-  chrome = "default",
-  declutter = false,
-  mapStatus = "external_tiles_ready",
-  containerWidth = 1000,
-  onContextMenuChange,
-}: {
-  chrome?: "default" | "panel";
-  declutter?: boolean;
-  mapStatus?: MapRuntimeStatus;
-  containerWidth?: number;
-  onContextMenuChange: (menu: MapContextMenuState | null) => void;
-}) {
-  const { t } = useI18n();
-  if (chrome === "panel" && !declutter) return null;
-  const isNarrow = typeof containerWidth === "number" && containerWidth > 0 && containerWidth < 420;
-  if (declutter && isNarrow) return null;
-  const map = useMap();
-  const [status, setStatus] = useState(() => {
-    const center = map.getCenter();
-    return { lat: center.lat, lng: center.lng, zoom: map.getZoom(), label: t("panels.map.coordinateCenter") };
-  });
-  const pointerFrameRef = useRef<number | null>(null);
-  const pendingPointerStatusRef = useRef<{ lat: number; lng: number; zoom: number; label: string } | null>(null);
-
-  const cancelPendingPointerStatus = useCallback(() => {
-    pendingPointerStatusRef.current = null;
-    if (pointerFrameRef.current !== null) {
-      window.cancelAnimationFrame(pointerFrameRef.current);
-      pointerFrameRef.current = null;
-    }
-  }, []);
-  const schedulePointerStatus = useCallback((lat: number, lng: number) => {
-    pendingPointerStatusRef.current = { lat, lng, zoom: map.getZoom(), label: t("panels.map.coordinatePointer") };
-    if (pointerFrameRef.current !== null) return;
-    pointerFrameRef.current = window.requestAnimationFrame(() => {
-      pointerFrameRef.current = null;
-      const pending = pendingPointerStatusRef.current;
-      pendingPointerStatusRef.current = null;
-      if (pending) setStatus(pending);
-    });
-  }, [map, t]);
-  const updateFromCenter = useCallback(
-    (label = t("panels.map.coordinateCenter")) => {
-      cancelPendingPointerStatus();
-      const center = map.getCenter();
-      setStatus({ lat: center.lat, lng: center.lng, zoom: map.getZoom(), label });
-    },
-    [cancelPendingPointerStatus, map, t],
-  );
-
-  useEffect(() => {
-    updateFromCenter();
-    return cancelPendingPointerStatus;
-  }, [cancelPendingPointerStatus, updateFromCenter]);
-
-  useEffect(() => {
-    const unsubscribe = defaultMapFitReporter.subscribe((fitView) => {
-      cancelPendingPointerStatus();
-      setStatus({
-        lat: fitView.center.lat,
-        lng: fitView.center.lng,
-        zoom: fitView.zoom,
-        label: t("panels.map.coordinateCenter"),
-      });
-    });
-    const latest = defaultMapFitReporter.getLatest();
-    if (latest) {
-      cancelPendingPointerStatus();
-      setStatus({
-        lat: latest.center.lat,
-        lng: latest.center.lng,
-        zoom: latest.zoom,
-        label: t("panels.map.coordinateCenter"),
-      });
-    }
-    return () => {
-      unsubscribe();
-    };
-  }, [cancelPendingPointerStatus, t]);
-
-  useMapEvents({
-    mousemove(e) {
-      schedulePointerStatus(e.latlng.lat, e.latlng.lng);
-    },
-    mouseout() {
-      updateFromCenter();
-    },
-    movestart() {
-      onContextMenuChange(null);
-    },
-    zoomstart() {
-      onContextMenuChange(null);
-    },
-    contextmenu(e) {
-      e.originalEvent?.preventDefault?.();
-      const lng = canonicalLeafletLongitude(e.latlng.lng) ?? e.latlng.lng;
-      const size = map.getSize();
-      const menuW = 242;
-      const menuH = 112;
-      const x = Math.max(8, Math.min(e.containerPoint.x, Math.max(8, size.x - menuW - 8)));
-      const y = Math.max(8, Math.min(e.containerPoint.y, Math.max(8, size.y - menuH - 8)));
-      onContextMenuChange({ x, y, lat: e.latlng.lat, lng });
-    },
-    moveend() {
-      updateFromCenter(status.label === t("panels.map.coordinatePointer") ? t("panels.map.coordinateCenter") : status.label);
-    },
-    zoomend() {
-      updateFromCenter(status.label === t("panels.map.coordinatePointer") ? t("panels.map.coordinateCenter") : status.label);
-    },
-    viewreset() {
-      updateFromCenter(status.label === t("panels.map.coordinatePointer") ? t("panels.map.coordinateCenter") : status.label);
-    },
-  });
-
-  const statusMessages: Record<MapRuntimeStatus, string> = {
-    map_initializing: t("panels.map.statusMapInitializing"),
-    external_tiles_loading: t("panels.map.statusTilesLoading"),
-    external_tiles_ready: t("panels.map.statusTilesReady"),
-    external_tiles_failed: t("panels.map.statusTilesFailed"),
-    csp_or_network_blocked: t("panels.map.statusBlocked"),
-  };
-
-  const dotColor =
-    mapStatus === "external_tiles_ready"
-      ? "bg-sp-success-text"
-      : mapStatus === "external_tiles_failed" || mapStatus === "csp_or_network_blocked"
-      ? "bg-sp-danger-text"
-      : "bg-sp-accent animate-pulse";
-
-
-  if (declutter) {
-    return (
-      <>
-        <div
-          data-testid="map-coordinate-overlay"
-          data-map-status={mapStatus}
-          className={cn(
-            MAP_CHIP_BASE_CLASS,
-            "pointer-events-none absolute left-3 bottom-3 z-[520] flex max-w-[calc(100%-3rem)] items-center gap-2 select-none",
-          )}
-        >
-          <span
-            className={cn("w-[6px] h-[6px] rounded-full shrink-0", dotColor)}
-            title={statusMessages[mapStatus] || t("panels.map.basemapStatus")}
-          />
-          <span className="shrink-0 text-sp-text-secondary">{status.label}</span>
-          <span className="min-w-0 truncate font-mono tabular-nums text-sp-text">
-            {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
-          </span>
-        </div>
-      </>
-    );
-  }
-
-  return (
-    <>
-      <div
-        data-testid="map-coordinate-overlay"
-        className="pointer-events-none absolute left-3 z-[520] max-w-[calc(100%-3rem)] truncate rounded-sp-sm border border-sp-line bg-sp-surface/95 px-2.5 py-1 text-[11px] text-sp-text shadow-overlay"
-        style={{
-          bottom: "max(1rem, calc(env(safe-area-inset-bottom) + 1rem))",
-        }}
-      >
-        <span className="text-sp-text-secondary">{status.label}</span>
-        <span className="ml-1.5 font-mono tabular-nums">
-          {fmt(canonicalLeafletLongitude(status.lng) ?? status.lng)}, {fmt(status.lat)} · Z{status.zoom}
-        </span>
-      </div>
-    </>
   );
 }
 
@@ -2851,58 +1632,11 @@ function MetricScaleBar({ resolution }: { resolution: number }) {
   );
 }
 
-function LeafletMetricScaleBar({ onResolutionChange }: { onResolutionChange?: (resolution: number) => void }) {
-  const map = useMap();
-  const readResolution = useCallback(() => {
-    if (typeof map.getCenter !== "function" || typeof map.getZoom !== "function") return 0;
-    const center = map.getCenter();
-    return metersPerPixel(center.lat, map.getZoom());
-  }, [map]);
-  useEffect(() => {
-    const update = () => {
-      const next = readResolution();
-      if (next > 0) onResolutionChange?.(next);
-    };
-    if (typeof map.on !== "function") {
-      update();
-      return;
-    }
-    map.on("move zoom moveend zoomend resize", update);
-    update();
-    return () => {
-      if (typeof map.off === "function") map.off("move zoom moveend zoomend resize", update);
-    };
-  }, [map, readResolution, onResolutionChange]);
-  return null;
-}
-
 function GlobeMetricScaleBar({ status }: { status: GlobeMapStatus }) {
   const resolution = typeof status.resolution === "number" && Number.isFinite(status.resolution) && status.resolution > 0
     ? status.resolution
     : metersPerPixel(status.center[1], status.zoom, 512);
   return <MetricScaleBar resolution={resolution} />;
-}
-
-function UiSmokeMapChecks({ aoiOverlayRendered }: { aoiOverlayRendered: boolean }) {
-  const map = useMap();
-
-  useEffect(() => {
-    if (!isUiSmokeMode()) return;
-    const rect = map.getContainer().getBoundingClientRect();
-    markUiSmoke("map_width", Math.round(rect.width));
-    markUiSmoke("map_height", Math.round(rect.height));
-    markUiSmoke("aoi_overlay_rendered", aoiOverlayRendered);
-  }, [aoiOverlayRendered, map]);
-
-  if (!isUiSmokeMode()) return null;
-  return (
-    <TileLayer
-      key="ui-smoke-local-tile-error"
-      url="./__insar_studio_ui_smoke_missing_tile__.svg"
-      opacity={0}
-      eventHandlers={{ tileerror: () => markUiSmoke("tile_error_handled", true) }}
-    />
-  );
 }
 
 export interface WorkbenchMapProps {
@@ -2982,7 +1716,7 @@ export interface WorkbenchMapProps {
   adminPreviewGeometry?: Json | null;
   /** Real raster overlay (stitched XYZ mosaic PNG/GeoTIFF preview or GEE/XYZ tile layer). */
   geodataRasterOverlay?: GeodataRasterOverlaySpec | null;
-  /** Offline local PMTiles archive loaded into 2D Leaflet. */
+  /** Offline local PMTiles archive loaded onto the map. */
   localPmTiles?: LocalPmTilesInfo | null;
   /** Controlled callback when user loads or closes a local PMTiles archive on the map. */
   onLocalPmTilesChange?: (info: LocalPmTilesInfo | null) => void;
@@ -3725,7 +2459,6 @@ function WorkbenchMapComponent({
     };
   }, [displayFitBbox]);
   const activeGlobeStatus = globeStatus ?? fallbackGlobeStatus;
-  const [leafletScaleResolution, setLeafletScaleResolution] = useState(0);
   const [mapContextMenu, setMapContextMenu] = useState<MapContextMenuState | null>(null);
   const [uncontrolledTerrainEnabled, setUncontrolledTerrainEnabled] = useState(true);
   const terrainEnabled = terrainEnabledProp ?? uncontrolledTerrainEnabled;
@@ -3816,23 +2549,7 @@ function WorkbenchMapComponent({
     },
     [gisLayerById],
   );
-  const gisPaneZIndex = useCallback(
-    (layerId: string | null | undefined, fallback: number): number | undefined => {
-      if (!layerId) return undefined;
-      const z = gisRenderZIndexById[layerId];
-      return z === undefined ? fallback : z;
-    },
-    [gisRenderZIndexById],
-  );
-  // Declarative external overlays (e.g. InSAR velocity) rendered by both engines.
-  const gisExternalOverlays = useMemo(
-    () =>
-      selectRenderableLayersBottomUp(layerStoreSnapshot, mapWorkspaceId).filter(
-        (layer) => layer.external,
-      ),
-    [layerStoreSnapshot, mapWorkspaceId],
-  );
-  // Store-driven overrides handed to the GEE Leaflet renderer (visibility,
+  // Store-driven overrides handed to the GEE overlay renderer (visibility,
   // opacity, z-order and group hide), plus strict workspace isolation.
   // Built from ALL workspace GEE layers (including hidden groups/layers) so
   // hidden GEE groups explicitly pass visible=false / groupHidden=true.
@@ -4291,7 +3008,6 @@ function WorkbenchMapComponent({
       <span>{t(geodataOverlayVisible ? "panels.map.rasterLayerOn" : "panels.map.rasterLayerOff")}</span>
     </button>
   ) : null;
-  const [mapApi, setMapApi] = useState<LeafletMap | null>(null);
   const [sceneTooltip, setSceneTooltip] = useState<SceneTooltipState | null>(null);
   const [mapHoveredSceneId, setMapHoveredSceneId] = useState<string | null>(null);
   const effectiveHoveredSceneId = mapHoveredSceneId ?? hoveredSceneId ?? null;
@@ -4463,31 +3179,6 @@ function WorkbenchMapComponent({
     },
     [hideSceneTooltip],
   );
-  const handleSceneTooltipShow = useCallback((
-    scene: SceneRow,
-    index: number,
-    footprint: SceneFootprintRenderModel,
-    event: LeafletMouseEvent,
-  ) => {
-    hideAoiTooltip();
-    setMapHoveredSceneId(sceneIdentity(scene));
-    if (disableSceneHoverCard) {
-      hideSceneTooltip();
-      return;
-    }
-    scheduleSceneTooltip({
-      scene: providerCrs === "GCJ-02"
-        ? { ...scene, footprint_bbox: footprint.bbox }
-        : scene,
-      index,
-      anchor: { x: event.containerPoint.x, y: event.containerPoint.y },
-    });
-  }, [disableSceneHoverCard, hideAoiTooltip, hideSceneTooltip, providerCrs, scheduleSceneTooltip]);
-  const handleSceneTooltipHide = useCallback(() => {
-    setMapHoveredSceneId(null);
-    hideSceneTooltip();
-  }, [hideSceneTooltip]);
-
   const layerBackdropRef = useRef<HTMLDivElement | null>(null);
   const layerPanelRef = useRef<HTMLDivElement | null>(null);
   const visibleScenes = useMemo(() => {
@@ -5108,15 +3799,6 @@ function WorkbenchMapComponent({
       setMapStatus("external_tiles_failed");
     }
   }, [baseTileRuntime.status, baseTileRuntime.loadedCount]);
-
-  useEffect(() => {
-    if (!layersOpen) return;
-    for (const element of [layerBackdropRef.current, layerPanelRef.current]) {
-      if (!element) continue;
-      DomEvent.disableClickPropagation(element);
-      DomEvent.disableScrollPropagation(element);
-    }
-  }, [layersOpen]);
 
   const hasDeclutterTopRightDock =
     declutter &&
@@ -5922,7 +4604,6 @@ function WorkbenchMapComponent({
 
       {(chrome === "default" || declutter) && (
         <MapToolbar
-          map={mapApi}
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled}

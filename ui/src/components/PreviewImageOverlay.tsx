@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
-import type { LatLngBoundsExpression } from "leaflet";
+
+export type LatLngBoundsExpression = [[number, number], [number, number]] | number[][];
 
 export type PreviewImageRenderInput = {
   url: string;

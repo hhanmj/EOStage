@@ -94,17 +94,10 @@ const mapProps = {
 async function withStubbedMap(suffix: string, check: (module: typeof import("../src/components/WorkbenchMap.tsx")) => void) {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier === "react-leaflet" || specifier === "@/components/map/leafletBindings" || specifier.includes("leafletBindings")) {
-        return { url: new URL("./reactLeafletBoundaryStub.tsx", import.meta.url).href, shortCircuit: true };
-      }
-      if (specifier === "leaflet") {
-        return { url: new URL("./leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
-      }
       return nextResolve(specifier, context);
     },
   });
   try {
-    await import("./reactLeafletBoundaryStub.tsx");
     const module = await import(`../src/components/WorkbenchMap.tsx?${suffix}`);
     check(module);
   } finally {

@@ -119,14 +119,8 @@ test("W4 Slice 8 P0: Host-based Backend Selection Test Suite", async (t) => {
     const { fileURLToPath } = await import("node:url");
 
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    const mapSrc = fs.readFileSync(path.resolve(currentDir, "../../components/WorkbenchMap.tsx"), "utf-8");
     const dwbSrc = fs.readFileSync(path.resolve(currentDir, "../../components/desktop/DesktopWorkbench.tsx"), "utf-8");
     const sstSrc = fs.readFileSync(path.resolve(currentDir, "../components/settings/StorageSettingsTab.tsx"), "utf-8");
-
-    // 1. DrawLayer 一次性守卫
-    assert.ok(mapSrc.includes("isFinishedRef = useRef(false)"), "DrawLayer 必须包含 isFinishedRef 守卫标志");
-    assert.ok(mapSrc.includes("if (isFinishedRef.current) return"), "finishRect 必须有一次性守卫阻断逻辑");
-    assert.ok(mapSrc.includes("isFinishedRef.current = true"), "finishRect 执行时必须先置位守卫");
 
     // 2. 切片 9 契约对齐：使用 buildStorageSavePayload 纯函数安全剥离 ok 并支持默认载荷构造
     assert.ok(

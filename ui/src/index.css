@@ -958,21 +958,6 @@ select optgroup {
   animation: progress-indeterminate-slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
-/* 保留模糊之一：压在地图影像上的浮层 */
-.leaflet-popup-content-wrapper,
-.leaflet-popup-tip {
-  border: 1px solid var(--sp-line);
-  background: rgba(255, 255, 255, 0.82);
-  backdrop-filter: blur(18px) saturate(1.15);
-  -webkit-backdrop-filter: blur(18px) saturate(1.15);
-}
-
-.dark .leaflet-popup-content-wrapper,
-.dark .leaflet-popup-tip {
-  border-color: var(--sp-line);
-  background: rgba(17, 24, 39, 0.86);
-  color: var(--color-foreground);
-}
 
 ::-webkit-scrollbar {
   width: 10px;
@@ -1006,11 +991,6 @@ select optgroup {
   display: none;
 }
 
-/* Keep Leaflet tiles under the app chrome and rounded inside their card. */
-.leaflet-container {
-  font: inherit;
-  background: var(--sp-map-water);
-}
 
 .scene-footprint:focus {
   outline: none;
@@ -1022,27 +1002,6 @@ select optgroup {
   border: 0;
 }
 
-/* Leaflet 控件圆角从 18px 改到 12px 档位 */
-.leaflet-control,
-.leaflet-control-layers,
-.leaflet-popup-content-wrapper {
-  border-radius: 12px;
-}
-
-.leaflet-control-attribution {
-  font-size: 11px;
-  line-height: 16px;
-  padding: 1px 6px;
-}
-
-.leaflet-control-attribution svg {
-  width: 10px !important;
-  height: auto !important;
-}
-
-.leaflet-overlay-pane path.aoi-outline-hit-layer {
-  pointer-events: stroke;
-}
 
 /* 固定高度标准实用类 (基线第 3 节 & 任务书第 2.2 节) */
 .h-sp-control {
