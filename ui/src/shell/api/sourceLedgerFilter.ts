@@ -180,12 +180,112 @@ export function extractCitedSourceIds(answerText: string): Set<string> {
   return out;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const SCHEME_SEP = [":", "/", "/"].join("");
+
+function isUnreservedUriByte(b: number): boolean {
+  return (
+    (b >= 0x41 && b <= 0x5a) ||
+    (b >= 0x61 && b <= 0x7a) ||
+    (b >= 0x30 && b <= 0x39) ||
+    b === 0x2d ||
+    b === 0x2e ||
+    b === 0x5f ||
+    b === 0x7e
+  );
+}
+
+function hexValue(byte: number): number {
+  if (byte >= 0x30 && byte <= 0x39) return byte - 0x30;
+  if (byte >= 0x41 && byte <= 0x46) return byte - 0x41 + 10;
+  if (byte >= 0x61 && byte <= 0x66) return byte - 0x61 + 10;
+  return -1;
+}
+
+function byteToPercentHex(b: number): string {
+  return `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+}
+
+function normalizePercentEncoding(input: string): string {
+  const bytes = UTF8_ENCODER.encode(input);
+  let out = "";
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i]!;
+    if (b === 0x25 && i + 2 < bytes.length) {
+      const h1 = hexValue(bytes[i + 1]!);
+      const h2 = hexValue(bytes[i + 2]!);
+      if (h1 >= 0 && h2 >= 0) {
+        const val = (h1 << 4) | h2;
+        out += isUnreservedUriByte(val) ? String.fromCharCode(val) : byteToPercentHex(val);
+        i += 3;
+        continue;
+      }
+    }
+    if (b === 0x25 || b <= 0x20 || b >= 0x7f) {
+      out += byteToPercentHex(b);
+    } else {
+      out += String.fromCharCode(b);
+    }
+    i += 1;
+  }
+  return out;
+}
+
+function decodePercentBytesLossy(input: string): string {
+  const raw = UTF8_ENCODER.encode(input);
+  const out: number[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === 0x25 && i + 2 < raw.length) {
+      const h1 = hexValue(raw[i + 1]!);
+      const h2 = hexValue(raw[i + 2]!);
+      if (h1 >= 0 && h2 >= 0) {
+        out.push((h1 << 4) | h2);
+        i += 3;
+        continue;
+      }
+    }
+    out.push(raw[i]!);
+    i += 1;
+  }
+  return UTF8_DECODER.decode(new Uint8Array(out));
+}
+
+function isBenignTrackingQueryParam(rawKey: string): boolean {
+  const lower = decodePercentBytesLossy(rawKey).trim().toLowerCase();
+  return (
+    lower.startsWith("utm_") ||
+    lower === "fbclid" ||
+    lower === "gclid" ||
+    lower === "msclkid"
+  );
+}
+
+function normalizeQueryString(query: string): string {
+  const kept: string[] = [];
+  for (const pair of query.split("&")) {
+    if (!pair) continue;
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx >= 0) {
+      const key = pair.slice(0, eqIdx);
+      const val = pair.slice(eqIdx + 1);
+      if (isBenignTrackingQueryParam(key)) continue;
+      kept.push(`${normalizePercentEncoding(key)}=${normalizePercentEncoding(val)}`);
+    } else {
+      if (isBenignTrackingQueryParam(pair)) continue;
+      kept.push(normalizePercentEncoding(pair));
+    }
+  }
+  return kept.join("&");
+}
+
 function normalizeUrlAuthorityAndPath(noFrag: string): string {
   const trimmed = noFrag.trim();
-  const schemeSep = [":", "/", "/"].join("");
-  const schemeIdx = trimmed.indexOf(schemeSep);
+  const schemeIdx = trimmed.indexOf(SCHEME_SEP);
   if (schemeIdx < 0) {
-    return trimmed.replace(/\/+$/, "");
+    return normalizePercentEncoding(trimmed.replace(/\/+$/, ""));
   }
   const scheme = trimmed.slice(0, schemeIdx).toLowerCase();
   const afterScheme = trimmed.slice(schemeIdx + 3);
@@ -201,59 +301,92 @@ function normalizeUrlAuthorityAndPath(noFrag: string): string {
   const tail = slashOrQ >= 0 ? afterScheme.slice(slashOrQ) : "";
   const qIdx = tail.indexOf("?");
   if (qIdx >= 0) {
-    return `${scheme}${schemeSep}${cleanAuth}${tail.slice(0, qIdx).replace(/\/+$/, "")}${tail.slice(qIdx)}`;
+    const normPath = normalizePercentEncoding(tail.slice(0, qIdx).replace(/\/+$/, ""));
+    const normQuery = normalizeQueryString(tail.slice(qIdx + 1));
+    return normQuery
+      ? `${scheme}${SCHEME_SEP}${cleanAuth}${normPath}?${normQuery}`
+      : `${scheme}${SCHEME_SEP}${cleanAuth}${normPath}`;
   }
-  return `${scheme}${schemeSep}${cleanAuth}${tail.replace(/\/+$/, "")}`;
+  const normPath = normalizePercentEncoding(tail.replace(/\/+$/, ""));
+  return `${scheme}${SCHEME_SEP}${cleanAuth}${normPath}`;
 }
 
-function normalizeUrlDedupKey(raw: string): string {
+function normalizeUrlCitationKey(raw: string): string {
   const noFrag = (raw || "").split("#")[0]?.trim() ?? "";
   if (!noFrag) return "";
   return normalizeUrlAuthorityAndPath(noFrag);
 }
 
-function normalizeUrlQuerylessKey(raw: string): string {
-  const noFrag = (raw || "").split("#")[0]?.trim() ?? "";
-  const noQuery = noFrag.split("?")[0]?.trim() ?? "";
-  if (!noQuery) return "";
-  return normalizeUrlAuthorityAndPath(noQuery);
-}
+const URL_STOP_CODE_POINTS = new Set<number>([
+  0x28, // (
+  0x29, // )
+  0x5b, // [
+  0x5d, // ]
+  0x3c, // <
+  0x3e, // >
+  0x7b, // {
+  0x7d, // }
+  0x22, // "
+  0x27, // '
+  0x60, // `
+  0x2c, // ,
+  0x3b, // ;
+  0x5c, // \
+  0x7c, // |
+  0x5e, // ^
+  0x00ab, // «
+  0x00bb, // »
+  0x2013, // –
+  0x2014, // —
+  0x2018, // ‘
+  0x2019, // ’
+  0x201c, // “
+  0x201d, // ”
+  0x2026, // …
+  0x3000, // 　
+  0x3001, // 、
+  0x3002, // 。
+  0xff01, // ！
+  0xff02, // ＂
+  0xff07, // ＇
+  0xff08, // （
+  0xff09, // ）
+  0xff0c, // ，
+  0xff0e, // ．
+  0xff1a, // ：
+  0xff1b, // ；
+  0xff1c, // ＜
+  0xff1e, // ＞
+  0xff1f, // ？
+  0xff3b, // ［
+  0xff3d, // ］
+  0xff5b, // ｛
+  0xff5d, // ｝
+  0xff5f, // ｟
+  0xff60, // ｠
+  0xff61, // ｡
+  0xff62, // ｢
+  0xff63, // ｣
+  0xff64, // ､
+]);
 
-function isUrlStopChar(ch: string): boolean {
-  const code = ch.charCodeAt(0);
-  if (code <= 0x20 || code === 0x7f) return true;
+function isUrlStopCodePoint(cp: number): boolean {
+  if (cp <= 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;
+  if (URL_STOP_CODE_POINTS.has(cp)) return true;
   if (
-    ch === "<" ||
-    ch === ">" ||
-    ch === '"' ||
-    ch === "'" ||
-    ch === "`" ||
-    ch === "[" ||
-    ch === "]"
+    (cp >= 0x3008 && cp <= 0x3011) ||
+    (cp >= 0x3014 && cp <= 0x301b) ||
+    (cp >= 0xfe30 && cp <= 0xfe6b)
   ) {
     return true;
   }
-  if (
-    (code >= 0x3000 && code <= 0x303f) ||
-    (code >= 0x3040 && code <= 0x30ff) ||
-    (code >= 0x4e00 && code <= 0x9fff) ||
-    (code >= 0xff00 && code <= 0xffef) ||
-    code === 0x2014 ||
-    code === 0x2026 ||
-    code === 0x201c ||
-    code === 0x201d ||
-    code === 0x2018 ||
-    code === 0x2019
-  ) {
-    return true;
-  }
-  return false;
+  return /\s/u.test(String.fromCodePoint(cp));
 }
 
 function httpSchemePrefixLength(slice: string): number {
   const lower = slice.slice(0, 8).toLowerCase();
-  const httpsPrefix = ["https", "://"].join("");
-  const httpPrefix = ["http", "://"].join("");
+  const httpsPrefix = ["https", SCHEME_SEP].join("");
+  const httpPrefix = ["http", SCHEME_SEP].join("");
   if (lower.startsWith(httpsPrefix)) return 8;
   if (lower.startsWith(httpPrefix)) return 7;
   return 0;
@@ -265,46 +398,29 @@ function scanHttpUrlAt(text: string, start: number): { end: number; url: string 
   if (start > 0 && /[a-z0-9]/i.test(text[start - 1] ?? "")) {
     return null;
   }
-  let openParens = 0;
   let rawEnd = text.length;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i]!;
-    if (isUrlStopChar(ch)) {
+  for (let i = start; i < text.length; ) {
+    const cp = text.codePointAt(i)!;
+    if (isUrlStopCodePoint(cp)) {
       rawEnd = i;
       break;
     }
-    if (ch === "(") {
-      openParens += 1;
-    } else if (ch === ")") {
-      if (openParens > 0) {
-        openParens -= 1;
-      } else {
-        rawEnd = i;
-        break;
-      }
-    }
+    i += cp > 0xffff ? 2 : 1;
   }
-  let candidate = text.slice(start, rawEnd).replace(/[.,;:!?]+$/, "");
+  const candidate = text.slice(start, rawEnd).replace(/[.,;:!?]+$/, "");
   if (candidate.length <= schemeLen) return null;
   return { end: start + candidate.length, url: candidate };
 }
 
-function stripUrlsFromSegment(
-  segment: string,
-  citedUrlKeys: Set<string>,
-  citedQuerylessKeys: Set<string>
-): string {
+function stripUrlsFromSegment(segment: string, citedUrlKeys: Set<string>): string {
   let out = "";
   let cursor = 0;
   while (cursor < segment.length) {
     const scanned = scanHttpUrlAt(segment, cursor);
     if (scanned) {
-      const key = normalizeUrlDedupKey(scanned.url);
+      const key = normalizeUrlCitationKey(scanned.url);
       if (key) {
         citedUrlKeys.add(key);
-        if (!scanned.url.split("#")[0]?.includes("?")) {
-          citedQuerylessKeys.add(key);
-        }
       }
       out += " ";
       cursor = scanned.end;
@@ -318,13 +434,11 @@ function stripUrlsFromSegment(
 
 function extractCitedUrlsAndStripText(answerText: string): {
   citedUrlKeys: Set<string>;
-  citedQuerylessKeys: Set<string>;
   textWithoutUrls: string;
 } {
   const citedUrlKeys = new Set<string>();
-  const citedQuerylessKeys = new Set<string>();
   if (!answerText) {
-    return { citedUrlKeys, citedQuerylessKeys, textWithoutUrls: "" };
+    return { citedUrlKeys, textWithoutUrls: "" };
   }
 
   let stage = "";
@@ -366,14 +480,11 @@ function extractCitedUrlsAndStripText(answerText: string): {
             }
           }
           if (closeParen >= 0) {
-            const key = normalizeUrlDedupKey(scanned.url);
+            const key = normalizeUrlCitationKey(scanned.url);
             if (key) {
               citedUrlKeys.add(key);
-              if (!scanned.url.split("#")[0]?.includes("?")) {
-                citedQuerylessKeys.add(key);
-              }
             }
-            const cleanedLabel = stripUrlsFromSegment(label, citedUrlKeys, citedQuerylessKeys);
+            const cleanedLabel = stripUrlsFromSegment(label, citedUrlKeys);
             const targetHost = extractCleanHost(scanned.url);
             if (targetHost && isDomainReferencedInText(cleanedLabel, targetHost)) {
               stage += " ";
@@ -390,8 +501,8 @@ function extractCitedUrlsAndStripText(answerText: string): {
     i += 1;
   }
 
-  const textWithoutUrls = stripUrlsFromSegment(stage, citedUrlKeys, citedQuerylessKeys);
-  return { citedUrlKeys, citedQuerylessKeys, textWithoutUrls };
+  const textWithoutUrls = stripUrlsFromSegment(stage, citedUrlKeys);
+  return { citedUrlKeys, textWithoutUrls };
 }
 
 function isDomainReferencedInText(answerText: string, domain: string): boolean {
@@ -407,13 +518,16 @@ function isDomainReferencedInText(answerText: string, domain: string): boolean {
     if (idx === 0) {
       leftOk = true;
     } else if (idx >= 4 && lower.slice(idx - 4, idx) === "www.") {
-      const beforeWww = idx > 4 ? lower[idx - 5]! : " ";
-      leftOk = !/[a-z0-9.@-]/.test(beforeWww);
+      const beforeWwwIdx = idx - 4;
+      leftOk =
+        beforeWwwIdx === 0 ||
+        (!lower.slice(0, beforeWwwIdx).endsWith(SCHEME_SEP) &&
+          !/[a-z0-9.@-]/.test(lower[beforeWwwIdx - 1]!));
     } else {
       const prev = lower[idx - 1]!;
-      leftOk = !/[a-z0-9.@-]/.test(prev);
+      leftOk = !lower.slice(0, idx).endsWith(SCHEME_SEP) && !/[a-z0-9.@-]/.test(prev);
     }
-    let rightOk =
+    const rightOk =
       end >= lower.length
         ? true
         : lower[end] === "."
@@ -470,27 +584,12 @@ export function selectDisplayWebSources(
   if (!sources || sources.length === 0) return [];
 
   const citedIds = extractCitedSourceIds(answerText);
-  const { citedUrlKeys, citedQuerylessKeys, textWithoutUrls } =
-    extractCitedUrlsAndStripText(answerText);
-  const baseUrlCounts = new Map<string, number>();
-  for (const src of sources) {
-    const baseKey = normalizeUrlQuerylessKey(src.url);
-    if (baseKey) {
-      baseUrlCounts.set(baseKey, (baseUrlCounts.get(baseKey) ?? 0) + 1);
-    }
-  }
+  const { citedUrlKeys, textWithoutUrls } = extractCitedUrlsAndStripText(answerText);
 
   const annotated: AgentVerifiedWebSource[] = sources.map((src) => {
     const canonicalId = (src.source_id || "").trim().toUpperCase();
-    const urlKey = normalizeUrlDedupKey(src.url);
-    const baseKey = normalizeUrlQuerylessKey(src.url);
-    const urlMentioned =
-      urlKey.length > 0 &&
-      (citedUrlKeys.has(urlKey) ||
-        (baseKey.length > 0 &&
-          baseKey !== urlKey &&
-          baseUrlCounts.get(baseKey) === 1 &&
-          citedQuerylessKeys.has(baseKey)));
+    const urlKey = normalizeUrlCitationKey(src.url);
+    const urlMentioned = urlKey.length > 0 && citedUrlKeys.has(urlKey);
     const domainMentioned =
       !isLowSignalContentFarmDomain(src.url || src.domain) &&
       isDomainReferencedInText(textWithoutUrls, src.domain || src.url);

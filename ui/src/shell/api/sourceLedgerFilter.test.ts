@@ -250,3 +250,201 @@ test("sourceLedgerFilter — full URL citation keeps ONLY its exact page (not 4/
   );
   assert.equal(mdSelected[0]?.cited, true);
 });
+
+test("sourceLedgerFilter — adjacent Chinese prose before bare domain and URL matches cleanly without false citations", () => {
+  const earthdata = buildHost("earthdata", "nasa", "gov");
+  const gacosHost = buildHost("www", "gacos", "net");
+  const asf = buildHost("asf", "alaska", "edu");
+  const earthdataPageUrl = buildUrl(earthdata, "/page");
+
+  const pool: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: earthdataPageUrl,
+      domain: earthdata,
+      title: "Earthdata Page",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S2",
+      url: buildUrl(gacosHost, "/data/"),
+      domain: gacosHost,
+      title: "GACOS Delay Maps",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S3",
+      url: buildUrl(asf, "/nisar/"),
+      domain: asf,
+      title: "ASF Unread Entry",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+  ];
+
+  const bareCjk = selectDisplayWebSources(pool, "详见earthdata.nasa.gov");
+  assert.deepEqual(
+    bareCjk.map((s) => s.source_id),
+    ["S1"]
+  );
+  assert.equal(bareCjk[0]?.cited, true);
+
+  const combinedCjk = selectDisplayWebSources(
+    pool,
+    "参考：gacos.net、详见earthdata.nasa.gov/page"
+  );
+  assert.deepEqual(
+    combinedCjk.map((s) => s.source_id),
+    ["S1", "S2"]
+  );
+  assert.equal(combinedCjk.every((s) => s.cited), true);
+
+  const poolWithSibling = [
+    ...pool,
+    {
+      source_id: "S4",
+      url: buildUrl(earthdata, "/page-2"),
+      domain: earthdata,
+      title: "Earthdata Sibling Page",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+  ];
+  const fullUrlAdjacentCjk = selectDisplayWebSources(
+    poolWithSibling,
+    `参考：gacos.net、详见${earthdataPageUrl}。`
+  );
+  assert.deepEqual(
+    fullUrlAdjacentCjk.map((s) => s.source_id),
+    ["S1", "S2"]
+  );
+  assert.equal(fullUrlAdjacentCjk.every((s) => s.cited), true);
+});
+
+test("sourceLedgerFilter — non-ASCII Unicode URL paths and queryless citations never falsely mark parent or query-bearing sources as cited", () => {
+  const exampleHost = buildHost("example", "org");
+  const asf = buildHost("asf", "alaska", "edu");
+  const parentDatasetUrl = buildUrl(exampleHost, "/dataset");
+  const unicodeTerrainUrl = buildUrl(exampleHost, "/dataset/地形");
+  const encodedTerrainUrl = buildUrl(exampleHost, "/dataset/%E5%9C%B0%E5%BD%A2");
+  const queryDatasetUrl = buildUrl(exampleHost, "/dataset?id=123");
+  const queryDatasetWithUtmUrl = buildUrl(exampleHost, "/dataset?id=123&utm_source=feed");
+
+  // Issue A: citing `/dataset/地形` MUST NOT mark `/dataset` as cited
+  const parentAndAnchor: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: parentDatasetUrl,
+      domain: exampleHost,
+      title: "Parent Dataset",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S2",
+      url: buildUrl(asf, "/sar"),
+      domain: asf,
+      title: "Fetched Anchor",
+      provider: "web_fetch",
+      fetched: true,
+      cited: false,
+    },
+  ];
+
+  for (const answer of [
+    `详见 ${unicodeTerrainUrl} 数据集说明。`,
+    `详见 [地形数据](${unicodeTerrainUrl}) 与 [${exampleHost}](${unicodeTerrainUrl})。`,
+  ]) {
+    const selected = selectDisplayWebSources(parentAndAnchor, answer);
+    assert.deepEqual(
+      selected.map((s) => s.source_id),
+      ["S2"],
+      `citing /dataset/地形 must not mark /dataset as cited: ${answer}`
+    );
+    assert.equal(selected[0]?.cited, false);
+  }
+
+  const soleParentOnly = selectDisplayWebSources(
+    [parentAndAnchor[0]!],
+    `详见 ${unicodeTerrainUrl}。`
+  );
+  assert.equal(
+    soleParentOnly.every((s) => !s.cited),
+    true,
+    "parent /dataset must never be marked cited=true when answer cites /dataset/地形"
+  );
+
+  // Positive check: citing `/dataset/地形` matches percent-encoded `/dataset/%E5%9C%B0%E5%BD%A2`
+  const encodedUnicodeSource: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: encodedTerrainUrl,
+      domain: exampleHost,
+      title: "Terrain Dataset",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+  ];
+  const matchedUnicode = selectDisplayWebSources(
+    encodedUnicodeSource,
+    `详见 ${unicodeTerrainUrl}。`
+  );
+  assert.deepEqual(
+    matchedUnicode.map((s) => s.source_id),
+    ["S1"]
+  );
+  assert.equal(matchedUnicode[0]?.cited, true);
+
+  // Issue B: citing `/dataset` MUST NOT mark `/dataset?id=123` as cited
+  const queryAndAnchor: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: queryDatasetUrl,
+      domain: exampleHost,
+      title: "Dataset 123",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    parentAndAnchor[1]!,
+  ];
+
+  const queryMismatch = selectDisplayWebSources(
+    queryAndAnchor,
+    `参见 ${parentDatasetUrl} 与 [数据集](${parentDatasetUrl})。`
+  );
+  assert.deepEqual(
+    queryMismatch.map((s) => s.source_id),
+    ["S2"],
+    "query-bearing /dataset?id=123 must NOT be marked cited when answer cites queryless /dataset"
+  );
+
+  const soleQueryOnly = selectDisplayWebSources(
+    [queryAndAnchor[0]!],
+    `参见 ${parentDatasetUrl}。`
+  );
+  assert.equal(
+    soleQueryOnly.every((s) => !s.cited),
+    true,
+    "query-bearing /dataset?id=123 must never be marked cited=true when answer cites /dataset"
+  );
+
+  // Exact query match (and benign utm_* stripping) still marks `?id=123` as cited
+  const exactQueryMatch = selectDisplayWebSources(
+    [queryAndAnchor[0]!],
+    `参见 ${queryDatasetWithUtmUrl}。`
+  );
+  assert.deepEqual(
+    exactQueryMatch.map((s) => s.source_id),
+    ["S1"]
+  );
+  assert.equal(exactQueryMatch[0]?.cited, true);
+});
