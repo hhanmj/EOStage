@@ -2600,7 +2600,7 @@ test("Item 89 helpers: resolveDeliveredFilePath, formatAcquisitionTimestamp, and
   assert.ok(lines[1]?.includes('"连接超时"'));
 });
 
-test("Item 89 UI: failed directory-only destination shows scene name, disables copy-all-file-paths, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
+test("Item 89 UI: failed directory-only destination shows scene name, disables copy path, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
   const base = createBrowserFixtureDesktopShellBridge();
   const clipboardWrites: string[] = [];
   const originalClipboard = navigator.clipboard;
@@ -2722,7 +2722,7 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
   });
 
   try {
-    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy-all-file-paths
+    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy path
     const allFailedTask = makeParentSarTask({
       task_id: activeTaskId,
       revision: 3,
@@ -2753,13 +2753,11 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     assert.equal(imagerySection.textContent?.includes(".000000Z"), false);
     assert.ok(failedView.queryByTestId("imagery-item-timestamps-item-fail") !== null);
 
-    const copyAllBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtnDisabled.disabled, true);
-    assert.equal(copyAllBtnDisabled.textContent?.includes("复制全部文件路径"), true);
-    assert.equal(copyAllBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
+    assert.equal(failedView.queryByTestId("imagery-copy-all-paths-btn"), null);
+    assert.ok(failedView.queryByTestId("imagery-export-csv-btn") !== null);
     cleanup();
 
-    // 2. Mixed task: single copy-path works for completed item only, copy-all copies only delivered file path, CSV export writes via desktop bridge
+    // 2. Mixed task: single copy-path works for completed item only, the list button copies only delivered file path, CSV export writes via desktop bridge
     activeTaskId = "task-mixed-89";
     let openedFolderCount = 0;
     const mixedTask = makeParentSarTask({
@@ -2796,19 +2794,22 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
     assert.ok(mixedView.getByTestId("detail-section-imagery").textContent?.includes("2026-12-13 21:11:05 UTC"));
 
-    fireEvent.click(mixedView.getByTestId("imagery-copy-path-btn-item-ok"));
+    assert.equal(mixedView.queryByTestId("imagery-copy-all-paths-btn"), null);
+    assert.ok(mixedView.queryByTestId("imagery-export-csv-btn") !== null);
+    assert.equal(mixedView.getByTestId("detail-section-imagery").textContent?.includes("复制文件名"), false);
+
+    const rowCopyBtn = mixedView.getByTestId("imagery-copy-path-btn-item-ok");
+    assert.equal((rowCopyBtn.textContent ?? "").trim(), "");
+    assert.equal(rowCopyBtn.getAttribute("aria-label"), "复制文件路径");
+    assert.equal(rowCopyBtn.getAttribute("title"), "复制文件路径");
+    fireEvent.click(rowCopyBtn);
     await waitFor(() => {
       assert.equal(clipboardWrites.length, 1);
     });
     assert.equal(clipboardWrites[0], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
-
-    const copyAllBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtnEnabled.disabled, false);
-    fireEvent.click(copyAllBtnEnabled);
     await waitFor(() => {
-      assert.equal(clipboardWrites.length, 2);
+      assert.equal(rowCopyBtn.getAttribute("aria-label"), "已复制");
     });
-    assert.equal(clipboardWrites[1], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
 
     fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
     await waitFor(() => {
@@ -2852,7 +2853,7 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
   }
 });
 
-test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
+test("Item 89 multi-page: copy path and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
   const base = createBrowserFixtureDesktopShellBridge();
   const clipboardWrites: string[] = [];
   const originalClipboard = navigator.clipboard;
@@ -2990,31 +2991,19 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     );
 
     await waitFor(() => {
-      assert.ok(view.queryByTestId("imagery-copy-all-paths-btn") !== null);
+      assert.ok(view.queryByTestId("imagery-export-csv-btn") !== null);
     });
+    assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
     assert.deepEqual(fetchedPageIndices, [0]);
 
-    // Filter down to only failed items in the list UI — task-wide Copy All Paths and CSV Export must ignore UI filter & page truncation.
+    // Filter down to only failed items in the list UI — task-wide CSV Export must ignore UI filter & page truncation.
     const filterInput = view.getByTestId("imagery-list-search-input") as HTMLInputElement;
     fireEvent.change(filterInput, { target: { value: "NO_SUCH_FILTER_MATCH" } });
 
-    const copyAllBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
     const exportCsvBtn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtn.disabled, false);
     assert.equal(exportCsvBtn.disabled, false);
 
-    // 1. Copy All File Paths fetches page 1 without redundantly re-fetching page 0 and copies page 0 + page 1 concrete paths
-    fireEvent.click(copyAllBtn);
-    await waitFor(() => {
-      assert.equal(clipboardWrites.length, 1);
-    });
-    assert.deepEqual(fetchedPageIndices, [0, 1]);
-    assert.equal(
-      clipboardWrites[0],
-      "/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5\n/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5",
-    );
-
-    // 2. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
+    // 1. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
     let gateResolve!: () => void;
     slowPage1Gate = new Promise<void>((resolve) => {
       gateResolve = resolve;
@@ -3056,18 +3045,11 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     ]) {
       page1ResponseOverride = badOverride;
       const prevExports = exportCalls.length;
-      const prevClipboard = clipboardWrites.length;
       fireEvent.click(exportCsvBtn);
       await waitFor(() => {
         assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
       });
       assert.equal(exportCalls.length, prevExports);
-
-      fireEvent.click(copyAllBtn);
-      await waitFor(() => {
-        assert.equal(copyAllBtn.disabled, false);
-      });
-      assert.equal(clipboardWrites.length, prevClipboard);
     }
     page1ResponseOverride = null;
 
@@ -3098,33 +3080,6 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     midExportResolve();
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(exportCalls.length, exportsBeforeBump);
-
-    let midCopyResolve!: () => void;
-    slowPage1Gate = new Promise<void>((resolve) => {
-      midCopyResolve = resolve;
-    });
-    const clipsBeforeBump = clipboardWrites.length;
-    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
-    await waitFor(() => {
-      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, true);
-    });
-    view.rerender(
-      <I18nProvider>
-        <TaskDetailView
-          task={{ ...multiPageTask, revision: 11 }}
-          onBack={() => {}}
-          onOpenFolder={() => {}}
-        />
-      </I18nProvider>,
-    );
-    await waitFor(() => {
-      const btn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-      assert.equal(btn.disabled, false);
-    });
-    slowPage1Gate = null;
-    midCopyResolve();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(clipboardWrites.length, clipsBeforeBump);
   } finally {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -3244,11 +3199,7 @@ test("Item 89 multi-page: 1000-page safety cap fails closed without copying or e
     assert.equal(maxPageRequested, 999);
     assert.equal(exportCalls.length, 0);
 
-    // Copy All File Paths also fails closed without writing partial paths to clipboard
-    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
-    await waitFor(() => {
-      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, false);
-    });
+    assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
     assert.equal(clipboardWrites.length, 0);
   } finally {
     Object.defineProperty(navigator, "clipboard", {
@@ -4619,6 +4570,168 @@ test("Round-2 Finding 4: event-only NISAR multi-scene task triggers lookup and c
       null,
       "canonical filename must NOT show stitch icon when fallback_separate is present",
     );
+  } finally {
+    registerTestDesktopShellBridge(fixtureBridge);
+  }
+});
+
+test("TaskDetailView renders ONLY ONE [复制路径] + [打开] directory block for single and multi .SAFE tasks", async () => {
+  const safePath1 =
+    "/data/s1-burst-out/S1A_IW_SLC__1SSV_20261128T100928_20261128T100934_000001_000001_E764.SAFE";
+  const safePath2 =
+    "/data/s1-burst-out/S1A_IW_SLC__1SSV_20261210T100928_20261210T100934_000002_000002_A111.SAFE";
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+
+  const makeSafeBridge = (deliverables: Array<{
+    path: string;
+    subswaths: string[];
+    polarizations: string[];
+    burst_count: number;
+    group_key: string;
+  }>) => ({
+    ...fixtureBridge,
+    kind: "tauri" as const,
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: {
+        task_id: string;
+        expected_revision: number;
+        page_index: number;
+        page_size: number;
+      }) => ({
+        ok: true,
+        page: {
+          task_id: req.task_id,
+          revision: req.expected_revision,
+          page_index: req.page_index,
+          page_size: req.page_size,
+          total_count: 1,
+          items: [
+            {
+              ordinal: 0,
+              checked: true,
+              status: "completed" as const,
+              bytes_completed: 2048,
+              total_bytes: 2048,
+              bytes_per_second: 0,
+              attempt: 1,
+              destination: "/data/s1-burst-out/burst-1/0.tiff",
+              failure: null,
+              started_at: "2026-12-20T00:00:01Z",
+              finished_at: "2026-12-20T00:00:05Z",
+              retryable: false,
+              item: {
+                item_id: "burst-safe-item-1",
+                provider_id: "asf.catalog",
+                display_name: "S1A_135522_IW1_20261128T100928_VV_E764-BURST.tiff",
+                acquisition_datetime: "2026-11-28T10:09:28Z",
+                footprint_geojson: null,
+                metadata: {
+                  dataset: "SLC-BURST",
+                  s1_reconstruct_safe: true,
+                  s1_safe_deliverables: deliverables,
+                },
+                payload: {},
+                asset_access: null,
+                execution_policy: null,
+              },
+            },
+          ],
+        },
+      }),
+    } as never,
+  });
+
+  try {
+    // 1. Single .SAFE deliverable: Save Directory directly displays the .SAFE full path with ONE [复制路径] + [打开] pair.
+    registerTestDesktopShellBridge(
+      makeSafeBridge([
+        {
+          path: safePath1,
+          subswaths: ["IW1", "IW2"],
+          polarizations: ["VV"],
+          burst_count: 3,
+          group_key: "S1A_IW_20261128",
+        },
+      ]),
+    );
+    const singleView = render(
+      <I18nProvider>
+        <TaskDetailView
+          task={makeParentSarTask({
+            task_id: "task-single-safe-dir",
+            dataset: "SLC-BURST",
+            output_dir: "/data/s1-burst-out",
+            frozen_search_params: { dataset: "SLC-BURST", s1_reconstruct_safe: true },
+          })}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(singleView.getByTestId("detail-s1-safe-subtitle") !== null);
+    });
+    assert.equal(singleView.getAllByTestId("detail-output-dir-section").length, 1);
+    assert.equal(singleView.queryByTestId("detail-s1-safe-deliverables"), null);
+    assert.equal(singleView.getByTestId("detail-output-dir-path").textContent?.trim(), safePath1);
+    assert.equal(singleView.getAllByRole("button", { name: "复制路径" }).length, 1);
+    assert.equal(singleView.getAllByRole("button", { name: "打开" }).length, 1);
+    cleanup();
+
+    // 2. Multiple .SAFE deliverables: ONE Save Directory row + compact list inside same block (no second [复制路径] [打开] button row).
+    registerTestDesktopShellBridge(
+      makeSafeBridge([
+        {
+          path: safePath1,
+          subswaths: ["IW1"],
+          polarizations: ["VV"],
+          burst_count: 2,
+          group_key: "S1A_IW_20261128",
+        },
+        {
+          path: safePath2,
+          subswaths: ["IW1"],
+          polarizations: ["VV"],
+          burst_count: 2,
+          group_key: "S1A_IW_20261210",
+        },
+      ]),
+    );
+    const multiView = render(
+      <I18nProvider>
+        <TaskDetailView
+          task={makeParentSarTask({
+            task_id: "task-multi-safe-dir",
+            dataset: "SLC-BURST",
+            output_dir: "/data/s1-burst-out",
+            frozen_search_params: { dataset: "SLC-BURST", s1_reconstruct_safe: true },
+          })}
+          onOpenFolder={() => {}}
+        />
+      </I18nProvider>,
+    );
+    await waitFor(() => {
+      assert.ok(multiView.getByTestId("detail-s1-safe-multi-list") !== null);
+    });
+    assert.equal(multiView.getAllByTestId("detail-output-dir-section").length, 1);
+    assert.equal(multiView.getByTestId("detail-output-dir-path").textContent?.trim(), "/data/s1-burst-out");
+    assert.equal(multiView.getAllByTestId("detail-s1-safe-deliverable-row").length, 2);
+    // Only ONE text button for 复制路径 and ONE for 打开 in the entire view (multi rows use quiet borderless icon-only buttons).
+    const copyTextButtons = multiView
+      .getAllByRole("button")
+      .filter((btn) => (btn.textContent ?? "").trim() === "复制路径");
+    const openTextButtons = multiView
+      .getAllByRole("button")
+      .filter((btn) => (btn.textContent ?? "").trim() === "打开");
+    assert.equal(copyTextButtons.length, 1);
+    assert.equal(openTextButtons.length, 1);
+    for (const iconBtn of [
+      ...multiView.getAllByTestId("detail-s1-safe-copy-path"),
+      ...multiView.getAllByTestId("detail-s1-safe-reveal-folder"),
+    ]) {
+      assert.equal((iconBtn.textContent ?? "").trim(), "");
+      assert.equal(iconBtn.className.includes("border"), false);
+    }
   } finally {
     registerTestDesktopShellBridge(fixtureBridge);
   }

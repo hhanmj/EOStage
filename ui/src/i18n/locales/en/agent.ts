@@ -170,7 +170,6 @@ export const agent: Messages["agent"] = {
     preciseOrbit: "Precise orbit",
     companionOrbit: "Also download precise orbits",
     preciseOrbitOption: "Also download precise orbits (Orbit / POEORB)",
-    defaultPreciseOrbitNotice: "Precise orbit included by default",
   },
   conclusion: {
     expandDetails: "Expand details",

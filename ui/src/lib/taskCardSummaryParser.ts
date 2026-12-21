@@ -102,7 +102,7 @@ function parseStitchOutcome(raw: unknown): TaskCardSummaryStitchOutcome | null |
   ) {
     return undefined;
   }
-  if (rec.mode !== "l2_mosaic" && rec.mode !== "rslc_concat") return undefined;
+  if (rec.mode !== "l2_mosaic" && rec.mode !== "rslc_concat" && rec.mode !== "s1_burst_safe") return undefined;
   if (
     rec.status !== "planned" &&
     rec.status !== "stitched" &&

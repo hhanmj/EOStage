@@ -95,6 +95,8 @@ import type {
   DesktopAppendTaskFromSourceBatchRequest,
   DesktopBurstAppendAssetTaskRequest,
   DesktopBurstCreateAssetTaskRequest,
+  DesktopS1BurstSafePlanReport,
+  DesktopS1BurstSafePlanRequest,
   DesktopBurstCreateHistoricalAssetTaskRequest,
   DesktopCreateTaskFromHistoricalSourceBatchRequest,
   DesktopCreateLandsatBundleTaskRequest,
@@ -770,6 +772,7 @@ type ApplicationCommand =
   | "application_append_task_from_source_batch"
   | "application_create_task_from_historical_source_batch"
   | "application_create_burst_asset_task"
+  | "application_plan_s1_burst_safe"
   | "application_append_burst_asset_task"
   | "application_create_historical_burst_asset_task"
   | "application_update_download_task"
@@ -2540,6 +2543,7 @@ export function createTauriDesktopShellBridge(
       appendTaskFromSourceBatch: async () => applicationFailed(),
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
+      planS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
       createHistoricalBurstAssetTask: async () => applicationFailed(),
         workspacePrepareLocation: async () => applicationFailed(),
@@ -4489,6 +4493,21 @@ export function createTauriDesktopShellBridge(
       ) => boundedCoreRestore("application_create_task_from_historical_source_batch", { request }),
       createBurstAssetTask: (request: DesktopBurstCreateAssetTaskRequest) =>
         boundedCoreRestore("application_create_burst_asset_task", { request }),
+      planS1BurstSafe: async (
+        request: DesktopS1BurstSafePlanRequest,
+      ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError> => {
+        try {
+          return (await dependencies.invoke("application_plan_s1_burst_safe", {
+            request,
+          })) as DesktopS1BurstSafePlanReport;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "S1_BURST_SAFE_PLAN_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
       appendBurstAssetTask: (request: DesktopBurstAppendAssetTaskRequest) =>
         boundedCoreRestore("application_append_burst_asset_task", { request }),
       createHistoricalBurstAssetTask: (
@@ -5118,6 +5137,12 @@ export function createTauriDesktopShellBridge(
           }
           if (request.reacquire_requested === true) {
             options.reacquire_requested = true;
+          }
+          if (request.reconstruct_safe === true) {
+            options.reconstruct_safe = true;
+          }
+          if (request.enforce_esd_min_bursts === true) {
+            options.enforce_esd_min_bursts = true;
           }
           const raw = (await dependencies.invoke("application_create_all_match_task", {
             request: {

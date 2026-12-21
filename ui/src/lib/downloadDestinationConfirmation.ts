@@ -92,6 +92,9 @@ export type ConfirmedDownloadTaskDraft = Readonly<{
   concurrency: number;
   includePreciseOrbit?: boolean;
   includeGacos?: boolean;
+  reconstructSafe?: boolean;
+  autoCompletedProductIds?: readonly string[];
+  autoCompletedScenes?: readonly SceneRow[];
 }>;
 
 export type DownloadAcquisitionDraftInput = {
@@ -139,6 +142,7 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "output_root_changed"; outputRoot: string }>
   | Readonly<{ type: "companion_orbit_changed"; enabled: boolean }>
   | Readonly<{ type: "companion_gacos_changed"; enabled: boolean }>
+  | Readonly<{ type: "s1_reconstruct_safe_changed"; enabled: boolean }>
   | Readonly<{ type: "landsat_delivery_changed"; deliveryForm: LandsatDeliveryForm }>
   | Readonly<{ type: "landsat_content_changed"; selection: LandsatContentSelection }>
   | Readonly<{ type: "landsat_asset_toggled"; assetKey: string }>
@@ -147,7 +151,11 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "sentinel2_band_toggled"; bandKey: string }>
   | Readonly<{ type: "hls_band_preset_changed"; preset: HlsBandPreset }>
   | Readonly<{ type: "hls_band_toggled"; bandKey: string }>
-  | Readonly<{ type: "confirm" }>
+  | Readonly<{
+      type: "confirm";
+      autoCompletedProductIds?: readonly string[];
+      autoCompletedScenes?: readonly SceneRow[];
+    }>
   | Readonly<{ type: "submission_failed"; message: string }>
   | Readonly<{ type: "submission_succeeded" }>;
 
@@ -318,6 +326,10 @@ export function beginDownloadDestinationConfirmation(
 function confirmedDraft(
   draft: DownloadAcquisitionDraft,
   outputRoot: string,
+  extra?: {
+    autoCompletedProductIds?: readonly string[];
+    autoCompletedScenes?: readonly SceneRow[];
+  },
 ): ConfirmedDownloadTaskDraft {
   const downloadOrbit = typeof draft.acquisition.frozenParameters?.download_orbit === "boolean"
     ? draft.acquisition.frozenParameters.download_orbit
@@ -327,12 +339,38 @@ function confirmedDraft(
   const requestGacos = typeof draft.acquisition.frozenParameters?.request_gacos === "boolean"
     ? draft.acquisition.frozenParameters.request_gacos
     : undefined;
+  const reconstructSafe = draft.acquisition.kind === "burst"
+    && draft.acquisition.frozenParameters?.reconstruct_safe === true
+    ? true
+    : undefined;
+  const existingIds = new Set(draft.selectedProductIds);
+  const uniqueAutoIds = reconstructSafe === true
+    ? Array.from(
+        new Set(
+          (extra?.autoCompletedProductIds ?? [])
+            .map((id) => id.trim())
+            .filter((id) => Boolean(id) && !existingIds.has(id)),
+        ),
+      )
+    : [];
+  const uniqueAutoScenes = reconstructSafe === true && uniqueAutoIds.length > 0
+    ? (extra?.autoCompletedScenes ?? []).filter((scene) => {
+        const pid = scene.product_key?.trim() || scene.scene_id.trim();
+        return uniqueAutoIds.includes(pid) || uniqueAutoIds.includes(scene.scene_id.trim());
+      })
+    : [];
+  const mergedSelectedProductIds = uniqueAutoIds.length > 0
+    ? [...draft.selectedProductIds, ...uniqueAutoIds]
+    : draft.selectedProductIds;
+  const mergedSelectedProductCount = uniqueAutoIds.length > 0
+    ? draft.selectedProductCount + uniqueAutoIds.length
+    : draft.selectedProductCount;
   return cloneAndFreeze({
     sourceBatchId: draft.sourceBatchId,
     sourceBatchRevision: draft.sourceBatchRevision,
     selectionScope: draft.selectionScope,
-    selectedProductIds: draft.selectedProductIds,
-    selectedProductCount: draft.selectedProductCount,
+    selectedProductIds: mergedSelectedProductIds,
+    selectedProductCount: mergedSelectedProductCount,
     ...(draft.excludedProductIds ? { excludedProductIds: draft.excludedProductIds } : {}),
     ...(draft.allMatchPreview ? { allMatchPreview: draft.allMatchPreview } : {}),
     acquisition: draft.acquisition,
@@ -342,6 +380,9 @@ function confirmedDraft(
     concurrency: draft.concurrency,
     ...(downloadOrbit !== undefined ? { includePreciseOrbit: downloadOrbit } : {}),
     ...(requestGacos !== undefined ? { includeGacos: requestGacos } : {}),
+    ...(reconstructSafe !== undefined ? { reconstructSafe } : {}),
+    ...(uniqueAutoIds.length > 0 ? { autoCompletedProductIds: uniqueAutoIds } : {}),
+    ...(uniqueAutoScenes.length > 0 ? { autoCompletedScenes: uniqueAutoScenes } : {}),
   });
 }
 
@@ -504,6 +545,24 @@ export function downloadDestinationConfirmationReducer(
         acquisition: {
           ...state.draft.acquisition,
           frozenParameters: { ...state.draft.acquisition.frozenParameters, request_gacos: event.enabled },
+        },
+      },
+      confirmedDraft: null,
+    });
+  }
+  if (event.type === "s1_reconstruct_safe_changed" && state.status === "reviewing"
+    && state.draft.acquisition.kind === "burst") {
+    return cloneAndFreeze({
+      ...state,
+      draft: {
+        ...state.draft,
+        acquisition: {
+          ...state.draft.acquisition,
+          frozenParameters: {
+            ...state.draft.acquisition.frozenParameters,
+            reconstruct_safe: event.enabled,
+            ...(event.enabled ? { asset_policy: "all" } : {}),
+          },
         },
       },
       confirmedDraft: null,
@@ -756,7 +815,10 @@ export function downloadDestinationConfirmationReducer(
       ...state,
       status: "submitting" as const,
       error: null,
-      confirmedDraft: confirmedDraft(state.draft, outputRoot),
+      confirmedDraft: confirmedDraft(state.draft, outputRoot, {
+        autoCompletedProductIds: event.autoCompletedProductIds,
+        autoCompletedScenes: event.autoCompletedScenes,
+      }),
     });
   }
   if (event.type === "submission_failed" && state.status === "submitting") {

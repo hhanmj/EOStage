@@ -298,6 +298,10 @@ export interface CreateTaskOptions {
    * 使 local_reuse 闸门重新下载已存在且完整的文件。
    */
   reacquire_requested?: boolean;
+  /** Sentinel-1 SLC-BURST opt-in ESA .SAFE post-download synthesis. */
+  reconstruct_safe?: boolean;
+  /** Optional strict ESD >= 2 burst-per-subswath enforcement. */
+  enforce_esd_min_bursts?: boolean;
 }
 
 export type TaskCategory = "scene_download" | "dem_convert";
@@ -345,6 +349,8 @@ export interface BatchAllMatchCreateTaskRequest {
   concurrency?: number;
   include_precise_orbit?: boolean;
   reacquire_requested?: boolean;
+  reconstruct_safe?: boolean;
+  enforce_esd_min_bursts?: boolean;
 }
 
 export interface BatchAllMatchTaskOutcome {

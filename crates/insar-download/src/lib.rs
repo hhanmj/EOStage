@@ -87,6 +87,7 @@ mod pinned_directory;
 mod process_isolation_tests;
 mod production_worker;
 mod resolver_execution;
+pub mod s1_burst_safe;
 mod safe_promotion;
 #[cfg(test)]
 mod safe_promotion_qualification_tests;

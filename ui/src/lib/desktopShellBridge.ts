@@ -371,6 +371,65 @@ export type DesktopBurstCreateAssetTaskRequest = {
   layout: DownloadLayout;
   concurrency: number;
   created_at: string;
+  reconstruct_safe?: boolean;
+  enforce_esd_min_bursts?: boolean;
+};
+
+export type DesktopS1BurstSafePlanBurstInput = {
+  burst_id: string;
+  acquisition_date?: string | null;
+  subswath?: string | null;
+  polarization?: string | null;
+  relative_burst_id?: number | null;
+  absolute_burst_id?: number | null;
+  relative_orbit?: number | null;
+  platform?: string | null;
+  pass_direction?: string | null;
+  mission_data_take_id?: number | null;
+};
+
+export type DesktopS1BurstSafePlanRequest = {
+  selected_bursts: DesktopS1BurstSafePlanBurstInput[];
+  candidate_batch_bursts?: DesktopS1BurstSafePlanBurstInput[];
+  source_batch_id?: string | null;
+  enforce_esd_min_bursts?: boolean;
+};
+
+export type DesktopS1BurstSafeEsdWarning = {
+  group_key: string;
+  acquisition_date: string;
+  subswath: string;
+  polarization: string;
+  burst_count: number;
+  min_required: number;
+  suggested_neighbor_burst_ids: string[];
+};
+
+export type DesktopS1BurstSafeSbasIncompleteDate = {
+  acquisition_date: string;
+  missing_relative_burst_ids: number[];
+};
+
+export type DesktopS1BurstSafeSbasTrackSummary = {
+  track_number: number;
+  subswath: string;
+  polarization: string;
+  recommended_common_burst_ids: number[];
+  total_dates: number;
+  complete_date_count: number;
+  incomplete_dates: DesktopS1BurstSafeSbasIncompleteDate[];
+};
+
+export type DesktopS1BurstSafePlanReport = {
+  acquisition_group_count: number;
+  predicted_safe_count: number;
+  selected_burst_count: number;
+  subswaths: string[];
+  polarizations: string[];
+  esd_warnings: DesktopS1BurstSafeEsdWarning[];
+  sbas_tracks: DesktopS1BurstSafeSbasTrackSummary[];
+  requires_paired_assets: boolean;
+  unparseable_burst_ids: string[];
 };
 
 export type DesktopBurstAppendAssetTaskRequest = {
@@ -1977,6 +2036,9 @@ export type DesktopApplicationBridge = {
   createBurstAssetTask(
     request: DesktopBurstCreateAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
+  planS1BurstSafe?(
+    request: DesktopS1BurstSafePlanRequest,
+  ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError>;
   appendBurstAssetTask(
     request: DesktopBurstAppendAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2380,6 +2442,10 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
       appendTaskFromSourceBatch: async () => unavailableApplicationError(),
       createTaskFromHistoricalSourceBatch: async () => unavailableApplicationError(),
       createBurstAssetTask: async () => unavailableApplicationError(),
+      planS1BurstSafe: async (request: DesktopS1BurstSafePlanRequest) => {
+        const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
+        return computeLocalS1BurstSafePlan(request);
+      },
       appendBurstAssetTask: async () => unavailableApplicationError(),
       createHistoricalBurstAssetTask: async () => unavailableApplicationError(),
       workspacePrepareLocation: async () => unavailableApplicationError(),

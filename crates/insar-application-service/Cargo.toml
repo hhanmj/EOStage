@@ -38,6 +38,7 @@ insar-core = { path = "../insar-core" }
 insar-download = { path = "../insar-download" }
 insar-gis = { path = "../insar-gis" }
 insar-provider = { path = "../insar-provider" }
+insar-s1-safe = { path = "../insar-s1-safe" }
 insar-service = { path = "../insar-service" }
 insar-store = { path = "../insar-store" }
 serde = { version = "1", features = ["derive"] }

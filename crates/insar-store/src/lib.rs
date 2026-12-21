@@ -25,6 +25,7 @@ mod nisar_workspace_rebinding;
 mod orbit_recheck;
 mod repository;
 mod runtime;
+mod s1_safe_deliverables;
 mod sar_cache;
 mod schema;
 mod snapshot_codec;
@@ -127,6 +128,7 @@ pub use runtime::{
     StoreTaskEventPageRequest, StoredTaskEvent, DEFAULT_TASK_EVENT_PAGE_SIZE,
     MAX_TASK_EVENT_PAGE_SIZE,
 };
+pub use s1_safe_deliverables::{StoreTaskS1SafeDeliverable, StoreTaskS1SafeDeliverablesRequest};
 pub use sar_cache::{StoreCatalogCacheHit, StoreSarCacheDecision};
 pub use schema::{StoreHealth, TaskStore, STORE_SCHEMA_VERSION};
 pub use snapshot_codec::{

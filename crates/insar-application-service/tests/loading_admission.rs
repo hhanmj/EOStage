@@ -166,6 +166,8 @@ fn options() -> UnifiedCreateTaskOptions {
         concurrency: 1,
         include_precise_orbit: None,
         reacquire_requested: false,
+        reconstruct_safe: false,
+        enforce_esd_min_bursts: false,
     }
 }
 
@@ -293,4 +295,187 @@ fn a_row_that_has_not_arrived_is_refused_and_creates_nothing() {
         .active_task_for_products("batch-late", &ids(&["item-00001"]))
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn s1_safe_loading_admission_admits_reconstruct_safe_burst_and_preserves_metadata() {
+    use insar_application_service::TaskAdmissionPreflight;
+    use insar_core::{AssetRole, ProviderAsset, TypedError};
+    use serde_json::Value;
+
+    struct AllowPreflight;
+    impl TaskAdmissionPreflight for AllowPreflight {
+        fn check(
+            &self,
+            _batch: &FrozenSearchBatch,
+            _selected_items: &[SnapshotItem],
+            _item_ids: &[String],
+        ) -> Result<(), TypedError> {
+            Ok(())
+        }
+    }
+
+    let database = TempDatabase::new("burst-reconstruct-safe");
+    let service = service(&database.0);
+    let output_root = std::env::temp_dir().join(format!(
+        "insar-application-loading-burst-out-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&output_root).unwrap();
+
+    let scene_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST";
+    let parent_id = format!("ASF::SLC-BURST::{scene_id}");
+    let make_burst_parent = |scene: &str| {
+        let pid = format!("ASF::SLC-BURST::{scene}");
+        let make_asset =
+            |role: AssetRole, file: &str, media_type: &str, size_bytes: Option<i64>| {
+                let asset_key = format!("{scene}:{file}");
+                ProviderAsset {
+                    stable_asset_key: Some(insar_core::stable_asset_key(&pid, &asset_key).unwrap()),
+                    asset_key: Some(asset_key),
+                    access_descriptor: None,
+                    role,
+                    native_roles: vec!["USE SERVICE API".to_owned()],
+                    url: Some(format!(
+                        "https://sentinel1-burst.asf.alaska.edu/{scene}/{file}"
+                    )),
+                    file_name: Some(file.to_owned()),
+                    media_type: Some(media_type.to_owned()),
+                    size_bytes,
+                }
+            };
+        let assets = vec![
+            make_asset(
+                AssetRole::Primary,
+                "measurement.tiff",
+                "image/tiff",
+                Some(1_024),
+            ),
+            make_asset(AssetRole::Metadata, "metadata.xml", "application/xml", None),
+        ];
+        SnapshotItem {
+            item_id: pid,
+            provider_id: "asf.catalog".to_owned(),
+            display_name: scene.to_owned(),
+            acquisition_datetime: Some("2025-05-01T10:09:28Z".to_owned()),
+            footprint_geojson: None,
+            metadata: Map::from_iter([
+                (
+                    "provider".to_owned(),
+                    Value::String("asf.catalog".to_owned()),
+                ),
+                ("dataset".to_owned(), Value::String("SLC-BURST".to_owned())),
+                (
+                    "product_family".to_owned(),
+                    Value::String("BURST".to_owned()),
+                ),
+                ("scene_id".to_owned(), Value::String(scene.to_owned())),
+                ("assets".to_owned(), serde_json::to_value(&assets).unwrap()),
+            ]),
+            payload: Map::new(),
+            asset_access: None,
+            execution_policy: None,
+        }
+    };
+
+    let burst_parents: Vec<SnapshotItem> = (0..250)
+        .map(|idx| {
+            let scene = if idx == 0 {
+                scene_id.to_owned()
+            } else {
+                format!("S1A_{:06}_IW1_20250501T100928_VV_E764-BURST", 135_522 + idx)
+            };
+            make_burst_parent(&scene)
+        })
+        .collect();
+
+    {
+        let mut store = TaskStore::open(&database.0).unwrap();
+        let batch_header = FrozenSearchBatch {
+            schema_version: 1,
+            batch_id: "batch-burst-loading".to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            created_at: "2026-12-20T00:00:00Z".to_owned(),
+            aoi_name: "Synthetic Burst AOI".to_owned(),
+            aoi_geojson: None,
+            query: json!({
+                "dataset": "SLC-BURST",
+                "provider_id": "asf.catalog"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            search_stats: None,
+            candidates: Vec::new(),
+        };
+        store
+            .begin_search_batch_staging(&StoreSearchBatchStagingRequest {
+                request_id: "req-burst-loading".to_owned(),
+                batch_header,
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-burst-loading".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 24,
+                    revision: 0,
+                },
+                max_candidates: 1_000,
+            })
+            .unwrap();
+        store
+            .append_search_batch_staging_candidates("req-burst-loading", &burst_parents)
+            .unwrap();
+        store
+            .publish_search_batch_staging_progressive("req-burst-loading", Some(500), false)
+            .unwrap();
+    }
+
+    let created = service
+        .create_task_with_preflight(
+            "batch-burst-loading".to_owned(),
+            0,
+            vec![parent_id],
+            UnifiedCreateTaskOptions {
+                output_root: output_root.clone(),
+                layout: DownloadLayout::Direct,
+                concurrency: 2,
+                include_precise_orbit: Some(false),
+                reacquire_requested: false,
+                reconstruct_safe: true,
+                enforce_esd_min_bursts: true,
+            },
+            &AllowPreflight,
+        )
+        .expect("loading Burst admission with reconstruct_safe = true must succeed");
+    assert!(created.created);
+    assert_eq!(created.status, TaskLifecycleStatus::Queued);
+
+    service.shutdown().unwrap();
+
+    let store = TaskStore::open(&database.0).unwrap();
+    let stored = store
+        .load_task(&created.task_id)
+        .unwrap()
+        .expect("admitted task must exist in Store");
+    assert_eq!(stored.snapshot.candidates.len(), 2);
+    for candidate in &stored.snapshot.candidates {
+        assert_eq!(
+            candidate
+                .metadata
+                .get("s1_reconstruct_safe")
+                .and_then(Value::as_bool),
+            Some(true),
+            "s1_reconstruct_safe must be preserved on admitted loading task"
+        );
+        assert_eq!(
+            candidate
+                .metadata
+                .get("s1_enforce_esd_min_bursts")
+                .and_then(Value::as_bool),
+            Some(true),
+            "s1_enforce_esd_min_bursts must be preserved on admitted loading task"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&output_root);
 }

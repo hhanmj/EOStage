@@ -2031,6 +2031,8 @@ pub enum TaskCardSummaryStitchMode {
     L2Mosaic,
     #[serde(rename = "rslc_concat")]
     RslcConcat,
+    #[serde(rename = "s1_burst_safe")]
+    S1BurstSafe,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]

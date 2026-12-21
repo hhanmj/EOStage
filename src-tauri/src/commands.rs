@@ -39,18 +39,19 @@ use insar_application_service::{
     NisarPrepareSubsetIntentV2Request, NisarPreparedSubsetBatchV2, NisarPreparedSubsetIntentV2,
     NisarRemoteSubsetCapability, OrbitDirectoryMatchRequest, OrbitTaskRequest, PreviewAssetRequest,
     PreviewSaveRequest, PreviewSaveResponse, ProviderConnectivityResult, ResolvedPreviewAsset,
-    ReviewedMpcCreateAssetTaskRequest, SarDownloadPolicySettings, SarSearchProgressUpdate,
-    SceneImportRequest, Sentinel2CreateArchiveBatchTaskRequest,
-    Sentinel2CreateArchiveBatchTaskResult, Sentinel2CreateArchiveTaskRequest,
-    Sentinel2CreateBandTaskRequest, Sentinel2MapPreviewRequest, Sentinel2MapPreviewResponse,
-    StandaloneDemAoiTaskRequest, StandaloneDemRequest, StandaloneOrbitTaskRequest,
-    StoreDemConversionSource, StoreDemConversionSourceRequest, StoreDemSourceIdentity,
-    StoreTaskConflictFilesRequest, StoreTaskEventPage, StoreTaskEventPageRequest,
-    StoreTaskHistoryPage, StoreTaskHistoryPageRequest, StoreTaskOutputDirectoryRequest,
-    StoreTaskSourceBatchPage, StoreTaskSourceBatchPageRequest, TaskConflictFileDeleteResult,
-    TaskConflictFileExpectation, TaskConflictFileList, UsgsM2mDesktopSessionStatus,
-    UsgsM2mLoginRequest, WorkspaceCreateRequest, WorkspaceNamedNodeRequest, WorkspaceOpenRequest,
-    WorkspacePrepareLocationRequest, WorkspacePreparedLocation, WorkspaceSelectNodeRequest,
+    ReviewedMpcCreateAssetTaskRequest, S1BurstSafePlanReport, S1BurstSafePlanRequest,
+    SarDownloadPolicySettings, SarSearchProgressUpdate, SceneImportRequest,
+    Sentinel2CreateArchiveBatchTaskRequest, Sentinel2CreateArchiveBatchTaskResult,
+    Sentinel2CreateArchiveTaskRequest, Sentinel2CreateBandTaskRequest, Sentinel2MapPreviewRequest,
+    Sentinel2MapPreviewResponse, StandaloneDemAoiTaskRequest, StandaloneDemRequest,
+    StandaloneOrbitTaskRequest, StoreDemConversionSource, StoreDemConversionSourceRequest,
+    StoreDemSourceIdentity, StoreTaskConflictFilesRequest, StoreTaskEventPage,
+    StoreTaskEventPageRequest, StoreTaskHistoryPage, StoreTaskHistoryPageRequest,
+    StoreTaskOutputDirectoryRequest, StoreTaskSourceBatchPage, StoreTaskSourceBatchPageRequest,
+    TaskConflictFileDeleteResult, TaskConflictFileExpectation, TaskConflictFileList,
+    UsgsM2mDesktopSessionStatus, UsgsM2mLoginRequest, WorkspaceCreateRequest,
+    WorkspaceNamedNodeRequest, WorkspaceOpenRequest, WorkspacePrepareLocationRequest,
+    WorkspacePreparedLocation, WorkspaceSelectNodeRequest,
 };
 use insar_core::{
     AppendTaskFromSourceBatchRequest, AppendTaskFromWorkbenchRequest,
@@ -3159,6 +3160,16 @@ pub fn application_create_burst_asset_task(
     state
         .create_burst_asset_task(&request)
         .map_err(application_error)
+}
+
+#[tauri::command]
+pub fn application_plan_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, ApplicationServiceState>,
+    request: S1BurstSafePlanRequest,
+) -> Result<S1BurstSafePlanReport, ShellError> {
+    validate_application_window(&window)?;
+    Ok(state.plan_s1_burst_safe(&request))
 }
 
 #[tauri::command]
@@ -9318,6 +9329,21 @@ pub fn dispatch_macos_cdp_command(
             let arg_request: BurstCreateAssetTaskRequest =
                 extract_cdp_arg(args, "request", "request")?;
             match application_create_burst_asset_task(
+                window.clone(),
+                app.state::<ApplicationServiceState>(),
+                arg_request,
+            ) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_plan_s1_burst_safe" => {
+            let arg_request: S1BurstSafePlanRequest = extract_cdp_arg(args, "request", "request")?;
+            match application_plan_s1_burst_safe(
                 window.clone(),
                 app.state::<ApplicationServiceState>(),
                 arg_request,

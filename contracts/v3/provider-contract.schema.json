@@ -1733,7 +1733,7 @@
     },
     "TaskCardSummaryStitchMode": {
       "type": "string",
-      "enum": ["l2_mosaic", "rslc_concat"]
+      "enum": ["l2_mosaic", "rslc_concat", "s1_burst_safe"]
     },
     "TaskCardSummaryStitchStatus": {
       "type": "string",
