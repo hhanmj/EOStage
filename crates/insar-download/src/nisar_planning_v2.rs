@@ -6269,9 +6269,9 @@ fn planning_max_attempts_for_status(http_status: Option<u16>) -> u32 {
     }
 }
 const NISAR_PLANNING_RATE_LIMIT_RETRY_BUDGET_V2: std::time::Duration =
-    std::time::Duration::from_secs(310);
+    crate::asset_resolver::bhoonidhi::BHOONIDHI_RATE_LIMIT_RETRY_BUDGET;
 const NISAR_PLANNING_CUMULATIVE_WAIT_BUDGET_V2: std::time::Duration =
-    std::time::Duration::from_secs(600);
+    crate::asset_resolver::bhoonidhi::BHOONIDHI_CUMULATIVE_WAIT_BUDGET;
 
 struct PlanningWaitBudget {
     per_range_limit: std::time::Duration,

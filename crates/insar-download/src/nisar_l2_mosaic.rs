@@ -2172,8 +2172,35 @@ pub fn execute_nisar_l2_mosaic(
         files.push(f);
     }
 
-    // Validate uniform band & product level across all inputs.
-    let primary_band = detect_science_band(&files[0], &req.band).map_err(NisarL2MosaicError::Io)?;
+    // Strict declared band & unique HDF5 science root check across all inputs.
+    let declared_band_norm = match req.band.trim().to_ascii_uppercase().as_str() {
+        "S" | "S-BAND" | "SSAR" => Some("SSAR"),
+        "L" | "L-BAND" | "LSAR" => Some("LSAR"),
+        "" => None,
+        other => {
+            return Err(NisarL2MosaicError::Io(format!(
+                "NISAR_SCIENCE_ROOT_BAND_INVALID: 无效的波段声明 '{other}'，仅支持 L/LSAR 或 S/SSAR"
+            )));
+        }
+    };
+    let primary_band = match detect_science_band(&files[0], &req.band) {
+        Ok(b) => b,
+        Err(err) if err.starts_with("NISAR_SCIENCE_ROOT_BAND_MISMATCH") => {
+            if let (Some(expected), Ok(actual)) =
+                (declared_band_norm, detect_science_band(&files[0], ""))
+            {
+                return Err(NisarL2MosaicError::MixedBandOrLevel {
+                    expected_band: expected.to_owned(),
+                    expected_level: requested_level.clone(),
+                    actual_band: actual,
+                    actual_level: requested_level,
+                    path: req.input_paths[0].display().to_string(),
+                });
+            }
+            return Err(NisarL2MosaicError::Io(err));
+        }
+        Err(err) => return Err(NisarL2MosaicError::Io(err)),
+    };
     let primary_level = detect_product_level_in_file(&files[0], &primary_band, &requested_level);
     if !is_l2_geocoded_level(&primary_level) {
         return Err(NisarL2MosaicError::UnsupportedLevel {
@@ -2181,7 +2208,7 @@ pub fn execute_nisar_l2_mosaic(
         });
     }
     for (idx, file) in files.iter().enumerate().skip(1) {
-        let band = detect_science_band(file, &primary_band).map_err(NisarL2MosaicError::Io)?;
+        let band = detect_science_band(file, "").map_err(NisarL2MosaicError::Io)?;
         let level = detect_product_level_in_file(file, &band, &primary_level);
         if band != primary_band || level != primary_level {
             return Err(NisarL2MosaicError::MixedBandOrLevel {
@@ -6064,6 +6091,184 @@ mod tests {
         assert!(p2_name.starts_with("multiframe_manifest-"));
         assert!(p2_name.ends_with(".json"));
         assert_eq!(fs::read(&p1).unwrap(), p1_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ssar_compact_pol_gcov_mosaic_and_mixed_band_negative_guards() {
+        let _lock = lock_hdf5_test();
+        let dir = temp_dir("ssar_gcov_mosaic");
+        let out_dir = dir.join("out");
+        let g11 = "NISAR_S2_UR_GCOV_038_127_A_011_3700_CRNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+        let g12 = "NISAR_S2_UR_GCOV_038_127_A_012_3700_CRNA_A_20261219T235344_20261219T235421_P00500_N_F_I_001";
+        let p11 = dir.join(format!("{g11}_SUBSET.h5"));
+        let p12 = dir.join(format!("{g12}_SUBSET.h5"));
+        let pl12 = dir.join("lsar_12_SUBSET.h5");
+
+        let x: Vec<f64> = (0..6).map(|i| 400_000.0 + i as f64 * 20.0).collect();
+        let y11: Vec<f64> = (0..6).map(|i| 2_500_000.0 - i as f64 * 20.0).collect();
+        let y12: Vec<f64> = (4..10).map(|i| 2_500_000.0 - i as f64 * 20.0).collect();
+        let v11: Vec<f32> = (0..36).map(|k| 1.0 + k as f32 * 0.25).collect();
+        let v12: Vec<f32> = (0..36).map(|k| 10.0 + k as f32 * 0.5).collect();
+
+        {
+            let f = H5File::create(&p11).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "SSAR",
+                "GCOV",
+                g11,
+                11,
+                32643,
+                (
+                    "2026-12-19T23:53:11.000000000",
+                    "2026-12-19T23:53:48.000000000",
+                ),
+            );
+            write_axes(&grp, &x, &y11);
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RHRH")
+                .unwrap()
+                .write_raw(&v11)
+                .unwrap();
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RVRV")
+                .unwrap()
+                .write_raw(&v11)
+                .unwrap();
+        }
+        {
+            let f = H5File::create(&p12).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "SSAR",
+                "GCOV",
+                g12,
+                12,
+                32643,
+                (
+                    "2026-12-19T23:53:44.000000000",
+                    "2026-12-19T23:54:21.000000000",
+                ),
+            );
+            write_axes(&grp, &x, &y12);
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RHRH")
+                .unwrap()
+                .write_raw(&v12)
+                .unwrap();
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RVRV")
+                .unwrap()
+                .write_raw(&v12)
+                .unwrap();
+        }
+        {
+            let f = H5File::create(&pl12).unwrap();
+            let grp = write_basic_nisar_meta(
+                &f,
+                "LSAR",
+                "GCOV",
+                "NISAR_L2_UR_GCOV_038_127_A_012_3700_CRNA_A_20261219T235344_20261219T235421_P00500_N_F_J_001",
+                12,
+                32643,
+                (
+                    "2026-12-19T23:53:44.000000000",
+                    "2026-12-19T23:54:21.000000000",
+                ),
+            );
+            write_axes(&grp, &x, &y12);
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RHRH")
+                .unwrap()
+                .write_raw(&v12)
+                .unwrap();
+            grp.new_dataset::<f32>()
+                .shape([6, 6])
+                .create("RVRV")
+                .unwrap()
+                .write_raw(&v12)
+                .unwrap();
+        }
+
+        // 1. Positive: SSAR GCOV compact-pol mosaic succeeds cleanly.
+        let res = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p11.clone(), p12.clone()],
+            product_level: "GCOV".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![11, 12],
+            source_granule_ids: vec![g11.to_owned(), g12.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: out_dir,
+            output_filename: None,
+        })
+        .expect("SSAR GCOV compact-pol mosaic must succeed");
+        assert!(res.output_filename.contains("_F011-012_"));
+        assert!(res.output_filename.ends_with("_MOSAIC_SUBSET.h5"));
+        let out_h5 = H5File::open(&res.output_path).unwrap();
+        assert!(out_h5.group("/science/SSAR/GCOV/grids/frequencyA").is_ok());
+        assert!(out_h5.group("/science/LSAR").is_err());
+        let rhrh = out_h5
+            .dataset("/science/SSAR/GCOV/grids/frequencyA/RHRH")
+            .unwrap()
+            .read_2d::<f32>()
+            .unwrap();
+        assert_eq!(rhrh.shape(), &[10, 6]);
+        assert!(rhrh.iter().all(|v| v.is_finite() && *v > 0.0));
+        // Seam continuity check: row 0 from frame 11, row 9 from frame 12.
+        assert!((rhrh[[0, 0]] - v11[0]).abs() < 1e-6);
+        assert!((rhrh[[9, 5]] - v12[35]).abs() < 1e-6);
+        drop(out_h5);
+
+        // 2. Negative: declared L-Band on SSAR-only files MUST fail with MixedBandOrLevel.
+        let neg_out = dir.join("neg_out");
+        let err_decl = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p11.clone(), p12],
+            product_level: "GCOV".to_owned(),
+            band: "L".to_owned(),
+            frame_numbers: vec![11, 12],
+            source_granule_ids: vec![g11.to_owned(), g12.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out.clone(),
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err_decl,
+            NisarL2MosaicError::MixedBandOrLevel {
+                ref expected_band,
+                ref actual_band,
+                ..
+            } if expected_band == "LSAR" && actual_band == "SSAR"
+        ));
+        assert!(!neg_out.exists(), "zero side effects before rejection");
+
+        // 3. Negative: mixed SSAR + LSAR frame set MUST fail with MixedBandOrLevel.
+        let err_mixed = execute_nisar_l2_mosaic(&NisarL2MosaicRequest {
+            input_paths: vec![p11, pl12],
+            product_level: "GCOV".to_owned(),
+            band: "S".to_owned(),
+            frame_numbers: vec![11, 12],
+            source_granule_ids: vec![g11.to_owned(), g12.to_owned()],
+            aoi_bbox_wgs84: None,
+            output_dir: neg_out,
+            output_filename: None,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err_mixed,
+            NisarL2MosaicError::MixedBandOrLevel {
+                ref expected_band,
+                ref actual_band,
+                ..
+            } if expected_band == "SSAR" && actual_band == "LSAR"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

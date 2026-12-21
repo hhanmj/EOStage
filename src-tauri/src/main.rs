@@ -4,10 +4,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 /// The command-line modes that print a payload instead of opening the window.
-const CLI_MODES: [&str; 5] = [
+const CLI_MODES: [&str; 6] = [
     "--selftest",
     "--s1-live-acceptance",
     "--native-gis-smoke",
+    "--probe-gis-runtime",
     "--smoke-test",
     "--ui-smoke-test",
 ];
@@ -71,6 +72,24 @@ fn main() {
             ),
             Err(error) => {
                 eprintln!("Native GIS packaged smoke failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(pos) = std::env::args().position(|argument| argument == "--probe-gis-runtime") {
+        let Some(dir) = std::env::args().nth(pos + 1) else {
+            eprintln!("--probe-gis-runtime requires a runtime directory path");
+            std::process::exit(2);
+        };
+        match eostage_desktop::probe_gis_runtime_payload(std::path::Path::new(&dir)) {
+            Ok(payload) => println!(
+                "{}",
+                serde_json::to_string(&payload).expect("probe payload serializes")
+            ),
+            Err(error) => {
+                eprintln!("Native GIS runtime probe failed: {error}");
                 std::process::exit(1);
             }
         }

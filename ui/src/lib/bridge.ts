@@ -12041,6 +12041,7 @@ export async function queryOpenGeodata(request: OpenGeodataQueryRequest): Promis
 export async function submitNisarSubsetDownload(request: {
   url: string;
   granule_id: string;
+  canonical_scene_id?: string;
   product_level: string;
   band: string;
   bbox_wgs84: [number, number, number, number];

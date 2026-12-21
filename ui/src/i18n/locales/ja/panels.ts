@@ -656,6 +656,7 @@ layerManagerGeodataMosaic: "タイル貼り合わせ成果",
     detectedEnabled: "{count} 組の隣接フレームを検出（{summary}）· {filename}",
     detectedDisabled: "{count} 組の隣接フレームを検出（{summary}）· 個別 _SUBSET.h5 を保持",
     l1Banner: "同一パスの複数フレームを検出（{summary}）。パス単位で切り出し multiframe_manifest.json を出力します。",
+    ambiguousDuplicateWarning: "重複・競合するフレーム番号を検出（{frames}）。自動選択と結合をスキップしました。単一バージョンを残して再試行してください。",
   },
   mapAttribution: {
     tianditu: "天地図",
