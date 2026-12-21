@@ -532,3 +532,94 @@ test("AgentWebSearchSettingsTab renders structured ShellError objects without [o
     assert.equal(statusText.includes("[object Object]"), false, statusText);
   });
 });
+
+test("AgentWebSearchSettingsTab isolates hidden invalid SearXNG draft when switching to tavily or auto", async () => {
+  const savedValidSearxngUrl = ["https:", "", ["searx", "example", "org"].join(".")].join("/");
+  let state: AgentWebSearchSettingsView = {
+    enabled: true,
+    provider: "searxng",
+    searxng_url: savedValidSearxngUrl,
+    allow_local_searxng: false,
+    api_keys_ready: {
+      tavily: false,
+      exa: false,
+      serper: false,
+      brave: false,
+    },
+  };
+  const savedPayloads: AgentWebSearchSettingsSave[] = [];
+
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    agent: {
+      ...base.agent,
+      webSearchSettingsGet: async () => ({
+        ...state,
+        api_keys_ready: { ...state.api_keys_ready },
+      }),
+      webSearchSettingsSave: async (payload) => {
+        savedPayloads.push(payload);
+        state = {
+          enabled: payload.enabled,
+          provider: payload.provider,
+          searxng_url: payload.searxng_url,
+          allow_local_searxng: payload.allow_local_searxng,
+          api_keys_ready: {
+            ...state.api_keys_ready,
+            tavily: Boolean(payload.api_keys?.tavily) || state.api_keys_ready.tavily,
+          },
+        };
+        return { ...state, api_keys_ready: { ...state.api_keys_ready } };
+      },
+    },
+  });
+
+  const view = render(
+    <I18nProvider>
+      <AgentWebSearchSettingsTab />
+    </I18nProvider>
+  );
+
+  const searxInput = (await waitFor(() =>
+    view.getByTestId("web-search-searxng-url-input")
+  )) as HTMLInputElement;
+  assert.equal(searxInput.value, savedValidSearxngUrl);
+
+  // 1. Type an invalid SearXNG URL while SearXNG is selected -> blocks save on searxng
+  fireEvent.change(searxInput, { target: { value: "not-a-valid-searxng-url" } });
+  fireEvent.blur(searxInput);
+  assert.ok(view.getByTestId("web-search-searxng-url-error") !== null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 0);
+
+  // 2. Switch provider to tavily (SearXNG field hidden) -> save succeeds cleanly and preserves last valid searxng_url
+  fireEvent.click(view.getByTestId("web-search-provider-tavily"));
+  assert.equal(view.queryByTestId("web-search-searxng-url-input"), null);
+  fireEvent.change(view.getByTestId("web-search-api-key-input"), {
+    target: { value: "tvly-fixture-isolated" },
+  });
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0]?.provider, "tavily");
+  assert.equal(savedPayloads[0]?.searxng_url, savedValidSearxngUrl);
+  assert.notEqual(savedPayloads[0]?.searxng_url, "not-a-valid-searxng-url");
+
+  // 3. Re-enter an invalid SearXNG draft and switch to auto -> save succeeds cleanly and never sends invalid draft
+  fireEvent.click(view.getByTestId("web-search-provider-searxng"));
+  fireEvent.change(view.getByTestId("web-search-searxng-url-input"), {
+    target: { value: "invalid://bad-draft" },
+  });
+  fireEvent.click(view.getByTestId("web-search-provider-auto"));
+  assert.equal(view.queryByTestId("web-search-searxng-url-input"), null);
+  await act(async () => {
+    fireEvent.click(view.getByTestId("web-search-save-btn"));
+  });
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1]?.provider, "auto");
+  assert.equal(savedPayloads[1]?.searxng_url, savedValidSearxngUrl);
+});

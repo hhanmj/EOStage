@@ -1407,18 +1407,33 @@ impl SourceLedger {
             return Vec::new();
         }
         let cited_ids = extract_cited_source_ids(answer_text);
+        let extracted_urls = extract_cited_urls_and_strip_text(answer_text);
+        let mut base_url_counts = std::collections::BTreeMap::<String, usize>::new();
+        for entry in &self.entries {
+            let base_key = url_queryless_key(&entry.url);
+            if !base_key.is_empty() {
+                *base_url_counts.entry(base_key).or_insert(0) += 1;
+            }
+        }
         let annotated: Vec<VerifiedWebSource> = self
             .entries
             .iter()
             .map(|entry| {
                 let mut projected = entry.clone();
                 let url_key = url_dedup_key(&entry.url);
-                let url_mentioned = !entry.url.is_empty()
-                    && (answer_text.contains(&entry.url)
-                        || (!url_key.is_empty() && answer_text.contains(&url_key)));
+                let base_key = url_queryless_key(&entry.url);
+                let url_mentioned = !url_key.is_empty()
+                    && (extracted_urls.cited_url_keys.contains(&url_key)
+                        || (!base_key.is_empty()
+                            && base_key != url_key
+                            && base_url_counts.get(&base_key).copied() == Some(1)
+                            && extracted_urls.cited_queryless_keys.contains(&base_key)));
                 let domain_mentioned = classify_web_domain_quality(&entry.url)
                     != WebDomainQuality::LowSignalSpam
-                    && domain_explicitly_referenced(answer_text, &entry.domain);
+                    && domain_explicitly_referenced(
+                        &extracted_urls.text_without_urls,
+                        &entry.domain,
+                    );
                 projected.cited =
                     cited_ids.contains(&entry.source_id) || url_mentioned || domain_mentioned;
                 projected
@@ -1684,12 +1699,234 @@ fn parse_s_id_or_bare_num(raw: &str) -> Option<u32> {
     trimmed.parse::<u32>().ok()
 }
 
-fn domain_explicitly_referenced(answer_text: &str, domain: &str) -> bool {
-    let clean_domain = domain
-        .trim()
+struct ExtractedUrlCitations {
+    cited_url_keys: std::collections::BTreeSet<String>,
+    cited_queryless_keys: std::collections::BTreeSet<String>,
+    text_without_urls: String,
+}
+
+fn is_url_stop_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_control()
+        || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '[' | ']')
+        || ('\u{3000}'..='\u{303f}').contains(&ch)
+        || ('\u{3040}'..='\u{30ff}').contains(&ch)
+        || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+        || ('\u{ff00}'..='\u{ffef}').contains(&ch)
+        || matches!(
+            ch,
+            '\u{2014}' | '\u{2026}' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+        )
+}
+
+fn has_http_scheme_prefix(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() >= 8 && b[..5].eq_ignore_ascii_case(b"https") && &b[5..8] == b"://" {
+        Some(8)
+    } else if b.len() >= 7 && b[..4].eq_ignore_ascii_case(b"http") && &b[4..7] == b"://" {
+        Some(7)
+    } else {
+        None
+    }
+}
+
+fn scan_http_url_at(text: &str, start: usize) -> Option<(usize, &str)> {
+    let tail = &text[start..];
+    let scheme_len = has_http_scheme_prefix(tail)?;
+    if start > 0 && text.as_bytes()[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut open_parens = 0usize;
+    let mut raw_end = text.len();
+    for (rel, ch) in tail.char_indices() {
+        if is_url_stop_char(ch) {
+            raw_end = start + rel;
+            break;
+        }
+        if ch == '(' {
+            open_parens += 1;
+        } else if ch == ')' {
+            if open_parens > 0 {
+                open_parens -= 1;
+            } else {
+                raw_end = start + rel;
+                break;
+            }
+        }
+    }
+    let mut candidate = &text[start..raw_end];
+    while let Some(last) = candidate.chars().next_back() {
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
+            candidate = &candidate[..candidate.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    let trimmed_end = start + candidate.len();
+    if candidate.len() <= scheme_len {
+        return None;
+    }
+    Some((trimmed_end, candidate))
+}
+
+fn extract_clean_host_for_match(domain_or_url: &str) -> String {
+    let trimmed = domain_or_url.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&trimmed);
+    let authority = match without_scheme.find(['/', '?', '#']) {
+        Some(idx) => &without_scheme[..idx],
+        None => without_scheme,
+    };
+    authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
         .trim_end_matches('.')
         .trim_start_matches("www.")
-        .to_ascii_lowercase();
+        .to_owned()
+}
+
+fn record_extracted_url(
+    raw_url: &str,
+    cited_url_keys: &mut std::collections::BTreeSet<String>,
+    cited_queryless_keys: &mut std::collections::BTreeSet<String>,
+) {
+    let redacted = redact_url_sensitive_query(raw_url);
+    let key = url_dedup_key(&redacted);
+    if !key.is_empty() {
+        if !redacted.contains('?') {
+            cited_queryless_keys.insert(key.clone());
+        }
+        cited_url_keys.insert(key);
+    }
+}
+
+fn strip_urls_from_segment(
+    segment: &str,
+    cited_url_keys: &mut std::collections::BTreeSet<String>,
+    cited_queryless_keys: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0usize;
+    while cursor < segment.len() {
+        if let Some((end, url_str)) = scan_http_url_at(segment, cursor) {
+            record_extracted_url(url_str, cited_url_keys, cited_queryless_keys);
+            out.push(' ');
+            cursor = end;
+            continue;
+        }
+        let Some(ch) = segment[cursor..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+    out
+}
+
+/// Extracts all full HTTP(S) URLs (including Markdown link targets)
+/// for exact URL matching, and returns URL-stripped prose for standalone bare-domain matching.
+fn extract_cited_urls_and_strip_text(answer_text: &str) -> ExtractedUrlCitations {
+    let mut cited_url_keys = std::collections::BTreeSet::new();
+    let mut cited_queryless_keys = std::collections::BTreeSet::new();
+    let mut stage = String::with_capacity(answer_text.len());
+    let bytes = answer_text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close_bracket_rel) = answer_text[i + 1..].find(']') {
+                let close_bracket = i + 1 + close_bracket_rel;
+                if close_bracket + 1 < bytes.len()
+                    && bytes[close_bracket + 1] == b'('
+                    && !answer_text[i + 1..close_bracket].contains('[')
+                {
+                    let label = &answer_text[i + 1..close_bracket];
+                    let paren_body_start = close_bracket + 2;
+                    let mut url_pos = paren_body_start;
+                    while url_pos < bytes.len() && bytes[url_pos].is_ascii_whitespace() {
+                        url_pos += 1;
+                    }
+                    let angle_wrapped = url_pos < bytes.len() && bytes[url_pos] == b'<';
+                    if angle_wrapped {
+                        url_pos += 1;
+                    }
+                    if let Some((url_end, target_url)) = scan_http_url_at(answer_text, url_pos) {
+                        let mut after_url = url_end;
+                        if angle_wrapped && after_url < bytes.len() && bytes[after_url] == b'>' {
+                            after_url += 1;
+                        }
+                        let mut close_paren = None;
+                        let mut scan_p = after_url;
+                        let mut in_quote: Option<u8> = None;
+                        while scan_p < bytes.len() {
+                            let b = bytes[scan_p];
+                            if matches!(b, b'\r' | b'\n') {
+                                break;
+                            }
+                            match in_quote {
+                                Some(q) if b == q => in_quote = None,
+                                Some(_) => {}
+                                None if matches!(b, b'"' | b'\'') => in_quote = Some(b),
+                                None if b == b')' => {
+                                    close_paren = Some(scan_p);
+                                    break;
+                                }
+                                None => {}
+                            }
+                            scan_p += 1;
+                        }
+                        if let Some(cp) = close_paren {
+                            record_extracted_url(
+                                target_url,
+                                &mut cited_url_keys,
+                                &mut cited_queryless_keys,
+                            );
+                            let cleaned_label = strip_urls_from_segment(
+                                label,
+                                &mut cited_url_keys,
+                                &mut cited_queryless_keys,
+                            );
+                            let target_host = extract_clean_host_for_match(target_url);
+                            if !target_host.is_empty()
+                                && domain_explicitly_referenced(&cleaned_label, &target_host)
+                            {
+                                stage.push(' ');
+                            } else {
+                                stage.push(' ');
+                                stage.push_str(&cleaned_label);
+                                stage.push(' ');
+                            }
+                            i = cp + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let Some(ch) = answer_text[i..].chars().next() else {
+            break;
+        };
+        stage.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let text_without_urls =
+        strip_urls_from_segment(&stage, &mut cited_url_keys, &mut cited_queryless_keys);
+    ExtractedUrlCitations {
+        cited_url_keys,
+        cited_queryless_keys,
+        text_without_urls,
+    }
+}
+
+fn domain_explicitly_referenced(answer_text: &str, domain: &str) -> bool {
+    let clean_domain = extract_clean_host_for_match(domain);
     if clean_domain.len() < 6 || !clean_domain.contains('.') {
         return false;
     }
@@ -1700,10 +1937,23 @@ fn domain_explicitly_referenced(answer_text: &str, domain: &str) -> bool {
     while let Some(rel) = lower[start..].find(&clean_domain) {
         let pos = start + rel;
         let end = pos + needle.len();
-        let left_ok =
-            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'-');
-        let right_ok = end >= bytes.len()
-            || (!bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'-' | b'.'));
+        let left_ok = if pos == 0 {
+            true
+        } else if pos >= 4 && &lower[pos - 4..pos] == "www." {
+            pos == 4
+                || (!bytes[pos - 5].is_ascii_alphanumeric()
+                    && !matches!(bytes[pos - 5], b'-' | b'.' | b'@'))
+        } else {
+            !bytes[pos - 1].is_ascii_alphanumeric() && !matches!(bytes[pos - 1], b'-' | b'.' | b'@')
+        };
+        let right_ok = if end >= bytes.len() {
+            true
+        } else if bytes[end] == b'.' {
+            end + 1 >= bytes.len()
+                || (!bytes[end + 1].is_ascii_alphanumeric() && bytes[end + 1] != b'-')
+        } else {
+            !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'-'
+        };
         if left_ok && right_ok {
             return true;
         }
@@ -1784,13 +2034,61 @@ fn score_source_overlap(
     target_tokens.intersection(&src_tokens).count()
 }
 
+fn normalize_url_authority_and_path(without_frag: &str) -> String {
+    let trimmed = without_frag.trim();
+    let Some((scheme_raw, after_scheme)) = trimmed.split_once("://") else {
+        return trimmed.trim_end_matches('/').to_owned();
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let auth_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
+    let mut authority = after_scheme[..auth_end].to_ascii_lowercase();
+    if scheme == "http" {
+        if let Some(stripped) = authority.strip_suffix(":80") {
+            authority = stripped.to_owned();
+        }
+    } else if scheme == "https" {
+        if let Some(stripped) = authority.strip_suffix(":443") {
+            authority = stripped.to_owned();
+        }
+    }
+    let clean_auth = authority.trim_end_matches('.');
+    let tail = &after_scheme[auth_end..];
+    if let Some((path, query)) = tail.split_once('?') {
+        format!(
+            "{scheme}:/{}/{}{}?{query}",
+            "",
+            clean_auth,
+            path.trim_end_matches('/')
+        )
+    } else {
+        format!(
+            "{scheme}:/{}/{}{}",
+            "",
+            clean_auth,
+            tail.trim_end_matches('/')
+        )
+    }
+}
+
 fn url_dedup_key(raw: &str) -> String {
     let without_frag = raw.split('#').next().unwrap_or(raw).trim();
-    if let Some((before_q, query)) = without_frag.split_once('?') {
-        format!("{}?{}", before_q.trim_end_matches('/'), query)
-    } else {
-        without_frag.trim_end_matches('/').to_owned()
+    if without_frag.is_empty() {
+        return String::new();
     }
+    normalize_url_authority_and_path(without_frag)
+}
+
+fn url_queryless_key(raw: &str) -> String {
+    let without_frag = raw.split('#').next().unwrap_or(raw).trim();
+    let without_query = without_frag
+        .split('?')
+        .next()
+        .unwrap_or(without_frag)
+        .trim();
+    if without_query.is_empty() {
+        return String::new();
+    }
+    normalize_url_authority_and_path(without_query)
 }
 
 fn percent_decode_bytes(input: &str) -> String {
@@ -2429,5 +2727,58 @@ mod tests {
             run::safe_value(&json!({"ok": true, "content": wrapped_cookies})).is_ok(),
             "apostrophe cookie examples must pass safe_value: {wrapped_cookies}"
         );
+    }
+
+    #[test]
+    fn full_url_citation_matches_only_exact_page_while_bare_domain_matches_cleanly() {
+        let mk_url = |labels: &[&str], slug: &str| {
+            let proto = "https";
+            let host = labels.join(".");
+            format!("{proto}://{host}/{slug}")
+        };
+        let mut ledger = SourceLedger::new();
+        for idx in 1..=4 {
+            let sid = ledger
+                .record_source(
+                    &mk_url(&["earthdata", "nasa", "gov"], &format!("page-{idx}")),
+                    &format!("Earthdata NISAR Page {idx}"),
+                    "NASA Earthdata documentation.",
+                    "tavily",
+                    false,
+                )
+                .unwrap();
+            assert_eq!(sid, format!("S{idx}"));
+        }
+        let s5 = ledger
+            .record_source(
+                &mk_url(&["www", "gacos", "net"], "data/"),
+                "GACOS Atmospheric Delay Maps",
+                "Generic Atmospheric Correction Online Service for InSAR.",
+                "tavily",
+                false,
+            )
+            .unwrap();
+        assert_eq!(s5, "S5");
+
+        // 1. Citing a single full URL on earthdata.nasa.gov MUST keep ONLY page-1 (not all 4),
+        //    while a standalone bare domain mention `gacos.net` still matches S5.
+        let cited_page_1 = mk_url(&["earthdata", "nasa", "gov"], "page-1");
+        let answer = format!(
+            "NISAR sensor specs are documented at {cited_page_1}, \
+             and tropospheric delay products are available via gacos.net."
+        );
+        let projected = ledger.project_for_answer(&answer);
+        let projected_ids: Vec<&str> = projected.iter().map(|s| s.source_id.as_str()).collect();
+        assert_eq!(projected_ids, vec!["S1", "S5"]);
+        assert!(projected.iter().all(|s| s.cited));
+
+        // 2. Markdown link target `[...](...)` (even when label repeats host)
+        //    also matches ONLY S1 and never marks sibling pages S2..S4 as cited.
+        let md_answer =
+            format!("See [earthdata.nasa.gov]({cited_page_1}/) for official parameters.");
+        let md_projected = ledger.project_for_answer(&md_answer);
+        let md_ids: Vec<&str> = md_projected.iter().map(|s| s.source_id.as_str()).collect();
+        assert_eq!(md_ids, vec!["S1"]);
+        assert!(md_projected[0].cited);
     }
 }

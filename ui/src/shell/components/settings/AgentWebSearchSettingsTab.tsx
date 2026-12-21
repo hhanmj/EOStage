@@ -77,6 +77,7 @@ export function AgentWebSearchSettingsTab() {
   const [testing, setTesting] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [searxngUrlError, setSearxngUrlError] = useState<string | null>(null);
+  const [savedSearxngUrl, setSavedSearxngUrl] = useState("");
   const [settings, setSettings] = useState<AgentWebSearchSettingsView>({
     enabled: true,
     provider: "auto",
@@ -103,6 +104,9 @@ export function AgentWebSearchSettingsTab() {
       .then((view) => {
         if (!active) return;
         setSettings(view);
+        setSavedSearxngUrl(
+          validateSearxngUrlSyntax(view.searxng_url) ? view.searxng_url.trim() : ""
+        );
         if (isByokProvider(view.provider)) {
           setEditingKeyProvider(view.provider);
         }
@@ -134,9 +138,9 @@ export function AgentWebSearchSettingsTab() {
     for (const p of BYOK_PROVIDERS) {
       if (settings.api_keys_ready[p]) count += 1;
     }
-    if (settings.searxng_url.trim().length > 0) count += 1;
+    if (savedSearxngUrl.trim().length > 0) count += 1;
     return count;
-  }, [settings.api_keys_ready, settings.searxng_url]);
+  }, [savedSearxngUrl, settings.api_keys_ready]);
 
   const persistSettings = useCallback(
     async (
@@ -145,13 +149,24 @@ export function AgentWebSearchSettingsTab() {
       nextCleared: Partial<Record<ByokProvider, boolean>>,
       announceSaved = true
     ): Promise<boolean> => {
-      if (!validateSearxngUrlSyntax(nextView.searxng_url)) {
+      const searxngTargetActive =
+        nextView.provider === "searxng" ||
+        (nextView.provider === "auto" && advancedOpen);
+      const searxngDraftValid = validateSearxngUrlSyntax(nextView.searxng_url);
+      if (searxngTargetActive && !searxngDraftValid) {
         const invalidMsg = t("settings.webSearch.searxngUrlInvalid");
         setSearxngUrlError(invalidMsg);
         setStatusMessage({ tone: "error", text: invalidMsg });
         return false;
       }
       setSearxngUrlError(null);
+      const effectiveSearxngUrl = searxngTargetActive
+        ? nextView.searxng_url.trim()
+        : searxngDraftValid
+          ? nextView.searxng_url.trim()
+          : validateSearxngUrlSyntax(savedSearxngUrl)
+            ? savedSearxngUrl.trim()
+            : "";
       setSaving(true);
       try {
         const apiKeysPayload: Record<string, string | null> = {};
@@ -168,11 +183,14 @@ export function AgentWebSearchSettingsTab() {
         const updated = await saveAgentWebSearchSettings({
           enabled: nextView.enabled,
           provider: nextView.provider,
-          searxng_url: nextView.searxng_url.trim(),
+          searxng_url: effectiveSearxngUrl,
           allow_local_searxng: nextView.allow_local_searxng,
           api_keys: apiKeysPayload,
         });
         setSettings(updated);
+        setSavedSearxngUrl(
+          validateSearxngUrlSyntax(updated.searxng_url) ? updated.searxng_url.trim() : ""
+        );
         setKeyDrafts({});
         setClearedKeys({});
         if (announceSaved) {
@@ -196,18 +214,27 @@ export function AgentWebSearchSettingsTab() {
         setSaving(false);
       }
     },
-    [t]
+    [advancedOpen, savedSearxngUrl, t]
   );
 
   const handleToggleEnabled = () => {
-    const next = { ...settings, enabled: !settings.enabled };
+    const prevEnabled = settings.enabled;
+    const next = { ...settings, enabled: !prevEnabled };
     setSettings(next);
-    void persistSettings(next, keyDrafts, clearedKeys, true);
+    void persistSettings(next, keyDrafts, clearedKeys, true).then((ok) => {
+      if (!ok) {
+        setSettings((cur) => ({ ...cur, enabled: prevEnabled }));
+      }
+    });
   };
 
   const handleSelectProvider = (provider: AgentWebSearchProvider) => {
     if (isByokProvider(provider)) {
       setEditingKeyProvider(provider);
+    }
+    if (provider !== settings.provider) {
+      setAdvancedOpen(false);
+      setSearxngUrlError(null);
     }
     setSettings((prev) => ({ ...prev, provider }));
     setStatusMessage(null);
@@ -391,7 +418,13 @@ export function AgentWebSearchSettingsTab() {
                   type="button"
                   data-testid="web-search-advanced-toggle"
                   aria-expanded={advancedOpen}
-                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  onClick={() =>
+                    setAdvancedOpen((prev) => {
+                      const next = !prev;
+                      if (!next) setSearxngUrlError(null);
+                      return next;
+                    })
+                  }
                   className="flex w-full items-center justify-between gap-3 text-left text-[13px] text-sp-text cursor-pointer"
                 >
                   <span className="font-normal text-sp-text">

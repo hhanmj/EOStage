@@ -1585,4 +1585,128 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       );
     }
   );
+
+  await suite.test(
+    "20. 活动多步工具回合手动收起 TurnWorkProcessTree 时，未确认的工具前 liveDelta 流式正文严禁外泄为同级正文",
+    async () => {
+      const PRE_TOOL_DELTA = "我继续调用第二轮工具核查官网传感器参数…";
+      let runStatus = "running";
+      let liveEvents: AgentStreamEvent[] = [
+        {
+          seq: 1,
+          ts: "2026-12-21T00:01:01Z",
+          kind: "message",
+          payload: { run_id: "run-live-fold", role: "user", text: "核实 NISAR 参数", context: null },
+        },
+        {
+          seq: 2,
+          ts: "2026-12-21T00:01:02Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-live-fold",
+            step_index: 0,
+            status: "done",
+            text: "先执行首轮检索。",
+            thinking_ms: 400,
+          },
+        },
+        {
+          seq: 3,
+          ts: "2026-12-21T00:01:03Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-live-fold",
+            call_id: "call-fold-1",
+            tool_id: "web_search",
+            status: "done",
+            duration_ms: 700,
+          },
+        },
+      ];
+
+      installBridge({
+        streamPoll: async (_sid, cursor) => {
+          const fresh = liveEvents.filter((e) => (e.seq ?? 0) > cursor);
+          const top = liveEvents.reduce((m, e) => Math.max(m, e.seq ?? 0), 0);
+          return { events: fresh, cursor: top };
+        },
+        runsList: async () => [
+          {
+            run_id: "run-live-fold",
+            session_id: "sess-coalesce",
+            status: runStatus,
+            started_at: "2026-12-21T00:01:01Z",
+            ended_at: runStatus === "running" ? null : "2026-12-21T00:01:10Z",
+          },
+        ],
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      const processBlock = view.getByTestId("agent-turn-process-block");
+      assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+      // 1. User collapses TurnWorkProcessTree during active multi-step run
+      fireEvent.click(toggle);
+      assert.equal(toggle.getAttribute("aria-expanded"), "false");
+
+      // 2. Unconfirmed pre-tool streaming text arrives via agent:live-delta
+      await act(async () => {
+        emitLocalDesktopHostEvent("agent:live-delta", {
+          session_id: "sess-coalesce",
+          run_id: "run-live-fold",
+          step_index: 1,
+          kind: "text",
+          delta: PRE_TOOL_DELTA,
+          started_at_ms: Date.now() - 300,
+        });
+      });
+
+      // Must NOT leak outside agent-turn-process-block as sibling prose!
+      assert.equal(
+        view.queryByTestId("agent-live-delta-preview"),
+        null,
+        "工作过程树折叠期间，未确认的工具前流式正文绝不能在树外挂载同级预览"
+      );
+      assert.equal(
+        (view.container.textContent || "").includes(PRE_TOOL_DELTA),
+        false,
+        "工作过程树折叠期间，未确认的工具前过渡语绝不能闪烁外泄到外层会话流"
+      );
+
+      // 3. Expanding TurnWorkProcessTree shows the live pre-tool delta nested strictly INSIDE agent-turn-process-block
+      fireEvent.click(toggle);
+      const embeddedPreview = await waitFor(() => view.getByTestId("agent-live-delta-preview"));
+      assert.equal(
+        processBlock.contains(embeddedPreview),
+        true,
+        "展开工作过程树时，实时流式正文必须严格嵌套在 agent-turn-process-block 内部"
+      );
+      assert.ok((embeddedPreview.textContent || "").includes(PRE_TOOL_DELTA));
+
+      // 4. Collapsing again hides it cleanly, and final confirmed conclusion renders outside
+      fireEvent.click(toggle);
+      assert.equal(view.queryByTestId("agent-live-delta-preview"), null);
+      liveEvents = [
+        ...liveEvents,
+        {
+          seq: 4,
+          ts: "2026-12-21T00:01:09Z",
+          kind: "conclusion",
+          payload: {
+            run_id: "run-live-fold",
+            text: "NISAR 重访周期确认为 12 天。",
+            claims: [],
+          },
+        },
+      ];
+      runStatus = "completed";
+      await act(async () => {
+        emitLocalDesktopHostEvent("agent:stream-event", { session_id: "sess-coalesce" });
+      });
+      const finalCard = await waitFor(() => view.getByTestId("eo-conclusion-card"));
+      assert.equal(processBlock.contains(finalCard), false);
+      assert.ok((finalCard.textContent || "").includes("NISAR 重访周期确认为 12 天。"));
+    }
+  );
 });

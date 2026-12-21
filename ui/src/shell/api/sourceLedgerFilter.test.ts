@@ -203,3 +203,50 @@ test("sourceLedgerFilter — fallback caps at <= 3 non-spam relevant sources whe
     "存在权威技术文档时聚合博客应自动退让"
   );
 });
+
+test("sourceLedgerFilter — full URL citation keeps ONLY its exact page (not 4/4 same-host pages) while standalone bare domain still matches", () => {
+  const earthdata = buildHost("earthdata", "nasa", "gov");
+  const gacosHost = buildHost("www", "gacos", "net");
+  const gacosBare = buildHost("gacos", "net");
+
+  const pool: AgentVerifiedWebSource[] = [1, 2, 3, 4].map((idx) => ({
+    source_id: `S${idx}`,
+    url: buildUrl(earthdata, `/page-${idx}`),
+    domain: earthdata,
+    title: `Earthdata NISAR Page ${idx}`,
+    provider: "tavily",
+    fetched: false,
+    cited: false,
+  }));
+  pool.push({
+    source_id: "S5",
+    url: buildUrl(gacosHost, "/data/"),
+    domain: gacosHost,
+    title: "GACOS Tropospheric Delay Correction",
+    provider: "tavily",
+    fetched: false,
+    cited: false,
+  });
+
+  const page1Url = buildUrl(earthdata, "/page-1");
+  const answerWithFullUrlAndBareDomain = `NISAR sensor parameters are documented at ${page1Url}, while tropospheric delay maps can be obtained from ${gacosBare}.`;
+  const selected = selectDisplayWebSources(pool, answerWithFullUrlAndBareDomain);
+
+  assert.deepEqual(
+    selected.map((s) => s.source_id),
+    ["S1", "S5"],
+    "引用单个完整 URL 时只应命中该精确 URL，不能连带标记同域其余 3 条未读结果；独立裸域名仍应正常命中"
+  );
+  assert.equal(selected[0]?.cited, true);
+  assert.equal(selected[1]?.cited, true);
+
+  // Markdown link target (even when anchor text names the host) also keeps ONLY S1
+  const answerWithMarkdownLink = `详见 [${earthdata}](${page1Url}/) 官方技术说明。`;
+  const mdSelected = selectDisplayWebSources(pool, answerWithMarkdownLink);
+  assert.deepEqual(
+    mdSelected.map((s) => s.source_id),
+    ["S1"],
+    "Markdown 链接指向具体页面时也只能命中该具体页面"
+  );
+  assert.equal(mdSelected[0]?.cited, true);
+});

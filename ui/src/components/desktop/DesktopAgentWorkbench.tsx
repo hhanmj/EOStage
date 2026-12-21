@@ -7283,49 +7283,44 @@ function saveStoredSessionDraft(key: string, value: string): void {
                     </>
                   )}
 
-                  {/* 首个工作过程树落盘前的实时流式预览（一旦该轮已有 <TurnWorkProcessTree> 且展开，流式增量即收编入树内渲染；手动折叠态仅在有正文流时在外层预览正文） */}
+                  {/* 首个工作过程树落盘前的实时流式预览（一旦该轮已有 <TurnWorkProcessTree>，所有未确认的流式思考与工具前过渡正文一律收编入树内，折叠态绝不外泄） */}
                   {activeRunId &&
                     liveDelta &&
                     liveDelta.runId === activeRunId &&
                     (liveDelta.thinkingStatus === "thinking" ||
                       liveDelta.thinkingText.trim().length > 0 ||
                       liveDelta.assistantText.trim().length > 0) &&
-                    (!turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) ||
-                      (turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                        liveDelta.assistantText.trim().length > 0)) && (
+                    !turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) && (
                       <div
                         data-testid="agent-live-delta-preview"
                         style={{
                           minHeight:
-                            liveThinkingExpanded &&
-                            !turnProcessMeta.collapsedActiveRunIds.has(liveDelta.runId) &&
-                            liveDeltaMinHeight > 0
+                            liveThinkingExpanded && liveDeltaMinHeight > 0
                               ? `${liveDeltaMinHeight}px`
                               : undefined,
                         }}
                         className="flex flex-col w-full select-text"
                       >
                         <div ref={liveDeltaInnerRef} className="flex-1 min-w-0 flex flex-col gap-2 select-text">
-                          {!turnProcessMeta.activeRunIdsWithHeader.has(liveDelta.runId) &&
-                            !classifiedItems.some(
-                              (it) =>
-                                it.kind === "thinking" &&
-                                it.run_id === liveDelta.runId &&
-                                it.step_index === liveDelta.stepIndex
-                            ) && (
-                              <AgentThinkingCard
-                                status={liveDelta.thinkingStatus}
-                                thinkingText={liveDelta.thinkingText}
-                                startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
-                                durationMs={liveDelta.durationMs}
-                                onExpandedChange={(exp) => {
-                                  setLiveThinkingExpanded(exp);
-                                  if (!exp) setLiveDeltaMinHeight(0);
-                                }}
-                                embeddedInTurn={false}
-                                stepDetailMode={stepDetailMode}
-                              />
-                            )}
+                          {!classifiedItems.some(
+                            (it) =>
+                              it.kind === "thinking" &&
+                              it.run_id === liveDelta.runId &&
+                              it.step_index === liveDelta.stepIndex
+                          ) && (
+                            <AgentThinkingCard
+                              status={liveDelta.thinkingStatus}
+                              thinkingText={liveDelta.thinkingText}
+                              startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
+                              durationMs={liveDelta.durationMs}
+                              onExpandedChange={(exp) => {
+                                setLiveThinkingExpanded(exp);
+                                if (!exp) setLiveDeltaMinHeight(0);
+                              }}
+                              embeddedInTurn={false}
+                              stepDetailMode={stepDetailMode}
+                            />
+                          )}
                           {liveDelta.assistantText.trim().length > 0 && (
                             <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
                           )}
