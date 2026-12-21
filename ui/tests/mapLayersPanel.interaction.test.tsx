@@ -6,7 +6,8 @@ import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanup, fireEvent, render } from "../src/test-utils/render-harness";
-import { act } from "@testing-library/react";
+import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
+import { act, waitFor } from "@testing-library/react";
 import { LOCALE_STORAGE_KEY } from "../src/i18n";
 import {
   getMapLayerStoreSnapshot,
@@ -158,9 +159,12 @@ test("Agent workspace never imports Manual GEE layers into its unified store", a
     palette: ["#8c510a"],
     unit: "NDVI",
   });
-  const view: any = render(
+  const globe = createMapLibreRuntime();
+  const view = render(
     <div style={{ width: 900, height: 640 }}>
       <WorkbenchMap
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={async () => document.createElement("img")}
         declutter
         chrome="panel"
         bbox={AOI}
@@ -185,12 +189,12 @@ test("Agent workspace never imports Manual GEE layers into its unified store", a
   const agentStore = getMapLayerStoreSnapshot().workspaces["agent:session-1"];
   assert.equal(agentStore.orderedLayerIds.some((id) => id.startsWith("gee:")), false);
   assert.equal(view.queryByTestId("gis-layer-row-gee:manual-gee-ndvi"), null);
-  // And the GEE Leaflet renderer stays disabled inside the isolated workspace
-  assert.equal(view.container.querySelector('[class*="gee-stack-pane"]'), null);
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  assert.ok(!globe.state.layerOrder.some(id => id.includes("manual-gee-ndvi")));
   cleanup();
 });
 
-test("external overlays mount in the live 2D Leaflet renderer honoring store order", () => {
+test("external overlays mount in the live 2D MapLibre renderer honoring store order", async () => {
   registerExternalMapLayer("manual", {
     id: "insar:los-velocity",
     providerId: "insar-velocity-plugin",
@@ -214,9 +218,12 @@ test("external overlays mount in the live 2D Leaflet renderer honoring store ord
       geojson: { type: "FeatureCollection", features: [] },
     },
   });
-  const view: any = render(
+  const globe = createMapLibreRuntime();
+  const view = render(
     <div style={{ width: 900, height: 640 }}>
       <WorkbenchMap
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={async () => document.createElement("img")}
         declutter
         chrome="panel"
         bbox={AOI}
@@ -237,13 +244,18 @@ test("external overlays mount in the live 2D Leaflet renderer honoring store ord
       />
     </div>,
   );
-  // Both external overlays mount as live Leaflet panes (2D renderer props)
-  assert.ok(view.container.querySelector('[class*="gis-external-raster"]'), "external raster pane must mount");
-  assert.ok(view.container.querySelector('[class*="gis-external-vector"]'), "external vector pane must mount");
+  const raster = "globe-image-insar:los-velocity-https://example.invalid/insar.png";
+  const vector = "globe-external-vector:insar:coherence";
+  await waitFor(() => assert.ok(globe.layers.has(raster) && globe.layers.has(vector)));
+  assert.equal(globe.sources.get(raster).type, "image");
+  assert.equal(globe.sources.get(vector).type, "geojson");
+  const order = globe.state.layerOrder;
+  assert.ok(order.indexOf(raster) < order.indexOf(vector));
+  assert.ok(order.indexOf(vector) < order.indexOf("globe-aoi-fill"));
   cleanup();
 });
 
-test("hiding the GEE overlay group removes GEE layers from the live Leaflet renderer", async () => {
+test("hiding the GEE overlay group removes GEE layers from the live MapLibre renderer", async () => {
   const { pushGeeMapLayer, resetGeeLayerStoreForTest } = await import("../src/lib/geeCloudSuiteClient");
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
@@ -265,9 +277,12 @@ test("hiding the GEE overlay group removes GEE layers from the live Leaflet rend
     unit: "NDVI",
   });
   const { getGeeLayerStoreSnapshot } = await import("../src/lib/geeCloudSuiteClient");
-  const view: any = render(
+  const globe = createMapLibreRuntime();
+  const view = render(
     <div style={{ width: 900, height: 640 }}>
       <WorkbenchMap
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={async () => document.createElement("img")}
         declutter
         chrome="panel"
         bbox={AOI}
@@ -288,15 +303,10 @@ test("hiding the GEE overlay group removes GEE layers from the live Leaflet rend
       />
     </div>,
   );
-  assert.ok(view.container.querySelector('[class*="gee-stack-pane"]'), "GEE stack must render");
-  await act(async () => {
-    setGroupVisibility("manual", "overlay", false);
-  });
-  assert.equal(
-    view.container.querySelector('[class*="gee-stack-pane"]'),
-    null,
-    "hiding the GEE overlay group must remove GEE layers from the renderer",
-  );
+  const id = "globe-image-gee-preview-manual-gee-ndvi-data:image/png;base64,AA==";
+  await waitFor(() => assert.ok(globe.layers.has(id) && globe.sources.has(id)));
+  await act(async () => setGroupVisibility("manual", "overlay", false));
+  await waitFor(() => assert.ok(!globe.layers.has(id) && !globe.sources.has(id)));
   cleanup();
 });
 

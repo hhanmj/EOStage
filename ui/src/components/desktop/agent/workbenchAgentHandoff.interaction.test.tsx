@@ -938,7 +938,7 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-map-bottom-dock") !== null);
         assert.ok((view.getByTestId("agent-map-bottom-dock").textContent || "").includes("250"));
-        assert.ok(view.container.querySelectorAll('[data-map-primitive="polygon"]').length > 0);
+        assert.ok(Number(view.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count") ?? "0") > 0);
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") !== null);
       });
 
@@ -946,15 +946,15 @@ test("Workbench <-> Agent explicit handoff: backend import, Entry A/B, dismiss, 
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
         assert.ok(!(view.getByTestId("agent-map-bottom-dock").textContent || "").includes("250"));
-        assert.ok(view.container.querySelectorAll('[data-map-primitive="polygon"]').length > 0);
+        assert.ok(Number(view.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count") ?? "0") > 0);
       });
 
       fireEvent.click(view.getByTestId("map-new-chat"));
       await waitFor(() => {
         assert.ok(view.queryByTestId("agent-map-bottom-dock") === null);
         assert.ok(view.queryByTestId("agent-workbench-handoff-chip") === null);
-        assert.equal(view.container.querySelectorAll('[data-map-primitive="polygon"]').length, 0);
-        assert.equal(view.container.querySelectorAll('[data-map-primitive="rectangle"]').length, 0);
+        assert.equal(view.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "0");
+        assert.equal(view.container.querySelector("[data-aoi-present]")?.getAttribute("data-aoi-present"), "false");
       });
 
       fireEvent.click(view.getByTestId("map-switch-a"));

@@ -29,6 +29,11 @@ import {
   type CompositorGlLike,
 } from "./maskedRasterCompositor.ts";
 import { AoiDrawStateMachine, hasSelfIntersection } from "./aoiDrawController.ts";
+import {
+  MapLibreSwipeController,
+  SWIPE_LEFT_LAYER_ID,
+  SWIPE_RIGHT_LAYER_ID,
+} from "./maplibreSwipeLayers.ts";
 
 test("gcj02TileUrlTemplate returns platform-appropriate scheme and opt-in buildGlobeMapStyle uses it", () => {
   assert.equal(
@@ -390,4 +395,181 @@ test("AoiDrawStateMachine deduplicates trailing click coordinate on dblclick fin
   const closedOnStart = m.finishPolygon([114, 30]);
   assert.ok(closedOnStart !== null);
   assert.equal(closedOnStart!.length, 4);
+});
+
+test("buildGlobeMapStyle routes Carto keyless fallback to Esri Gray Canvas", () => {
+  const darkFallback = buildGlobeMapStyle({ basemapKey: "cartoDark", tiandituToken: "", cartoFallbackActive: true });
+  const darkTiles: string[] = (darkFallback.sources as any).basemap.tiles;
+  assert.ok(darkTiles.every((u) => u.includes("World_Dark_Gray_Base")));
+  assert.equal((darkFallback.sources as any).basemap.attribution, "© Esri");
+
+  const lightFallback = buildGlobeMapStyle({ basemapKey: "cartoLight", tiandituToken: "", cartoFallbackActive: true });
+  const lightTiles: string[] = (lightFallback.sources as any).basemap.tiles;
+  assert.ok(lightTiles.every((u) => u.includes("World_Light_Gray_Base")));
+  assert.equal((lightFallback.sources as any).basemap.attribution, "© Esri");
+});
+
+test("MapLibreSwipeController isolates WebGL2 VAO, supports XYZ tiles in 2D/3D, and guards per-slot async races", async () => {
+  const addedLayers = new Map<string, any>();
+  let triggerRepaintCount = 0;
+  let projectionType = "mercator";
+  const fakeMap: any = {
+    getLayer: (id: string) => addedLayers.get(id),
+    addLayer: (layer: any) => { addedLayers.set(layer.id, layer); },
+    removeLayer: (id: string) => { addedLayers.delete(id); },
+    triggerRepaint: () => { triggerRepaintCount += 1; },
+    getProjection: () => ({ type: projectionType }),
+    getZoom: () => 5,
+    getBounds: () => ({
+      getWest: () => 110,
+      getSouth: () => 28,
+      getEast: () => 114,
+      getNorth: () => 32,
+    }),
+    getCanvas: () => ({ width: 800, height: 600, clientWidth: 800, clientHeight: 600 }),
+    project: ([lng, lat]: [number, number]) => ({ x: (lng - 110) * 100, y: (32 - lat) * 100 }),
+  };
+
+  const pending = new Map<string, Array<(img: any) => void>>();
+  const loadedUrls: string[] = [];
+  const loadImage = (url: string) => new Promise<any>((resolve) => {
+    loadedUrls.push(url);
+    const q = pending.get(url) ?? [];
+    q.push(resolve);
+    pending.set(url, q);
+  });
+
+  const controller = new MapLibreSwipeController(fakeMap, { loadImage });
+  controller.sync({
+    enabled: true,
+    positionPct: 50,
+    leftLayer: { id: "L1", url: "/mock/left-v1.png", bbox: { west: 110, south: 28, east: 114, north: 32, crs: "EPSG:4326" }, opacity: 0.9 },
+    rightLayer: { id: "R1", url: "/mock-tiles/{z}/{x}/{y}.png", bbox: null, opacity: 0.85 },
+  });
+  assert.ok(addedLayers.has(SWIPE_LEFT_LAYER_ID));
+  assert.ok(addedLayers.has(SWIPE_RIGHT_LAYER_ID));
+
+  // Update ONLY leftLayer while rightLayer is still pending: per-slot loadSeq must NOT cancel rightLayer!
+  controller.sync({
+    enabled: true,
+    positionPct: 50,
+    leftLayer: { id: "L2", url: "/mock/left-v2.png", bbox: { west: 110, south: 28, east: 114, north: 32, crs: "EPSG:4326" }, opacity: 0.9 },
+    rightLayer: { id: "R1", url: "/mock-tiles/{z}/{x}/{y}.png", bbox: null, opacity: 0.85 },
+  });
+
+  // Resolve newer left-v2 first, then stale left-v1 -> stale response must be ignored
+  const imgV2 = { width: 256, height: 256, tag: "v2" };
+  const imgV1 = { width: 256, height: 256, tag: "v1" };
+  pending.get("/mock/left-v2.png")!.shift()!(imgV2);
+  await Promise.resolve();
+  const repaintsAfterV2 = triggerRepaintCount;
+  pending.get("/mock/left-v1.png")!.shift()!(imgV1);
+  await Promise.resolve();
+  assert.equal(triggerRepaintCount, repaintsAfterV2, "stale left-v1 resolution must be discarded");
+
+  // Mock WebGL2 context verifying VAO save/restore + bindVertexArray(null) + scissor + drawArrays
+  const savedVao = { id: "maplibre-vao" };
+  const vaoCalls: any[] = [];
+  let drawCalls = 0;
+  const fakeGl: any = {
+    VERTEX_ARRAY_BINDING: 0x85b5,
+    CURRENT_PROGRAM: 0x8b8d,
+    ARRAY_BUFFER_BINDING: 0x8894,
+    ACTIVE_TEXTURE: 0x84e0,
+    TEXTURE_BINDING_2D: 0x8069,
+    SCISSOR_TEST: 0x0c11,
+    SCISSOR_BOX: 0x0c10,
+    BLEND: 0x0be2,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892,
+    DYNAMIC_DRAW: 0x88e8,
+    TEXTURE0: 0x84c0,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    UNSIGNED_BYTE: 0x1401,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    FLOAT: 0x1406,
+    TRIANGLES: 0x0004,
+    drawingBufferWidth: 800,
+    drawingBufferHeight: 600,
+    canvas: { width: 800, height: 600 },
+    getParameter: (p: number) => {
+      if (p === 0x85b5) return savedVao;
+      if (p === 0x84e0) return 0x84c0;
+      if (p === 0x0c10) return new Int32Array([0, 0, 800, 600]);
+      return null;
+    },
+    isEnabled: () => false,
+    bindVertexArray: (vao: any) => { vaoCalls.push(vao); },
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    deleteShader: () => {},
+    deleteProgram: () => {},
+    createBuffer: () => ({}),
+    deleteBuffer: () => {},
+    bindBuffer: () => {},
+    bufferData: () => {},
+    createTexture: () => ({}),
+    deleteTexture: () => {},
+    bindTexture: () => {},
+    texParameteri: () => {},
+    texImage2D: () => {},
+    activeTexture: () => {},
+    useProgram: () => {},
+    getUniformLocation: () => ({}),
+    getAttribLocation: () => 0,
+    uniformMatrix4fv: () => {},
+    uniform1i: () => {},
+    uniform1f: () => {},
+    enableVertexAttribArray: () => {},
+    disableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    enable: () => {},
+    disable: () => {},
+    scissor: () => {},
+    blendFunc: () => {},
+    drawArrays: () => { drawCalls += 1; },
+  };
+
+  const leftLayer = addedLayers.get(SWIPE_LEFT_LAYER_ID);
+  const rightLayer = addedLayers.get(SWIPE_RIGHT_LAYER_ID);
+  leftLayer.onAdd?.(fakeMap, fakeGl);
+  rightLayer.onAdd?.(fakeMap, fakeGl);
+
+  // Render left static image in 2D mercator
+  const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  leftLayer.render(fakeGl, identity);
+  assert.deepEqual(vaoCalls, [null, savedVao], "WebGL2 render must bindVertexArray(null) then restore saved VAO");
+  assert.equal(drawCalls, 1);
+
+  // Render right XYZ tile layer in 3D globe mode -> triggers tile fetches & projected grid draws
+  projectionType = "globe";
+  rightLayer.render(fakeGl, identity);
+  const tileUrl = loadedUrls.find((u) => u.startsWith("/mock-tiles/5/"));
+  assert.ok(tileUrl, "XYZ tile swipe layer must fetch tiles for current zoom/bounds");
+  pending.get(tileUrl!)!.shift()!({ width: 256, height: 256 });
+  await Promise.resolve();
+  vaoCalls.length = 0;
+  drawCalls = 0;
+  rightLayer.render(fakeGl, identity);
+  assert.deepEqual(vaoCalls, [null, savedVao], "3D globe tile swipe must also preserve WebGL2 VAO");
+  assert.ok(drawCalls >= 1, "3D globe tile swipe must draw projected grid triangles");
+
+  controller.dispose();
 });

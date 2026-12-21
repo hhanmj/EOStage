@@ -1,67 +1,84 @@
+import "../src/test-utils/setup-dom";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
-import { JSDOM } from "jsdom";
-import { createElement } from "react";
-import { MAP_PREVIEW_PANE_Z_INDEX } from "../src/lib/mapLayerOrder.ts";
+import { cloneElement, createElement } from "react";
+import { act, render, waitFor } from "@testing-library/react";
+import { WorkbenchMap } from "../src/components/WorkbenchMap";
+import { createMapLibreRuntime } from "../src/test-utils/mapLibreRuntime";
+import { resetMapLayerStoreForTest } from "../src/lib/mapLayerStore";
 
-const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://127.0.0.1/" });
-Object.assign(globalThis, {
-  window: dom.window,
-  document: dom.window.document,
-  HTMLElement: dom.window.HTMLElement,
-  Element: dom.window.Element,
-  Node: dom.window.Node,
-  MutationObserver: dom.window.MutationObserver,
-  ResizeObserver: class { observe() {} disconnect() {} },
-  requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 0),
-  cancelAnimationFrame: (handle: number) => clearTimeout(handle),
-  IS_REACT_ACT_ENVIRONMENT: true,
-});
-Object.defineProperty(globalThis, "navigator", { configurable: true, value: dom.window.navigator });
-Object.assign(dom.window, {
-  requestAnimationFrame: (callback: FrameRequestCallback) => setTimeout(() => callback(Date.now()), 0),
-  cancelAnimationFrame: (handle: number) => clearTimeout(handle),
-});
-
-type RenderedMap = {
-  container: HTMLElement;
-  rerender: (ui: ReturnType<typeof createElement>) => void;
-  unmount: () => void;
-};
-type BoundaryModule = typeof import("./reactLeafletBoundaryStub.tsx");
+type Boundary = ReturnType<typeof createMapLibreRuntime>;
+type RenderedMap = { container: HTMLElement; globe: Boundary; rerender: (ui: ReturnType<typeof createElement>) => Promise<void> };
 
 async function withProductionMap(
   suffix: string,
   props: Record<string, unknown>,
-  check: (view: RenderedMap, boundary: BoundaryModule) => void | Promise<void>,
+  check: (view: RenderedMap, boundary: Boundary) => void | Promise<void>,
 ) {
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier === "react-leaflet" || specifier === "@/components/map/leafletBindings" || specifier.includes("leafletBindings")) {
-        return { url: new URL("./reactLeafletBoundaryStub.tsx", import.meta.url).href, shortCircuit: true };
-      }
-      if (specifier === "leaflet") {
-        return { url: new URL("./leafletBoundaryStub.ts", import.meta.url).href, shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-
+  resetMapLayerStoreForTest();
+  const globe = createMapLibreRuntime();
+  const loaders = {
+    globeRuntimeLoader: async () => globe.runtime,
+    globeImageLoader: async () => document.createElement("img"),
+  };
+  const view = render(createElement(WorkbenchMap, { ...props, ...loaders }));
   try {
-    const boundary = await import("./reactLeafletBoundaryStub.tsx");
-    boundary.resetBoundaryCapture();
-    const { WorkbenchMap } = await import(`../src/components/WorkbenchMap.tsx?${suffix}`);
-    const { render } = await import("@testing-library/react");
-    const view = render(createElement(WorkbenchMap, props)) as RenderedMap;
-    try {
-      await check(view, boundary);
-    } finally {
-      view.unmount();
-    }
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), suffix));
+    await check({
+      container: view.container, globe,
+      rerender: async ui => {
+        await act(async () => view.rerender(cloneElement(ui, loaders)));
+      },
+    }, globe);
   } finally {
-    hooks.deregister();
+    view.unmount();
   }
+}
+
+async function drawPolygon(globe: Boundary, points: [number, number][]) {
+  for (const [x, y] of points) {
+    await act(async () => globe.emit("click", { point: { x, y } }));
+  }
+  const [x, y] = points.at(-1)!;
+  await act(async () => globe.emit("dblclick", { point: { x, y } }));
+}
+
+function polygons(view: RenderedMap, id: string): number[][][][] {
+  const source = view.globe.sources.get(id);
+  return source.data.features.flatMap(({ geometry }) =>
+    geometry.type === "MultiPolygon" ? geometry.coordinates : [geometry.coordinates]);
+}
+
+function longitudes(view: RenderedMap, id: string) {
+  return polygons(view, id).flat(2).map(point => point[0]);
+}
+
+function lastFit(globe: Boundary) {
+  return globe.state.fits.at(-1)?.bounds.map(([lng, lat]: [number, number]) => [lat, lng]);
+}
+
+function bounds(points: number[][]) {
+  const xs = points.map(p => p[0]);
+  const ys = points.map(p => p[1]);
+  return [[Math.min(...ys), Math.min(...xs)], [Math.max(...ys), Math.max(...xs)]];
+}
+
+function previewBounds(view: RenderedMap) {
+  const entry = [...view.globe.sources].find(([id]) => id.startsWith("globe-image-catalog-preview-"));
+  return entry ? bounds(entry[1].coordinates) : null;
+}
+
+function tileEvents(globe: Boundary, url: string) {
+  const entry = [...globe.sources].find(([, source]) => source.tiles?.includes(url));
+  assert.ok(entry, "preview tile source must mount");
+  const [sourceId, source] = entry;
+  assert.ok(globe.layers.has(sourceId));
+  return {
+    sourceId, source,
+    load: () => globe.emit("sourcedata", { sourceId, isSourceLoaded: true }),
+    tileload: () => globe.emit("sourcedata", { sourceId, tile: { state: "loaded" } }),
+    tileerror: () => globe.emit("error", { sourceId, tile: { state: "errored" } }),
+  };
 }
 
 test("optical tile completion requires a successful image and rejects events from an old attempt", async () => {
@@ -78,16 +95,14 @@ test("optical tile completion requires a successful image and rejects events fro
     onPreviewTileStatusChange: (event: {status: string; loadedCount: number}) => changes.push(event),
   };
   await withProductionMap(suffix, props, async (view, boundary) => {
-    const {act} = await import("@testing-library/react");
-    const events = () => boundary.boundaryCapture().tileLayers.filter(row => row.url?.includes("/fixture/")).at(-1)!.eventHandlers;
+    const events = () => tileEvents(boundary, props.previewTileLayer.urlTemplate);
     const old = events();
     await act(async () => { old.load(); });
-    assert.equal(changes.at(-1)?.status, "loading", "Leaflet load alone is not image evidence");
+    assert.equal(changes.at(-1)?.status, "loading", "Source completion alone is not image evidence");
     await act(async () => { old.tileerror(); old.load(); });
     assert.equal(changes.at(-1)?.status, "failed", "one failed tile without a success must not become ready");
     assert.equal(changes.at(-1)?.loadedCount, 0);
-    const {WorkbenchMap} = await import(`../src/components/WorkbenchMap.tsx?${suffix}`);
-    view.rerender(createElement(WorkbenchMap, {...props,
+    await view.rerender(createElement(WorkbenchMap, {...props,
       previewTileLayer: {...props.previewTileLayer, identity: "scene-optical:attempt-2"},
     }));
     await act(async () => { old.tileload(); });
@@ -202,13 +217,6 @@ function nzMapProps(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function longitudes(view: RenderedMap, selector: string): number[] {
-  return Array.from(view.container.querySelectorAll(selector))
-    .flatMap((node) => JSON.parse(node.getAttribute("data-positions") || "[]"))
-    .flatMap((ring: unknown[]) => ring)
-    .map((point: unknown) => Array.isArray(point) ? Number(point[1]) : Number.NaN);
-}
-
 test("production WorkbenchMap canonicalizes world-copy point drawing before AOI authority", async () => {
   let point: { lat: number; lng: number } | null = null;
   await withProductionMap("canonical-world-copy-point", nzMapProps({
@@ -218,26 +226,17 @@ test("production WorkbenchMap canonicalizes world-copy point drawing before AOI 
       point = { lat, lng };
     },
   }), async (_view, boundary) => {
-    const { act } = await import("@testing-library/react");
-    const events = boundary.boundaryCapture().mapEvents.find((item) => typeof item.click === "function");
-    assert.ok(events, "DrawLayer map events were not registered");
     await act(async () => {
-      events.click({ latlng: { lat: 30.1234, lng: 404.8077 } });
+      boundary.emit("click", { point: { x: 404.8077, y: 30.1234 } });
     });
     assert.deepEqual(point, { lat: 30.1234, lng: 44.8077 });
   });
 });
 
-test("production MapStatusOverlay never exposes Leaflet world-copy longitude", async () => {
+test("production MapStatusOverlay never exposes a world-copy longitude", async () => {
   await withProductionMap("canonical-world-copy-status", nzMapProps(), async (view, boundary) => {
-    const { act } = await import("@testing-library/react");
-    const events = boundary.boundaryCapture().mapEvents.find(
-      (item) => typeof item.mousemove === "function" && typeof item.moveend === "function",
-    );
-    assert.ok(events, "MapStatusOverlay map events were not registered");
     await act(async () => {
-      events.mousemove({ latlng: { lat: 30.1234, lng: -315.1923 } });
-      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      boundary.emit("mousemove", { point: { x: -315.1923, y: 30.1234 } });
     });
     assert.match(view.container.textContent ?? "", /44\.8077, 30\.1234/);
     assert.doesNotMatch(view.container.textContent ?? "", /-315\.1923/);
@@ -283,8 +282,6 @@ test("production Landsat tile Preview waits for real load and ignores stale tile
     }) => lifecycle.push(event),
     previewBbox: { west: -123.5, south: 44.0, east: -122.0, north: 45.5 },
   }, async (view, boundary) => {
-    const { act } = await import("@testing-library/react");
-    const { WorkbenchMap } = await import("../src/components/WorkbenchMap.tsx?landsat-tile-preview-lifecycle");
     const status = () => view.container
       .querySelector("[data-catalog-tile-preview-status]")
       ?.getAttribute("data-catalog-tile-preview-status");
@@ -293,23 +290,18 @@ test("production Landsat tile Preview waits for real load and ignores stale tile
     await act(async () => undefined);
     assert.equal(lifecycle.at(-1)?.productKey, first.productKey);
     assert.equal(lifecycle.at(-1)?.status, "loading");
-    const firstLayer = boundary.boundaryCapture().tileLayers.find((layer) => layer.url === first.urlTemplate);
-    assert.ok(firstLayer?.eventHandlers.load);
-    assert.ok(firstLayer?.eventHandlers.tileload);
-    assert.deepEqual(firstLayer?.bounds, [[44, -123.5], [45.5, -122]]);
-    // Decision provenance (2026-11-16 Owner Request 10 Item 3): preview raster panes sit at
-    // MAP_PREVIEW_PANE_Z_INDEX (620) above vector/footprint overlays so overlays are never occluded.
-    assert.equal(
-      view.container.querySelector('[data-pane-name="catalog-preview-tile-pane"]')?.getAttribute("data-pane-z-index"),
-      String(MAP_PREVIEW_PANE_Z_INDEX),
-    );
-    assert.ok(firstLayer?.eventHandlers.tileerror);
-    await act(async () => firstLayer.eventHandlers.tileload());
+    const firstLayer = tileEvents(boundary, first.urlTemplate);
+    assert.deepEqual(firstLayer.source.bounds, [-123.5, 44, -122, 45.5]);
+    const order = boundary.state.layerOrder;
+    assert.ok(order.includes("globe-scene-fill"));
+    assert.ok(order.indexOf(firstLayer.sourceId) > order.indexOf("globe-scene-fill"));
+    assert.ok(order.indexOf(firstLayer.sourceId) < order.indexOf("globe-aoi-fill"));
+    await act(async () => firstLayer.tileload());
     assert.equal(status(), "ready");
     assert.equal(lifecycle.at(-1)?.status, "ready");
     assert.equal(lifecycle.at(-1)?.loadedCount, 1);
 
-    view.rerender(createElement(WorkbenchMap, {
+    await view.rerender(createElement(WorkbenchMap, {
       ...noopMapProps,
       preview: preview(second.productKey),
       previewTileLayer: second,
@@ -327,26 +319,24 @@ test("production Landsat tile Preview waits for real load and ignores stale tile
     assert.equal(lifecycle.at(-1)?.productKey, second.productKey);
     assert.equal(lifecycle.at(-1)?.status, "loading");
 
-    await act(async () => firstLayer.eventHandlers.tileerror());
+    await act(async () => firstLayer.tileerror());
     assert.equal(status(), "loading", "stale first-scene error must not fail the second scene");
     assert.equal(lifecycle.at(-1)?.productKey, second.productKey, "stale events must not reach the active callback");
 
-    const secondLayer = boundary.boundaryCapture().tileLayers.find((layer) => layer.url === second.urlTemplate);
-    assert.ok(secondLayer?.eventHandlers.tileerror);
-    assert.ok(secondLayer?.eventHandlers.tileload);
-    await act(async () => secondLayer.eventHandlers.tileerror());
+    const secondLayer = tileEvents(boundary, second.urlTemplate);
+    await act(async () => secondLayer.tileerror());
     assert.equal(status(), "loading", "one out-of-footprint tile must not kill the whole Landsat layer");
-    await act(async () => secondLayer.eventHandlers.tileerror());
-    await act(async () => secondLayer.eventHandlers.tileerror());
+    await act(async () => secondLayer.tileerror());
+    await act(async () => secondLayer.tileerror());
     assert.equal(status(), "loading");
-    await act(async () => secondLayer.eventHandlers.tileerror());
+    await act(async () => secondLayer.tileerror());
     assert.equal(status(), "failed");
     assert.equal(lifecycle.at(-1)?.productKey, second.productKey);
     assert.equal(lifecycle.at(-1)?.status, "failed");
     assert.equal(lifecycle.at(-1)?.errorCount, 4);
     assert.equal(
-      view.container.querySelector(`[data-url="${second.urlTemplate}"]`),
-      null,
+      boundary.layers.has(secondLayer.sourceId),
+      false,
       "failed preview tiles must unmount instead of retrying in a loop",
     );
   });
@@ -362,31 +352,10 @@ test("drawing the same polygon in the canonical and +360 worlds produces one can
         ring = value;
       },
     }), async (_view, boundary) => {
-      const { act } = await import("@testing-library/react");
-      const point = (lng: number, lat: number) => ({
-        lng,
-        lat,
-        distanceTo(other: { lng: number; lat: number }) {
-          return Math.hypot(lng - other.lng, lat - other.lat) * 100_000;
-        },
-      });
-      const points = [
-        point(44 + worldShift, 30),
-        point(45 + worldShift, 30),
-        point(45 + worldShift, 31),
-        point(44 + worldShift, 31),
-      ];
-      for (const value of points) {
-        const events = boundary.boundaryCapture().mapEvents.filter((item) => typeof item.click === "function").at(-1);
-        assert.ok(events);
-        await act(async () => events.click({ latlng: value }));
-      }
-      const finish = boundary.boundaryCapture().mapEvents.filter((item) => typeof item.dblclick === "function").at(-1);
-      assert.ok(finish);
-      await act(async () => finish.dblclick({
-        latlng: points.at(-1),
-        originalEvent: { preventDefault() {} },
-      }));
+      await drawPolygon(boundary, [
+        [44 + worldShift, 30], [45 + worldShift, 30],
+        [45 + worldShift, 31], [44 + worldShift, 31],
+      ]);
     });
     return ring;
   };
@@ -406,26 +375,7 @@ test("a drawn dateline polygon is canonical while preserving two request windows
       ring = value;
     },
   }), async (_view, boundary) => {
-    const { act } = await import("@testing-library/react");
-    const point = (lng: number, lat: number) => ({
-      lng,
-      lat,
-      distanceTo(other: { lng: number; lat: number }) {
-        return Math.hypot(lng - other.lng, lat - other.lat) * 100_000;
-      },
-    });
-    const points = [point(170, 10), point(190, 10), point(190, 20), point(170, 20)];
-    for (const value of points) {
-      const events = boundary.boundaryCapture().mapEvents.filter((item) => typeof item.click === "function").at(-1);
-      assert.ok(events);
-      await act(async () => events.click({ latlng: value }));
-    }
-    const finish = boundary.boundaryCapture().mapEvents.filter((item) => typeof item.dblclick === "function").at(-1);
-    assert.ok(finish);
-    await act(async () => finish.dblclick({
-      latlng: points.at(-1),
-      originalEvent: { preventDefault() {} },
-    }));
+    await drawPolygon(boundary, [[170, 10], [190, 10], [190, 20], [170, 20]]);
   });
 
   assert.ok(ring);
@@ -437,7 +387,7 @@ test("a drawn dateline polygon is canonical while preserving two request windows
 
 test("production WorkbenchMap renders the AOI layer in one New Zealand world copy", async () => {
   await withProductionMap("antimeridian-aoi", nzMapProps({ scenes: [], preview: undefined, previewGeometry: null }), async (view) => {
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
+    const positions = longitudes(view, "globe-aoi");
     assert.ok(positions.length > 0, "production AOI polygon was not rendered");
     assert.ok(positions.every((value) => value >= 160 && value <= 190));
     assert.match(view.container.textContent ?? "", /跨日期变更线.*2 段/);
@@ -446,7 +396,7 @@ test("production WorkbenchMap renders the AOI layer in one New Zealand world cop
 
 test("production WorkbenchMap renders scene footprint in the AOI world copy", async () => {
   await withProductionMap("antimeridian-scene", nzMapProps({ preview: undefined, previewGeometry: null }), async (view) => {
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
+    const positions = longitudes(view, "globe-scenes");
     assert.ok(positions.length > 0, "production scene footprint was not rendered");
     assert.ok(positions.every((value) => value >= 160 && value <= 190));
   });
@@ -454,7 +404,7 @@ test("production WorkbenchMap renders scene footprint in the AOI world copy", as
 
 test("production WorkbenchMap keeps the New Zealand fit below 30 degrees", async () => {
   await withProductionMap("antimeridian-fit", nzMapProps({ scenes: [], preview: undefined, previewGeometry: null }), async (_view, boundary) => {
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
+    const fit = lastFit(boundary);
     assert.ok(fit, "production FitToData did not capture bounds");
     assert.ok(fit[1][1] - fit[0][1] < 30, "New Zealand fit must remain local");
     assert.ok(fit[0][1] >= 160 && fit[1][1] <= 190);
@@ -485,9 +435,9 @@ test("production WorkbenchMap keeps realistic decimal New Zealand AOI and scene 
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    assert.ok(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]'));
-    assert.ok(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]'));
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
+    assert.ok(polygons(view, "globe-aoi")[0]);
+    assert.ok(polygons(view, "globe-scenes")[0]);
+    const fit = lastFit(boundary);
     assert.ok(fit);
     assert.ok(fit[1][1] - fit[0][1] < 30, "real provider decimals must not trigger a near-global fit");
   });
@@ -504,7 +454,7 @@ test("production WorkbenchMap gives an explicit Hubei focus bbox precedence over
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
+    const fit = lastFit(boundary);
     assert.ok(fit, "production FitToData did not capture bounds");
     assert.deepEqual(fit, [[32, 110], [34, 112]]);
   });
@@ -531,18 +481,15 @@ test("production WorkbenchMap keeps ordinary China AOI, scene, Preview, and cand
     previewGeometry: hubeiScene.footprint_geojson,
     previewRenderAuthority: undefined,
   }), async (view) => {
-    assert.ok(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]'));
-    assert.ok(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]'));
-    const previewBounds = view.container.querySelector('[data-map-primitive="image-overlay"]')?.getAttribute("data-bounds");
-    assert.equal(previewBounds, JSON.stringify([[30, 110], [32, 112]]));
-    const candidateBounds = view.container
-      .querySelector('[data-map-primitive="rectangle"][data-class-name="admin-boundary-candidate"]')
-      ?.getAttribute("data-bounds");
-    assert.equal(candidateBounds, JSON.stringify([[30, 110], [32, 112]]));
+    assert.ok(polygons(view, "globe-aoi")[0]);
+    assert.ok(polygons(view, "globe-scenes")[0]);
+    const previewExtent = previewBounds(view);
+    assert.deepEqual(previewExtent, [[30, 110], [32, 112]]);
+    assert.deepEqual(bounds(polygons(view, "globe-extra-admin-candidates")[0][0]), [[30, 110], [32, 112]]);
   });
 });
 
-test("Gaode basemap projects China map copies without mutating WGS84 authority", async () => {
+test("Gaode tile protocol corrects the basemap while WGS84 display and authority stay aligned", async () => {
   const sceneBbox = { west: 110, south: 30, east: 112, north: 32, crs: "EPSG:4326" };
   const geometryBefore = structuredClone(hubeiAoiGeometry);
   const sceneBefore = structuredClone(hubeiScene);
@@ -556,14 +503,15 @@ test("Gaode basemap projects China map copies without mutating WGS84 authority",
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const aoiLongitudes = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
-    const sceneLongitudes = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
-    assert.ok(Math.min(...aoiLongitudes) > 108);
-    assert.ok(Math.min(...sceneLongitudes) > 110);
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
-    assert.ok(fit);
-    assert.ok(fit[0][1] > sceneBbox.west);
-    assert.ok(fit[1][1] > sceneBbox.east);
+    const aoiLongitudes = longitudes(view, "globe-aoi");
+    const sceneLongitudes = longitudes(view, "globe-scenes");
+    // MapLibre corrects Gaode tiles through the protocol, so adding a
+    // second GCJ offset to the camera or vectors would misalign them.
+    const style = boundary.state.styles.at(-1);
+    assert.match(style.sources.basemap.tiles[0], /^gcj02:.*gaodeSatellite/i);
+    assert.equal(Math.min(...aoiLongitudes), 108);
+    assert.equal(Math.min(...sceneLongitudes), 110);
+    assert.deepEqual(lastFit(boundary), [[30, 110], [32, 112]]);
     assert.deepEqual(hubeiAoiGeometry, geometryBefore);
     assert.deepEqual(hubeiScene, sceneBefore);
   });
@@ -583,25 +531,29 @@ test("annotation preferences survive a labelled basemap and use the effective Ti
     ...baseProps,
     layerKey: "arcgisSatellite",
   }, async (view) => {
-    const tileUrls = () => Array.from(view.container.querySelectorAll('[data-map-primitive="tile"]'))
-      .map((node) => node.getAttribute("data-url") ?? "");
-    console.log("DEBUG TILES:", JSON.stringify(tileUrls()));    assert.equal(tileUrls().length, 2);
+    const tileUrls = () => {
+      const style = view.globe.state.styles.at(-1);
+      return style.layers.filter(layer => layer.type === "raster" &&
+        (view.globe.state.layouts[layer.id + ":visibility"] ?? layer.layout?.visibility) !== "none")
+        .map(layer => style.sources[layer.source].tiles[0]);
+    };
+    assert.equal(tileUrls().length, 2);
     assert.ok(tileUrls().some((url) => url.includes("/cia_w/") && url.includes("tk=owner-token")));
     assert.ok(tileUrls().every((url) => !url.includes("/cva_w/")));
 
-    view.rerender(createElement((await import("../src/components/WorkbenchMap.tsx")).WorkbenchMap, {
+    await view.rerender(createElement(WorkbenchMap, {
       ...baseProps,
       layerKey: "googleHybrid",
     }));
     assert.equal(tileUrls().length, 1);
 
-    view.rerender(createElement((await import("../src/components/WorkbenchMap.tsx")).WorkbenchMap, {
+    await view.rerender(createElement(WorkbenchMap, {
       ...baseProps,
       layerKey: "googleSatellite",
     }));
     assert.equal(tileUrls().length, 2);
 
-    view.rerender(createElement((await import("../src/components/WorkbenchMap.tsx")).WorkbenchMap, {
+    await view.rerender(createElement(WorkbenchMap, {
       ...baseProps,
       layerKey: "arcgisSatellite",
       tiandituToken: "",
@@ -650,7 +602,7 @@ test("Beijing municipality and Hubei province AOIs admit the same valid scene fo
       previewGeometry: null,
     }), async (view) => {
       assert.ok(
-        view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]'),
+        polygons(view, "globe-scenes")[0],
         `${value.id} must not suppress a valid SearchBatch footprint`,
       );
     });
@@ -676,19 +628,11 @@ test("production WorkbenchMap renders the real AOI polygon and a distinct contai
     previewGeometry: null,
   }), async (view) => {
     assert.ok(
-      view.container.querySelector('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]'),
+      polygons(view, "globe-aoi")[0],
       "real AOI polygon must remain visible",
     );
-    assert.equal(
-      view.container.querySelector('[data-map-primitive="rectangle"][data-class-name="aoi-overlay"]'),
-      null,
-      "AOI must not fall back to a bbox rectangle when polygon geometry exists",
-    );
-    const envelope = view.container.querySelector(
-      '[data-map-primitive="rectangle"][data-class-name="dem-download-envelope"]',
-    );
-    assert.ok(envelope, "expanded DEM envelope must be rendered separately");
-    assert.equal(envelope.getAttribute("data-bounds"), JSON.stringify([[28.95, 107.95], [34.05, 116.05]]));
+    assert.deepEqual(polygons(view, "globe-aoi"), [irregularHubei.coordinates]);
+    assert.deepEqual(bounds(polygons(view, "globe-extra-dem-envelope")[0][0]), [[28.95, 107.95], [34.05, 116.05]]);
     assert.match(view.container.textContent ?? "", /AOI 真实边界/);
     assert.match(view.container.textContent ?? "", /DEM 下载范围/);
   });
@@ -700,10 +644,9 @@ test("production WorkbenchMap projects a bbox-only Preview into the same world c
     previewGeometry: null,
     previewBbox: { west: -179, south: -45, east: -175, north: -35, crs: "EPSG:4326" },
   }), async (view) => {
-    const previewBounds = view.container.querySelector('[data-map-primitive="image-overlay"]')?.getAttribute("data-bounds");
-    assert.ok(previewBounds, "bbox-only Preview must remain visible");
-    const bounds = JSON.parse(previewBounds!) as [[number, number], [number, number]];
-    assert.deepEqual(bounds, [[-45, 181], [-35, 185]]);
+    const previewExtent = previewBounds(view);
+    assert.ok(previewExtent, "bbox-only Preview must remain visible");
+    assert.deepEqual(previewExtent, [[-45, 181], [-35, 185]]);
   });
 });
 
@@ -734,7 +677,7 @@ test("production WorkbenchMap fail-closes a matching native Preview with explici
       render_bbox: null,
     },
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -760,7 +703,7 @@ test("production WorkbenchMap hides a Preview with no page authority while nativ
     aoiDisplayAuthority: authority,
     previewRenderAuthority: undefined,
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -788,7 +731,7 @@ test("production WorkbenchMap still hides a scene with no page authority for a c
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]'), null);
+    assert.equal(polygons(view, "globe-scenes").length, 0);
   });
 });
 
@@ -819,7 +762,7 @@ test("production WorkbenchMap hides a stale native Preview authority instead of 
       render_bbox: { west: 166, south: -47, east: 185, north: -34 },
     },
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -851,10 +794,11 @@ test("production WorkbenchMap consumes native exact-180 authority without rotati
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
+    const positions = longitudes(view, "globe-aoi");
     assert.ok(positions.every((value) => value >= -90 && value <= 90));
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
-    assert.deepEqual(fit, [[0, -90], [1, 90]]);
+    assert.deepEqual(bounds(polygons(view, "globe-aoi")[0][0]), [[0, -90], [1, 90]]);
+    const flight = boundary.state.flies.at(-1);
+    assert.ok(Math.abs(flight.center[0]) < 1e-6 && flight.zoom < 2);
   });
 });
 
@@ -897,7 +841,7 @@ test("production WorkbenchMap uses the native scene copy even when it extends be
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
+    const positions = longitudes(view, "globe-scenes");
     assert.ok(positions.includes(201));
     assert.ok(positions.every((value) => value >= 179 && value <= 201));
   });
@@ -934,9 +878,9 @@ test("production WorkbenchMap renders every disconnected component from native A
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const polygons = view.container.querySelectorAll('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
-    assert.equal(polygons.length, 2);
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
+    const copies = polygons(view, "globe-aoi");
+    assert.equal(copies.length, 2);
+    const positions = longitudes(view, "globe-aoi");
     assert.ok(positions.includes(100));
     assert.ok(positions.includes(120));
   });
@@ -955,7 +899,7 @@ test("production WorkbenchMap hides unsupported exact-180 AOI without native ren
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]'), null);
+    assert.equal(polygons(view, "globe-aoi").length, 0);
   });
 });
 
@@ -993,9 +937,9 @@ test("production WorkbenchMap renders native global AOI copies as two visible po
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const polygons = view.container.querySelectorAll('[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
-    assert.equal(polygons.length, 2);
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
+    const copies = polygons(view, "globe-aoi");
+    assert.equal(copies.length, 2);
+    const positions = longitudes(view, "globe-aoi");
     assert.ok(positions.includes(-179));
     assert.ok(positions.includes(179));
   });
@@ -1049,9 +993,9 @@ test("production WorkbenchMap renders a full-world scene copy and hides its wide
       render_bbox: { west: 180, south: 0, east: 540, north: 1, crs: "EPSG:4326" },
     },
   }), async (view) => {
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
+    const positions = longitudes(view, "globe-scenes");
     assert.ok(positions.includes(540));
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -1117,12 +1061,12 @@ test("production WorkbenchMap renders both exact seam scene copies on a full-wor
       render_bbox: { west: -190, south: -1, east: 190, north: 1, crs: "EPSG:4326" },
     },
   }), async (view) => {
-    const polygons = view.container.querySelectorAll('[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
-    assert.equal(polygons.length, 2);
-    const positions = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
+    const copies = polygons(view, "globe-scenes");
+    assert.equal(copies.length, 2);
+    const positions = longitudes(view, "globe-scenes");
     assert.ok(positions.includes(-190));
     assert.ok(positions.includes(190));
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -1168,7 +1112,7 @@ test("production WorkbenchMap rejects a reversed full-world scene copy", async (
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]'), null);
+    assert.equal(polygons(view, "globe-scenes").length, 0);
   });
 });
 
@@ -1214,7 +1158,7 @@ test("production WorkbenchMap hides a native global Preview bbox that spans two 
       render_bbox: { west: -181, south: -1, east: 181, north: 1 },
     },
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -1231,7 +1175,7 @@ test("production WorkbenchMap hides canonical wide bbox-only Preview instead of 
     previewBbox: { west: -179, south: -10, east: 179, north: 10, crs: "EPSG:4326" },
     previewGeometry: null,
   }), async (view) => {
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -1261,7 +1205,7 @@ test("production WorkbenchMap keeps explicit scene focus extent outside the AOI 
     preview: undefined,
     previewGeometry: null,
   }), async (_view, boundary) => {
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
+    const fit = lastFit(boundary);
     assert.deepEqual(fit, [[-45, 150], [-35, 200]]);
   });
 });
@@ -1279,10 +1223,10 @@ test("production WorkbenchMap rejects a 358-degree bbox-only focus for a single-
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
+    const fit = lastFit(boundary);
     assert.deepEqual(fit, [[0, -180], [1, -170]]);
     assert.ok((fit![1][1] - fit![0][1]) < 30);
-    assert.equal(view.container.querySelector('[data-map-primitive="image-overlay"]'), null);
+    assert.equal(previewBounds(view), null);
   });
 });
 
@@ -1299,14 +1243,14 @@ test("production WorkbenchMap keeps a global seam scene on the honest raw fallba
     preview: undefined,
     previewGeometry: null,
   }), async (view, boundary) => {
-    const aoiLongitudes = longitudes(view, '[data-map-primitive="polygon"][data-class-name="aoi-overlay"]');
+    const aoiLongitudes = longitudes(view, "globe-aoi");
     assert.ok(aoiLongitudes.every((value) => value >= -180 && value <= 180));
-    const sceneLongitudes = longitudes(view, '[data-map-primitive="polygon"][data-class-name="scene-footprint"]');
+    const sceneLongitudes = longitudes(view, "globe-scenes");
     assert.ok(sceneLongitudes.includes(-179));
     assert.ok(sceneLongitudes.includes(179));
     assert.ok(sceneLongitudes.every((value) => value >= -180 && value <= 180));
-    const fit = boundary.boundaryCapture().fitBounds.at(-1) as [[number, number], [number, number]] | undefined;
-    assert.deepEqual(fit, [[-90, -180], [90, 180]]);
+    assert.deepEqual(bounds(polygons(view, "globe-aoi")[0][0]), [[-90, -180], [90, 180]]);
+    assert.deepEqual(lastFit(boundary), [[-90, -180], [90, 180]]);
   });
 });
 
@@ -1317,9 +1261,10 @@ test("production WorkbenchMap preserves scene click selection after render proje
     preview: undefined,
     previewGeometry: null,
   }), async (view) => {
-    const scene = view.container.querySelector('[data-map-primitive="polygon"][data-class-name="scene-footprint"]') as HTMLElement | null;
-    assert.ok(scene, "production scene polygon was not rendered");
-    scene.click();
+    const scene = view.globe.sources.get("globe-scenes").data.features[0];
+    assert.ok(scene);
+    view.globe.state.queryRenderedFeaturesOverride = () => [scene];
+    act(() => view.globe.emit("click", { point: { x: 179, y: -40 } }));
     assert.equal(selected, "scene-nz");
   });
 });
@@ -1331,7 +1276,7 @@ test("production map trash dispatches one explicit spatial-presentation clear ac
   }), async (view) => {
     const clearButton = view.container.querySelector('button[title="删除所有图层"]') as HTMLButtonElement | null;
     assert.ok(clearButton, "map trash control must remain reachable");
-    clearButton.click();
+    act(() => clearButton.click());
     assert.equal(clearCount, 1);
   });
 });

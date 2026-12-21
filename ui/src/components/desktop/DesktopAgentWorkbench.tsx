@@ -5261,10 +5261,13 @@ function saveStoredSessionDraft(key: string, value: string): void {
                 )}
               >
                 <WorkbenchMap
-                  key={`agent-map:${activeSessionId || "draft"}:${newChatNonce}`}
+                  key="agent-map-unified"
+                  mapWorkspaceId={activeSessionId ? `agent:${activeSessionId}` : "agent:draft"}
+                  sessionResetKey={`${activeSessionId ?? "draft"}:${newChatNonce ?? 0}`}
+                  isVisible={Boolean(isPanelOpen && !isVisuallyCollapsed && panelTab === "map" && dockMode !== "full")}
                   declutter
                   chrome="panel"
-                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator}
+                  resizeSuspended={resizeSuspended || isDraggingSeparator || isDraggingDockSeparator || dockMode === "full"}
                   disableSceneHoverCard
                   verticalTopRightControls
                   topOverlayOffsetClass="top-3"

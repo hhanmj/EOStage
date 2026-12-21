@@ -66,6 +66,7 @@ export function resolveGlobeBasemap(key: string): MapProviderKey {
 export function buildGlobeMapStyle(opts: {
   basemapKey: string;
   tiandituToken?: string | null;
+  cartoFallbackActive?: boolean;
   placeLabelsEnabled?: boolean;
   placeLabelMode?: PlaceLabelMode;
   projection?: MapLibreProjectionType;
@@ -78,12 +79,22 @@ export function buildGlobeMapStyle(opts: {
     : resolveGlobeBasemap(opts.basemapKey);
   const provider = mapProvider(key);
   const layer = mapTileLayer(key, opts.tiandituToken);
+  const useCartoEsriFallback = Boolean(
+    opts.cartoFallbackActive && (key === "cartoDark" || key === "cartoLight"),
+  );
   const template = layer.url.replaceAll("{r}", "{ratio}");
-  const tiles = useGcj02Bridge
-    ? [gcj02TileUrlTemplate(opts.basemapKey as Gcj02ProtocolProviderKey, { platform: opts.gcj02Platform })]
-    : layer.subdomains.length
-      ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
-      : [template];
+  const tiles = useCartoEsriFallback
+    ? [
+        key === "cartoDark"
+          ? "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+          : "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+      ]
+    : useGcj02Bridge
+      ? [gcj02TileUrlTemplate(opts.basemapKey as Gcj02ProtocolProviderKey, { platform: opts.gcj02Platform })]
+      : layer.subdomains.length
+        ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
+        : [template];
+  const basemapAttribution = useCartoEsriFallback ? "© Esri" : provider.attribution;
   const activeLabelMode: PlaceLabelMode =
     opts.placeLabelMode ?? (opts.placeLabelsEnabled === false ? "off" : "image");
   const labelsAllowed = placeNameLabelsEnabled(key);
@@ -99,7 +110,7 @@ export function buildGlobeMapStyle(opts: {
         tiles,
         tileSize: 256,
         maxzoom: provider.max_zoom ?? 18,
-        attribution: provider.attribution,
+        attribution: basemapAttribution,
       },
       "place-labels": {
         type: "raster",
