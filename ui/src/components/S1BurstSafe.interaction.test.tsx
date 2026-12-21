@@ -105,6 +105,42 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
   assert.equal(confirmed!.acquisition.frozenParameters.asset_policy, "all");
 });
 
+test("DownloadDestinationConfirmation: .SAFE primary option renders ABOVE orbit, GACOS, and DEM companion options with concise wording", () => {
+  setCurrentLocale("zh-CN");
+  const { container } = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft(["S1A_135523_IW1_20230502T100931_VV_E764-BURST"], {
+        allow_companion_orbit: true,
+        allow_companion_gacos: true,
+      }),
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async () => {},
+      onConfirmSarCompanions: async () => {},
+    }),
+  );
+
+  const safeSection = screen.getByTestId("confirm-s1-safe-section");
+  const orbitLabel = screen.getByText("同时下载精密轨道（Orbit / POEORB）");
+  const gacosCheckbox = screen.getByTestId("confirm-checkbox-gacos");
+  const demSection = screen.getByTestId("confirm-sar-companion-section");
+
+  assert.ok(
+    (safeSection.compareDocumentPosition(orbitLabel) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+    ".SAFE section must render before companion orbit option",
+  );
+  assert.ok(
+    (safeSection.compareDocumentPosition(gacosCheckbox) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+    ".SAFE section must render before companion GACOS option",
+  );
+  assert.ok(
+    (safeSection.compareDocumentPosition(demSection) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
+    ".SAFE section must render before companion DEM section",
+  );
+  assert.equal((container.textContent ?? "").includes("已默认附带精密轨道"), false);
+  assert.equal(screen.queryByTestId("confirm-s1-safe-sarscape-tip"), null);
+});
+
 test("DownloadDestinationConfirmation: exact en and ja labels with zero Chinese leak", async () => {
   for (const [lang, expectedLabel] of [
     ["en", "Reconstruct standard ESA .SAFE (ISCE / GAMMA / GMTSAR / SNAP / SARscape)"],
@@ -502,10 +538,10 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
   });
 
   try {
-    for (const [lang, expectedModeLabel] of [
-      ["zh-CN", "标准 ESA .SAFE 重构"],
-      ["en", "Standard ESA .SAFE reconstruction"],
-      ["ja", "標準 ESA .SAFE 再構成"],
+    for (const [lang, expectedModeLabel, expectedCopyLabel, expectedOpenLabel, expectedRowCopyLabel, expectedLocateLabel, forbiddenRowCopyFilename] of [
+      ["zh-CN", "标准 ESA .SAFE 重构", "复制路径", "打开", "复制文件路径", "定位文件", "复制文件名"],
+      ["en", "Standard ESA .SAFE reconstruction", "Copy path", "Open", "Copy file path", "Locate file", "Copy filename"],
+      ["ja", "標準 ESA .SAFE 再構成", "パスをコピー", "開く", "ファイルパスをコピー", "ファイルを表示", "ファイル名をコピー"],
     ] as const) {
       setCurrentLocale(lang);
       const openedRefs: unknown[] = [];
@@ -542,6 +578,9 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
         assert.ok(view.getByTestId("detail-s1-safe-deliverables"), `expected .SAFE deliverables in ${lang}`);
       });
 
+      // .SAFE directory block must appear exactly once.
+      assert.equal(view.getAllByTestId("detail-s1-safe-deliverables").length, 1);
+
       const fullText = view.container.textContent ?? "";
       assert.equal(fullText.includes("L1 RSLC"), false, `must never render L1 RSLC in ${lang}`);
       assert.equal(fullText.includes("沿轨无缝拼接"), false, `must never render 沿轨无缝拼接 in ${lang}`);
@@ -561,7 +600,38 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
         );
       }
 
+      // Unified action controls across .SAFE directory & Save directory.
       const copyBtn = view.getByTestId("detail-s1-safe-copy-path");
+      const openBtn = view.getByTestId("detail-s1-safe-reveal-folder");
+      const outputDirCopyBtn = view.getByTestId("detail-output-dir-copy-path");
+      const outputDirOpenBtn = view.getByTestId("detail-output-dir-open-folder");
+
+      assert.equal((copyBtn.textContent ?? "").trim(), expectedCopyLabel);
+      assert.equal((outputDirCopyBtn.textContent ?? "").trim(), expectedCopyLabel);
+      assert.equal((openBtn.textContent ?? "").trim(), expectedOpenLabel);
+      assert.equal((outputDirOpenBtn.textContent ?? "").trim(), expectedOpenLabel);
+      assert.equal(copyBtn.className, outputDirCopyBtn.className);
+      assert.equal(openBtn.className, outputDirOpenBtn.className);
+      assert.equal(copyBtn.className, openBtn.className);
+
+      // Delivered imagery header must omit duplicate Copy Path while keeping Export CSV.
+      assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
+      assert.ok(view.getByTestId("imagery-export-csv-btn"));
+
+      // Delivered file row renders borderless icon-only copy-path & locate-file buttons without bordered text buttons.
+      const imagerySection = view.getByTestId("detail-section-imagery");
+      assert.equal((imagerySection.textContent ?? "").includes(forbiddenRowCopyFilename), false);
+      const rowCopyBtn = view.getByTestId("imagery-copy-path-btn-burst-1");
+      const rowLocateBtn = view.getByTestId("imagery-locate-file-btn-burst-1");
+      assert.equal((rowCopyBtn.textContent ?? "").trim(), "");
+      assert.equal(rowCopyBtn.getAttribute("aria-label"), expectedRowCopyLabel);
+      assert.equal(rowCopyBtn.getAttribute("title"), expectedRowCopyLabel);
+      assert.equal(rowCopyBtn.className.includes("border"), false);
+      assert.equal((rowLocateBtn.textContent ?? "").trim(), "");
+      assert.equal(rowLocateBtn.getAttribute("aria-label"), expectedLocateLabel);
+      assert.equal(rowLocateBtn.getAttribute("title"), expectedLocateLabel);
+      assert.equal(rowLocateBtn.className.includes("border"), false);
+
       await act(async () => {
         fireEvent.click(copyBtn);
       });
@@ -569,7 +639,6 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
         assert.ok(copiedTexts.includes(safePath), `Copy Path must copy ${safePath} in ${lang}`);
       });
 
-      const openBtn = view.getByTestId("detail-s1-safe-reveal-folder");
       await act(async () => {
         fireEvent.click(openBtn);
       });

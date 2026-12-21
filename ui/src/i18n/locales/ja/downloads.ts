@@ -135,6 +135,7 @@ export const downloads: Messages["downloads"] = {
     copyFailed: "コピーに失敗しました",
     copy: "コピー",
     copyPath: "パスをコピー",
+    copyFilePath: "ファイルパスをコピー",
     outputDir: "保存先フォルダー",
     failureReason: "失敗理由",
     productList: "プロダクト一覧 ({amount})",

@@ -2753,10 +2753,8 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     assert.equal(imagerySection.textContent?.includes(".000000Z"), false);
     assert.ok(failedView.queryByTestId("imagery-item-timestamps-item-fail") !== null);
 
-    const copyDeliveryBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyDeliveryBtnDisabled.disabled, true);
-    assert.equal(copyDeliveryBtnDisabled.textContent, "复制路径");
-    assert.equal(copyDeliveryBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
+    assert.equal(failedView.queryByTestId("imagery-copy-all-paths-btn"), null);
+    assert.ok(failedView.queryByTestId("imagery-export-csv-btn") !== null);
     cleanup();
 
     // 2. Mixed task: single copy-path works for completed item only, the list button copies only delivered file path, CSV export writes via desktop bridge
@@ -2796,19 +2794,22 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     assert.ok(mixedView.queryByText("NISAR_L2_PR_GSLC_FAIL_SCENE.h5") !== null);
     assert.ok(mixedView.getByTestId("detail-section-imagery").textContent?.includes("2026-12-13 21:11:05 UTC"));
 
-    fireEvent.click(mixedView.getByTestId("imagery-copy-path-btn-item-ok"));
+    assert.equal(mixedView.queryByTestId("imagery-copy-all-paths-btn"), null);
+    assert.ok(mixedView.queryByTestId("imagery-export-csv-btn") !== null);
+    assert.equal(mixedView.getByTestId("detail-section-imagery").textContent?.includes("复制文件名"), false);
+
+    const rowCopyBtn = mixedView.getByTestId("imagery-copy-path-btn-item-ok");
+    assert.equal((rowCopyBtn.textContent ?? "").trim(), "");
+    assert.equal(rowCopyBtn.getAttribute("aria-label"), "复制文件路径");
+    assert.equal(rowCopyBtn.getAttribute("title"), "复制文件路径");
+    fireEvent.click(rowCopyBtn);
     await waitFor(() => {
       assert.equal(clipboardWrites.length, 1);
     });
     assert.equal(clipboardWrites[0], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
-
-    const copyDeliveryBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyDeliveryBtnEnabled.disabled, false);
-    fireEvent.click(copyDeliveryBtnEnabled);
     await waitFor(() => {
-      assert.equal(clipboardWrites.length, 2);
+      assert.equal(rowCopyBtn.getAttribute("aria-label"), "已复制");
     });
-    assert.equal(clipboardWrites[1], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
 
     fireEvent.click(mixedView.getByTestId("imagery-export-csv-btn"));
     await waitFor(() => {
@@ -2990,31 +2991,19 @@ test("Item 89 multi-page: copy path and CSV export load all pages unfiltered and
     );
 
     await waitFor(() => {
-      assert.ok(view.queryByTestId("imagery-copy-all-paths-btn") !== null);
+      assert.ok(view.queryByTestId("imagery-export-csv-btn") !== null);
     });
+    assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
     assert.deepEqual(fetchedPageIndices, [0]);
 
-    // Filter down to only failed items in the list UI — task-wide Copy path and CSV Export must ignore UI filter & page truncation.
+    // Filter down to only failed items in the list UI — task-wide CSV Export must ignore UI filter & page truncation.
     const filterInput = view.getByTestId("imagery-list-search-input") as HTMLInputElement;
     fireEvent.change(filterInput, { target: { value: "NO_SUCH_FILTER_MATCH" } });
 
-    const copyDeliveryBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
     const exportCsvBtn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
-    assert.equal(copyDeliveryBtn.disabled, false);
     assert.equal(exportCsvBtn.disabled, false);
 
-    // 1. Copy path checks both pages and copies the output folder once
-    fireEvent.click(copyDeliveryBtn);
-    await waitFor(() => {
-      assert.equal(clipboardWrites.length, 1);
-    });
-    assert.deepEqual(fetchedPageIndices, [0, 1]);
-    assert.equal(
-      clipboardWrites[0],
-      "/mnt/EXT_DRIVE",
-    );
-
-    // 2. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
+    // 1. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
     let gateResolve!: () => void;
     slowPage1Gate = new Promise<void>((resolve) => {
       gateResolve = resolve;
@@ -3056,18 +3045,11 @@ test("Item 89 multi-page: copy path and CSV export load all pages unfiltered and
     ]) {
       page1ResponseOverride = badOverride;
       const prevExports = exportCalls.length;
-      const prevClipboard = clipboardWrites.length;
       fireEvent.click(exportCsvBtn);
       await waitFor(() => {
         assert.ok(view.queryByTestId("imagery-csv-export-error") !== null);
       });
       assert.equal(exportCalls.length, prevExports);
-
-      fireEvent.click(copyDeliveryBtn);
-      await waitFor(() => {
-        assert.equal(copyDeliveryBtn.disabled, false);
-      });
-      assert.equal(clipboardWrites.length, prevClipboard);
     }
     page1ResponseOverride = null;
 
@@ -3098,33 +3080,6 @@ test("Item 89 multi-page: copy path and CSV export load all pages unfiltered and
     midExportResolve();
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(exportCalls.length, exportsBeforeBump);
-
-    let midCopyResolve!: () => void;
-    slowPage1Gate = new Promise<void>((resolve) => {
-      midCopyResolve = resolve;
-    });
-    const clipsBeforeBump = clipboardWrites.length;
-    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
-    await waitFor(() => {
-      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, true);
-    });
-    view.rerender(
-      <I18nProvider>
-        <TaskDetailView
-          task={{ ...multiPageTask, revision: 11 }}
-          onBack={() => {}}
-          onOpenFolder={() => {}}
-        />
-      </I18nProvider>,
-    );
-    await waitFor(() => {
-      const btn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-      assert.equal(btn.disabled, false);
-    });
-    slowPage1Gate = null;
-    midCopyResolve();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(clipboardWrites.length, clipsBeforeBump);
   } finally {
     Object.defineProperty(navigator, "clipboard", {
       configurable: true,
@@ -3244,11 +3199,7 @@ test("Item 89 multi-page: 1000-page safety cap fails closed without copying or e
     assert.equal(maxPageRequested, 999);
     assert.equal(exportCalls.length, 0);
 
-    // Copy path also fails closed without writing partial paths to clipboard
-    fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
-    await waitFor(() => {
-      assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, false);
-    });
+    assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
     assert.equal(clipboardWrites.length, 0);
   } finally {
     Object.defineProperty(navigator, "clipboard", {

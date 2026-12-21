@@ -138,6 +138,7 @@ export const downloads: Messages["downloads"] = {
     copyFailed: "Copy failed",
     copy: "Copy",
     copyPath: "Copy path",
+    copyFilePath: "Copy file path",
     outputDir: "Output folder",
     stitchModeLabel: "Synthesis mode",
     stitchL2MosaicMode: "L2 cross-frame seamless mosaic",

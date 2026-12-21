@@ -1123,50 +1123,10 @@ export function DownloadDestinationConfirmation({
           </div>
         )}
 
-        {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_orbit === true && (
-          <div className="mt-4 space-y-1.5 text-sm">
-            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
-              <Checkbox
-                checked={state.draft.acquisition.frozenParameters.download_orbit === true}
-                disabled={busy}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  dispatch({ type: "companion_orbit_changed", enabled });
-                }}
-              />
-              <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
-            </label>
-            <p className="text-xs text-muted-foreground break-all">
-              {t("panels.downloadDestination.sarscapeDirectory", { path: state.outputRoot.replace(/[\/]+$/, "") || t("panels.downloadDestination.selectedSlcDirectory") })}
-            </p>
-            <p className="text-xs text-muted-foreground">{t("panels.downloadDestination.orbitProgressNote")}</p>
-          </div>
-        )}
-
-        {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_gacos === true && (
-          <div className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3">
-            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
-              <Checkbox
-                data-testid="confirm-checkbox-gacos"
-                checked={state.draft.acquisition.frozenParameters.request_gacos === true}
-                disabled={busy}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  dispatch({ type: "companion_gacos_changed", enabled });
-                }}
-              />
-              <span>{t("panels.downloadDestination.companionGacosWithZtd", { label: t("panels.downloadDestination.companionGacos") })}</span>
-            </label>
-            <p className="text-xs text-muted-foreground">
-              {t("panels.downloadDestination.companionGacosNote")}
-            </p>
-          </div>
-        )}
-
         {showS1SafeReconstructToggle && (
           <div
             data-testid="confirm-s1-safe-section"
-            className="mt-3 space-y-2 text-sm border-t border-sp-line pt-3"
+            className="mt-4 space-y-2 text-sm border-t border-sp-line pt-3"
           >
             <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
               <Checkbox
@@ -1265,6 +1225,46 @@ export function DownloadDestinationConfirmation({
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_orbit === true && (
+          <div className={showS1SafeReconstructToggle ? "mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3" : "mt-4 space-y-1.5 text-sm"}>
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
+                checked={state.draft.acquisition.frozenParameters.download_orbit === true}
+                disabled={busy}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  dispatch({ type: "companion_orbit_changed", enabled });
+                }}
+              />
+              <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
+            </label>
+            <p className="text-xs text-muted-foreground break-all">
+              {t("panels.downloadDestination.sarscapeDirectory", { path: state.outputRoot.replace(/[\/]+$/, "") || t("panels.downloadDestination.selectedSlcDirectory") })}
+            </p>
+            <p className="text-xs text-muted-foreground">{t("panels.downloadDestination.orbitProgressNote")}</p>
+          </div>
+        )}
+
+        {showSentinel1Companions && state.draft.acquisition.frozenParameters.allow_companion_gacos === true && (
+          <div className="mt-3 space-y-1.5 text-sm border-t border-border/50 pt-3">
+            <label className="group flex w-full items-center gap-2.5 cursor-pointer py-0.5">
+              <Checkbox
+                data-testid="confirm-checkbox-gacos"
+                checked={state.draft.acquisition.frozenParameters.request_gacos === true}
+                disabled={busy}
+                onChange={(event) => {
+                  const enabled = event.target.checked;
+                  dispatch({ type: "companion_gacos_changed", enabled });
+                }}
+              />
+              <span>{t("panels.downloadDestination.companionGacosWithZtd", { label: t("panels.downloadDestination.companionGacos") })}</span>
+            </label>
+            <p className="text-xs text-muted-foreground">
+              {t("panels.downloadDestination.companionGacosNote")}
+            </p>
           </div>
         )}
 

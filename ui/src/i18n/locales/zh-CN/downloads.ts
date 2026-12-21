@@ -133,6 +133,7 @@ export const downloads = {
     copyFailed: "复制失败",
     copy: "复制",
     copyPath: "复制路径",
+    copyFilePath: "复制文件路径",
     outputDir: "保存目录",
     failureReason: "失败原因",
     productList: "产品清单 ({amount})",
