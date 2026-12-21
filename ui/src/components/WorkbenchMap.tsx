@@ -4205,7 +4205,7 @@ function WorkbenchMapComponent({
       // and preserve native page copies instead of splitting them again.
       preserveWorldCopy: !globeMode,
       aoiGeometry: aoiVisible ? (globeMode ? aoiGeometry : displayAoi) : null,
-      aoiBbox: aoiVisible && (globeMode || !aoiGeometry) ? aoiBbox : null,
+      aoiBbox: aoiVisible && (globeMode || !aoiGeometry) ? (aoiBbox ?? smokeAoiBbox) : null,
       scenes: !footprintsVisible ? [] : globeMode ? scenes : admittedSceneEntries.map(
         ({ scene, displayGeometry, displayFootprint }) => ({
           ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
@@ -4247,7 +4247,7 @@ function WorkbenchMapComponent({
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
     previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
     globeMode, displayAoi, admittedSceneEntries,
-    aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
+    aoiGeometry, aoiBbox, smokeAoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
     subsetFootprintGeometries, subsetPreviewGeometry, subsetPreviewImageBbox, subsetPreviewImageUrl, subsetEffectiveGeometries,

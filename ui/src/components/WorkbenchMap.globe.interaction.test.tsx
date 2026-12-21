@@ -27,7 +27,7 @@ import {
   resetGeeLayerStoreForTest,
   setGeeSwipeState,
 } from "../lib/geeCloudSuiteClient";
-import { configureUiSmoke, uiSmokeReportForTest } from "../lib/uiSmoke";
+import { configureUiSmoke, isUiSmokeMode, uiSmokeReportForTest } from "../lib/uiSmoke";
 import { SWIPE_LEFT_LAYER_ID, SWIPE_RIGHT_LAYER_ID } from "../lib/spatial/maplibreSwipeLayers";
 import type { Bbox } from "../lib/bridge";
 import { act, waitFor, within } from "@testing-library/react";
@@ -1595,21 +1595,67 @@ test("AOI vertex and midpoint drag-editing commits updated closed polygon rings 
 test("SharedMapLibreView emits ui_smoke map_width, map_height, and map_resized telemetry", async () => {
   const globe = fakeRuntime();
   const origRect = HTMLElement.prototype.getBoundingClientRect;
-  configureUiSmoke({ enabled: true });
+  configureUiSmoke(true);
   HTMLElement.prototype.getBoundingClientRect = function () {
     return { width: 920, height: 640, top: 0, left: 0, right: 920, bottom: 640, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
   };
   try {
-    render(<Harness globe={globe} />);
+    const view = render(
+      <div style={{ width: 920, height: 640 }}>
+        <WorkbenchMap
+          bbox={null}
+          aoiBbox={null}
+          aoiGeometry={null}
+          scenes={[]}
+          chrome="default"
+          declutter={false}
+          layerKey="cartoLight"
+          tiandituToken=""
+          drawMode="rect"
+          drawActive={false}
+          onLayerChange={() => {}}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+          globeToggleEnabled
+        />
+      </div>,
+    );
     await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+    await waitFor(() => assert.ok(globe.sources.has("ui-smoke-local-tile-error"), "smoke missing-tile source must mount"));
+    assert.ok(globe.layers.has("ui-smoke-local-tile-error"), "smoke missing-tile layer must mount");
+    const smokeSource = globe.sources.get("ui-smoke-local-tile-error") as any;
+    assert.deepEqual(smokeSource.tiles, ["./__insar_studio_ui_smoke_missing_tile__/{z}/{x}/{y}.png"]);
+    const smokeLayer = globe.layers.get("ui-smoke-local-tile-error") as any;
+    assert.equal(smokeLayer.paint["raster-opacity"], 0);
+    assert.equal(view.container.querySelector('[data-aoi-present="true"]') !== null, true);
+
+    act(() => {
+      globe.emit("error", { sourceId: "ui-smoke-local-tile-error" });
+    });
+    assert.equal(
+      view.container.querySelector('[data-map-status="external_tiles_failed"]'),
+      null,
+      "smoke local tile error must not mark baseTileRuntime failed",
+    );
+
     const report = uiSmokeReportForTest();
-    assert.equal(report.map_resized, true);
+    assert.equal(report.leaflet_initialized, true);
     assert.equal(report.map_width, 920);
     assert.equal(report.map_height, 640);
+    assert.equal(report.map_resized, true);
+    assert.equal(report.tile_error_handled, true);
+    assert.equal(report.aoi_overlay_rendered, true);
   } finally {
     HTMLElement.prototype.getBoundingClientRect = origRect;
-    configureUiSmoke({ enabled: false });
+    configureUiSmoke(false);
   }
+  assert.equal(isUiSmokeMode(), false);
 });
 
 test("Local PMTiles uses archive_id in protocol URL and local-pmtiles-fly-to triggers MapLibre fitBounds", async () => {
