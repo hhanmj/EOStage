@@ -1750,10 +1750,32 @@ impl ProductionDownloadWorker {
             return nisar_v2_budget_migration_failure(&work, destination, failure, &control);
         }
         control.complete_nisar_budget_migration();
+        // Acquire the process-wide exclusive Bhoonidhi execution permit before
+        // resolver auth/probing and hold it through planning & science transfer
+        // so scheduler workers and detached L2 external jobs (`geodata_tools`)
+        // never authenticate or stream concurrently against Bhoonidhi APISIX.
+        // Non-Bhoonidhi providers never touch this gate.
+        let _bhoonidhi_permit = if work.item.provider_id
+            == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        {
+            let cancelled = || control.is_cancelled() || control.is_paused();
+            let shutting_down = || authority.is_stopping();
+            match crate::asset_resolver::bhoonidhi::acquire_bhoonidhi_execution_permit_with_shutdown(
+                &cancelled,
+                &shutting_down,
+            ) {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    return nisar_v2_stopped_result(&work, destination, &control);
+                }
+            }
+        } else {
+            None
+        };
         let asset = match self
             .resolver_runtime_for_use()
             .resolve_for_nisar_remote_subset(&work.item, &|| {
-                control.is_cancelled() || control.is_paused()
+                control.is_cancelled() || control.is_paused() || authority.is_stopping()
             }) {
             Ok(asset) => asset,
             Err(error) if nisar_v2_resolver_error_is_lifecycle_stop(&error) => {

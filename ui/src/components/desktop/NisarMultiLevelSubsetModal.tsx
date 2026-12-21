@@ -34,11 +34,17 @@ import {
   TEMPORARY_DOWNLOAD_PATH_ERROR_ZH,
 } from "@/lib/storagePathValidation";
 import { shouldShowResetToDefaultDir } from "@/lib/lastDownloadDir";
-import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
+import {
+  extractValidatedCanonicalNisarId,
+  groupSamePassAdjacentFramesWithAmbiguities,
+  resolveCanonicalNisarGranuleId,
+} from "@/lib/nisarMultiframe";
 import type { SceneRow } from "@/shell/api/types";
 
 export interface NisarBackgroundSubsetRequest {
   scene: SceneRow;
+  /** Validated canonical NISAR granule stem (query/fragment stripped, separate from opaque Store `scene.scene_id`). */
+  canonicalSceneId?: string;
   url: string;
   productLevel: string;
   band: "L" | "S";
@@ -517,12 +523,17 @@ export function NisarMultiLevelSubsetModal({
   const [mosaicAdjacentFrames, setMosaicAdjacentFrames] = useState(true);
   const [openMultiframeTooltip, setOpenMultiframeTooltip] = useState<"l2" | "rslc" | null>(null);
 
-  const adjacentFrameGroups = useMemo(() => {
+  const { groups: adjacentFrameGroups, ambiguousSlots: ambiguousFrameSlots } = useMemo(() => {
     const candidateIds = scenes
-      .map((sc) => sc.scene_id || sc.product_id || "")
+      .map((sc) => resolveCanonicalNisarGranuleId(sc))
       .filter((id) => id.length > 0);
-    return groupSamePassAdjacentFrames(candidateIds);
+    return groupSamePassAdjacentFramesWithAmbiguities(candidateIds);
   }, [scenes]);
+  const ambiguousFrameSummaryLabel = useMemo(() => {
+    return ambiguousFrameSlots
+      .map((slot) => `T${String(slot.track).padStart(3, "0")}_${slot.direction}_F${String(slot.frame).padStart(3, "0")}`)
+      .join(" / ");
+  }, [ambiguousFrameSlots]);
   const hasAdjacentGroups = adjacentFrameGroups.length > 0;
   const hasL2MosaicGroups = useMemo(
     () => adjacentFrameGroups.some((group) => group.canSeamlessMosaic),
@@ -582,11 +593,12 @@ export function NisarMultiLevelSubsetModal({
     for (const sc of scenes) {
       const meta = (sc.native_metadata || {}) as Record<string, unknown>;
       const rawSize = Number(meta.size_bytes ?? meta.file_size ?? sc.file_size_remote ?? 0);
+      const canonicalId = resolveCanonicalNisarGranuleId(sc);
       const isSsarScene =
         band === "S" ||
         String(meta.product_family ?? "").toUpperCase().includes("SSAR") ||
         String(sc.dataset ?? "").toLowerCase().includes("ssar") ||
-        String(sc.scene_id ?? "").toUpperCase().includes("NISAR_S");
+        canonicalId.toUpperCase().includes("NISAR_S");
       const sceneDefaultFull =
         level === "RSLC" && isSsarScene ? DEFAULT_SSAR_RSLC_FULL_BYTES : defaultFull;
       const sceneFull = Number.isFinite(rawSize) && rawSize > 1_000_000 ? rawSize : sceneDefaultFull;
@@ -913,8 +925,10 @@ export function NisarMultiLevelSubsetModal({
           sceneEstimates: { [sc.scene_id]: estSceneBytes },
         });
       }
+      const canonicalSceneId = extractValidatedCanonicalNisarId(sc) ?? undefined;
       requests.push({
         scene: sc,
+        canonicalSceneId,
         url,
         productLevel: level,
         band,
@@ -1311,6 +1325,19 @@ export function NisarMultiLevelSubsetModal({
                     </span>
                   </span>
                 </label>
+              </div>
+            )}
+            {ambiguousFrameSlots.length > 0 && (
+              <div
+                data-testid="nisar-multiframe-ambiguous-warning"
+                className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 flex items-start gap-2 text-xs text-sp-text"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                <span className="min-w-0 flex-1">
+                  {t("panels.nisarMultiframe.ambiguousDuplicateWarning", {
+                    frames: ambiguousFrameSummaryLabel,
+                  })}
+                </span>
               </div>
             )}
             {hasAdjacentGroups && !hasL2MosaicGroups && hasRslcConcatGroups && (

@@ -878,11 +878,15 @@ impl ApplicationService {
         });
     }
 
-    /// True when the visible background task row was cancelled/stopped by the
-    /// user — the background job checks this before starting a transfer and
-    /// before finalizing so a Download Center cancel is never bypassed.
+    /// True when the visible background task row was cancelled/paused by the
+    /// user OR when the application is shutting down — background jobs check
+    /// this before starting a transfer, during Bhoonidhi permit/cooldown waits,
+    /// and before finalizing so cancel and shutdown are never bypassed.
     pub fn pending_external_download_task_cancelled(&self, task_id: &str) -> bool {
-        self.with_business_runtime(|runtime| {
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        match self.with_business_runtime(|runtime| {
             let store = runtime
                 .store
                 .lock()
@@ -897,8 +901,11 @@ impl ApplicationService {
                         TaskLifecycleStatus::Cancelled | TaskLifecycleStatus::Paused
                     )
                 }))
-        })
-        .unwrap_or(false)
+        }) {
+            Ok(stopped) => stopped,
+            Err(ApplicationServiceError::ShuttingDown) => true,
+            Err(_) => false,
+        }
     }
 
     /// Install (or replace) the host callback that re-arms the RSLC concat watcher
@@ -1874,5 +1881,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_external_download_task_cancelled_returns_true_on_shutdown() {
+        let service =
+            crate::ApplicationService::new(crate::ApplicationServiceConfig::liveness_only());
+        assert!(!service.pending_external_download_task_cancelled("nonexistent-task"));
+        service.shutdown().expect("shutdown succeeds");
+        assert!(
+            service.pending_external_download_task_cancelled("nonexistent-task"),
+            "shutdown must immediately signal cancellation so Bhoonidhi cooldown waits exit"
+        );
     }
 }

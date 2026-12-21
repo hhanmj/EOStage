@@ -4,8 +4,13 @@ import test from "node:test";
 import {
   canonicalNisarConcatFilename,
   canonicalNisarMosaicFilename,
+  extractValidatedCanonicalNisarId,
+  findAmbiguousNisarFrameSlots,
   groupSamePassAdjacentFrames,
+  groupSamePassAdjacentFramesWithAmbiguities,
+  normalizeCanonicalNisarId,
   parseNisarGranuleTokens,
+  resolveCanonicalNisarGranuleId,
 } from "./nisarMultiframe.ts";
 
 test("parseNisarGranuleTokens handles L-band and S-band granules", () => {
@@ -80,4 +85,90 @@ test("groupSamePassAdjacentFrames enables along-track concat for L1 RSLC and man
   assert.equal(rgroups.length, 1);
   assert.equal(rgroups[0].canSeamlessMosaic, false);
   assert.equal(rgroups[0].canAlongTrackConcat, false);
+});
+
+test("bandwidth mismatch and ambiguous duplicate frames are strictly rejected for live S-Band IDs", () => {
+  const f74_3700 =
+    "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+  const f75_3700 =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131529_P00500_M_P_I_001";
+  const f75_3700_v2 =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131529_P00501_M_P_I_001";
+  const f75_2500 =
+    "NISAR_S1_PR_RSLC_032_077_D_075_2500_CRNA_A_20261005T131530_20261005T131600_P00500_M_P_I_001";
+  const f76_2500 =
+    "NISAR_S1_PR_RSLC_032_077_D_076_2500_CRNA_A_20261005T131557_20261005T131626_P00500_M_F_I_001";
+
+  // Mismatched bandwidth pair cannot group.
+  assert.equal(groupSamePassAdjacentFrames([f74_3700, f75_2500]).length, 0);
+
+  // Full bandwidth transition splits cleanly into two groups.
+  const split = groupSamePassAdjacentFramesWithAmbiguities([
+    f74_3700,
+    f75_2500,
+    f75_3700,
+    f76_2500,
+  ]);
+  assert.equal(split.ambiguousSlots.length, 0);
+  assert.equal(split.groups.length, 2);
+  assert.deepEqual(split.groups[0].frames, [75, 76]);
+  assert.equal(split.groups[0].bandwidthOrMode, "2500");
+  assert.deepEqual(split.groups[1].frames, [74, 75]);
+  assert.equal(split.groups[1].bandwidthOrMode, "3700");
+
+  // Exact duplicate stem deduplicates cleanly.
+  const exact = groupSamePassAdjacentFramesWithAmbiguities([
+    f74_3700,
+    f75_3700,
+    `${f75_3700}.h5`,
+  ]);
+  assert.equal(exact.ambiguousSlots.length, 0);
+  assert.equal(exact.groups.length, 1);
+
+  // Distinct conflicting versions on frame 75 are flagged and excluded.
+  const conflict = groupSamePassAdjacentFramesWithAmbiguities([
+    f74_3700,
+    f75_3700,
+    f75_3700_v2,
+  ]);
+  assert.equal(conflict.groups.length, 0);
+  assert.equal(conflict.ambiguousSlots.length, 1);
+  assert.equal(conflict.ambiguousSlots[0].frame, 75);
+  assert.equal(findAmbiguousNisarFrameSlots([f74_3700, f75_3700, f75_3700_v2]).length, 1);
+});
+
+test("normalizeCanonicalNisarId and resolveCanonicalNisarGranuleId unwrap Bhoonidhi S-Band IDs", () => {
+  const bare =
+    "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+  assert.equal(normalizeCanonicalNisarId(`bhoonidhi:${bare}`), bare);
+  assert.equal(normalizeCanonicalNisarId(`isro.nrsc.bhoonidhi/${bare}.zip`), bare);
+  assert.equal(
+    resolveCanonicalNisarGranuleId({
+      scene_id: "opaque-bhoonidhi-item-001",
+      native_metadata: { properties: { ID: `bhoonidhi:${bare}` } },
+    }),
+    bare,
+  );
+  assert.equal(
+    resolveCanonicalNisarGranuleId({
+      scene_id: "opaque-bhoonidhi-item-002",
+      product_id: `isro.nrsc.bhoonidhi/${bare}_SUBSET.h5`,
+    }),
+    bare,
+  );
+  // URL query strings & fragments are stripped and never parsed or leaked.
+  assert.equal(
+    extractValidatedCanonicalNisarId({
+      scene_id: "bhoonidhi-opaque-003",
+      assets: [{ url: `https://bhoonidhi.nrsc.gov.in/stac/${bare}.h5?token=SECRET#frag` }],
+    }),
+    bare,
+  );
+  assert.equal(
+    extractValidatedCanonicalNisarId({
+      scene_id: "bhoonidhi-opaque-004",
+      assets: [{ url: `https://bhoonidhi.nrsc.gov.in/download?id=${bare}&token=SECRET` }],
+    }),
+    null,
+  );
 });

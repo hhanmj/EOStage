@@ -653,6 +653,7 @@ layerManagerGeodataMosaic: "瓦片拼接成果",
     detectedEnabled: "已检测到 {count} 组相邻帧（{summary}）· {filename}",
     detectedDisabled: "已检测到 {count} 组相邻帧（{summary}）· 保留独立 _SUBSET.h5",
     l1Banner: "检测到同过境跨 Frame 组（{summary}），将按过境归组裁剪并附带 multiframe_manifest.json。",
+    ambiguousDuplicateWarning: "检测到重复冲突帧号（{frames}），已拒绝自动选取并跳过该帧拼接；请仅保留唯一版本后重试。",
   },
   mapAttribution: {
     tianditu: "天地图",

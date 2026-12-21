@@ -28318,11 +28318,13 @@ pub fn execute_open_geodata_query_with_progress(
                 datasets,
                 estimated_subset_bytes: None,
                 frequencies,
+                canonical_scene_id: None,
             };
             let subset_opts = insar_download::nisar_multilevel_subset::NisarMultilevelRuntimeOptions {
                 proxy_policy: Some(channel_proxy_policy_for_app_dir(app_data_dir, &sub_req.url)),
                 stall_timeout: None,
                 on_progress: None,
+                shutting_down: None,
             };
             if tool_name_eq(req, "preflight") {
                 let pre = insar_download::nisar_multilevel_subset::preflight_remote_nisar_subset_with_options(
@@ -29406,6 +29408,7 @@ pub fn submit_nisar_subset_download_background(
             return;
         }
         let service_for_cancel = service.clone();
+        let service_for_shutdown = service.clone();
         let task_id_for_cancel = pending_task_id_for_job.clone();
         let nisar_channel = reqwest::Url::parse(&request.url)
             .ok()
@@ -29432,6 +29435,9 @@ pub fn submit_nisar_subset_download_background(
                     let _ = progress_app.emit("nisar:subset-progress", payload);
                 },
             )),
+            shutting_down: Some(std::sync::Arc::new(move || {
+                service_for_shutdown.is_shutting_down()
+            })),
         };
         let result =
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
@@ -29651,19 +29657,22 @@ pub fn submit_nisar_subset_download_batch_background(
         let mut completed_paths = Vec::new();
         let mut completed_by_granule =
             std::collections::BTreeMap::<String, std::path::PathBuf>::new();
-        // Hold items belonging to L2 mosaic groups unsettled until mosaicking finishes so
-        // `finalize_pending_external_download_batch` persists the durable mosaic destination
-        // path in the Download Center store BEFORE deleting temporary constituent files!
+        // Hold items belonging to L2 mosaic / RSLC concat groups unsettled until
+        // synthesis finishes so `finalize_pending_external_download_batch`
+        // persists the durable destination path in the Download Center store
+        // BEFORE deleting temporary constituent files! Resolve validated
+        // canonical NISAR IDs separately from opaque Store `granule_id`s.
         let mosaic_member_ids: std::collections::BTreeSet<String> =
             if mosaic_adjacent_frames || concat_adjacent_rslc_frames {
-                let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
-                insar_core::group_same_pass_adjacent_frames(&all_ids)
+                let resolved = resolve_multiframe_request_ids(&requests);
+                insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids)
                     .into_iter()
                     .filter(|g| {
                         (g.can_seamless_mosaic && mosaic_adjacent_frames)
                             || (g.can_along_track_concat && concat_adjacent_rslc_frames)
                     })
                     .flat_map(|g| g.member_ids)
+                    .filter_map(|cid| resolved.store_id_by_canonical.get(&cid).cloned())
                     .collect()
             } else {
                 std::collections::BTreeSet::new()
@@ -29685,6 +29694,7 @@ pub fn submit_nisar_subset_download_batch_background(
                 continue;
             }
             let cancel_service = service_for_cancel.clone();
+            let shutdown_service = service_for_cancel.clone();
             let cancel_task = task_id_for_job.clone();
             let nisar_channel = reqwest::Url::parse(&request.url)
                 .ok()
@@ -29712,6 +29722,9 @@ pub fn submit_nisar_subset_download_batch_background(
                             let _ = progress_app.emit("nisar:subset-progress", payload);
                         },
                     )),
+                    shutting_down: Some(std::sync::Arc::new(move || {
+                        shutdown_service.is_shutting_down()
+                    })),
                 };
             match insar_download::nisar_multilevel_subset::execute_remote_nisar_subset_with_options(
                 request,
@@ -29866,6 +29879,57 @@ type PreparedNisarMultiframe = (
     bool,
 );
 
+struct ResolvedMultiframeRequestIds {
+    canonical_ids: Vec<String>,
+    store_id_by_canonical: std::collections::BTreeMap<String, String>,
+}
+
+/// Resolves validated canonical NISAR granule IDs separately from opaque Store
+/// `granule_id`s. Rejects query-polluted or malformed strings, never reads URL
+/// query parameters, and drops conflicting opaque-ID -> canonical-ID collisions
+/// instead of silently picking one.
+fn resolve_multiframe_request_ids(
+    requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
+) -> ResolvedMultiframeRequestIds {
+    let mut candidate_by_index: Vec<Option<String>> = Vec::with_capacity(requests.len());
+    let mut store_ids_by_canonical =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    for req in requests {
+        let canonical = req
+            .canonical_scene_id
+            .as_deref()
+            .and_then(insar_core::validate_canonical_nisar_id)
+            .or_else(|| insar_core::validate_canonical_nisar_id(&req.granule_id));
+        if let Some(ref cid) = canonical {
+            store_ids_by_canonical
+                .entry(cid.clone())
+                .or_default()
+                .insert(req.granule_id.clone());
+        }
+        candidate_by_index.push(canonical);
+    }
+    let mut canonical_ids = Vec::with_capacity(requests.len());
+    let mut store_id_by_canonical = std::collections::BTreeMap::<String, String>::new();
+    for (req, cid_opt) in requests.iter().zip(candidate_by_index) {
+        let Some(cid) = cid_opt else {
+            continue;
+        };
+        let owners = store_ids_by_canonical.get(&cid);
+        if owners.is_some_and(|set| set.len() == 1)
+            && store_id_by_canonical
+                .entry(cid.clone())
+                .or_insert_with(|| req.granule_id.clone())
+                == &req.granule_id
+        {
+            canonical_ids.push(cid);
+        }
+    }
+    ResolvedMultiframeRequestIds {
+        canonical_ids,
+        store_id_by_canonical,
+    }
+}
+
 fn prepare_nisar_batch_multiframe(
     task_id: &str,
     requests: &[insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest],
@@ -29881,8 +29945,8 @@ fn prepare_nisar_batch_multiframe(
             false,
         );
     }
-    let all_ids: Vec<String> = requests.iter().map(|r| r.granule_id.clone()).collect();
-    let groups = insar_core::group_same_pass_adjacent_frames(&all_ids);
+    let resolved = resolve_multiframe_request_ids(requests);
+    let groups = insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids);
     if groups.is_empty() {
         return (
             std::collections::BTreeMap::new(),
@@ -29899,20 +29963,27 @@ fn prepare_nisar_batch_multiframe(
     let mut mosaic_events: Vec<serde_json::Value> = Vec::new();
 
     for group in groups {
-        let member_paths: Vec<Option<&std::path::PathBuf>> = group
+        let member_store_ids: Vec<&String> = group
             .member_ids
             .iter()
-            .map(|gid| completed_by_granule.get(gid))
+            .filter_map(|cid| resolved.store_id_by_canonical.get(cid))
+            .collect();
+        if member_store_ids.len() != group.member_ids.len() {
+            continue;
+        }
+        let member_paths: Vec<Option<&std::path::PathBuf>> = member_store_ids
+            .iter()
+            .map(|store_id| completed_by_granule.get(*store_id))
             .collect();
         let all_completed = member_paths.iter().all(Option::is_some);
         let mut members = Vec::with_capacity(group.member_ids.len());
-        for (idx, gid) in group.member_ids.iter().enumerate() {
+        for (idx, cid) in group.member_ids.iter().enumerate() {
             let output_file = member_paths[idx]
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .map(ToOwned::to_owned);
             members.push(insar_core::NisarMultiframeManifestMember {
-                granule_id: gid.clone(),
+                granule_id: cid.clone(),
                 frame: group.frames[idx],
                 output_file,
             });
@@ -29936,9 +30007,9 @@ fn prepare_nisar_batch_multiframe(
                 };
                 match insar_download::nisar_l2_mosaic::execute_nisar_l2_mosaic(&mosaic_req) {
                     Ok(mosaic_res) => {
-                        for gid in &group.member_ids {
+                        for store_id in &member_store_ids {
                             mosaic_dest_by_granule
-                                .insert(gid.clone(), mosaic_res.output_path.clone());
+                                .insert((*store_id).clone(), mosaic_res.output_path.clone());
                         }
                         pending_cleanup.push((
                             mosaic_res.output_path.clone(),
@@ -30044,9 +30115,9 @@ fn prepare_nisar_batch_multiframe(
                 };
                 match insar_download::nisar_rslc_concat::execute_nisar_rslc_concat(&concat_req) {
                     Ok(concat_res) => {
-                        for gid in &group.member_ids {
+                        for store_id in &member_store_ids {
                             mosaic_dest_by_granule
-                                .insert(gid.clone(), concat_res.output_path.clone());
+                                .insert((*store_id).clone(), concat_res.output_path.clone());
                         }
                         pending_cleanup.push((
                             concat_res.output_path.clone(),
@@ -49275,6 +49346,73 @@ mod raster_probe_source_tests {
     }
 
     #[test]
+    fn opaque_scene_ids_with_canonical_scene_id_resolve_multiframe_and_strip_query() {
+        let c11 = "NISAR_S2_UR_GCOV_038_127_A_011_3700_DHNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+        let c12 = "NISAR_S2_UR_GCOV_038_127_A_012_3700_DHNA_A_20261219T235344_20261219T235421_P00500_N_F_I_001";
+        let make_req = |store_id: &str, canonical: Option<&str>| {
+            insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest {
+                url: "https://bhoonidhi-api.nrsc.gov.in/download?token=DO_NOT_LEAK".to_owned(),
+                granule_id: store_id.to_owned(),
+                product_level: "GCOV".to_owned(),
+                band: "S".to_owned(),
+                bbox_wgs84: [74.0, 18.0, 76.0, 20.0],
+                output_dir: PathBuf::from("/tmp/eostage-opaque-multiframe-test"),
+                frequency: Some("A".to_owned()),
+                frequencies: Some(vec!["A".to_owned()]),
+                datasets: None,
+                estimated_subset_bytes: Some(1_024),
+                canonical_scene_id: canonical.map(ToOwned::to_owned),
+            }
+        };
+
+        // Opaque Store IDs paired with validated canonical_scene_id (with query stripped)
+        // resolve cleanly and preserve Store ID mapping.
+        let r1 = make_req(
+            "bhoonidhi-opaque-011",
+            Some(&format!(
+                "https://bhoonidhi.nrsc.gov.in/stac/{c11}.h5?token=SUPER_SECRET"
+            )),
+        );
+        let r2 = make_req("bhoonidhi-opaque-012", Some(c12));
+        let resolved = resolve_multiframe_request_ids(&[r1, r2]);
+        let groups = insar_core::group_same_pass_adjacent_frames(&resolved.canonical_ids);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].frames, vec![11, 12]);
+        assert!(groups[0].can_seamless_mosaic);
+        assert!(!groups[0].canonical_mosaic_filename.contains("SECRET"));
+        assert!(!groups[0].canonical_mosaic_filename.contains('?'));
+        assert_eq!(
+            resolved.store_id_by_canonical.get(c11).map(String::as_str),
+            Some("bhoonidhi-opaque-011")
+        );
+        assert_eq!(
+            resolved.store_id_by_canonical.get(c12).map(String::as_str),
+            Some("bhoonidhi-opaque-012")
+        );
+
+        // Query-only canonical_scene_id MUST NOT be parsed or trusted.
+        let r_query_only = make_req(
+            "bhoonidhi-opaque-q11",
+            Some(&format!(
+                "https://bhoonidhi.nrsc.gov.in/download?id={c11}&token=SECRET"
+            )),
+        );
+        let r_query_only_2 = make_req("bhoonidhi-opaque-q12", Some(c12));
+        let resolved_q = resolve_multiframe_request_ids(&[r_query_only, r_query_only_2]);
+        assert!(insar_core::group_same_pass_adjacent_frames(&resolved_q.canonical_ids).is_empty());
+
+        // Two distinct opaque Store IDs claiming the same canonical stem are rejected
+        // instead of silently picking one.
+        let r_dup_a = make_req("bhoonidhi-opaque-012-a", Some(c12));
+        let r_dup_b = make_req("bhoonidhi-opaque-012-b", Some(c12));
+        let r_lead = make_req("bhoonidhi-opaque-011", Some(c11));
+        let resolved_dup = resolve_multiframe_request_ids(&[r_lead, r_dup_a, r_dup_b]);
+        assert!(
+            insar_core::group_same_pass_adjacent_frames(&resolved_dup.canonical_ids).is_empty()
+        );
+    }
+
+    #[test]
     fn nisar_rslc_concat_dedup_key_and_v2_finalize_fallback_and_store_update() {
         let base_req = insar_download::nisar_multilevel_subset::NisarMultilevelSubsetRequest {
             url: "https://datapool.asf.alaska.edu/RSLC/NISAR_L1_PR_RSLC_038_038_A_165_2005_DHDH_A_20261213T211105_20261213T211140_P05036_N_F_J_001.h5".to_owned(),
@@ -49287,6 +49425,7 @@ mod raster_probe_source_tests {
             frequencies: Some(vec!["A".to_owned()]),
             datasets: None,
             estimated_subset_bytes: Some(1_024),
+            canonical_scene_id: None,
         };
         let key_off = nisar_batch_item_dedup_cache_key(&base_req, false, false).unwrap();
         let key_on = nisar_batch_item_dedup_cache_key(&base_req, false, true).unwrap();
