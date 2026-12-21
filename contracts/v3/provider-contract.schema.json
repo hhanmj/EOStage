@@ -1773,6 +1773,8 @@
         "nisar_product_types": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
         "nisar_product_types_complete": { "type": "boolean", "default": false },
         "is_burst_task": { "type": "boolean", "default": false },
+        "burst_logical_count": { "type": ["integer", "null"], "minimum": 0, "default": null },
+        "burst_completed_count": { "type": ["integer", "null"], "minimum": 0, "default": null },
         "nisar_frequencies": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
         "nisar_polarizations": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },
         "orbit_directions": { "$ref": "#/$defs/TaskCardSummaryValueList", "x-insar-nullable": true, "default": null },

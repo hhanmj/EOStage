@@ -1,3 +1,4 @@
+import { isOrbitTaskRecord } from "../../shell/api/orbitTask.ts";
 import { t } from "../../i18n/index.ts";
 import { classifyTaskDomain } from "./taskTaxonomy.ts";
 import type {
@@ -601,13 +602,13 @@ export function taskDataTypeKey(
   task: NisarTaskClassificationInput | null | undefined
 ): string {
   if (!task) return "builtin:other";
+  if (isOrbitTaskRecord(task)) return "builtin:precise_orbit";
   const rawDataset = (task.dataset || "").trim();
   const dataset = rawDataset === "—" || rawDataset === "-" || rawDataset === "--" ? "" : rawDataset;
   const name = (task.name || "").trim();
   const taskType = (task.task_type || "").trim().toLowerCase();
   const providerLower = (task.provider || "").trim().toLowerCase();
   const sourceProviderLower = (task.source_provider_id || "").trim().toLowerCase();
-  const auxKindLower = (task.auxiliary_kind || "").trim().toLowerCase();
 
   if (
     task.category === "dem_convert" ||
@@ -628,13 +629,14 @@ export function taskDataTypeKey(
   if (
     providerLower.includes("orbit") ||
     sourceProviderLower.includes("orbit") ||
-    auxKindLower === "aux_poeorb" ||
-    auxKindLower === "aux_resorb" ||
-    taskType === "orbit" ||
     dataset.toLowerCase().includes("orbit") ||
-    name.includes("精密轨道")
+    dataset.toLowerCase() === "poeorb" ||
+    dataset.toLowerCase() === "resorb" ||
+    name.includes("精密轨道") ||
+    name.includes("精密軌道") ||
+    name.toLowerCase().includes("precise orbit")
   ) {
-    return "精密轨道 POEORB";
+    return "builtin:precise_orbit";
   }
 
   if (isNisarRadarTask(task)) {
@@ -865,6 +867,7 @@ export function taskDataTypeKey(
 
 export function taskDataTypeLabel(typeKey: string): string {
   if (typeKey === "builtin:dem_convert") return t("downloads.filter.dem");
+  if (typeKey === "builtin:precise_orbit") return t("downloads.filter.preciseOrbit");
   if (typeKey === "builtin:gem_active_faults") return t("downloads.filter.gemActiveFaults");
   if (typeKey === "builtin:other") return t("downloads.filter.other");
   return typeKey;
@@ -875,6 +878,7 @@ export function isSentinel1BurstTask(
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): boolean {
   if (!task) return false;
+  if (isOrbitTaskRecord(task)) return false;
   if (task.card_summary?.is_burst_task) return true;
   const dsUpper = (task.dataset || "").trim().toUpperCase();
   const taskTypeLower = (task.task_type || "").trim().toLowerCase();
@@ -1204,6 +1208,8 @@ export function computeBurstDisplayCounts(input: {
   rawSceneItems: readonly TaskSceneItem[] | null | undefined;
   groupedSceneItems: readonly TaskSceneItem[] | null | undefined;
   hiddenCount: number;
+  burstLogicalCount?: number | null;
+  burstCompletedCount?: number | null;
 }): { done: number; total: number; unit: "scenes" | "files" } {
   const {
     itemsCount,
@@ -1215,6 +1221,8 @@ export function computeBurstDisplayCounts(input: {
     rawSceneItems,
     groupedSceneItems,
     hiddenCount,
+    burstLogicalCount,
+    burstCompletedCount,
   } = input;
   const fallbackDone =
     typeof completedItemsCount === "number"
@@ -1222,6 +1230,16 @@ export function computeBurstDisplayCounts(input: {
       : taskStatus === "completed"
         ? itemsCount
         : 0;
+  if (isOrbitTask) return { done: fallbackDone, total: itemsCount, unit: "files" };
+  const hasLoadedFullPage =
+    isBurstTask &&
+    Boolean(
+      rawSceneItems &&
+        groupedSceneItems &&
+        rawSceneItems.length > 0 &&
+        rawSceneItems.length >= itemsCount &&
+        hiddenCount <= 0,
+    );
   const hasGroupedPairs =
     isBurstTask &&
     Boolean(
@@ -1230,20 +1248,41 @@ export function computeBurstDisplayCounts(input: {
         rawSceneItems.length > 0 &&
         groupedSceneItems.length < rawSceneItems.length,
     );
-  if (!hasGroupedPairs) {
-    return {
-      done: fallbackDone,
-      total: itemsCount,
-      unit: itemsUnit === "files" || isOrbitTask ? "files" : "scenes",
-    };
-  }
-  const pageCoversFullTask =
-    rawSceneItems!.length >= itemsCount && hiddenCount <= 0;
-  if (pageCoversFullTask) {
+  if (hasLoadedFullPage && hasGroupedPairs) {
     return {
       done: groupedSceneItems!.filter((item) => item.status === "completed").length,
       total: groupedSceneItems!.length,
       unit: "scenes",
+    };
+  }
+  if (isBurstTask && typeof burstLogicalCount === "number" && burstLogicalCount > 0) {
+    if (taskStatus === "completed") {
+      return {
+        done: burstLogicalCount,
+        total: burstLogicalCount,
+        unit: "scenes",
+      };
+    }
+    if (typeof burstCompletedCount === "number" && burstCompletedCount >= 0) {
+      return {
+        done: Math.min(burstCompletedCount, burstLogicalCount),
+        total: burstLogicalCount,
+        unit: "scenes",
+      };
+    }
+    if (hasLoadedFullPage) {
+      return {
+        done: groupedSceneItems!.filter((item) => item.status === "completed").length,
+        total: groupedSceneItems!.length,
+        unit: "scenes",
+      };
+    }
+  }
+  if (!hasGroupedPairs) {
+    return {
+      done: fallbackDone,
+      total: itemsCount,
+      unit: itemsUnit === "files" ? "files" : "scenes",
     };
   }
   // Multi-page task: never clamp total to page-0 length and never estimate
@@ -1271,6 +1310,16 @@ export function taskProductBadgeMeta(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): { label: string; isSubset: boolean; modeLabel: string | null } {
+  const typeKey = taskDataTypeKey(task);
+  if (typeKey === "builtin:precise_orbit") {
+    const auxUpper = (task?.auxiliary_kind || "").trim().toUpperCase();
+    const dsUpper = (task?.dataset || "").trim().toUpperCase();
+    return {
+      label: auxUpper === "AUX_RESORB" || dsUpper === "RESORB" ? "RESORB" : "POEORB",
+      isSubset: false,
+      modeLabel: null,
+    };
+  }
   const nisarMeta = nisarTaskHierarchyMeta(task, extraItems);
   if (nisarMeta) {
     return {
@@ -1286,7 +1335,7 @@ export function taskProductBadgeMeta(
       modeLabel: null,
     };
   }
-  const baseLabel = taskDataTypeLabel(taskDataTypeKey(task));
+  const baseLabel = taskDataTypeLabel(typeKey);
   return {
     label: baseLabel,
     isSubset: false,
@@ -1297,55 +1346,55 @@ export function taskProductBadgeMeta(
 const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   COP30: "Copernicus DEM 30m (GLO-30)",
   COP90: "Copernicus DEM 90m (GLO-90)",
-  FABDEM: "FABDEM 30m 去林冠地面高程",
-  NASADEM: "NASADEM 30m 全球高程",
-  SRTMGL1: "SRTM GL1 30m 高程",
-  SRTM_GL1: "SRTM GL1 30m 高程",
-  SRTM_GL1_ELLIPSOIDAL: "SRTM GL1 椭球高 (30m)",
-  SRTMGL3: "SRTM GL3 90m 高程",
-  SRTM_GL3: "SRTM GL3 90m 高程",
+  get FABDEM() { return t("downloads.datasetNames.FABDEM"); },
+  get NASADEM() { return t("downloads.datasetNames.NASADEM"); },
+  get SRTMGL1() { return t("downloads.datasetNames.SRTMGL1"); },
+  get SRTM_GL1() { return t("downloads.datasetNames.SRTMGL1"); },
+  get SRTM_GL1_ELLIPSOIDAL() { return t("downloads.datasetNames.SRTM_GL1_ELLIPSOIDAL"); },
+  get SRTMGL3() { return t("downloads.datasetNames.SRTMGL3"); },
+  get SRTM_GL3() { return t("downloads.datasetNames.SRTMGL3"); },
   AW3D30: "ALOS World 3D 30m (AW3D30)",
-  AW3D30_ELLIPSOIDAL: "ALOS World 3D 椭球高 (AW3D30)",
+  get AW3D30_ELLIPSOIDAL() { return t("downloads.datasetNames.AW3D30_ELLIPSOIDAL"); },
   ASTER_GDEM: "ASTER GDEM v3 30m",
   ASTER_GDEM_V3: "ASTER GDEM v3 30m",
   ASTGTM: "ASTER GDEM v3 30m",
-  GEM15: "GEM-15 全球高程 (15m)",
-  GEM15_DTM: "GEM-15 DTM 地形高程 (15m)",
-  GEM15_DSM: "GEM-15 DSM 地表高程 (15m)",
+  get GEM15() { return t("downloads.datasetNames.GEM15"); },
+  get GEM15_DTM() { return t("downloads.datasetNames.GEM15_DTM"); },
+  get GEM15_DSM() { return t("downloads.datasetNames.GEM15_DSM"); },
   NISAR_DEM: "NISAR Copernicus DEM",
-  GEBCO_2026: "GEBCO 2026 全球海洋水深地形",
-  NOAA_ETOPO_2022: "NOAA ETOPO 2022 全球高程",
-  ALOS_PALSAR_MOSAIC: "ALOS PALSAR 25m 镶嵌数据集",
-  ESA_WORLDCOVER: "ESA WorldCover 土地覆盖",
-  JRC_GSW: "JRC 全球地表水",
-  MODIS_NDVI: "MODIS NDVI 植被指数",
-  SENTINEL_5P: "Sentinel-5P 大气遥感",
-  NASA_ECOSTRESS: "NASA ECOSTRESS 地表温度",
-  NASA_EMIT: "NASA EMIT 高光谱",
-  NASA_BLACK_MARBLE: "NASA 黑夜灯光 (Black Marble)",
-  DLR_ENMAP: "DLR EnMAP 高光谱",
-  WHU_CLCD: "WHU CLCD 中国年度土地覆盖",
-  TUM_EOT20: "TUM EOT20 潮汐模型",
-  OPEN_METEO_ERA5: "ERA5 再分析气象网格",
-  NOAA_AWS_WEATHER: "NOAA 实时气象观测",
+  get GEBCO_2026() { return t("downloads.datasetNames.GEBCO_2026"); },
+  get NOAA_ETOPO_2022() { return t("downloads.datasetNames.NOAA_ETOPO_2022"); },
+  get ALOS_PALSAR_MOSAIC() { return t("downloads.datasetNames.ALOS_PALSAR_MOSAIC"); },
+  get ESA_WORLDCOVER() { return t("downloads.datasetNames.ESA_WORLDCOVER"); },
+  get JRC_GSW() { return t("downloads.datasetNames.JRC_GSW"); },
+  get MODIS_NDVI() { return t("downloads.datasetNames.MODIS_NDVI"); },
+  get SENTINEL_5P() { return t("downloads.datasetNames.SENTINEL_5P"); },
+  get NASA_ECOSTRESS() { return t("downloads.datasetNames.NASA_ECOSTRESS"); },
+  get NASA_EMIT() { return t("downloads.datasetNames.NASA_EMIT"); },
+  get NASA_BLACK_MARBLE() { return t("downloads.datasetNames.NASA_BLACK_MARBLE"); },
+  get DLR_ENMAP() { return t("downloads.datasetNames.DLR_ENMAP"); },
+  get WHU_CLCD() { return t("downloads.datasetNames.WHU_CLCD"); },
+  get TUM_EOT20() { return t("downloads.datasetNames.TUM_EOT20"); },
+  get OPEN_METEO_ERA5() { return t("downloads.datasetNames.OPEN_METEO_ERA5"); },
+  get NOAA_AWS_WEATHER() { return t("downloads.datasetNames.NOAA_AWS_WEATHER"); },
   BHOONIDHI_SBAND_PRODUCTS: "NISAR",
   BHOONIDHI_EOS04_MRS_L2B: "EOS-04 MRS L2B (ARD)",
   BHOONIDHI_RESOURCESAT_LISS4: "ResourceSat-2/2A LISS-4",
-  BHOONIDHI_IRS1A_LISS: "IRS-1A 历史光学 (LISS-1/2)",
-  BHOONIDHI_EOS04_SM: "EOS-04 500 m 土壤湿度",
+  get BHOONIDHI_IRS1A_LISS() { return t("downloads.datasetNames.BHOONIDHI_IRS1A_LISS"); },
+  get BHOONIDHI_EOS04_SM() { return t("downloads.datasetNames.BHOONIDHI_EOS04_SM"); },
   OPERA_RTC_S1: "NASA OPERA RTC-S1 (30 m COG)",
   MPC_S1_RTC: "Sentinel-1 RTC (MPC 10m COG)",
-  GEM_ACTIVE_FAULTS: "GEM 全球活动断层参考层 (GeoJSON)",
-  "GEODESY.GEM.ACTIVE-FAULTS.V1": "GEM 全球活动断层参考层 (GeoJSON)",
+  get GEM_ACTIVE_FAULTS() { return t("downloads.datasetNames.GEM_ACTIVE_FAULTS"); },
+  get "GEODESY.GEM.ACTIVE-FAULTS.V1"() { return t("downloads.datasetNames.GEM_ACTIVE_FAULTS"); },
   NISAR_HDF5_SUBSET: "NISAR",
   NISAR_PRODUCTS: "NISAR",
   NISAR_ASF_CMR: "NISAR",
-  GEE_CATALOG: "Google Earth Engine 云端数据",
-  XYZ_SATELLITE_TILES: "全球高精度瓦片拼接",
-  "OPTICAL.LANDSAT.C2.L2": "Landsat C2 L2 光学影像",
-  "OPTICAL.SENTINEL-2.L2A": "Sentinel-2 L2A 光学影像",
-  "OPTICAL.SENTINEL-2.L1C": "Sentinel-2 L1C 光学影像",
-  "OPTICAL.SENTINEL-3.STANDARD": "Sentinel-3 标准光学产品",
+  get GEE_CATALOG() { return t("downloads.datasetNames.GEE_CATALOG"); },
+  get XYZ_SATELLITE_TILES() { return t("downloads.datasetNames.XYZ_SATELLITE_TILES"); },
+  get "OPTICAL.LANDSAT.C2.L2"() { return t("downloads.datasetNames.OPTICAL_LANDSAT_C2_L2"); },
+  get "OPTICAL.SENTINEL-2.L2A"() { return t("downloads.datasetNames.OPTICAL_SENTINEL_2_L2A"); },
+  get "OPTICAL.SENTINEL-2.L1C"() { return t("downloads.datasetNames.OPTICAL_SENTINEL_2_L1C"); },
+  get "OPTICAL.SENTINEL-3.STANDARD"() { return t("downloads.datasetNames.OPTICAL_SENTINEL_3_STANDARD"); },
   "SAR.SENTINEL-1.SLC": "Sentinel-1 SLC",
   "SAR.SENTINEL-1.GRD": "Sentinel-1 GRD",
   "SAR.NISAR.L.RSLC.PROVISIONAL.V1": "NISAR",
@@ -1353,17 +1402,17 @@ const CANONICAL_TASK_DISPLAY_NAME_MAP: Record<string, string> = {
   "SAR.NISAR.S.SSAR.RSLC.V1": "NISAR",
   "DEM.COP30.V1": "Copernicus DEM 30m (GLO-30)",
   "DEM.COP90.V1": "Copernicus DEM 90m (GLO-90)",
-  "DEM.AW3D30-ELLIPSOIDAL.V1": "ALOS World 3D 椭球高 (AW3D30)",
-  "DEM.SRTM-GL1-ELLIPSOIDAL.V1": "SRTM GL1 椭球高 (30m)",
+  get "DEM.AW3D30-ELLIPSOIDAL.V1"() { return t("downloads.datasetNames.AW3D30_ELLIPSOIDAL"); },
+  get "DEM.SRTM-GL1-ELLIPSOIDAL.V1"() { return t("downloads.datasetNames.SRTM_GL1_ELLIPSOIDAL"); },
   "DEM.ASTER-GDEM.V3": "ASTER GDEM v3 30m",
 };
 
 const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   get "compat.dem"() { return t("downloads.row.unknownChannel"); },
   "compat.sar": "NASA ASF DAAC",
-  "compat.optical": "光学卫星归档中心",
-  "compat.gacos": "GACOS 官方申请",
-  "gacos.webform": "GACOS 官方申请",
+  get "compat.optical"() { return t("downloads.row.opticalArchive"); },
+  get "compat.gacos"() { return t("downloads.row.gacosRequest"); },
+  get "gacos.webform"() { return t("downloads.row.gacosRequest"); },
   "dem.cop30.v1": "Copernicus DEM 30m",
   "dem.cop90.v1": "Copernicus DEM 90m",
   "asf.catalog": "NASA ASF DAAC",
@@ -1374,14 +1423,14 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   asf_cmr: "NASA ASF DAAC",
   mpc_science: "Microsoft Planetary Computer",
   gem_gaf_db: "GEM Foundation",
-  nisar_subset: "NISAR 在线裁剪",
+  get nisar_subset() { return t("downloads.row.nisarClip"); },
   gee_cloud: "Google Earth Engine",
   gee: "Google Earth Engine",
-  xyz_tiles: "全球瓦片图源",
-  COPERNICUS_AWS: "Copernicus AWS 公开 COG",
+  get xyz_tiles() { return t("downloads.row.tilesGlobal"); },
+  get COPERNICUS_AWS() { return t("downloads.row.copPublic"); },
   OPENTOPOGRAPHY: "OpenTopography API",
-  FABDEM_PUBLIC: "FABDEM 公开数据",
-  GEM15_PUBLIC: "GEM-15 公开数据",
+  get FABDEM_PUBLIC() { return t("downloads.row.fabPublic"); },
+  get GEM15_PUBLIC() { return t("downloads.row.gemPublic"); },
   NISAR_DEM_ASF: "NASA ASF NISAR DEM",
   ASF_CMR: "NASA ASF DAAC",
   CDSE: "Copernicus Data Space",
@@ -1389,8 +1438,8 @@ const CANONICAL_PROVIDER_LABEL_MAP: Record<string, string> = {
   MPC: "Microsoft Planetary Computer",
   EARTH_SEARCH: "Earth Search",
   BHOONIDHI: "ISRO Bhoonidhi",
-  NISAR_SUBSET: "NASA ASF NISAR 在线裁剪",
-  GACOS: "GACOS 官方申请",
+  get NISAR_SUBSET() { return t("downloads.row.asfClip"); },
+  get GACOS() { return t("downloads.row.gacosRequest"); },
   "asf.nasa.earthdata": "NASA ASF DAAC / Earthdata",
   "microsoft.planetary-computer": "Microsoft Planetary Computer",
   "element84.earth-search": "Earth Search",
@@ -1417,6 +1466,9 @@ export function normalizeTaskDisplayName(
   task: NisarTaskClassificationInput | null | undefined,
   extraItems?: NisarHierarchyItemInput | readonly NisarHierarchyItemInput[] | null,
 ): string {
+  if (taskDataTypeKey(task) === "builtin:precise_orbit") {
+    return t("downloads.row.preciseOrbitTitle");
+  }
   if (isNisarRadarTask(task)) {
     return "NISAR";
   }
@@ -1427,7 +1479,7 @@ export function normalizeTaskDisplayName(
   const fallbackDs = (task?.dataset || "").trim();
   const mappedFallback = CANONICAL_TASK_DISPLAY_NAME_MAP[fallbackDs.toUpperCase()];
   if (!rawName || (task?.category === "dem_convert" && rawName === "SAR 影像")) {
-    return mappedFallback || fallbackDs || (task?.category === "dem_convert" ? "DEM 高程" : "未命名任务");
+    return mappedFallback || fallbackDs || (task?.category === "dem_convert" ? t("downloads.row.demElevation") : t("downloads.row.unnamedTask"));
   }
   const direct = CANONICAL_TASK_DISPLAY_NAME_MAP[rawName.toUpperCase()];
   if (direct) return direct;
@@ -2887,6 +2939,7 @@ export function taskScienceParamSummary(
   if (
     auxLower === "aux_poeorb" ||
     auxLower === "aux_resorb" ||
+    typeKey === "builtin:precise_orbit" ||
     typeKey === "精密轨道 POEORB" ||
     spLower === "orbit.sentinel-1.poeorb.v1" ||
     spLower === "sentinel1.orbit" ||

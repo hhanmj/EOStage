@@ -4093,14 +4093,17 @@ impl ApplicationServiceState {
         self.service.aoi_normalize(request)
     }
 
+    pub fn native_gis_engine(&self) -> Option<insar_gis::LazyNativeGisEngine> {
+        self.native_gis_runtime
+            .as_ref()
+            .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
+    }
+
     pub fn inspect_local_gis_file(
         &self,
         request: &crate::local_gis_drop::InspectLocalGisFileRequest,
     ) -> serde_json::Value {
-        let engine = self
-            .native_gis_runtime
-            .as_ref()
-            .and_then(|lock| lock.read().ok().map(|guard| guard.clone()));
+        let engine = self.native_gis_engine();
         crate::local_gis_drop::inspect_local_gis_file(&self.service, engine.as_ref(), request)
     }
 

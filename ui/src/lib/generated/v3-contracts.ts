@@ -456,6 +456,8 @@ export type TaskCardSummaryV1 = {
   nisar_product_types?: TaskCardSummaryValueList | null;
   nisar_product_types_complete?: boolean;
   is_burst_task?: boolean;
+  burst_logical_count?: number | null;
+  burst_completed_count?: number | null;
   nisar_frequencies?: TaskCardSummaryValueList | null;
   nisar_polarizations?: TaskCardSummaryValueList | null;
   orbit_directions?: TaskCardSummaryValueList | null;

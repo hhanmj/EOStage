@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useDeferredMapResize } from "@/hooks/useDeferredMapResize";
-import type { GeoJSONSource, ImageSource, Map as MapLibreMap, MapOptions } from "maplibre-gl";
+import type { GeoJSONSource, ImageSource, Map as MapLibreMap } from "maplibre-gl";
 import { useI18n } from "@/i18n";
 import type { Bbox } from "@/lib/bridge";
 import { buildGlobeMapStyle, GLOBE_PLACE_LABEL_LAYER_IDS, globePointerLonLat, GLOBE_SKY, TERRAIN_SOURCE_ID } from "@/lib/spatial/globeProtocol";
@@ -19,33 +19,17 @@ import {
   type PendingButtonZoom,
 } from "@/lib/spatial/globeCamera";
 
-export const GLOBE_DRAG_PAN_OPTIONS = { linearity: 0.35, maxSpeed: 900, deceleration: 3600 };
+import {
+  loadMapLibreImage,
+  loadMapLibreRuntime,
+  MAP_DRAG_PAN_OPTIONS,
+  type MapLibreRuntime,
+} from "@/lib/spatial/maplibreRuntime";
 
-export type GlobeRuntime = {
-  Map: new (options: MapOptions) => MapLibreMap;
-};
-
-export async function loadGlobeRuntime(): Promise<GlobeRuntime> {
-  const maplibre = await import("maplibre-gl");
-  if (typeof maplibre.setWorkerUrl === "function") {
-    try {
-      const worker = await import("maplibre-gl/dist/maplibre-gl-worker.mjs?url");
-      if (worker.default) maplibre.setWorkerUrl(worker.default);
-    } catch {
-      // MapLibre's bundled worker remains the browser fallback.
-    }
-  }
-  return maplibre as GlobeRuntime;
-}
-
-export async function loadGlobeImage(url: string, image: HTMLImageElement = new Image()): Promise<HTMLImageElement> {
-  if (/^https?:\/\//i.test(url)) image.crossOrigin = "anonymous";
-  return new Promise((resolve, reject) => {
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error("Globe overlay image failed to load"));
-    image.src = url;
-  });
-}
+export const GLOBE_DRAG_PAN_OPTIONS = MAP_DRAG_PAN_OPTIONS;
+export type GlobeRuntime = MapLibreRuntime;
+export const loadGlobeRuntime = loadMapLibreRuntime;
+export const loadGlobeImage = loadMapLibreImage;
 
 function validBbox(bbox: Bbox): boolean {
   return [bbox.west, bbox.east, bbox.south, bbox.north].every(Number.isFinite)

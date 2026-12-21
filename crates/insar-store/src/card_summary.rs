@@ -51,6 +51,8 @@ pub struct TaskCardSummaryContext<'a> {
     pub task_type: Option<&'a str>,
     pub status: Option<&'a TaskLifecycleStatus>,
     pub selected_item_ids: &'a [String],
+    pub completed_item_ids: Option<&'a [String]>,
+    pub skipped_item_ids: &'a [String],
     pub selected_products: &'a [SnapshotItem],
     pub query: &'a Map<String, Value>,
     pub operation: Option<&'a TaskOperationDescriptor>,
@@ -257,7 +259,7 @@ fn resolve_source_provider_id<'a>(
         .unwrap_or(provider_id)
 }
 
-fn is_orbit_task(
+pub(crate) fn is_orbit_task(
     auxiliary_kind: Option<&str>,
     dataset_id: Option<&str>,
     source_provider_id: &str,
@@ -1997,7 +1999,11 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
     let auxiliary_kind = ctx
         .operation
         .and_then(|op| json_str(op.payload.get("auxiliary_kind")));
-    let orbit = is_orbit_task(auxiliary_kind, ctx.dataset_id, source_provider_id);
+    let orbit = is_orbit_task(auxiliary_kind, ctx.dataset_id, source_provider_id)
+        || is_orbit_task(None, None, ctx.provider_id)
+        || ctx
+            .task_type
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("orbit"));
 
     let selected_count = if !ctx.selected_item_ids.is_empty() {
         ctx.selected_item_ids.len()
@@ -2007,23 +2013,40 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
     let single_scene_name = if selected_count == 1 {
         selected_items.first().and_then(|item| {
             let dest = item_effective_destination(item, ctx.destinations_by_item);
+            if orbit {
+                let expected = item_metadata(item)
+                    .and_then(|m| m.get("orbit_recheck"))
+                    .and_then(|r| json_str(r.get("expected_file_name")));
+                if let Some(file) = [dest, expected, Some(item.display_name.as_str())]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| path.trim().rsplit(['/', '\\']).next())
+                    .find(|name| {
+                        name.to_ascii_uppercase().ends_with(".EOF") && !name.contains("::ASSET::")
+                    })
+                {
+                    return Some(truncate_unicode_and_utf16(file, 256));
+                }
+                return format_readable_scene_id(item, dest)
+                    .and_then(|name| name.split("::ASSET::").next().map(str::to_owned))
+                    .filter(|name| !name.is_empty());
+            }
             format_readable_scene_id(item, dest)
         })
     } else {
         None
     };
 
-    let mut is_burst_task = ctx.dataset_id.is_some_and(|ds| {
-        ds.to_ascii_uppercase().contains("SLC-BURST") || ds.eq_ignore_ascii_case("S1-BURST")
-    }) || ctx
-        .task_type
-        .is_some_and(|tt| tt.to_ascii_lowercase().contains("burst"));
-    if !is_burst_task {
-        is_burst_task = selected_items.iter().any(|item| {
-            let dest = item_effective_destination(item, ctx.destinations_by_item);
-            is_burst_entry(&item.display_name, item_metadata(item), dest)
-        });
-    }
+    let is_burst_task = !orbit
+        && (ctx.dataset_id.is_some_and(|ds| {
+            ds.to_ascii_uppercase().contains("SLC-BURST") || ds.eq_ignore_ascii_case("S1-BURST")
+        }) || ctx
+            .task_type
+            .is_some_and(|tt| tt.to_ascii_lowercase().contains("burst"))
+            || selected_items.iter().any(|item| {
+                let dest = item_effective_destination(item, ctx.destinations_by_item);
+                is_burst_entry(&item.display_name, item_metadata(item), dest)
+            }));
 
     let is_nisar = is_nisar_radar_task(
         ctx.dataset_id,
@@ -2851,6 +2874,16 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
         );
 
     let stitch_outcome = compute_stitch_outcome(ctx, &selected_items);
+    let (burst_logical_count, burst_completed_count) = if is_burst_task {
+        compute_burst_logical_counts(
+            &selected_items,
+            ctx.destinations_by_item,
+            ctx.completed_item_ids,
+            ctx.skipped_item_ids,
+        )
+    } else {
+        (None, None)
+    };
 
     let mut summary = TaskCardSummaryV1 {
         schema_version: 1,
@@ -2861,6 +2894,8 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
         nisar_product_types: nisar_types_b.build(),
         nisar_product_types_complete,
         is_burst_task,
+        burst_logical_count,
+        burst_completed_count,
         nisar_frequencies: nisar_freq_b.build(),
         nisar_polarizations: nisar_pol_b.build(),
         orbit_directions: orbit_dir_b.build(),
@@ -2886,6 +2921,166 @@ pub fn compute_task_card_summary(ctx: &TaskCardSummaryContext<'_>) -> TaskCardSu
 
     enforce_card_summary_json_budget(&mut summary);
     summary
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BurstAssetRole {
+    Tiff,
+    Xml,
+    Other,
+}
+
+fn burst_asset_role(item: &SnapshotItem, destination: Option<&str>) -> BurstAssetRole {
+    let meta = item_metadata(item);
+    let check = |name: &str| -> Option<BurstAssetRole> {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.ends_with(".tiff") || lower.ends_with(".tif") {
+            Some(BurstAssetRole::Tiff)
+        } else if lower.ends_with(".xml") {
+            Some(BurstAssetRole::Xml)
+        } else {
+            None
+        }
+    };
+    if let Some(asset_basename) = meta.and_then(|m| json_str(m.get("asset_basename"))) {
+        if let Some(role) = check(asset_basename) {
+            return role;
+        }
+    }
+    if let Some(role) = check(&item.display_name) {
+        return role;
+    }
+    if let Some(dest) = destination {
+        let tail = dest.rsplit(['/', '\\']).next().unwrap_or(dest);
+        if let Some(role) = check(tail) {
+            return role;
+        }
+    }
+    if let Some(asset_role) = meta.and_then(|m| json_str(m.get("asset_role"))) {
+        if asset_role.eq_ignore_ascii_case("primary") {
+            return BurstAssetRole::Tiff;
+        }
+        if asset_role.eq_ignore_ascii_case("metadata") {
+            return BurstAssetRole::Xml;
+        }
+    }
+    BurstAssetRole::Other
+}
+
+fn burst_parent_dir(dest: Option<&str>) -> Option<String> {
+    let dest = dest?.trim();
+    if dest.is_empty() {
+        return None;
+    }
+    let normalized = dest.replace('\\', "/");
+    let slash_idx = normalized.rfind('/')?;
+    (slash_idx > 0).then(|| normalized[..slash_idx].to_owned())
+}
+
+struct BurstLogicalBucket {
+    parent_dir: Option<String>,
+    has_tiff: bool,
+    has_xml: bool,
+    member_count: usize,
+    all_completed: bool,
+    member_ids: HashSet<String>,
+}
+
+fn compute_burst_logical_counts(
+    selected_items: &[&SnapshotItem],
+    destinations_by_item: &HashMap<String, String>,
+    completed_item_ids: Option<&[String]>,
+    skipped_item_ids: &[String],
+) -> (Option<u64>, Option<u64>) {
+    if selected_items.is_empty() {
+        return (None, None);
+    }
+    let completed_set: Option<HashSet<&str>> = completed_item_ids.map(|ids| {
+        ids.iter()
+            .chain(skipped_item_ids)
+            .map(String::as_str)
+            .collect()
+    });
+
+    let mut buckets: Vec<BurstLogicalBucket> = Vec::new();
+    let mut bucket_indices_by_key: HashMap<String, Vec<usize>> = HashMap::new();
+
+    for item in selected_items {
+        let dest = item_effective_destination(item, destinations_by_item);
+        let base_key =
+            format_readable_scene_id(item, dest).unwrap_or_else(|| item.item_id.trim().to_owned());
+        let item_dir = burst_parent_dir(dest);
+        let role = burst_asset_role(item, dest);
+        let item_id = item.item_id.trim();
+        let is_completed = completed_set
+            .as_ref()
+            .is_some_and(|set| set.contains(item_id));
+
+        let mut matched_idx = None;
+        if let Some(candidates) = bucket_indices_by_key.get(&base_key) {
+            for &idx in candidates {
+                let bucket = &buckets[idx];
+                if bucket.member_count >= 2 {
+                    continue;
+                }
+                if item_dir.is_some()
+                    && bucket.parent_dir.is_some()
+                    && item_dir != bucket.parent_dir
+                {
+                    continue;
+                }
+                if !item_id.is_empty() && bucket.member_ids.contains(item_id) {
+                    continue;
+                }
+                if role == BurstAssetRole::Tiff && bucket.has_tiff {
+                    continue;
+                }
+                if role == BurstAssetRole::Xml && bucket.has_xml {
+                    continue;
+                }
+                matched_idx = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(idx) = matched_idx {
+            let bucket = &mut buckets[idx];
+            if bucket.parent_dir.is_none() {
+                bucket.parent_dir = item_dir;
+            }
+            if role == BurstAssetRole::Tiff {
+                bucket.has_tiff = true;
+            }
+            if role == BurstAssetRole::Xml {
+                bucket.has_xml = true;
+            }
+            bucket.member_count += 1;
+            if !item_id.is_empty() {
+                bucket.member_ids.insert(item_id.to_owned());
+            }
+            bucket.all_completed = bucket.all_completed && is_completed;
+        } else {
+            let mut member_ids = HashSet::new();
+            if !item_id.is_empty() {
+                member_ids.insert(item_id.to_owned());
+            }
+            let idx = buckets.len();
+            buckets.push(BurstLogicalBucket {
+                parent_dir: item_dir,
+                has_tiff: role == BurstAssetRole::Tiff,
+                has_xml: role == BurstAssetRole::Xml,
+                member_count: 1,
+                all_completed: is_completed,
+                member_ids,
+            });
+            bucket_indices_by_key.entry(base_key).or_default().push(idx);
+        }
+    }
+
+    let logical_count = buckets.len() as u64;
+    let completed_count =
+        completed_set.map(|_| buckets.iter().filter(|b| b.all_completed).count() as u64);
+    (Some(logical_count), completed_count)
 }
 
 /// Ensures serialized `TaskCardSummaryV1` JSON strictly fits inside
@@ -3058,6 +3253,8 @@ pub(crate) fn compute_card_summary_from_snapshot_and_db(
         task_type,
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
+        completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
         selected_products: &hydrated.candidates,
         query: &hydrated.query,
         operation: hydrated.operation.as_ref(),
@@ -3119,6 +3316,8 @@ pub(crate) fn refresh_task_card_summary_in_connection(
         task_type: effective_task_type.as_deref(),
         status: Some(&runtime.status),
         selected_item_ids: &runtime.selected_item_ids,
+        completed_item_ids: Some(&runtime.completed_item_ids),
+        skipped_item_ids: &runtime.skipped_item_ids,
         selected_products: &hydrated.candidates,
         query: &hydrated.query,
         operation: hydrated.operation.as_ref(),
@@ -3180,6 +3379,8 @@ mod tests {
             task_type: Some("sentinel2_band_subset"),
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3233,6 +3434,8 @@ mod tests {
             task_type: Some("sentinel1_slc"),
             status: Some(&TaskLifecycleStatus::Running),
             selected_item_ids: &selected_ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3274,6 +3477,8 @@ mod tests {
             task_type: Some("sentinel1_slc_burst"),
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3314,6 +3519,8 @@ mod tests {
             task_type: Some("nisar_complete"),
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &selected_ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &items,
             query: &Map::new(),
             operation: None,
@@ -3399,6 +3606,8 @@ mod tests {
             task_type: None,
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item1, item2],
             query: &Map::new(),
             operation: None,
@@ -3446,6 +3655,8 @@ mod tests {
             task_type: Some("nisar_complete"),
             status: Some(&TaskLifecycleStatus::Completed),
             selected_item_ids: &ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item1, item2],
             query: &Map::new(),
             operation: None,
@@ -3511,6 +3722,8 @@ mod tests {
             task_type: None,
             status: Some(&TaskLifecycleStatus::Queued),
             selected_item_ids: &ids,
+            completed_item_ids: Some(&[]),
+            skipped_item_ids: &[],
             selected_products: &[item],
             query: &Map::new(),
             operation: None,
@@ -3521,5 +3734,118 @@ mod tests {
         let bands = summary.optical_bands.as_ref().unwrap();
         assert_eq!(bands.values.len(), 12);
         assert_eq!(bands.total_unique_count, 14);
+    }
+
+    #[test]
+    fn burst_logical_counts_handle_paired_partial_single_mixed_collision_and_legacy_json() {
+        let make_burst_asset = |id: &str, name: &str, burst_id: &str, role: &str| {
+            let mut meta = Map::new();
+            meta.insert("dataset".to_owned(), json!("SLC-BURST"));
+            meta.insert("product_family".to_owned(), json!("BURST"));
+            meta.insert(
+                "source_item_id".to_owned(),
+                json!(format!("ASF::SLC-BURST::{burst_id}")),
+            );
+            meta.insert("asset_role".to_owned(), json!(role));
+            meta.insert("asset_basename".to_owned(), json!(name));
+            meta.insert("burst_asset_policy".to_owned(), json!("all"));
+            sample_item(id, name, meta)
+        };
+
+        let b0 = "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B001-BURST";
+        let b1 = "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B002-BURST";
+        let b2 = "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B003-BURST";
+        let paired_items = vec![
+            make_burst_asset("b0-t", "1.tiff", b0, "primary"),
+            make_burst_asset("b0-x", "1.xml", b0, "metadata"),
+            make_burst_asset("b1-t", "2.tiff", b1, "primary"),
+            make_burst_asset("b1-x", "2.xml", b1, "metadata"),
+            make_burst_asset("b2-t", "3.tiff", b2, "primary"),
+            make_burst_asset("b2-x", "3.xml", b2, "metadata"),
+        ];
+        let all_ids: Vec<String> = paired_items.iter().map(|i| i.item_id.clone()).collect();
+        let eval = |items: &[SnapshotItem], ids: &[String], completed: Option<&[String]>| {
+            compute_task_card_summary(&TaskCardSummaryContext {
+                task_id: "t-burst-logical",
+                batch_id: "b-burst",
+                provider_id: "asf.catalog",
+                dataset_id: Some("SLC-BURST"),
+                task_type: Some("sentinel1_slc_burst"),
+                status: Some(&TaskLifecycleStatus::Running),
+                selected_item_ids: ids,
+                completed_item_ids: completed,
+                skipped_item_ids: &[],
+                selected_products: items,
+                query: &Map::new(),
+                operation: None,
+                destinations_by_item: &HashMap::new(),
+                dem_deliverables_by_item: &HashMap::new(),
+                synthesis_events: &[],
+            })
+        };
+
+        // 0 of 6 completed -> 0/3 logical bursts
+        let s0 = eval(&paired_items, &all_ids, Some(&[]));
+        assert_eq!(s0.burst_logical_count, Some(3));
+        assert_eq!(s0.burst_completed_count, Some(0));
+
+        // 2 tiffs from different bursts (2/6 raw files) -> STILL 0/3 logical bursts!
+        let two_tiffs = vec!["b0-t".to_owned(), "b1-t".to_owned()];
+        let s_split = eval(&paired_items, &all_ids, Some(&two_tiffs));
+        assert_eq!(s_split.burst_logical_count, Some(3));
+        assert_eq!(s_split.burst_completed_count, Some(0));
+
+        // 1 complete pair + 1 half pair (3/6 raw files) -> 1/3 logical bursts
+        let one_full_one_half = vec!["b0-t".to_owned(), "b0-x".to_owned(), "b1-t".to_owned()];
+        let s_part = eval(&paired_items, &all_ids, Some(&one_full_one_half));
+        assert_eq!(s_part.burst_logical_count, Some(3));
+        assert_eq!(s_part.burst_completed_count, Some(1));
+
+        // All 6 completed -> 3/3 logical bursts
+        let s_done = eval(&paired_items, &all_ids, Some(&all_ids));
+        assert_eq!(s_done.burst_logical_count, Some(3));
+        assert_eq!(s_done.burst_completed_count, Some(3));
+
+        // Unknown per-item completion (legacy V2 partial history) -> logical known, completed None
+        let s_unknown = eval(&paired_items, &all_ids, None);
+        assert_eq!(s_unknown.burst_logical_count, Some(3));
+        assert_eq!(s_unknown.burst_completed_count, None);
+
+        // Single-asset policy (3 tiffs only) -> 3 logical bursts, NOT floor(3/2)=1
+        let single_items = vec![
+            make_burst_asset("s0-t", "1.tiff", b0, "primary"),
+            make_burst_asset("s1-t", "2.tiff", b1, "primary"),
+            make_burst_asset("s2-t", "3.tiff", b2, "primary"),
+        ];
+        let single_ids: Vec<String> = single_items.iter().map(|i| i.item_id.clone()).collect();
+        let single_done = vec!["s0-t".to_owned(), "s2-t".to_owned()];
+        let s_single = eval(&single_items, &single_ids, Some(&single_done));
+        assert_eq!(s_single.burst_logical_count, Some(3));
+        assert_eq!(s_single.burst_completed_count, Some(2));
+
+        // Mixed (2 paired + 1 single = 5 raw items) -> 3 logical bursts
+        let mixed_items = paired_items[..5].to_vec();
+        let mixed_ids: Vec<String> = mixed_items.iter().map(|i| i.item_id.clone()).collect();
+        let s_mixed = eval(&mixed_items, &mixed_ids, Some(&mixed_ids));
+        assert_eq!(s_mixed.burst_logical_count, Some(3));
+        assert_eq!(s_mixed.burst_completed_count, Some(3));
+
+        // Duplicate tiff collision with identical burst_id -> 2 logical buckets
+        let collision_items = vec![
+            make_burst_asset("c0-t", "1.tiff", b0, "primary"),
+            make_burst_asset("c1-t", "1.tiff", b0, "primary"),
+        ];
+        let collision_ids: Vec<String> =
+            collision_items.iter().map(|i| i.item_id.clone()).collect();
+        let s_coll = eval(&collision_items, &collision_ids, Some(&["c0-t".to_owned()]));
+        assert_eq!(s_coll.burst_logical_count, Some(2));
+        assert_eq!(s_coll.burst_completed_count, Some(1));
+
+        // Backward-compat parse of pre-fix TaskCardSummaryV1 JSON omitting burst_* fields
+        let legacy_parsed = parse_card_summary_json(r#"{"schema_version":1,"is_burst_task":true}"#)
+            .expect("legacy burst summary JSON must parse");
+        assert!(legacy_parsed.is_burst_task);
+        assert_eq!(legacy_parsed.burst_logical_count, None);
+        assert_eq!(legacy_parsed.burst_completed_count, None);
     }
 }

@@ -12,6 +12,7 @@ mod error;
 mod event_target_guard;
 pub mod external_gis_bridge;
 mod external_url;
+pub mod gcj02_protocol;
 pub mod gee_cloud_suite;
 pub mod geodata_tools;
 mod local_file_actions;
@@ -2110,6 +2111,7 @@ fn run_desktop_with_application_service(
     }
     let builder = builder
         .manage(ui_smoke_state)
+        .register_asynchronous_uri_scheme_protocol("gcj02", gcj02_protocol::handle_tauri_request)
         .setup(|app| {
             // L5 recheck 2026-10-19 (experiment C): the configured windows were
             // just created; without a live main window, end instead of running
