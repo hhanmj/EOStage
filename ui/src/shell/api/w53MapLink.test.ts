@@ -285,7 +285,7 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
     // 5. ManualWorkbench 维护联动状态
     assert.match(
       manualWorkbenchSource,
-      /hoveredSceneId=\{[\s\S]*?hoveredSceneId[\s\S]*?\}[\s\S]*?stackScenesFor=\{stackScenesFor\}/,
+      /hoveredSceneId=\{[\s\S]*?hoveredSceneId[\s\S]*?\}[\s\S]*?stackScenesFor=\{(?:visibleStackScenesFor|stackScenesFor)\}/,
       "ManualWorkbench 必须向 WorkbenchMap 传入 hoveredSceneId 与 stackScenesFor"
     );
   });

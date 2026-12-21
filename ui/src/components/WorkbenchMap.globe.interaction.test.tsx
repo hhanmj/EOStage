@@ -2601,3 +2601,87 @@ test("reverse image completion preserves the full store order below AOI", async 
   const top = order.findIndex(id => id.startsWith("globe-image-preview"));
   assert.ok(bottom >= 0 && bottom < top && top < order.indexOf("globe-aoi-fill"));
 });
+
+test("WorkbenchMap intersects stackScenesFor with rendered scenes so hidden members never trigger stack picker", async () => {
+  const globe = fakeRuntime();
+  const stackedBbox: Bbox = { west: 112.2, south: 31.2, east: 113.8, north: 32.8, crs: "EPSG:4326" };
+  const stackedPoly = {
+    type: "Polygon",
+    coordinates: [[[112.2, 31.2], [113.8, 31.2], [113.8, 32.8], [112.2, 32.8], [112.2, 31.2]]],
+  };
+  const sceneA: SceneRow = {
+    scene_id: "OPERA_STACK_HIDDEN_A",
+    file_name: "OPERA_STACK_HIDDEN_A.nc",
+    platform: "OPERA-S1",
+    product_type: "DISP-S1",
+    beam_mode: "IW",
+    polarization: "VV",
+    orbit_direction: "ASCENDING",
+    absolute_orbit: null,
+    relative_orbit: null,
+    path: null,
+    frame: 11116,
+    has_url: true,
+    acquisition_datetime: "2026-01-01T10:00:00Z",
+    footprint_bbox: stackedBbox,
+    footprint_geojson: stackedPoly,
+  };
+  const sceneB: SceneRow = {
+    scene_id: "OPERA_STACK_VISIBLE_B",
+    file_name: "OPERA_STACK_VISIBLE_B.nc",
+    platform: "OPERA-S1",
+    product_type: "DISP-S1",
+    beam_mode: "IW",
+    polarization: "VV",
+    orbit_direction: "ASCENDING",
+    absolute_orbit: null,
+    relative_orbit: null,
+    path: null,
+    frame: 11116,
+    has_url: true,
+    acquisition_datetime: "2026-01-13T10:00:00Z",
+    footprint_bbox: stackedBbox,
+    footprint_geojson: stackedPoly,
+  };
+  const selectedIds: string[] = [];
+  const view = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        declutter
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[sceneB]}
+        selectedSceneId={null}
+        stackScenesFor={() => [sceneA, sceneB]}
+        onSceneSelect={(id) => selectedIds.push(id)}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("globe-scene-fill") || opts?.layers?.includes("globe-selected-fill")) {
+      return [{ properties: { sceneId: sceneB.scene_id } }];
+    }
+    return [];
+  };
+  act(() => {
+    globe.emit("click", { point: { x: 113, y: 32 }, originalEvent: { detail: 1 } });
+  });
+  assert.equal(view.queryByRole("dialog"), null, "hidden scene A must not cause stack picker to open");
+  assert.deepEqual(selectedIds, [sceneB.scene_id], "visible scene B must be selected directly");
+});

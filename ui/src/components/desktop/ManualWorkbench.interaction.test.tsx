@@ -110,12 +110,15 @@ function Harness({ width = 1440, ...overrides }: Partial<ManualWorkbenchProps> &
         {...props}
         layoutWidth={width}
         onContainerRef={setContainerNode}
-        mapFootprintControls={(selectScene) => (
-          <>
-            <button type="button" aria-label="地图覆盖框 scene-current" onClick={() => selectScene("scene-current")} />
-            <button type="button" aria-label="地图覆盖框 scene-other-page" onClick={() => selectScene("scene-other-page")} />
-          </>
-        )}
+        mapFootprintControls={
+          overrides.mapFootprintControls ??
+          ((selectScene) => (
+            <>
+              <button type="button" aria-label="地图覆盖框 scene-current" onClick={() => selectScene("scene-current")} />
+              <button type="button" aria-label="地图覆盖框 scene-other-page" onClick={() => selectScene("scene-other-page")} />
+            </>
+          ))
+        }
       />
     </div>
   );
@@ -2101,4 +2104,111 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
   assert.ok(within(optDock).getByTestId("grouping-mode-frame"));
   assert.equal(within(optDock).queryByTestId("grouping-mode-track"), null);
   opticalView.unmount();
+});
+
+test("track mode EyeOff/Solo filters hidden scenes out of stackScenesFor passed to WorkbenchMap", async () => {
+  const makePoly = (lon: number, lat: number) => ({
+    type: "Polygon",
+    coordinates: [[[lon, lat], [lon + 0.5, lat], [lon + 0.5, lat + 0.5], [lon, lat + 0.5], [lon, lat]]],
+  });
+  // Two OPERA DISP-S1 rows share the same stackKey (F11116) while lacking track numbers,
+  // so in 同轨 (track) mode each falls into its own unconfirmed-track:<id> group.
+  const sharedStackScenes: ManualWorkbenchProps["scenes"] = [
+    {
+      scene_id: "OPERA_L3_DISP-S1_IW_F11116_VV_20260101T000000Z_20260113T000000Z_v1.0",
+      file_name: "OPERA_L3_DISP-S1_IW_F11116_VV_20260101T000000Z_20260113T000000Z_v1.0.nc",
+      platform: "OPERA-S1",
+      dataset: "OPERA_L3_DISP-S1_V1",
+      product_type: "DISP-S1",
+      beam_mode: "IW",
+      polarization: "VV",
+      acquisition_datetime: "2026-01-13T00:00:00Z",
+      absolute_orbit: null,
+      relative_orbit: null,
+      path: null,
+      frame: null,
+      orbit_direction: "ASCENDING",
+      file_size_remote: 512 * 1024 * 1024,
+      has_url: true,
+      footprint_geojson: makePoly(100, 30),
+    },
+    {
+      scene_id: "OPERA_L3_DISP-S1_IW_F11116_VV_20260113T000000Z_20260125T000000Z_v1.0",
+      file_name: "OPERA_L3_DISP-S1_IW_F11116_VV_20260113T000000Z_20260125T000000Z_v1.0.nc",
+      platform: "OPERA-S1",
+      dataset: "OPERA_L3_DISP-S1_V1",
+      product_type: "DISP-S1",
+      beam_mode: "IW",
+      polarization: "VV",
+      acquisition_datetime: "2026-01-25T00:00:00Z",
+      absolute_orbit: null,
+      relative_orbit: null,
+      path: null,
+      frame: null,
+      orbit_direction: "ASCENDING",
+      file_size_remote: 512 * 1024 * 1024,
+      has_url: true,
+      footprint_geojson: makePoly(100, 30),
+    },
+  ];
+  const sceneAId = sharedStackScenes[0]!.scene_id;
+  const sceneBId = sharedStackScenes[1]!.scene_id;
+  let capturedVisibleStackScenesFor: ((sceneId: string) => ManualWorkbenchProps["scenes"]) | undefined;
+
+  const view = render(
+    <I18nProvider>
+      <Harness
+        scenes={sharedStackScenes}
+        resultTotalCount={2}
+        mapFootprintControls={(_selectScene, visibleStackScenesFor) => {
+          capturedVisibleStackScenesFor = visibleStackScenesFor;
+          return null;
+        }}
+      />
+    </I18nProvider>
+  );
+
+  // Switch to 同轨 (track) mode -> two separate unconfirmed-track groups
+  fireEvent.click(view.getByTestId("grouping-mode-track"));
+  const groups = Array.from(view.container.querySelectorAll('[data-testid^="sar-stack-group-"]')) as HTMLElement[];
+  assert.equal(groups.length, 2, "each trackless OPERA DISP-S1 scene forms its own unconfirmed-track group");
+
+  // Both visible -> stackScenesFor(B) returns both [A, B]
+  assert.ok(capturedVisibleStackScenesFor, "visibleStackScenesFor must be wired to WorkbenchMap");
+  assert.equal(
+    capturedVisibleStackScenesFor!(sceneBId).map((s) => s.scene_id).sort().join(","),
+    [sceneAId, sceneBId].sort().join(","),
+    "both visible scenes are returned in stack before hiding"
+  );
+
+  // Hide Scene A via EyeOff -> stackScenesFor(B) must exclude A and collapse to [] (< 2 visible)
+  fireEvent.click(view.getByTestId(`group-map-eye-unconfirmed-track:${sceneAId}`));
+  assert.equal(
+    view.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"),
+    "1",
+    "only Scene B remains visible on the map"
+  );
+  assert.deepEqual(
+    capturedVisibleStackScenesFor!(sceneBId),
+    [],
+    "hidden Scene A must never leak into visibleStackScenesFor(B) after EyeOff"
+  );
+
+  // Restore all -> both visible again
+  fireEvent.click(view.getByTestId("btn-restore-all-map-groups"));
+  assert.equal(capturedVisibleStackScenesFor!(sceneBId).length, 2);
+
+  // Solo Scene B -> Scene A is hidden, stackScenesFor(B) must return [] for direct single-scene selection
+  fireEvent.click(view.getByTestId(`group-map-solo-unconfirmed-track:${sceneBId}`));
+  assert.equal(
+    view.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"),
+    "1",
+    "only soloed Scene B remains visible on the map"
+  );
+  assert.deepEqual(
+    capturedVisibleStackScenesFor!(sceneBId),
+    [],
+    "hidden Scene A must never leak into visibleStackScenesFor(B) after Solo"
+  );
+  view.unmount();
 });

@@ -45,6 +45,7 @@ import {
   buildIdentityIndex,
   isUnconfirmedStackLabel,
   isUnconfirmedTrackLabel,
+  mapIdentityOf,
 } from "@/shell/api/mapLinkLogic";
 import {
   EMPTY_GROUP_MAP_VISIBILITY,
@@ -210,7 +211,10 @@ export interface ManualWorkbenchProps {
   isVisible?: boolean;
   layoutWidth?: number;
   onContainerRef?: (node: HTMLDivElement | null) => void;
-  mapFootprintControls?: (selectScene: (sceneId: string) => void) => React.ReactNode;
+  mapFootprintControls?: (
+    selectScene: (sceneId: string) => void,
+    visibleStackScenesFor?: (sceneId: string) => SceneRow[],
+  ) => React.ReactNode;
   // 条件栏相关
   scientificMode: any;
   onScientificModeChange: (mode: any) => void;
@@ -1300,6 +1304,20 @@ export function ManualWorkbench({
     autoPinReady: !isSearching && !deliveryLoading && activeQuickFilter === "all" && counts.headline <= 4,
   });
 
+  const visibleMapSceneIdSet = useMemo(
+    () => new Set(mapVisibleScenes.map((s) => mapIdentityOf(s))),
+    [mapVisibleScenes]
+  );
+  const visibleStackScenesFor = useCallback(
+    (sceneId: string) => {
+      const stack = stackScenesFor(sceneId);
+      if (stack.length < 2) return [];
+      const visible = stack.filter((s) => visibleMapSceneIdSet.has(mapIdentityOf(s)));
+      return visible.length >= 2 ? visible : [];
+    },
+    [stackScenesFor, visibleMapSceneIdSet]
+  );
+
   const canToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
   const allSarStacksCollapsed = Boolean(
     groupedSarStacks &&
@@ -1501,7 +1519,7 @@ export function ManualWorkbench({
           ? ((pinnedPreviews[pinnedPreviews.length - 1]?.footprintGeojson ?? selectedSceneObj?.footprint_geojson ?? null) as any)
           : null
       }
-      stackScenesFor={stackScenesFor}
+      stackScenesFor={visibleStackScenesFor}
       onSceneSelect={(s: unknown) =>
         handleSceneSelectFromMap(typeof s === "string" ? s : (s as { scene_id?: string })?.scene_id || null)
       }
@@ -1616,7 +1634,7 @@ export function ManualWorkbench({
               </button>
             </div>
           )}
-          {mapFootprintControls?.(handleSceneSelectFromMap)}
+          {mapFootprintControls?.(handleSceneSelectFromMap, visibleStackScenesFor)}
         </>
       }
     />
