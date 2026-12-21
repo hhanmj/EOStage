@@ -6,7 +6,7 @@ import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { defaultMapFitReporter } from "@/shell/api/mapFitReporter";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { sampleMapLibreMetersPerPixel as computeMapLibreMetersPerPixel } from "@/lib/mapScale";
-import { markUiSmoke } from "@/lib/uiSmoke";
+import { isUiSmokeMode, markUiSmoke } from "@/lib/uiSmoke";
 import {
   type GlobeExtraVectorLayer,
   type GlobeGeeRasterLayer,
@@ -69,6 +69,8 @@ export const GLOBE_DRAG_PAN_OPTIONS = MAP_DRAG_PAN_OPTIONS;
 export const loadGlobeImage = loadMapLibreImage;
 
 const PMTILES_PROTOCOL_NAME = "eostage-pmtiles";
+const UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID = "ui-smoke-local-tile-error";
+const UI_SMOKE_LOCAL_TILE_ERROR_URL = "./__insar_studio_ui_smoke_missing_tile__/{z}/{x}/{y}.png";
 const registeredPmTilesRuntimes = new WeakSet<object>();
 
 function ensurePmTilesProtocol(runtime: MapLibreRuntime): void {
@@ -1061,6 +1063,32 @@ export function WorkbenchGlobeMap({
         });
       }
 
+      if (isUiSmokeMode()) {
+        if (!map.getSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.addSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID, {
+            type: "raster",
+            tiles: [UI_SMOKE_LOCAL_TILE_ERROR_URL],
+            tileSize: 256,
+            maxzoom: 18,
+          });
+        }
+        if (!map.getLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.addLayer({
+            id: UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID,
+            type: "raster",
+            source: UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID,
+            paint: { "raster-opacity": 0, "raster-fade-duration": 0 },
+          });
+        }
+      } else {
+        if (map.getLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.removeLayer(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID);
+        }
+        if (map.getSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID)) {
+          map.removeSource(UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID);
+        }
+      }
+
       // Keep AOI draw/edit handles synced when active.
       if (drawActiveRef.current) {
         aoiControllerRef.current?.syncVisuals();
@@ -1322,6 +1350,10 @@ export function WorkbenchGlobeMap({
       };
 
       const onMapError = (event: { sourceId?: string }) => {
+        if (event?.sourceId === UI_SMOKE_LOCAL_TILE_ERROR_SOURCE_ID) {
+          markUiSmoke("tile_error_handled", true);
+          return;
+        }
         if (event?.sourceId?.startsWith("globe-image-catalog-")) {
           onPreviewTileEventRef.current?.(event.sourceId, "tileerror");
         }

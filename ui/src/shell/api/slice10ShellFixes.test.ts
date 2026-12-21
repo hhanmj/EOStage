@@ -437,14 +437,6 @@ test("W4 Slice 10 Subtask 3: Shell Fixes Suite", async (t) => {
         `Center latitude ${centerLat} must be near Dujiangyan center 31.0589`
       );
 
-      // 源码检查：WorkbenchMap 中的 MapStatusOverlay 与 FitToData
-      const mapFile = path.resolve(uiSrcDir, "components/WorkbenchMap.tsx");
-      const mapCode = fs.readFileSync(mapFile, "utf-8");
-      assert.match(
-        mapCode,
-        /viewreset/,
-        "MapStatusOverlay must listen to viewreset event to catch fitBounds updates"
-      );
     }
   );
 

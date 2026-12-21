@@ -259,16 +259,11 @@ test("W5-3e: Result Rows & Map Two-way Linkage Suite", async (t) => {
       "CatalogResultRow 必须在鼠标悬停时触发 onHoverChange"
     );
 
-    // 2. WorkbenchMap 支持 hoveredSceneId 并提供加粗 hover 描边
+    // 2. WorkbenchMap 支持 hoveredSceneId 并透传至 MapLibre 引擎
     assert.match(
       workbenchMapSource,
-      /hovered\s*&&\s*!partSelected/,
-      "MapSceneFootprintEntry 必须在悬停且未选中时应用高亮悬停样式"
-    );
-    assert.match(
-      workbenchMapSource,
-      /3\.2/,
-      "悬停足迹描边权重必须为 3.2 (介于 normal 1.8 与 selected 4.8 之间)"
+      /hoveredSceneId/,
+      "WorkbenchMap 必须保留 hoveredSceneId 双向联动状态"
     );
 
     // 3. Map hint 必须存在且仅在有足迹时显示

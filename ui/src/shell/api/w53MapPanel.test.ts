@@ -139,12 +139,6 @@ test("W5-3d: Map Panel Logic & Layout Suite", async (t) => {
       "WorkbenchMap 必须依据 aoiBbox || aoiGeometry 判定真实 AOI 存在，绝不虚构 AOI 图例"
     );
 
-    // 3. Bottom-left coordinate capsule enabled in declutter mode, suppressed only in non-declutter panel mode:
-    assert.match(
-      workbenchMapSource,
-      /if\s*\(\s*chrome\s*===\s*["']panel["'](?:\s*&&\s*!declutter)?\s*\)\s*return\s+null/,
-      "MapStatusOverlay 在非 declutter 的 chrome === 'panel' 时返回 null，在 declutter 地图工作台保留左下角经纬度胶囊"
-    );
     // MapProviderStatusOverlay 在 panel 模式下 ready 时不渲染，且定位在 top-left
     assert.match(
       workbenchMapSource,

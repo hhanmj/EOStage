@@ -30,10 +30,8 @@ import { DataSourceCatalogModal } from "./DataSourceCatalogModal";
 import { PluginsAndSkillsPage, MARKETPLACE_PLUGIN_SUITES } from "./PluginsAndSkillsPage";
 import {
   WorkbenchMap,
-  ParentZoomTilePrewarmer,
   extractGeodataRasterOverlayFromResponse,
 } from "@/components/WorkbenchMap";
-import { MapContainer, useMap } from "@/components/map/leafletBindings";
 import {
   GeeLayerStackHud,
   formatCleanSwipeLayerTitle,
@@ -1526,100 +1524,6 @@ test("[Codex R2 Major 2 + Minor 5] Short-map bottom-left dock stays stable and p
     else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
   }
 
-  // Part B: ParentZoomTilePrewarmer retries canceled/errored URLs and deduplicates only onload-succeeded URLs
-  const OrigImage = globalThis.Image;
-  const createdImages: Array<{
-    src: string;
-    onload: (() => void) | null;
-    onerror: (() => void) | null;
-  }> = [];
-  class MockImage {
-    referrerPolicy = "";
-    decoding = "";
-    onload: (() => void) | null = null;
-    onerror: (() => void) | null = null;
-    private _src = "";
-    constructor() {
-      createdImages.push(this);
-    }
-    get src() {
-      return this._src;
-    }
-    set src(val: string) {
-      this._src = val;
-    }
-  }
-  globalThis.Image = MockImage as unknown as typeof Image;
-
-  let mapHandle: { fire: (ev: string) => void } | null = null;
-  function MapGrabber() {
-    const map = useMap();
-    mapHandle = map as unknown as { fire: (ev: string) => void };
-    return null;
-  }
-
-  try {
-    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 600 });
-    Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 400 });
-    render(
-      <div style={{ width: 600, height: 400 }}>
-        <MapContainer center={[31.86, 117.27]} zoom={10} style={{ width: 600, height: 400 }}>
-          <MapGrabber />
-          <ParentZoomTilePrewarmer
-            urlTemplate="https://example.test/tiles/{z}/{x}/{y}.png"
-            subdomains={[]}
-            maxNativeZoom={18}
-            skipPrewarm={false}
-          />
-        </MapContainer>
-      </div>,
-    );
-    assert.ok(mapHandle);
-
-    // Wave 1: schedule moveend, let timer fire -> creates pending images, then immediately supersede with Wave 2 (cancels Wave 1!)
-    act(() => {
-      mapHandle!.fire("moveend");
-    });
-    await new Promise((r) => setTimeout(r, 220));
-    const wave1Count = createdImages.length;
-    assert.ok(wave1Count > 0, "Wave 1 must issue prewarm images");
-    const wave1Urls = createdImages.slice(0, wave1Count).map((im) => im.src);
-    assert.ok(wave1Urls.every((u) => u.startsWith("https://example.test/tiles/")));
-
-    // Wave 2 on same viewport: because Wave 1 never completed onload, URLs must NOT be skipped!
-    act(() => {
-      mapHandle!.fire("moveend");
-    });
-    await new Promise((r) => setTimeout(r, 220));
-    const wave2Images = createdImages.slice(wave1Count);
-    assert.equal(wave2Images.length, wave1Count, "Canceled Wave 1 URLs must be retried in Wave 2");
-
-    // Wave 2 fails first image via onerror and succeeds remaining images via onload
-    const retriedErrorUrl = wave2Images[0]!.src;
-    wave2Images[0]!.onerror?.();
-    for (let i = 1; i < wave2Images.length; i++) {
-      wave2Images[i]!.onload?.();
-    }
-
-    // Wave 3 on same viewport: only the errored URL should be retried; onload-succeeded URLs stay deduplicated
-    const beforeWave3 = createdImages.length;
-    act(() => {
-      mapHandle!.fire("moveend");
-    });
-    await new Promise((r) => setTimeout(r, 220));
-    const wave3Images = createdImages.slice(beforeWave3);
-    assert.deepEqual(
-      wave3Images.map((im) => im.src),
-      [retriedErrorUrl],
-    );
-  } finally {
-    cleanup();
-    globalThis.Image = OrigImage;
-    if (origHeightDesc) Object.defineProperty(HTMLElement.prototype, "clientHeight", origHeightDesc);
-    else delete (HTMLElement.prototype as { clientHeight?: number }).clientHeight;
-    if (origWidthDesc) Object.defineProperty(HTMLElement.prototype, "clientWidth", origWidthDesc);
-    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
-  }
 });
 
 test("[REDLINE-4] DownloadDestinationConfirmation freezes resourceId, AOI, and selectedScenes against live prop mutation", async () => {

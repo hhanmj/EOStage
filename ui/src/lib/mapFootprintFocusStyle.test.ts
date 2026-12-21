@@ -41,9 +41,8 @@ test("selected scene SVG focus removes only its bounding-box outline", () => {
   assertSceneFocusOutlineContract(css);
 });
 
-test("WorkbenchMap emits the preview-selected halo outside Leaflet interactivity", () => {
-  assert.match(workbenchMap, /className:\s*"scene-footprint scene-footprint--selected"/);
-  assert.match(workbenchMap, /pathOptions=\{haloOptions\}\s+interactive=\{false\}/);
+test("WorkbenchMap has no Leaflet imports and index.css keeps focus-visible contract clean", () => {
+  assert.doesNotMatch(workbenchMap, /from\s+["'](?:react-)?leaflet["']/);
   assert.doesNotMatch(css, /\.scene-footprint(?:\.leaflet-interactive)?:focus-visible/);
 });
 

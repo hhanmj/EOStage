@@ -30,8 +30,7 @@ import {
   type ComposerAttachment,
 } from "./agent/composerAttachments";
 import { AgentComposer } from "./AgentComposer";
-import { GeeLayerStackHud, GeeMapLeafletOverlays } from "./GeeLayerStackAndSwipe";
-import { MapContainer } from "@/components/map/leafletBindings";
+import { GeeLayerStackHud } from "./GeeLayerStackAndSwipe";
 import { createWorkbenchTestDesktopShellBridge } from "../../test-utils/workbenchDesktopBridge";
 
 afterEach(() => {
@@ -324,38 +323,6 @@ test("unified layer stack shows Set as AOI button and keeps local layers visible
   assert.equal(aoiCalls.length, 1);
   assert.equal(aoiCalls[0].localPath, "D:/data/study.shp");
 
-  // Also verify GeeMapLeafletOverlays keeps local layers rendered while hiding GEE layers when bridge is disabled
-  pushGeeMapLayer({
-    id: "gee:ndvi-1",
-    title: "NDVI Cloud Layer",
-    datasetId: "COPERNICUS/S2_SR_HARMONIZED",
-    operation: "ndvi",
-    sourceKind: "gee",
-    bbox: [117.0, 31.6, 117.5, 32.1],
-    tileUrlTemplate: null,
-    previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
-    visMin: 0,
-    visMax: 1,
-    palette: [],
-    unit: "",
-  });
-  const mapView = render(
-    <MapContainer center={[31.8, 117.2]} zoom={8} style={{ width: 400, height: 300 }}>
-      <GeeMapLeafletOverlays
-        storeBridge={{
-          enabled: false,
-          layers: {},
-          groupHidden: { overlay: false, vector: false },
-        }}
-      />
-    </MapContainer>,
-  );
-  // Local vector polygon path is rendered; GEE image overlay is NOT rendered
-  assert.ok(mapView.container.querySelector("path"), "local vector overlay must render in Agent mode");
-  assert.ok(
-    mapView.container.querySelector("img.leaflet-image-layer") === null,
-    "GEE image overlay must remain hidden when bridge is disabled",
-  );
 });
 
 test("degraded gpkg / unreferenced raster fails map push with reason but builds valid chat ref", () => {

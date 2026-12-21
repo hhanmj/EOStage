@@ -1,7 +1,15 @@
 import { Fragment, type ReactNode } from "react";
-import type { PathOptions } from "leaflet";
 
 import type { Bbox, Json } from "@/lib/bridge";
+
+export type PathOptions = {
+  color?: string;
+  weight?: number;
+  fill?: boolean;
+  fillColor?: string;
+  fillOpacity?: number;
+  className?: string;
+};
 
 export type AoiOverlayPart = {
   key: string;
