@@ -60,6 +60,14 @@ const MAX_PERSISTED_ATTACHMENT_BASE64_BYTES: usize = 512 * 1024;
 /// Maximum decoded binary image size accepted/read for local session attachments (matches 8 MiB b64 cap).
 const MAX_ATTACHMENT_BINARY_BYTES: usize = 6 * 1024 * 1024;
 const TURN_ATTACHMENTS_DIR: &str = "turn_attachments";
+const DEFAULT_TOOL_EXEC_TIMEOUT_MS: u64 = 300_000;
+
+fn current_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
 
 fn parse_turn_attachment_filename_seq(name: &str) -> Option<(u64, bool)> {
     if let Some(stem) = name.strip_suffix(".json.tmp") {
@@ -650,6 +658,8 @@ struct RunState<S> {
     workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
     run_dir: PathBuf,
 }
@@ -932,7 +942,7 @@ struct ResumeCheckpoint {
 }
 
 /// What the user's message names that stays on this machine.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LocalContext {
     /// The attached AOI; the model sees `aoi::context_summary`.
     aoi: Option<Value>,
@@ -1016,7 +1026,10 @@ struct PendingQuestion {
 
 struct Live<S> {
     session_id: String,
+    session_epoch: u64,
     cancel: CancellationToken,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
@@ -1144,6 +1157,8 @@ pub struct AgentHost<S, M> {
     trace_faults: Mutex<Vec<&'static str>>,
     /// Serializes layer clears with search-state/event publication.
     workspace_publication: Mutex<()>,
+    /// Per-tool execution deadline in milliseconds (default 300s).
+    tool_exec_timeout_ms: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1318,6 +1333,9 @@ pub fn rfc3339(time: SystemTime) -> String {
 }
 fn now() -> String {
     rfc3339(SystemTime::now())
+}
+fn now_run() -> String {
+    run::rfc3339_ms(SystemTime::now())
 }
 
 /// A session title is stored locally and listed in history; it goes through
@@ -5543,7 +5561,7 @@ fn detect_toolsets_from_text(text: &str) -> BTreeSet<String> {
 
 struct RecordingModel<'m> {
     model: &'m (dyn Model + Send),
-    writer: &'m Mutex<RunWriter>,
+    writer: &'m Mutex<Option<RunWriter>>,
     refused: &'m Mutex<Option<&'static str>>,
     /// The part of a body the outbound check refused (`outbound::field_class`).
     blocked: &'m Mutex<Option<&'static str>>,
@@ -5565,7 +5583,9 @@ impl RecordingModel<'_> {
     fn block(&self, body: &Value) -> ModelError {
         let class = outbound::field_class(body);
         *lock(self.blocked) = Some(class);
-        let _ = lock(self.writer).append("outbound_blocked", &json!({"field_class": class}));
+        if let Some(writer) = lock(self.writer).as_mut() {
+            let _ = writer.append("outbound_blocked", &json!({"field_class": class}));
+        }
         self.refuse("outbound_blocked")
     }
 
@@ -5580,7 +5600,13 @@ impl RecordingModel<'_> {
             Ok(_) | Err(run::RunError::Unsafe) => return Err(self.block(&body)),
             Err(_) => return Err(self.refuse("record_failed")),
         }
-        let archived = lock(self.writer).outbound(&body).map(|_| ());
+        let archived = {
+            let mut guard = lock(self.writer);
+            let Some(writer) = guard.as_mut() else {
+                return Err(self.refuse("record_failed"));
+            };
+            writer.outbound(&body).map(|_| ())
+        };
         archived.map_err(|error| match error {
             run::RunError::Unsafe => self.block(&body),
             _ => self.refuse("record_failed"),
@@ -5588,7 +5614,11 @@ impl RecordingModel<'_> {
     }
 
     fn trace(&self, kind: &str, payload: Value) -> Result<(), ModelError> {
-        lock(self.writer)
+        let mut guard = lock(self.writer);
+        let Some(writer) = guard.as_mut() else {
+            return Err(self.refuse("record_failed"));
+        };
+        writer
             .append(kind, &payload)
             .map(|_| ())
             .map_err(|_| self.refuse("record_failed"))
@@ -6646,17 +6676,23 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
     host_ext_args
 }
 
-struct TurnDispatcher<'h, S, M> {
-    host: &'h AgentHost<S, M>,
+struct TurnDispatcher<S, M> {
+    inner: Arc<TurnDispatcherInner<S, M>>,
+}
+
+struct TurnDispatcherInner<S, M> {
+    host: Arc<AgentHost<S, M>>,
     run_id: String,
     session_id: String,
     run_epoch: u64,
     workspace_generation: u64,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    force_sealed: Arc<AtomicBool>,
     route: String,
-    executor: Mutex<Executor<HostPort<S>>>,
-    writer: Mutex<RunWriter>,
+    executor: Mutex<Option<Executor<HostPort<S>>>>,
+    writer: Mutex<Option<RunWriter>>,
     proposed: Mutex<Option<Proposal>>,
     pending_question: Mutex<Option<PendingQuestion>>,
     local: LocalContext,
@@ -6681,7 +6717,7 @@ struct TurnDispatcher<'h, S, M> {
     casual_fast_path: bool,
 }
 
-impl<S, M> Dispatcher for TurnDispatcher<'_, S, M>
+impl<S, M> Dispatcher for TurnDispatcher<S, M>
 where
     S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
     M: ModelSource + 'static,
@@ -6689,52 +6725,100 @@ where
     fn execute<'a>(
         &'a self,
         call: &'a ToolCall,
-        _cancel: &'a CancellationToken,
+        cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ModelError>> + Send + 'a>> {
-        // Execute every tool on a dedicated scoped OS thread outside the
-        // `current_thread` Tokio runtime entered by `AgentHost::drive`, so
-        // synchronous providers (`reqwest::blocking::Client` / `Runtime::block_on`)
-        // never drop a Tokio runtime inside a blocking-disallowed context.
-        let round_started = AtomicBool::new(false);
-        let outcome = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("agent-tool-exec".into())
-                .spawn_scoped(scope, || self.handle(call, &round_started))
-                .map(|handle| handle.join())
-        });
-        let result = match outcome {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) | Err(_) => {
-                if round_started.load(Ordering::Acquire) {
-                    let _ = self.host.append_event_for_run(
-                        &self.session_id,
-                        self.run_epoch,
-                        &self.truncated,
-                        "tool_round",
-                        json!({
-                            "run_id": self.run_id,
-                            "call_id": call.id,
-                            "tool_id": call.name,
-                            "status": "failed",
-                            "started_at": now(),
-                            "duration_ms": 0,
-                            "result_count": Value::Null,
-                            "summary_zh": "工具执行异常中止",
-                            "target_label": tool_target_label(&call.name, &call.arguments, None),
-                            "input_summary": tool_input_summary(&call.arguments),
-                            "output_summary": Value::Null,
-                        }),
-                    );
+        if cancel.is_cancelled()
+            || self.inner.cancel_flag.load(Ordering::Acquire)
+            || self.inner.truncated.load(Ordering::Acquire)
+            || self.inner.force_sealed.load(Ordering::Acquire)
+        {
+            return Box::pin(async { Err(ModelError::new(ErrorKind::Cancelled, None)) });
+        }
+        // Execute every tool on a dedicated OS thread outside the `current_thread`
+        // Tokio runtime entered by `AgentHost::drive`, so synchronous providers
+        // (`reqwest::blocking::Client` / `Runtime::block_on`) never drop a Tokio
+        // runtime inside a blocking-disallowed context, while `tokio::select!`
+        // keeps cancellation and per-tool timeout non-blocking.
+        let inner = Arc::clone(&self.inner);
+        let call = call.clone();
+        let round_started = Arc::new(AtomicBool::new(false));
+        let round_finalized = Arc::new(AtomicBool::new(false));
+        let tool_cancel = Arc::new(AtomicBool::new(
+            cancel.is_cancelled() || inner.cancel_flag.load(Ordering::Acquire),
+        ));
+        let inner_thread = Arc::clone(&inner);
+        let call_thread = call.clone();
+        let started_thread = Arc::clone(&round_started);
+        let finalized_thread = Arc::clone(&round_finalized);
+        let cancel_thread = Arc::clone(&tool_cancel);
+        Box::pin(async move {
+            let timeout_ms = inner.host.tool_exec_timeout_ms.load(Ordering::Relaxed);
+            let timeout = Duration::from_millis(timeout_ms.max(1));
+            let outcome = insar_agent_model::run_blocking_cancellable(
+                "agent-tool-exec",
+                cancel,
+                timeout,
+                Arc::clone(&tool_cancel),
+                move || {
+                    inner_thread.handle(
+                        &call_thread,
+                        &started_thread,
+                        &finalized_thread,
+                        &cancel_thread,
+                    )
+                },
+            )
+            .await;
+            match outcome {
+                insar_agent_model::BlockingOutcome::Completed(res) => res,
+                insar_agent_model::BlockingOutcome::Cancelled => {
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(&call, "cancelled", "工具执行已取消", None);
+                    }
+                    Err(ModelError::new(ErrorKind::Cancelled, None))
                 }
-                *lock(&self.failure) = Some("tool_execution_panicked");
-                Err(ModelError::new(ErrorKind::Capability, None))
+                insar_agent_model::BlockingOutcome::TimedOut => {
+                    let timeout_secs = timeout.as_secs().max(1);
+                    let timeout_result = json!({
+                        "ok": false,
+                        "tool_id": call.name,
+                        "error": "TOOL_EXECUTION_TIMEOUT",
+                        "code": "TOOL_EXECUTION_TIMEOUT",
+                        "message_zh": format!(
+                            "工具「{}」执行超过 {} 秒上限已中止，请缩小查询范围或稍后重试。",
+                            call.name, timeout_secs
+                        ),
+                    });
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(
+                            &call,
+                            "failed",
+                            "工具执行超时已中止",
+                            Some(&timeout_result),
+                        );
+                    }
+                    Ok(timeout_result)
+                }
+                insar_agent_model::BlockingOutcome::Panicked
+                | insar_agent_model::BlockingOutcome::SpawnFailed => {
+                    if round_started.load(Ordering::Acquire)
+                        && !round_finalized.swap(true, Ordering::AcqRel)
+                    {
+                        inner.emit_terminal_tool_round(&call, "failed", "工具执行异常中止", None);
+                    }
+                    *lock(&inner.failure) = Some("tool_execution_panicked");
+                    Err(ModelError::new(ErrorKind::Capability, None))
+                }
             }
-        };
-        Box::pin(async move { result })
+        })
     }
 
     fn accepts_unoffered_calls(&self) -> bool {
-        !self.casual_fast_path
+        !self.inner.casual_fast_path
     }
 
     /// Pure read-only tools with a same-run result cache: a first consecutive
@@ -6745,16 +6829,54 @@ where
     }
 
     fn take_pending_vision_messages(&self) -> Vec<Message> {
-        let pending = std::mem::take(&mut *lock(&self.pending_vision_messages));
+        let pending = std::mem::take(&mut *lock(&self.inner.pending_vision_messages));
         merge_step_vision_messages(pending)
     }
 }
 
-impl<S, M> TurnDispatcher<'_, S, M>
+impl<S, M> TurnDispatcherInner<S, M>
 where
     S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
     M: ModelSource + 'static,
 {
+    fn with_writer<R>(&self, f: impl FnOnce(&mut RunWriter) -> R) -> Option<R> {
+        if self.force_sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = lock(&self.writer);
+        guard.as_mut().map(f)
+    }
+
+    fn emit_terminal_tool_round(
+        &self,
+        call: &ToolCall,
+        status: &str,
+        summary_zh: &str,
+        summary: Option<&Value>,
+    ) {
+        if self.force_sealed.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.host.append_event_for_run(
+            &self.session_id,
+            self.run_epoch,
+            &self.truncated,
+            "tool_round",
+            json!({
+                "run_id": self.run_id,
+                "call_id": call.id,
+                "tool_id": call.name,
+                "status": status,
+                "started_at": now(),
+                "duration_ms": 0,
+                "result_count": summary.and_then(|s| result_count(&call.name, s)),
+                "summary_zh": summary_zh,
+                "target_label": tool_target_label(&call.name, &call.arguments, summary),
+                "input_summary": tool_input_summary(&call.arguments),
+                "output_summary": summary.and_then(|s| tool_output_summary(&call.name, s)),
+            }),
+        );
+    }
     fn note_failure(&self) {
         let count = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
         if count >= 3 {
@@ -7055,8 +7177,18 @@ where
         Ok(result)
     }
 
-    fn handle(&self, call: &ToolCall, round_started: &AtomicBool) -> Result<Value, ModelError> {
-        if self.truncated.load(Ordering::Acquire) {
+    fn handle(
+        &self,
+        call: &ToolCall,
+        round_started: &AtomicBool,
+        round_finalized: &AtomicBool,
+        tool_cancel: &Arc<AtomicBool>,
+    ) -> Result<Value, ModelError> {
+        if self.truncated.load(Ordering::Acquire)
+            || tool_cancel.load(Ordering::Acquire)
+            || self.cancel_flag.load(Ordering::Acquire)
+            || self.force_sealed.load(Ordering::Acquire)
+        {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
         if self.force_wrap_up.load(Ordering::Relaxed) {
@@ -7085,23 +7217,27 @@ where
             if proposed.is_some() || lock(&self.pending_question).is_some() {
                 return Err(ModelError::new(ErrorKind::Capability, None));
             }
-            let mut writer = lock(&self.writer);
             let mut breaker = lock(&self.circuit_breaker);
             let verified_codes = lock(&self.verified_admin_codes).clone();
             let verified_names = lock(&self.verified_admin_names).clone();
-            return match self.host.propose(
-                &self.run_id,
-                &self.session_id,
-                self.run_epoch,
-                &self.truncated,
-                &self.route,
-                &call.arguments,
-                &self.local,
-                &verified_codes,
-                &verified_names,
-                &mut breaker,
-                &mut writer,
-            ) {
+            let Some(propose_res) = self.with_writer(|writer| {
+                self.host.propose(
+                    &self.run_id,
+                    &self.session_id,
+                    self.run_epoch,
+                    &self.truncated,
+                    &self.route,
+                    &call.arguments,
+                    &self.local,
+                    &verified_codes,
+                    &verified_names,
+                    &mut breaker,
+                    writer,
+                )
+            }) else {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            };
+            return match propose_res {
                 Ok((plan_id, cards, steps, tier, estimated_bytes)) => {
                     self.reset_failures();
                     *proposed = Some(Proposal {
@@ -7126,13 +7262,15 @@ where
                         "missing_fields": result["missing_fields"],
                     });
                     // A payload the run record refuses still leaves the reason.
-                    if self.host.trace(&mut writer, "plan_refused", &full).is_err() {
-                        let _ = self.host.trace(
-                            &mut writer,
-                            "plan_refused",
-                            &json!({"reason": refusal.reason, "code": refusal.code}),
-                        );
-                    }
+                    let _ = self.with_writer(|writer| {
+                        if self.host.trace(writer, "plan_refused", &full).is_err() {
+                            let _ = self.host.trace(
+                                writer,
+                                "plan_refused",
+                                &json!({"reason": refusal.reason, "code": refusal.code}),
+                            );
+                        }
+                    });
                     Ok(result)
                 }
             };
@@ -7145,7 +7283,6 @@ where
             let question_id = self.host.new_id("question");
             let started_at = now();
             let input_summary = tool_input_summary(&call.arguments);
-            let mut writer = lock(&self.writer);
             return match validate_question_card_args(&self.run_id, &question_id, &call.arguments) {
                 Ok(payload) => {
                     if self.truncated.load(Ordering::Acquire) {
@@ -7154,17 +7291,21 @@ where
                     self.reset_failures();
                     let question_count = payload["questions"].as_array().map_or(1, Vec::len);
                     let option_count = payload["options"].as_array().map_or(0, Vec::len);
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({
-                            "tool_id": "ask_user_question",
-                            "tier": "none",
-                            "question_id": question_id,
-                            "question_count": question_count,
-                            "option_count": option_count,
-                        }),
-                    );
+                    let Some(()) = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({
+                                "tool_id": "ask_user_question",
+                                "tier": "none",
+                                "question_id": question_id,
+                                "question_count": question_count,
+                                "option_count": option_count,
+                            }),
+                        );
+                    }) else {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    };
                     *pending_question = Some(PendingQuestion {
                         call_id: call.id.clone(),
                         question_id,
@@ -7179,8 +7320,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -7206,7 +7349,22 @@ where
         let clock = std::time::Instant::now();
         let input_summary = tool_input_summary(&call.arguments);
         let round = |status: &str, ended: bool, summary: Option<&Value>| {
-            round_started.store(!ended, Ordering::Release);
+            if ended {
+                if round_finalized.swap(true, Ordering::AcqRel)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                round_started.store(false, Ordering::Release);
+            } else {
+                if tool_cancel.load(Ordering::Acquire)
+                    || self.cancel_flag.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                round_started.store(true, Ordering::Release);
+            }
             let duration_ms =
                 ended.then(|| u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX));
             let target_label = tool_target_label(&call.name, &call.arguments, summary);
@@ -7290,9 +7448,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                let mut writer = lock(&self.writer);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7310,7 +7469,9 @@ where
                     obj.insert("cached_same_run".into(), Value::Bool(true));
                 }
                 self.record_verified_admin_codes(&call.name, &cached);
-                lock(&self.executor).note_cached_tool(&call.name);
+                if let Some(exec) = lock(&self.executor).as_mut() {
+                    exec.note_cached_tool(&call.name);
+                }
                 self.reset_failures();
                 round("done", true, Some(&cached));
                 return Ok(cached);
@@ -7341,14 +7502,15 @@ where
             }
             if requested.is_empty() {
                 self.note_failure();
-                let mut writer = lock(&self.writer);
                 let mut denial =
                     ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                 denial.detail =
                     Some("toolsets must include one of: gee, nisar, local_gis, mcp".into());
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7370,37 +7532,39 @@ where
                 "activated": requested,
                 "active_toolsets": all_active,
             });
-            let mut writer = lock(&self.writer);
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_call",
-                &json!({"tool_id": "toolset_activate", "tier": "none", "activated": summary["activated"]}),
-            );
-            let _ = self.host.trace(
-                &mut writer,
-                "tool_result",
-                &json!({"tool_id": "toolset_activate", "summary": summary, "observed_at": now(), "source": "progressive_disclosure"}),
-            );
+            let _ = self.with_writer(|writer| {
+                let _ = self.host.trace(
+                    writer,
+                    "tool_call",
+                    &json!({"tool_id": "toolset_activate", "tier": "none", "activated": summary["activated"]}),
+                );
+                let _ = self.host.trace(
+                    writer,
+                    "tool_result",
+                    &json!({"tool_id": "toolset_activate", "summary": summary, "observed_at": now(), "source": "progressive_disclosure"}),
+                );
+            });
             self.reset_failures();
             round("done", true, Some(&summary));
             return Ok(summary);
         }
         if call.name == "map_workspace_action" {
-            let mut writer = lock(&self.writer);
             return match validate_workspace_sync_args(&self.run_id, &call.arguments) {
                 Ok((action, payload)) => {
                     self.reset_failures();
                     let summary = json!({"status": "synced", "action": action});
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "map_workspace_action", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "map_workspace_action", "summary": summary, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "map_workspace_action", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "map_workspace_action", "summary": summary, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -7427,8 +7591,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -7455,7 +7621,6 @@ where
                     },
                 )
             };
-            let mut writer = lock(&self.writer);
             return match outcome {
                 Ok(goal_manifest::ApplyOutcome::Summary(summary)) => {
                     self.reset_failures();
@@ -7464,16 +7629,18 @@ where
                         .get("action")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "goal_manifest", "summary": summary, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "goal_manifest", "summary": summary, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     if summary.get("defined") != Some(&Value::Bool(false))
                         && summary
                             .get("items")
@@ -7507,16 +7674,18 @@ where
                         .get("action")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown");
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_call",
-                        &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
-                    );
-                    let _ = self.host.trace(
-                        &mut writer,
-                        "tool_result",
-                        &json!({"tool_id": "goal_manifest", "summary": refused, "observed_at": now(), "source": "synthetic"}),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": "goal_manifest", "tier": "none", "action": action}),
+                        );
+                        let _ = self.host.trace(
+                            writer,
+                            "tool_result",
+                            &json!({"tool_id": "goal_manifest", "summary": refused, "observed_at": now(), "source": "synthetic"}),
+                        );
+                    });
                     round("done", true, Some(&refused));
                     Ok(refused)
                 }
@@ -7526,8 +7695,10 @@ where
                         ToolDenial::new(HostError::Invalid.code(), "input_invalid", &call.name);
                     denial.detail = Some(problem);
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -7555,15 +7726,16 @@ where
                 Ok(ann) => ann,
                 Err(err) => {
                     self.note_failure();
-                    let mut writer = lock(&self.writer);
-                    self.host.record_denial(
-                        &mut writer,
-                        &json!({
-                            "tool_id": call.name,
-                            "code": "TOOL_ARGS_INVALID",
-                            "error": err.get("error").cloned().unwrap_or(Value::Null),
-                        }),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        self.host.record_denial(
+                            writer,
+                            &json!({
+                                "tool_id": call.name,
+                                "code": "TOOL_ARGS_INVALID",
+                                "error": err.get("error").cloned().unwrap_or(Value::Null),
+                            }),
+                        );
+                    });
                     round("failed", true, Some(&err));
                     return Err(err);
                 }
@@ -7686,10 +7858,9 @@ where
                         "tool_id": call.name,
                         "approval": approval_view("auto_by_mode", mode, &[]),
                     });
-                    {
-                        let mut writer = lock(&self.writer);
+                    let _ = self.with_writer(|writer| {
                         let _ = writer.append("approval", &approval_payload);
-                    }
+                    });
                     let _ = self.host.append_event_for_run(
                         &self.session_id,
                         self.run_epoch,
@@ -7701,7 +7872,6 @@ where
                 }
                 Err(err) => {
                     self.note_failure();
-                    let mut writer = lock(&self.writer);
                     let result = json!({
                         "ok": false,
                         "error": "approval_persist_failed",
@@ -7711,14 +7881,16 @@ where
                         "message_zh": "自动审批持久化留痕失败，已阻止启动扩展下载任务（AGENT_APPROVAL_PERSIST_FAILED）。",
                         "detail": err.to_string(),
                     });
-                    self.host.record_denial(
-                        &mut writer,
-                        &json!({
-                            "tool_id": call.name,
-                            "code": "AGENT_APPROVAL_PERSIST_FAILED",
-                            "permission_mode": mode.as_str(),
-                        }),
-                    );
+                    let _ = self.with_writer(|writer| {
+                        self.host.record_denial(
+                            writer,
+                            &json!({
+                                "tool_id": call.name,
+                                "code": "AGENT_APPROVAL_PERSIST_FAILED",
+                                "permission_mode": mode.as_str(),
+                            }),
+                        );
+                    });
                     round("failed", true, Some(&result));
                     Err(result)
                 }
@@ -7734,15 +7906,16 @@ where
                     .application_validate_extension_tool(&call.name, &preflight_args)
             })?;
             self.note_failure();
-            let mut writer = lock(&self.writer);
-            self.host.record_denial(
-                &mut writer,
-                &json!({
-                    "tool_id": call.name,
-                    "code": "TOOL_ARGS_INVALID",
-                    "error": invalid_err.get("error").cloned().unwrap_or(Value::Null),
-                }),
-            );
+            let _ = self.with_writer(|writer| {
+                self.host.record_denial(
+                    writer,
+                    &json!({
+                        "tool_id": call.name,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": invalid_err.get("error").cloned().unwrap_or(Value::Null),
+                    }),
+                );
+            });
             round("failed", true, Some(&invalid_err));
             Some(invalid_err)
         };
@@ -7774,7 +7947,6 @@ where
                 )
             };
             self.note_failure();
-            let mut writer = lock(&self.writer);
             let result = json!({
                 "ok": false,
                 "error": "tool_denied",
@@ -7786,15 +7958,17 @@ where
                 "message_zh": msg_zh,
                 "hint_zh": hint_zh,
             });
-            self.host.record_denial(
-                &mut writer,
-                &json!({
-                    "tool_id": call.name,
-                    "code": "AGENT_APPROVAL_REQUIRED",
-                    "reason": reason,
-                    "permission_mode": mode.as_str(),
-                }),
-            );
+            let _ = self.with_writer(|writer| {
+                self.host.record_denial(
+                    writer,
+                    &json!({
+                        "tool_id": call.name,
+                        "code": "AGENT_APPROVAL_REQUIRED",
+                        "reason": reason,
+                        "permission_mode": mode.as_str(),
+                    }),
+                );
+            });
             round("failed", true, Some(&result));
             return Ok(result);
         }
@@ -7877,7 +8051,6 @@ where
             };
             if let Some((reason, msg_zh, hint_zh)) = block_reason {
                 self.note_failure();
-                let mut writer = lock(&self.writer);
                 let result = json!({
                     "ok": false,
                     "error": "tool_denied",
@@ -7889,15 +8062,17 @@ where
                     "message_zh": msg_zh,
                     "hint_zh": hint_zh,
                 });
-                self.host.record_denial(
-                    &mut writer,
-                    &json!({
-                        "tool_id": call.name,
-                        "code": "AGENT_APPROVAL_REQUIRED",
-                        "reason": reason,
-                        "permission_mode": mode.as_str(),
-                    }),
-                );
+                let _ = self.with_writer(|writer| {
+                    self.host.record_denial(
+                        writer,
+                        &json!({
+                            "tool_id": call.name,
+                            "code": "AGENT_APPROVAL_REQUIRED",
+                            "reason": reason,
+                            "permission_mode": mode.as_str(),
+                        }),
+                    );
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -7931,8 +8106,41 @@ where
         if let Some(ext_outcome) = self
             .host
             .service
-            .application_call_extension_tool(&call.name, &host_ext_args)
+            .application_call_extension_tool_cancellable(&call.name, &host_ext_args, tool_cancel)
         {
+            if tool_cancel.load(Ordering::Acquire)
+                || self.cancel_flag.load(Ordering::Acquire)
+                || self.force_sealed.load(Ordering::Acquire)
+            {
+                if self.truncated.load(Ordering::Acquire)
+                    && self.cancel_tasks_on_truncate.load(Ordering::Acquire)
+                {
+                    if let Ok(ref summary) = ext_outcome {
+                        let is_ok = summary.get("ok") != Some(&Value::Bool(false));
+                        if is_ok
+                            && AgentHost::<S, M>::is_extension_task_creation_tool(&call.name)
+                            && summary.get("created") != Some(&Value::Bool(false))
+                        {
+                            if let Some(tid) = summary
+                                .get("task_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let _ = self.host.cancel_agent_task(tid);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref pid) = approved_plan_id {
+                    let _ = self
+                        .host
+                        .service
+                        .with_store(|store| store.expire_agent_plan(pid));
+                }
+                round("cancelled", true, None);
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             return match ext_outcome {
                 Ok(mut summary) => {
                     // Strip internal tool-returned vision images BEFORE trace
@@ -7965,16 +8173,15 @@ where
                                     "message_zh": "会话网页污染状态持久化失败，已按安全策略中止本次网页结果返回并锁定当前会话副作用。",
                                 });
                                 self.note_failure();
-                                {
-                                    let mut writer = lock(&self.writer);
+                                let _ = self.with_writer(|writer| {
                                     self.host.record_denial(
-                                        &mut writer,
+                                        writer,
                                         &json!({
                                             "tool_id": call.name,
                                             "code": "WEB_TAINT_PERSIST_FAILED",
                                         }),
                                     );
-                                }
+                                });
                                 round("failed", true, Some(&fail_summary));
                                 *lock(&self.failure) = Some("web_taint_persist_failed");
                                 return Err(ModelError::new(ErrorKind::Capability, None));
@@ -8016,8 +8223,7 @@ where
                         }
                         return Ok(safe_out);
                     }
-                    {
-                        let mut writer = lock(&self.writer);
+                    if self.with_writer(|writer| {
                         if is_ok {
                             if let Some(msg) = vision_msg {
                                 lock(&self.pending_vision_messages).push(msg);
@@ -8051,12 +8257,12 @@ where
                             Sha256::digest(serde_json::to_vec(&safe_out).unwrap_or_default())
                         );
                         let _ = self.host.trace(
-                            &mut writer,
+                            writer,
                             "tool_call",
                             &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": safe_in}),
                         );
                         let _ = self.host.trace(
-                            &mut writer,
+                            writer,
                             "tool_result",
                             &json!({
                                 "tool_id": call.name,
@@ -8084,6 +8290,8 @@ where
                                 );
                             }
                         }
+                    }).is_none() {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
                     }
                     // `writer` 锁释放后再通知主机/取消迟落任务，并二次核对 truncated 防止与并发 session_truncate 错位。
                     if self.truncated.load(Ordering::Acquire) {
@@ -8115,17 +8323,22 @@ where
                         &call.arguments,
                     );
                     let result = denial.result(&call.arguments);
-                    {
-                        let mut writer = lock(&self.writer);
+                    let _ = self.with_writer(|writer| {
                         self.host
-                            .record_denial(&mut writer, &denial.event(&result, None));
-                    }
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
             };
         }
-        let mut writer = lock(&self.writer);
+        if self.force_sealed.load(Ordering::Acquire) {
+            return Err(ModelError::new(ErrorKind::Cancelled, None));
+        }
+        let mut writer_guard = lock(&self.writer);
+        let Some(writer) = writer_guard.as_mut() else {
+            return Err(ModelError::new(ErrorKind::Cancelled, None));
+        };
         if matches!(
             call.name.as_str(),
             "export_local_table" | "write_local_document" | "export_spatial_vector"
@@ -8141,7 +8354,7 @@ where
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8154,13 +8367,13 @@ where
                         Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
                     );
                     self.host.trace(
-                        &mut writer,
+                        writer,
                         "tool_call",
                         &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
                     ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
                     self.host
                         .trace(
-                            &mut writer,
+                            writer,
                             "tool_result",
                             &json!({
                                 "tool_id": call.name,
@@ -8178,13 +8391,13 @@ where
                 Err(denied) => {
                     self.note_failure();
                     self.host.trace(
-                        &mut writer,
+                        writer,
                         "tool_call",
                         &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
                     ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
                     self.host
                         .trace(
-                            &mut writer,
+                            writer,
                             "tool_result",
                             &json!({
                                 "tool_id": call.name,
@@ -8204,7 +8417,7 @@ where
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8222,12 +8435,12 @@ where
                 Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
             );
             let _ = self.host.trace(
-                &mut writer,
+                writer,
                 "tool_call",
                 &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
             );
             let _ = self.host.trace(
-                &mut writer,
+                writer,
                 "tool_result",
                 &json!({
                     "tool_id": "working_aoi_get",
@@ -8245,7 +8458,7 @@ where
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8260,7 +8473,7 @@ where
                 .and_then(Value::as_u64)
                 .unwrap_or(20);
             let _ = self.host.trace(
-                &mut writer,
+                writer,
                 "tool_call",
                 &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
             );
@@ -8317,7 +8530,7 @@ where
                         Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
                     );
                     let _ = self.host.trace(
-                        &mut writer,
+                        writer,
                         "tool_result",
                         &json!({
                             "tool_id": "workbench_page",
@@ -8334,7 +8547,7 @@ where
                     self.note_failure();
                     let result = denial.result(&call.arguments);
                     self.host
-                        .record_denial(&mut writer, &denial.event(&result, None));
+                        .record_denial(writer, &denial.event(&result, None));
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -8345,7 +8558,7 @@ where
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8367,7 +8580,7 @@ where
                 );
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8383,10 +8596,14 @@ where
                 let read_context = crate::executor::ReadContext {
                     message_file: self.local.message_file.clone(),
                 };
-                match lock(&self.executor).call_read_outcome_with_context(
+                let mut exec_guard = lock(&self.executor);
+                let Some(exec) = exec_guard.as_mut() else {
+                    return Err(ModelError::new(ErrorKind::Cancelled, None));
+                };
+                match exec.call_read_outcome_with_context(
                     &call.name,
                     read_args,
-                    &mut writer,
+                    writer,
                     &read_context,
                 ) {
                     Ok(outcome) => Ok(outcome),
@@ -8410,7 +8627,11 @@ where
         };
         match outcome {
             Ok(mut outcome) => {
-                if self.truncated.load(Ordering::Acquire) {
+                if self.truncated.load(Ordering::Acquire)
+                    || tool_cancel.load(Ordering::Acquire)
+                    || self.cancel_flag.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 }
                 self.reset_failures();
@@ -8425,7 +8646,7 @@ where
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
                         summary,
-                        &mut writer,
+                        writer,
                     );
                     let observed_req_id = summary
                         .get("request_id")
@@ -8444,7 +8665,7 @@ where
                 self.note_failure();
                 let result = denial.result(&call.arguments);
                 self.host
-                    .record_denial(&mut writer, &denial.event(&result, None));
+                    .record_denial(writer, &denial.event(&result, None));
                 round("failed", true, Some(&result));
                 Ok(result)
             }
@@ -8845,8 +9066,9 @@ where
     /// `agent/sessions`, run records under `agent/runs` (W3a layout).
     pub fn open(root: PathBuf, service: S, models: M) -> Result<Arc<Self>, HostError> {
         fs::create_dir_all(root.join("agent").join("sessions"))?;
-        // A run left `running` by a previous process cannot resume: seal it.
-        service.with_store(|store| run::mark_interrupted(&root, store, &now()))??;
+        // A run left `running` by a previous process cannot resume: seal it
+        // and reconcile any open stream events in its session log.
+        service.with_store(|store| run::mark_interrupted(&root, store, &now_run()))??;
         let host = Arc::new(Self {
             root,
             service,
@@ -8861,8 +9083,16 @@ where
             exported_files: Mutex::new(Vec::new()),
             trace_faults: Mutex::new(Vec::new()),
             workspace_publication: Mutex::new(()),
+            tool_exec_timeout_ms: AtomicU64::new(DEFAULT_TOOL_EXEC_TIMEOUT_MS),
         });
         Ok(host)
+    }
+
+    pub fn set_tool_exec_timeout(&self, timeout: Duration) {
+        let ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        self.tool_exec_timeout_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn service(&self) -> &S {
@@ -9401,6 +9631,7 @@ where
             for id in ids {
                 if let Some(run) = live.remove(&id) {
                     run.truncated.store(true, Ordering::Release);
+                    run.cancel_flag.store(true, Ordering::Release);
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -9652,6 +9883,7 @@ where
                         run.cancel_tasks_on_truncate.store(true, Ordering::Release);
                     }
                     run.truncated.store(true, Ordering::Release);
+                    run.cancel_flag.store(true, Ordering::Release);
                     run.cancel.cancel();
                     if let Some(p) = run.parked {
                         parked_list.push(p);
@@ -10850,6 +11082,80 @@ where
         self.append_event_inner(session_id, Some((run_epoch, truncated)), kind, payload)
     }
 
+    fn seal_open_stream_events_for_run(
+        &self,
+        session_id: &str,
+        run_epoch: u64,
+        truncated: &AtomicBool,
+        run_id: &str,
+        tool_terminal_status: &str,
+        tool_summary_zh: &str,
+    ) {
+        if truncated.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(dir) = self.session_dir(session_id) else {
+            return;
+        };
+        let emitted = {
+            let mut files = lock(&self.files);
+            if truncated.load(Ordering::Acquire)
+                || files.get(session_id).map_or(0, |st| st.truncate_epoch) != run_epoch
+            {
+                return;
+            }
+            let path = dir.join("events.jsonl");
+            let Ok((max_seq, closures)) = run::collect_dangling_stream_closures(
+                &path,
+                run_id,
+                tool_terminal_status,
+                tool_summary_zh,
+                current_now_ms(),
+            ) else {
+                return;
+            };
+            if closures.is_empty() {
+                return;
+            }
+            let prev = files.get(session_id).copied();
+            let (mut seq, epoch) = match prev {
+                Some(state) => (state.last_seq.max(max_seq), state.truncate_epoch),
+                None => (max_seq, 0),
+            };
+            let Ok(mut file) = OpenOptions::new().append(true).open(&path) else {
+                return;
+            };
+            let mut events = Vec::with_capacity(closures.len());
+            for (kind, payload) in closures {
+                seq += 1;
+                let event = StreamEvent { seq, kind, payload };
+                if serde_json::to_writer(&mut file, &event).is_err()
+                    || file.write_all(b"\n").is_err()
+                {
+                    break;
+                }
+                events.push(event);
+            }
+            files.insert(
+                session_id.to_owned(),
+                SessionFileState {
+                    last_seq: seq,
+                    truncate_epoch: epoch,
+                },
+            );
+            events
+        };
+        if self.is_run_stale(session_id, run_epoch, truncated) {
+            return;
+        }
+        for event in emitted {
+            self.notify(AgentHostNotification::StreamEvent {
+                session_id: session_id.to_owned(),
+                event,
+            });
+        }
+    }
+
     /// Events with `seq > cursor`, oldest first, at most one page.
     pub fn read_session_attachment(
         &self,
@@ -11027,11 +11333,14 @@ where
         let mut summary = self.load_session(session_id)?;
         let run_id = self.new_id("run");
         let cancel = CancellationToken::new();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let force_sealed = Arc::new(AtomicBool::new(false));
         let truncated = Arc::new(AtomicBool::new(false));
         let cancel_tasks_on_truncate = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(0usize), Condvar::new()));
         let run_dir = self.root.join("agent").join("runs").join(&run_id);
         let send_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
+        let run_epoch = self.current_session_epoch(session_id);
         // Busy check and registration are one critical section, so two
         // concurrent sends cannot both pass the check while a model opens.
         // If the session only has a run parked on an unapproved card, supersede
@@ -11049,7 +11358,10 @@ where
                 run_id.clone(),
                 Live {
                     session_id: session_id.to_owned(),
+                    session_epoch: run_epoch,
                     cancel: cancel.clone(),
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    force_sealed: Arc::clone(&force_sealed),
                     truncated: Arc::clone(&truncated),
                     cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
                     worker_done: Arc::clone(&worker_done),
@@ -11059,7 +11371,6 @@ where
             );
             popped
         };
-        let run_epoch = self.current_session_epoch(session_id);
         for parked in superseded {
             self.finalize_superseded_parked(parked, "plan_superseded_by_new_turn");
         }
@@ -11071,6 +11382,9 @@ where
             run_epoch,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
+            &cancel,
             worker_done,
         ) {
             Ok(state) => {
@@ -11774,10 +12088,13 @@ where
         run_epoch: u64,
         truncated: Arc<AtomicBool>,
         cancel_tasks_on_truncate: Arc<AtomicBool>,
+        cancel_flag: Arc<AtomicBool>,
+        force_sealed: Arc<AtomicBool>,
+        cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
     ) -> Result<RunState<S>, HostError> {
         let session_id = summary.session_id.clone();
-        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+        if self.is_run_stale(&session_id, run_epoch, &truncated) || cancel.is_cancelled() {
             return Err(HostError::NotFound);
         }
         let run_dir = self.root.join("agent").join("runs").join(run_id);
@@ -11825,7 +12142,10 @@ where
             casual_fast_path,
             has_images,
         )?;
-        if self.is_run_stale(&session_id, run_epoch, &truncated) {
+        if self.is_run_stale(&session_id, run_epoch, &truncated)
+            || cancel.is_cancelled()
+            || cancel_flag.load(Ordering::Acquire)
+        {
             return Err(HostError::NotFound);
         }
         let active_toolsets = if casual_fast_path {
@@ -11851,7 +12171,7 @@ where
             session_id: session_id.clone(),
             origin: "in_app".into(),
             client_label: None,
-            started_at: now(),
+            started_at: now_run(),
             ended_at: None,
             status: "running".into(),
             model_route: Some(opened.route.clone()),
@@ -12253,7 +12573,7 @@ where
                 } else {
                     let _ = self
                         .service
-                        .with_store(|store| writer.finish(store, run_id, "failed", &now(), 0));
+                        .with_store(|store| writer.finish(store, run_id, "failed", &now_run(), 0));
                 }
                 return Err(error);
             }
@@ -12294,6 +12614,8 @@ where
             workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
             worker_done,
             run_dir,
         })
@@ -12309,6 +12631,91 @@ where
             thinking_ms: Option<u64>,
             thinking_started: bool,
             thinking_ended: bool,
+        }
+
+        struct RunFinalizeGuard<S, M>
+        where
+            S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
+            M: ModelSource + 'static,
+        {
+            host: Arc<AgentHost<S, M>>,
+            session_id: String,
+            run_id: String,
+            session_epoch: u64,
+            truncated: Arc<AtomicBool>,
+            buffer: Arc<Mutex<StepStreamBuf>>,
+            current_step: Arc<AtomicU64>,
+            cancel: CancellationToken,
+            cancel_flag: Arc<AtomicBool>,
+            force_sealed: Arc<AtomicBool>,
+            finalized: Arc<AtomicBool>,
+        }
+
+        impl<S, M> Drop for RunFinalizeGuard<S, M>
+        where
+            S: UnifiedApplication + StoreAccess + Clone + Sync + 'static,
+            M: ModelSource + 'static,
+        {
+            fn drop(&mut self) {
+                if self.truncated.load(Ordering::Acquire)
+                    || self.force_sealed.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                {
+                    let mut buf = lock(&self.buffer);
+                    if buf.thinking_started && !buf.thinking_ended {
+                        let step_idx = buf
+                            .step
+                            .unwrap_or_else(|| self.current_step.load(Ordering::Relaxed));
+                        let clean = history::outbound_text(&buf.thinking);
+                        let thinking_ms = buf
+                            .thinking_ms
+                            .or_else(|| {
+                                buf.started_at_ms
+                                    .map(|s| current_now_ms().saturating_sub(s))
+                            })
+                            .or(Some(0));
+                        let _ = self.host.append_event_for_run(
+                            &self.session_id,
+                            self.session_epoch,
+                            &self.truncated,
+                            "thinking",
+                            json!({
+                                "run_id": self.run_id,
+                                "step_index": step_idx,
+                                "status": "done",
+                                "text": clean,
+                                "started_at_ms": buf.started_at_ms,
+                                "thinking_ms": thinking_ms,
+                            }),
+                        );
+                        buf.thinking_ended = true;
+                    }
+                }
+                if !self.finalized.swap(true, Ordering::AcqRel) {
+                    let cancelled =
+                        self.cancel.is_cancelled() || self.cancel_flag.load(Ordering::Acquire);
+                    let tool_status = if cancelled {
+                        "cancelled"
+                    } else {
+                        "interrupted"
+                    };
+                    let tool_summary = if cancelled {
+                        "工具执行已取消"
+                    } else {
+                        "工具执行已中断"
+                    };
+                    self.host.seal_open_stream_events_for_run(
+                        &self.session_id,
+                        self.session_epoch,
+                        &self.truncated,
+                        &self.run_id,
+                        tool_status,
+                        tool_summary,
+                    );
+                }
+            }
         }
 
         let RunState {
@@ -12338,55 +12745,83 @@ where
             workspace_generation,
             truncated,
             cancel_tasks_on_truncate,
+            cancel_flag,
+            force_sealed,
             worker_done,
             run_dir,
         } = state;
         let _drive_guard = WorkerDoneGuard::acquire(&worker_done, &truncated, &run_dir);
+        let current_step = Arc::new(AtomicU64::new(checkpoint.steps as u64));
+        let buffer = Arc::new(Mutex::new(StepStreamBuf::default()));
+        let finalize_finalized = Arc::new(AtomicBool::new(false));
+        let _finalize_guard = RunFinalizeGuard {
+            host: Arc::clone(self),
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            session_epoch,
+            truncated: Arc::clone(&truncated),
+            buffer: Arc::clone(&buffer),
+            current_step: Arc::clone(&current_step),
+            cancel: cancel.clone(),
+            cancel_flag: Arc::clone(&cancel_flag),
+            force_sealed: Arc::clone(&force_sealed),
+            finalized: Arc::clone(&finalize_finalized),
+        };
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            finalize_finalized.store(true, Ordering::Release);
             return;
         }
         let max_steps = self.max_steps();
         let initial_steps = checkpoint.steps as u64;
         let active_toolsets = Arc::new(Mutex::new(active_toolsets));
         let step_calls = AtomicU64::new(initial_steps);
-        let current_step = Arc::new(AtomicU64::new(initial_steps));
         let dispatcher = TurnDispatcher {
-            host: &**self,
-            run_id: run_id.clone(),
-            session_id: session_id.clone(),
-            run_epoch: session_epoch,
-            workspace_generation,
-            truncated: Arc::clone(&truncated),
-            cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
-            route: route.clone(),
-            executor: Mutex::new(executor),
-            writer: Mutex::new(writer),
-            proposed: Mutex::new(None),
-            pending_question: Mutex::new(None),
-            local,
-            failure: Mutex::new(None),
-            circuit_breaker: Mutex::new(circuit_breaker),
-            consecutive_failures: AtomicU64::new(u64::from(consecutive_failures)),
-            force_wrap_up: std::sync::atomic::AtomicBool::new(consecutive_failures >= 3),
-            wrap_up_violations: AtomicU64::new(0),
-            current_step: Arc::clone(&current_step),
-            max_steps,
-            verified_admin_codes: Mutex::new(verified_admin_codes),
-            verified_admin_names: Mutex::new(verified_admin_names),
-            pending_admin_candidates: Mutex::new(pending_admin_candidates),
-            pending_admin_overflow: Mutex::new(pending_admin_overflow),
-            goal_manifest: Mutex::new(goal_manifest),
-            read_call_cache: Mutex::new(HashMap::new()),
-            active_toolsets: Arc::clone(&active_toolsets),
-            pending_vision_messages: Mutex::new(Vec::new()),
-            web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
-            source_ledger: Mutex::new(source_ledger),
-            casual_fast_path,
+            inner: Arc::new(TurnDispatcherInner {
+                host: Arc::clone(self),
+                run_id: run_id.clone(),
+                session_id: session_id.clone(),
+                run_epoch: session_epoch,
+                workspace_generation,
+                truncated: Arc::clone(&truncated),
+                cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+                cancel_flag: Arc::clone(&cancel_flag),
+                force_sealed: Arc::clone(&force_sealed),
+                route: route.clone(),
+                executor: Mutex::new(Some(executor)),
+                writer: Mutex::new(Some(writer)),
+                proposed: Mutex::new(None),
+                pending_question: Mutex::new(None),
+                local,
+                failure: Mutex::new(None),
+                circuit_breaker: Mutex::new(circuit_breaker),
+                consecutive_failures: AtomicU64::new(u64::from(consecutive_failures)),
+                force_wrap_up: std::sync::atomic::AtomicBool::new(consecutive_failures >= 3),
+                wrap_up_violations: AtomicU64::new(0),
+                current_step: Arc::clone(&current_step),
+                max_steps,
+                verified_admin_codes: Mutex::new(verified_admin_codes),
+                verified_admin_names: Mutex::new(verified_admin_names),
+                pending_admin_candidates: Mutex::new(pending_admin_candidates),
+                pending_admin_overflow: Mutex::new(pending_admin_overflow),
+                goal_manifest: Mutex::new(goal_manifest),
+                read_call_cache: Mutex::new(HashMap::new()),
+                active_toolsets: Arc::clone(&active_toolsets),
+                pending_vision_messages: Mutex::new(Vec::new()),
+                web_tainted: std::sync::atomic::AtomicBool::new(web_tainted),
+                source_ledger: Mutex::new(source_ledger),
+                casual_fast_path,
+            }),
         };
-        let buffer = Mutex::new(StepStreamBuf::default());
         let close_open_thinking = |buf: &mut StepStreamBuf, step_idx: u64| {
             if buf.thinking_started && !buf.thinking_ended {
                 let clean = history::outbound_text(&buf.thinking);
+                let thinking_ms = buf
+                    .thinking_ms
+                    .or_else(|| {
+                        buf.started_at_ms
+                            .map(|s| current_now_ms().saturating_sub(s))
+                    })
+                    .or(Some(0));
                 let _ = self.append_event_for_run(
                     &session_id,
                     session_epoch,
@@ -12398,7 +12833,7 @@ where
                         "status": "done",
                         "text": clean,
                         "started_at_ms": buf.started_at_ms,
-                        "thinking_ms": buf.thinking_ms,
+                        "thinking_ms": thinking_ms,
                     }),
                 );
                 buf.thinking_ended = true;
@@ -12429,12 +12864,19 @@ where
             buf.text.clear();
         };
         let flush = |buffer: &Mutex<StepStreamBuf>| {
-            if self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if self.is_run_stale(&session_id, session_epoch, &truncated)
+                || force_sealed.load(Ordering::Acquire)
+            {
                 return;
             }
             let mut buf = std::mem::take(&mut *lock(buffer));
-            let step_idx = current_step.load(Ordering::Relaxed);
-            if let Some(prev_step) = buf.step.filter(|&s| s != step_idx) {
+            let step_idx = buf
+                .step
+                .unwrap_or_else(|| current_step.load(Ordering::Relaxed));
+            if let Some(prev_step) = buf
+                .step
+                .filter(|&s| s != current_step.load(Ordering::Relaxed))
+            {
                 close_open_thinking(&mut buf, prev_step);
                 buf.text.clear();
                 return;
@@ -12454,13 +12896,13 @@ where
         let outcome = block_on(AgentLoop { max_steps }.run(
             &RecordingModel {
                 model: &*model,
-                writer: &dispatcher.writer,
+                writer: &dispatcher.inner.writer,
                 refused: &refused,
                 blocked: &blocked,
                 step_calls: &step_calls,
                 current_step: &current_step,
                 max_steps,
-                force_wrap_up: &dispatcher.force_wrap_up,
+                force_wrap_up: &dispatcher.inner.force_wrap_up,
                 active_toolsets: &active_toolsets,
             },
             &dispatcher,
@@ -12468,7 +12910,7 @@ where
             checkpoint,
             &cancel,
             |event| {
-                if truncated.load(Ordering::Acquire) {
+                if truncated.load(Ordering::Acquire) || force_sealed.load(Ordering::Acquire) {
                     return;
                 }
                 let step_idx = current_step.load(Ordering::Relaxed);
@@ -12548,12 +12990,17 @@ where
                         );
                     }
                     ModelEvent::ThinkingEnd { duration_ms } => {
-                        let (clean, started_at_ms) = {
+                        let (clean, started_at_ms, pinned_step) = {
                             let mut buf = lock(&buffer);
-                            buf.step = Some(step_idx);
+                            let pinned = buf.step.unwrap_or(step_idx);
+                            buf.step = Some(pinned);
                             buf.thinking_ms = Some(duration_ms);
                             buf.thinking_ended = true;
-                            (history::outbound_text(&buf.thinking), buf.started_at_ms)
+                            (
+                                history::outbound_text(&buf.thinking),
+                                buf.started_at_ms,
+                                pinned,
+                            )
                         };
                         let _ = self.append_event_for_run(
                             &session_id,
@@ -12562,7 +13009,7 @@ where
                             "thinking",
                             json!({
                                 "run_id": run_id,
-                                "step_index": step_idx,
+                                "step_index": pinned_step,
                                 "status": "done",
                                 "text": clean,
                                 "started_at_ms": started_at_ms,
@@ -12576,7 +13023,7 @@ where
                             AgentHostNotification::LiveDelta {
                                 session_id: session_id.clone(),
                                 run_id: run_id.clone(),
-                                step_index: step_idx,
+                                step_index: pinned_step,
                                 kind: "thinking_end".into(),
                                 delta: String::new(),
                                 started_at_ms,
@@ -12618,57 +13065,33 @@ where
                 }
             },
         ));
-        let TurnDispatcher {
-            executor,
-            writer,
-            proposed,
-            pending_question,
-            local,
-            failure,
-            circuit_breaker,
-            consecutive_failures,
-            verified_admin_codes,
-            verified_admin_names,
-            pending_admin_candidates,
-            pending_admin_overflow,
-            goal_manifest,
-            web_tainted,
-            source_ledger,
-            ..
-        } = dispatcher;
-        let executor = executor.into_inner().unwrap_or_else(|e| e.into_inner());
-        let writer = writer.into_inner().unwrap_or_else(|e| e.into_inner());
-        let proposed = proposed.into_inner().unwrap_or_else(|e| e.into_inner());
-        let pending_question = pending_question
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let circuit_breaker = circuit_breaker
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let verified_admin_codes = verified_admin_codes
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let verified_admin_names = verified_admin_names
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let pending_admin_candidates = pending_admin_candidates
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let pending_admin_overflow = pending_admin_overflow
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let goal_manifest = goal_manifest
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
-        let web_tainted = web_tainted.load(Ordering::Acquire);
-        let source_ledger = source_ledger
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
+        let inner = &dispatcher.inner;
+        let executor = lock(&inner.executor).take();
+        let writer = lock(&inner.writer).take();
+        let proposed = lock(&inner.proposed).take();
+        let pending_question = lock(&inner.pending_question).take();
+        let local = inner.local.clone();
+        let failure = lock(&inner.failure).take();
+        let circuit_breaker = std::mem::take(&mut *lock(&inner.circuit_breaker));
+        let verified_admin_codes = std::mem::take(&mut *lock(&inner.verified_admin_codes));
+        let verified_admin_names = std::mem::take(&mut *lock(&inner.verified_admin_names));
+        let pending_admin_candidates = std::mem::take(&mut *lock(&inner.pending_admin_candidates));
+        let pending_admin_overflow = *lock(&inner.pending_admin_overflow);
+        let goal_manifest = lock(&inner.goal_manifest).take();
+        let web_tainted = inner.web_tainted.load(Ordering::Acquire);
+        let source_ledger = std::mem::take(&mut *lock(&inner.source_ledger));
         let consecutive_failures =
-            u8::try_from(consecutive_failures.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
+            u8::try_from(inner.consecutive_failures.load(Ordering::Relaxed)).unwrap_or(u8::MAX);
         let resume_user_text = local.user_text.clone();
         let resume_prev = local.resumed_from.clone();
         let persisted_toolsets = lock(&active_toolsets).clone();
+        if force_sealed.load(Ordering::Acquire) {
+            finalize_finalized.store(true, Ordering::Release);
+            return;
+        }
+        let (Some(executor), Some(writer)) = (executor, writer) else {
+            return;
+        };
         let rebuild = |checkpoint: Checkpoint, executor, writer| RunState {
             run_id: run_id.clone(),
             session_id: session_id.clone(),
@@ -12696,18 +13119,33 @@ where
             workspace_generation,
             truncated: Arc::clone(&truncated),
             cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
+            cancel_flag: Arc::clone(&cancel_flag),
+            force_sealed: Arc::clone(&force_sealed),
             worker_done: Arc::clone(&worker_done),
             run_dir: run_dir.clone(),
         };
         match outcome {
             Ok(result) => {
                 if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    finalize_finalized.store(true, Ordering::Release);
                     return;
                 }
                 {
                     let mut buf = lock(&buffer);
-                    close_open_thinking(&mut buf, current_step.load(Ordering::Relaxed));
+                    let pinned = buf
+                        .step
+                        .unwrap_or_else(|| current_step.load(Ordering::Relaxed));
+                    close_open_thinking(&mut buf, pinned);
                 }
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "done",
+                    "工具执行已完成",
+                );
+                finalize_finalized.store(true, Ordering::Release);
                 let state = rebuild(result.checkpoint, executor, writer);
                 if let Err(error) = self.conclude(
                     state,
@@ -12731,6 +13169,7 @@ where
             }
             Err(error) => {
                 if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                    finalize_finalized.store(true, Ordering::Release);
                     if let Some(Proposal { plan_id, .. }) = proposed {
                         let _ = self
                             .service
@@ -12742,13 +13181,19 @@ where
                 let diagnostic_summary = error.sanitized_summary_zh();
                 match (proposed, pending_question, error.checkpoint) {
                     (Some(proposal), _, Some(checkpoint))
-                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                        if !cancel.is_cancelled()
+                            && !cancel_flag.load(Ordering::Acquire)
+                            && !truncated.load(Ordering::Acquire) =>
                     {
+                        finalize_finalized.store(true, Ordering::Release);
                         self.gate(rebuild(*checkpoint, executor, writer), proposal);
                     }
                     (_, Some(pq), Some(checkpoint))
-                        if !cancel.is_cancelled() && !truncated.load(Ordering::Acquire) =>
+                        if !cancel.is_cancelled()
+                            && !cancel_flag.load(Ordering::Acquire)
+                            && !truncated.load(Ordering::Acquire) =>
                     {
+                        finalize_finalized.store(true, Ordering::Release);
                         self.park_question(rebuild(*checkpoint, executor, writer), pq);
                     }
                     (proposed, _pending_question, checkpoint) => {
@@ -12758,9 +13203,31 @@ where
                                 .with_store(|store| store.expire_agent_plan(&plan_id));
                         }
                         if self.is_run_stale(&session_id, session_epoch, &truncated) {
+                            finalize_finalized.store(true, Ordering::Release);
                             return;
                         }
-                        let cancelled = cancel.is_cancelled() || error.kind == ErrorKind::Cancelled;
+                        let cancelled = cancel.is_cancelled()
+                            || cancel_flag.load(Ordering::Acquire)
+                            || error.kind == ErrorKind::Cancelled;
+                        let tool_status = if cancelled {
+                            "cancelled"
+                        } else {
+                            "interrupted"
+                        };
+                        let tool_summary = if cancelled {
+                            "工具执行已取消"
+                        } else {
+                            "工具执行已中断"
+                        };
+                        self.seal_open_stream_events_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            &run_id,
+                            tool_status,
+                            tool_summary,
+                        );
+                        finalize_finalized.store(true, Ordering::Release);
                         let completed_steps_list = checkpoint
                             .as_ref()
                             .and_then(|cp| cp.messages.get(turn_start_msg_index..))
@@ -12771,7 +13238,6 @@ where
                             .map_or(0, |cp| cp.tool_results.len())
                             .max(completed_steps_list.len());
                         let refused = refused.into_inner().unwrap_or_else(|e| e.into_inner());
-                        let failure = failure.into_inner().unwrap_or_else(|e| e.into_inner());
                         let code = if cancelled {
                             "cancelled".to_owned()
                         } else if let Some(code) = refused.or(failure) {
@@ -12916,6 +13382,9 @@ where
         closing_assistant: Option<&str>,
         persist_transcript: bool,
     ) -> Result<(), HostError> {
+        if state.force_sealed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let run_id = state.run_id.clone();
         let session_id = state.session_id.clone();
         if persist_transcript {
@@ -12930,7 +13399,7 @@ where
         lock(&self.live).remove(&run_id);
         let sealed = self
             .service
-            .with_store(|store| state.writer.finish(store, &run_id, status, &now(), 0));
+            .with_store(|store| state.writer.finish(store, &run_id, status, &now_run(), 0));
         self.announce_activity(&[session_id.as_str()]);
         sealed??;
         Ok(())
@@ -12967,19 +13436,35 @@ where
         session_epoch: u64,
         truncated: &Arc<AtomicBool>,
     ) {
-        lock(&self.live).remove(run_id);
+        let force_sealed = lock(&self.live)
+            .remove(run_id)
+            .map(|entry| entry.force_sealed);
+        if force_sealed
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return;
+        }
         let zero_sha = "0".repeat(64);
         let _ = self.service.with_store(|store| {
             store.finish_agent_run(
                 run_id,
                 "failed",
-                &now(),
+                &now_run(),
                 0,
                 &zero_sha,
                 AgentRunFlags::default(),
             )
         });
         if !self.is_run_stale(session_id, session_epoch, truncated) {
+            self.seal_open_stream_events_for_run(
+                session_id,
+                session_epoch,
+                truncated,
+                run_id,
+                "failed",
+                "工具执行异常中止",
+            );
             let msg = host_error_zh("tool_execution_panicked")
                 .unwrap_or("工具执行过程中出现内部异常，本次运行已安全停止，请重试。");
             let _ = self.append_event_for_run(
@@ -13938,14 +14423,49 @@ where
             }
             return;
         }
-        let shown = match lock(&self.live).get_mut(&run_id) {
-            Some(entry)
-                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
-            {
-                entry.parked = Some(parked);
-                true
+        let shown = {
+            let mut parked_slot = Some(parked);
+            let ok = match lock(&self.live).get_mut(&run_id) {
+                Some(entry)
+                    if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+                {
+                    entry.parked = parked_slot.take();
+                    true
+                }
+                _ => false,
+            };
+            if let Some(unparked) = parked_slot {
+                let plan_id = match &unparked.kind {
+                    ParkedKind::Plan { plan_id } => Some(plan_id.clone()),
+                    ParkedKind::Question { .. } => None,
+                };
+                if let Some(ref pid) = plan_id {
+                    let _ = self
+                        .service
+                        .with_store(|store| store.expire_agent_plan(pid));
+                }
+                if !unparked.state.force_sealed.load(Ordering::Acquire)
+                    && !self.is_run_stale(&session_id, session_epoch, &truncated)
+                {
+                    self.seal_open_stream_events_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        &run_id,
+                        "cancelled",
+                        "工具执行已取消",
+                    );
+                    let _ = self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    let _ = self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                    );
+                }
             }
-            _ => false,
+            ok
         };
         if shown {
             let approval = approval_view("manual", mode, &reasons);
@@ -13973,21 +14493,47 @@ where
             question_id,
             payload,
         } = pending;
-        let shown = match lock(&self.live).get_mut(&run_id) {
-            Some(entry)
-                if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
-            {
-                entry.parked = Some(Parked {
-                    state,
-                    call_id,
-                    kind: ParkedKind::Question {
-                        question_id,
-                        payload: payload.clone(),
-                    },
-                });
-                true
+        let shown = {
+            let mut parked_slot = Some(Parked {
+                state,
+                call_id,
+                kind: ParkedKind::Question {
+                    question_id,
+                    payload: payload.clone(),
+                },
+            });
+            let ok = match lock(&self.live).get_mut(&run_id) {
+                Some(entry)
+                    if !entry.cancel.is_cancelled() && !entry.truncated.load(Ordering::Acquire) =>
+                {
+                    entry.parked = parked_slot.take();
+                    true
+                }
+                _ => false,
+            };
+            if let Some(unparked) = parked_slot {
+                if !unparked.state.force_sealed.load(Ordering::Acquire)
+                    && !self.is_run_stale(&session_id, session_epoch, &truncated)
+                {
+                    self.seal_open_stream_events_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        &run_id,
+                        "cancelled",
+                        "工具执行已取消",
+                    );
+                    let _ = self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true);
+                    let _ = self.append_event_for_run(
+                        &session_id,
+                        session_epoch,
+                        &truncated,
+                        "error",
+                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                    );
+                }
             }
-            _ => false,
+            ok
         };
         if shown {
             let _ = self.append_event_for_run(
@@ -14080,6 +14626,14 @@ where
                 let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
                 let session_epoch = state.session_epoch;
                 let truncated = Arc::clone(&state.truncated);
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "cancelled",
+                    "工具执行已取消",
+                );
                 match kind {
                     ParkedKind::Plan { plan_id } => {
                         let _ = self
@@ -14128,6 +14682,14 @@ where
         let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
         let session_epoch = state.session_epoch;
         let truncated = Arc::clone(&state.truncated);
+        self.seal_open_stream_events_for_run(
+            &session_id,
+            session_epoch,
+            &truncated,
+            &run_id,
+            "cancelled",
+            "已由新消息取代",
+        );
         match kind {
             ParkedKind::Plan { plan_id } => {
                 let _ = self
@@ -14198,6 +14760,7 @@ where
         let mut popped = Vec::with_capacity(parked_ids.len());
         for id in parked_ids {
             if let Some(mut entry) = live.remove(&id) {
+                entry.cancel_flag.store(true, Ordering::Release);
                 entry.cancel.cancel();
                 if let Some(parked) = entry.parked.take() {
                     popped.push(parked);
@@ -14556,6 +15119,8 @@ where
         let session_epoch = parked.state.session_epoch;
         let truncated = Arc::clone(&parked.state.truncated);
         let cancel_tasks_on_truncate = Arc::clone(&parked.state.cancel_tasks_on_truncate);
+        let cancel_flag = Arc::clone(&parked.state.cancel_flag);
+        let force_sealed = Arc::clone(&parked.state.force_sealed);
         let intent: Value = serde_json::from_str(&row.plan_json).unwrap_or(Value::Null);
         let steps = intent
             .get("steps")
@@ -14578,7 +15143,11 @@ where
         for (index, step) in steps.iter().enumerate() {
             let tool_id = step.get("tool_id").and_then(Value::as_str).unwrap_or("");
             let input = step.get("input").cloned().unwrap_or(Value::Null);
-            if cancel.is_cancelled() || self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if cancel.is_cancelled()
+                || cancel_flag.load(Ordering::Acquire)
+                || force_sealed.load(Ordering::Acquire)
+                || self.is_run_stale(&session_id, session_epoch, &truncated)
+            {
                 status = "cancelled";
                 break;
             }
@@ -14632,11 +15201,23 @@ where
                                 obj.remove("_eostage_approval_plan_id");
                             }
                         }
-                        match self
-                            .service
-                            .application_call_extension_tool(tool_id, &exec_input)
-                        {
+                        match self.service.application_call_extension_tool_cancellable(
+                            tool_id,
+                            &exec_input,
+                            &cancel_flag,
+                        ) {
                             Some(Ok(mut val)) => {
+                                if cancel.is_cancelled()
+                                    || cancel_flag.load(Ordering::Acquire)
+                                    || force_sealed.load(Ordering::Acquire)
+                                {
+                                    let _ = self
+                                        .service
+                                        .with_store(|store| store.expire_agent_plan(&plan_id));
+                                    progress(index, tool_id, "failed", vec![]);
+                                    status = "cancelled";
+                                    break;
+                                }
                                 let vision_msg =
                                     take_validated_tool_vision_message(&mut val, tool_id);
                                 let rec = parked.state.executor.record_extension_execution(
@@ -14939,11 +15520,25 @@ where
                 }
             }
         }
-        if status == "cancelled" || cancel.is_cancelled() || truncated.load(Ordering::Acquire) {
+        if status == "cancelled"
+            || cancel.is_cancelled()
+            || cancel_flag.load(Ordering::Acquire)
+            || truncated.load(Ordering::Acquire)
+        {
             let _ = self
                 .service
                 .with_store(|store| store.expire_agent_plan(&plan_id));
-            if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+            if !force_sealed.load(Ordering::Acquire)
+                && !self.is_run_stale(&session_id, session_epoch, &truncated)
+            {
+                self.seal_open_stream_events_for_run(
+                    &session_id,
+                    session_epoch,
+                    &truncated,
+                    &run_id,
+                    "cancelled",
+                    "工具执行已取消",
+                );
                 let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
                 let _ = self.append_event_for_run(
                     &session_id,
@@ -14953,6 +15548,9 @@ where
                     json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
                 );
             }
+            return;
+        }
+        if force_sealed.load(Ordering::Acquire) {
             return;
         }
         let completed_step_count = results
@@ -15641,18 +16239,39 @@ where
         if !valid_id(run_id) {
             return Err(HostError::Invalid);
         }
-        let parked = {
+        let (parked, wait_ctx) = {
             let mut live = lock(&self.live);
             let Some(run) = live.get_mut(run_id) else {
                 return Ok(false);
             };
+            run.cancel_flag.store(true, Ordering::Release);
             run.cancel.cancel();
-            run.parked.take()
+            let parked = run.parked.take();
+            let wait_ctx = if parked.is_none() {
+                Some((
+                    Arc::clone(&run.worker_done),
+                    run.session_id.clone(),
+                    run.session_epoch,
+                    Arc::clone(&run.truncated),
+                    Arc::clone(&run.force_sealed),
+                ))
+            } else {
+                None
+            };
+            (parked, wait_ctx)
         };
         if let Some(parked) = parked {
             let session_id = parked.state.session_id.clone();
             let session_epoch = parked.state.session_epoch;
             let truncated = Arc::clone(&parked.state.truncated);
+            self.seal_open_stream_events_for_run(
+                &session_id,
+                session_epoch,
+                &truncated,
+                run_id,
+                "cancelled",
+                "工具执行已取消",
+            );
             match parked.kind {
                 ParkedKind::Plan { plan_id } => {
                     // Seal even when the plan cannot be marked expired (as a cancel
@@ -15690,6 +16309,56 @@ where
                         json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
                     )?;
                     sealed?;
+                }
+            }
+            return Ok(true);
+        }
+        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed)) = wait_ctx {
+            let (count, cvar) = &*worker_done;
+            let active = lock(count);
+            if *active > 0 {
+                let _ = cvar.wait_timeout_while(active, Duration::from_millis(150), |c| *c > 0);
+            }
+            let still_live = lock(&self.live).remove(run_id);
+            if let Some(live_entry) = still_live {
+                let sealed_ok = matches!(
+                    self.service.with_store(|store| {
+                        run::seal_run_dir_from_trace(
+                            &self.root,
+                            store,
+                            run_id,
+                            "cancelled",
+                            &now_run(),
+                            0,
+                        )
+                    }),
+                    Ok(Ok(_))
+                );
+                if sealed_ok {
+                    force_sealed.store(true, Ordering::Release);
+                    if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                        self.seal_open_stream_events_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            run_id,
+                            "cancelled",
+                            "工具执行已取消",
+                        );
+                        let _ = self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                        );
+                    }
+                    self.announce_activity(&[session_id.as_str()]);
+                } else {
+                    // Store is temporarily unavailable; restore the live entry (with
+                    // cancel already signalled) so the owning caller or worker can
+                    // seal the run once the store recovers.
+                    lock(&self.live).insert(run_id.to_owned(), live_entry);
                 }
             }
         }

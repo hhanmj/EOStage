@@ -1950,6 +1950,12 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 5. 运行记录列表（Runs）与活动 Run
   const [runs, setRuns] = useState<AgentRunSummary[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  // 用户点击「停止」后前端立即冻结该 run 的双层计时器，不等待后端 RPC 往返
+  const [cancellingRunFrozenAt, setCancellingRunFrozenAt] = useState<Record<string, number>>({});
+  // 挂起等待确认/问答的累计暂停时长账本（暂停外层读秒并从工作总时长中扣除发呆等待）
+  const [parkedClockByRun, setParkedClockByRun] = useState<
+    Record<string, { pausedAccumMs: number; pauseStartedAtMs: number | null }>
+  >({});
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<{
     beforeSeq: number;
@@ -3415,10 +3421,23 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [activeRunId, activeSessionId, isFixtureMode]);
 
-  // 分类事件流项
+  const settledRunIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of runs) {
+      if (r.run_id && r.status !== "running") {
+        set.add(r.run_id);
+      }
+    }
+    for (const rid of Object.keys(cancellingRunFrozenAt)) {
+      if (rid) set.add(rid);
+    }
+    return set;
+  }, [cancellingRunFrozenAt, runs]);
+
+  // 分类事件流项（传入已终态与取消中 run_id，强制收敛任何未闭合 thinking / tool_round）
   const classifiedItems: StreamItem[] = useMemo(() => {
-    return classifyStreamEvents(events);
-  }, [events]);
+    return classifyStreamEvents(events, { settledRunIds });
+  }, [events, settledRunIds]);
 
   const exportedFilesByReplyIndex = useMemo(
     () => exportedFilesByFinalReply(classifiedItems),
@@ -3625,9 +3644,57 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const activeRunParkedForQuestion = Boolean(
     pendingQuestionInfo && activeRunId && pendingQuestionInfo.item.run_id === activeRunId
   );
+  const activeRunParked = Boolean(
+    activeRunId && (activeRunParkedForConfirm || activeRunParkedForQuestion)
+  );
+  const activeRunCancelling = Boolean(
+    activeRunId && cancellingRunFrozenAt[activeRunId] !== undefined
+  );
+
+  // 记录每个运行在确认/问答挂起期间的暂停区间，确保外层计时器在挂起时立刻暂停且不计入发呆时间
+  useEffect(() => {
+    if (!activeRunId) return;
+    const nowMs = Date.now();
+    setParkedClockByRun((prev) => {
+      const cur = prev[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
+      if (activeRunParked) {
+        if (cur.pauseStartedAtMs !== null) return prev;
+        return {
+          ...prev,
+          [activeRunId]: { pausedAccumMs: cur.pausedAccumMs, pauseStartedAtMs: nowMs },
+        };
+      }
+      if (cur.pauseStartedAtMs === null) return prev;
+      const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
+      return {
+        ...prev,
+        [activeRunId]: { pausedAccumMs: cur.pausedAccumMs + delta, pauseStartedAtMs: null },
+      };
+    });
+  }, [activeRunId, activeRunParked]);
+
+  // 当后端 runs 确认某 run 已离开 running 后清理取消冻结标记
+  useEffect(() => {
+    setCancellingRunFrozenAt((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const rid of keys) {
+        const runRow = runs.find((r) => r.run_id === rid);
+        const stillActive = rid === activeRunId || runRow?.status === "running";
+        if (stillActive) {
+          next[rid] = prev[rid];
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activeRunId, runs]);
 
   const composerActivelyBusy =
-    Boolean(activeRunId) && !activeRunParkedForConfirm && !activeRunParkedForQuestion;
+    Boolean(activeRunId) && !activeRunParked && !activeRunCancelling;
 
   // 当部分模型（如内建思考不外吐 <think> 的模型）未写入 thinking_ms 时，按本轮运行耗时减去工具等待耗时回退展示顶部思考耗时
   const turnDurationMsByRun = useMemo(() => {
@@ -3701,6 +3768,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       {
         turnKey: string;
         isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
         isExpanded: boolean;
         isFirst: boolean;
         startedAtMs: number | null;
@@ -3709,6 +3781,19 @@ function saveStoredSessionDraft(key: string, value: string): void {
         runningToolHint: string | null;
         inlineConclusionThinkingText: string | null;
         inlineConclusionThinkingMs: number | null;
+      }
+    >();
+    const byRunId = new Map<
+      string,
+      {
+        isActive: boolean;
+        isPaused: boolean;
+        isCancelling: boolean;
+        pausedAccumMs: number;
+        pauseStartedAtMs: number | null;
+        frozenAtMs: number | null;
+        startedAtMs: number | null;
+        durationMs: number;
       }
     >();
     const suppressedConclusionIndices = new Set<number>();
@@ -3720,6 +3805,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     if (forcedSubscene || classifiedItems.length === 0) {
       return {
         byItemIdx,
+        byRunId,
         suppressedConclusionIndices,
         suppressedDuplicateTerminalIndices,
         finalReplyIdxByItemIdx,
@@ -3971,9 +4057,37 @@ function saveStoredSessionDraft(key: string, value: string): void {
         startedAtMs = activeRunStartedAtMs;
       }
 
+      let pausedAccumMs = 0;
+      let pauseStartedAtMs: number | null = null;
+      let frozenAtMs: number | null = null;
+      for (const rid of turnRunIds) {
+        const p = parkedClockByRun[rid];
+        if (p) {
+          pausedAccumMs += p.pausedAccumMs;
+          if (p.pauseStartedAtMs !== null) {
+            pauseStartedAtMs =
+              pauseStartedAtMs === null
+                ? p.pauseStartedAtMs
+                : Math.min(pauseStartedAtMs, p.pauseStartedAtMs);
+          }
+        }
+        const f = cancellingRunFrozenAt[rid];
+        if (typeof f === "number" && f > 0) {
+          frozenAtMs = frozenAtMs === null ? f : Math.min(frozenAtMs, f);
+        }
+      }
+      const isTurnCancelling = frozenAtMs !== null;
+      const isTurnParked =
+        isTurnActive &&
+        !isTurnCancelling &&
+        activeRunId !== null &&
+        turnRunIds.has(activeRunId) &&
+        (activeRunParkedForConfirm || activeRunParkedForQuestion);
+      const effectiveTurnActive = isTurnActive && !isTurnParked && !isTurnCancelling;
+
       let durationMs = 0;
       if (runMinStartMs !== null && runMaxEndMs !== null && runMaxEndMs > runMinStartMs) {
-        durationMs = Math.max(100, runMaxEndMs - runMinStartMs);
+        durationMs = Math.max(100, runMaxEndMs - runMinStartMs - pausedAccumMs);
       } else {
         let sumRunWallMs = 0;
         for (const rid of turnRunIds) {
@@ -3983,7 +4097,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
           }
         }
         if (sumRunWallMs > 0) {
-          durationMs = sumRunWallMs;
+          durationMs = Math.max(100, sumRunWallMs - pausedAccumMs);
         }
       }
       const componentDurationMs = sumThinkingMs + sumToolMs;
@@ -4040,10 +4154,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
         }
       }
 
+      for (const rid of turnRunIds) {
+        byRunId.set(rid, {
+          isActive: effectiveTurnActive,
+          isPaused: isTurnParked,
+          isCancelling: isTurnCancelling,
+          pausedAccumMs,
+          pauseStartedAtMs,
+          frozenAtMs,
+          startedAtMs,
+          durationMs,
+        });
+      }
+
       for (const cIdx of collapsibleIndices) {
         byItemIdx.set(cIdx, {
           turnKey,
-          isActive: isTurnActive,
+          isActive: effectiveTurnActive,
+          isPaused: isTurnParked,
+          isCancelling: isTurnCancelling,
+          pausedAccumMs,
+          pauseStartedAtMs,
+          frozenAtMs,
           isExpanded,
           isFirst: cIdx === firstIdx,
           startedAtMs,
@@ -4058,6 +4190,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
     return {
       byItemIdx,
+      byRunId,
       suppressedConclusionIndices,
       suppressedDuplicateTerminalIndices,
       finalReplyIdxByItemIdx,
@@ -4067,13 +4200,17 @@ function saveStoredSessionDraft(key: string, value: string): void {
     };
   }, [
     activeRunId,
+    activeRunParkedForConfirm,
+    activeRunParkedForQuestion,
     allConfirmPlanIds,
     allPlanCardIds,
+    cancellingRunFrozenAt,
     classifiedItems,
     collapseTiming,
     expandedTurns,
     foldedReplies,
     forcedSubscene,
+    parkedClockByRun,
     runs,
     stepDetailMode,
     turnDurationMsByRun,
@@ -4966,17 +5103,33 @@ function saveStoredSessionDraft(key: string, value: string): void {
     [activeSessionId, agentTasks, events, sessionWork]
   );
 
-  // 取消当前 Run
+  // 取消当前 Run（点击瞬间立即冻结前后端双层计时器，仅中止 Agent 推理与阻塞工具，不影响下载中心传输）
   const handleCancelRun = async () => {
     if (!activeRunId || !bridge?.agent) return;
     if (isFixtureMode) {
       setDemoNotice(t("agent.workbench.demoCancelUnavailable"));
       return;
     }
+    const targetRunId = activeRunId;
+    const frozenNow = Date.now();
+    setCancellingRunFrozenAt((prev) =>
+      prev[targetRunId] !== undefined ? prev : { ...prev, [targetRunId]: frozenNow }
+    );
+    setLiveDelta((prev) =>
+      prev && prev.runId === targetRunId
+        ? { ...prev, thinkingStatus: prev.thinkingStatus === "thinking" ? "done" : prev.thinkingStatus }
+        : prev
+    );
     try {
       // 底层对应 agent_run_cancel
-      await bridge.agent.runCancel(activeRunId);
+      await bridge.agent.runCancel(targetRunId);
     } catch {
+      setCancellingRunFrozenAt((prev) => {
+        if (prev[targetRunId] === undefined) return prev;
+        const next = { ...prev };
+        delete next[targetRunId];
+        return next;
+      });
       setActionError(t("agent.workbench.cancelRunFailed"));
     }
   };
@@ -6239,6 +6392,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
                             key={`turn-fold-${foldMeta.turnKey}`}
                             turnKey={foldMeta.turnKey}
                             isActive={foldMeta.isActive}
+                            isPaused={foldMeta.isPaused}
+                            isCancelling={foldMeta.isCancelling}
+                            pausedAccumMs={foldMeta.pausedAccumMs}
+                            pauseStartedAtMs={foldMeta.pauseStartedAtMs}
+                            frozenAtMs={foldMeta.frozenAtMs}
                             isExpanded={foldMeta.isExpanded}
                             onToggle={() => toggleTurnExpand(foldMeta.turnKey, foldMeta.isExpanded)}
                             startedAtMs={foldMeta.startedAtMs}
@@ -6807,6 +6965,28 @@ function saveStoredSessionDraft(key: string, value: string): void {
                         }
 
                         case "thinking": {
+                          const outerActive =
+                            foldMeta !== undefined
+                              ? foldMeta.isActive
+                              : Boolean(
+                                  item.run_id &&
+                                    item.run_id === activeRunId &&
+                                    !activeRunParked &&
+                                    !activeRunCancelling
+                                );
+                          const outerMaxDurationMs =
+                            foldMeta && !foldMeta.isActive && foldMeta.durationMs > 0
+                              ? foldMeta.durationMs
+                              : undefined;
+                          const outerWorkClock =
+                            foldMeta && foldMeta.startedAtMs
+                              ? {
+                                  startedAtMs: foldMeta.startedAtMs,
+                                  pausedAccumMs: foldMeta.pausedAccumMs,
+                                  pauseStartedAtMs: foldMeta.pauseStartedAtMs,
+                                  frozenAtMs: foldMeta.frozenAtMs,
+                                }
+                              : undefined;
                           return (
                             <div key={idx} id={`eo-stream-item-${idx}`} className="w-full select-text">
                               <AgentThinkingCard
@@ -6819,6 +6999,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     : undefined)
                                 }
                                 durationMs={item.thinking_ms}
+                                outerActive={outerActive}
+                                maxDurationMs={outerMaxDurationMs}
+                                outerWorkClock={outerWorkClock}
                                 embeddedInTurn={Boolean(foldMeta)}
                                 stepDetailMode={stepDetailMode}
                               />
@@ -7060,22 +7243,59 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                 it.kind === "thinking" &&
                                 it.run_id === liveDelta.runId &&
                                 it.step_index === liveDelta.stepIndex
-                            ) && (
-                              <AgentThinkingCard
-                                status={liveDelta.thinkingStatus}
-                                thinkingText={liveDelta.thinkingText}
-                                startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
-                                durationMs={liveDelta.durationMs}
-                                onExpandedChange={(exp) => {
-                                  setLiveThinkingExpanded(exp);
-                                  if (!exp) setLiveDeltaMinHeight(0);
-                                }}
-                                embeddedInTurn={turnProcessMeta.activeRunIdsWithHeader.has(
-                                  liveDelta.runId
-                                )}
-                                stepDetailMode={stepDetailMode}
-                              />
-                            )}
+                            ) &&
+                            (() => {
+                              const liveRunMeta = turnProcessMeta.byRunId.get(liveDelta.runId);
+                              const liveOuterActive = liveRunMeta
+                                ? liveRunMeta.isActive
+                                : Boolean(
+                                    liveDelta.runId === activeRunId &&
+                                      !activeRunParked &&
+                                      !activeRunCancelling
+                                  );
+                              const liveOuterClock =
+                                liveRunMeta && liveRunMeta.startedAtMs
+                                  ? {
+                                      startedAtMs: liveRunMeta.startedAtMs,
+                                      pausedAccumMs: liveRunMeta.pausedAccumMs,
+                                      pauseStartedAtMs: liveRunMeta.pauseStartedAtMs,
+                                      frozenAtMs: liveRunMeta.frozenAtMs,
+                                    }
+                                  : activeRunStartedAtMs
+                                    ? {
+                                        startedAtMs: activeRunStartedAtMs,
+                                        pausedAccumMs:
+                                          parkedClockByRun[liveDelta.runId]?.pausedAccumMs ?? 0,
+                                        pauseStartedAtMs:
+                                          parkedClockByRun[liveDelta.runId]?.pauseStartedAtMs ??
+                                          null,
+                                        frozenAtMs: cancellingRunFrozenAt[liveDelta.runId] ?? null,
+                                      }
+                                    : undefined;
+                              return (
+                                <AgentThinkingCard
+                                  status={liveDelta.thinkingStatus}
+                                  thinkingText={liveDelta.thinkingText}
+                                  startedAtMs={liveDelta.startedAtMs ?? activeRunStartedAtMs}
+                                  durationMs={liveDelta.durationMs}
+                                  outerActive={liveOuterActive}
+                                  maxDurationMs={
+                                    liveRunMeta && !liveRunMeta.isActive && liveRunMeta.durationMs > 0
+                                      ? liveRunMeta.durationMs
+                                      : undefined
+                                  }
+                                  outerWorkClock={liveOuterClock}
+                                  onExpandedChange={(exp) => {
+                                    setLiveThinkingExpanded(exp);
+                                    if (!exp) setLiveDeltaMinHeight(0);
+                                  }}
+                                  embeddedInTurn={turnProcessMeta.activeRunIdsWithHeader.has(
+                                    liveDelta.runId
+                                  )}
+                                  stepDetailMode={stepDetailMode}
+                                />
+                              );
+                            })()}
                           {liveDelta.assistantText.trim().length > 0 && (
                             <AgentMarkdownRenderer content={liveDelta.assistantText} streaming />
                           )}
@@ -7085,6 +7305,8 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
                   {/* 首个思考/过程事件到达前的单行思考等待态（无 EO 头像块，唯一停止入口为输入框变形停止键） */}
                   {activeRunId &&
+                    !activeRunParked &&
+                    !activeRunCancelling &&
                     !turnProcessMeta.activeRunIdsWithHeader.has(activeRunId) &&
                     !(
                       liveDelta &&
@@ -7098,6 +7320,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
                           status="thinking"
                           startedAtMs={liveDelta?.startedAtMs ?? activeRunStartedAtMs}
                           durationMs={null}
+                          outerActive={!activeRunParked && !activeRunCancelling}
                         />
                       </div>
                     )}

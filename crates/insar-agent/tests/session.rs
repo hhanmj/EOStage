@@ -17783,3 +17783,167 @@ fn web_tainted_session_proposes_approves_and_executes_mutating_mcp_plan() {
         mcp_call.1
     );
 }
+
+#[test]
+fn run_cancel_during_blocking_extension_tool_seals_round_and_preserves_download_tasks() {
+    let f = fixture("p0-cancel-blocking-ext", vec![]);
+    f.fake.create_ok.store(true, Ordering::SeqCst);
+    let other_session = f
+        .host
+        .session_create(Some("keep-dl-session".into()))
+        .unwrap()
+        .session_id;
+    let existing_task_id =
+        seed_external_queued_task(&f, &other_session, "batch-keep", "B1", "keep");
+
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "copernicus_pod_orbit".into(),
+        description: "blocking pod orbit lookup".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "tool_id": "copernicus_pod_orbit",
+    }));
+
+    let gate_id = format!(
+        "p0-cancel-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "blocking-ext-call",
+            "copernicus_pod_orbit",
+            json!({"gate_id": gate_id}),
+        ),
+        raw_turn("不应到达这里"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "检查精密轨道", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("extension tool did not enter wait gate");
+
+    let cancel_started = Instant::now();
+    assert!(f.host.run_cancel(&run_id).unwrap());
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "run_cancel must converge promptly without blocking on stuck tool thread"
+    );
+    assert_eq!(f.run_status(&run_id), "cancelled");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(
+        events.iter().any(|e| {
+            e.kind == "tool_round"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["call_id"] == json!("blocking-ext-call")
+                && e.payload["status"] == json!("cancelled")
+        }),
+        "open tool_round must be sealed as cancelled: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.kind == "error"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["code"] == json!("cancelled")
+        }),
+        "cancelled terminal error event must be emitted: {events:?}"
+    );
+
+    // Stop button default policy: preserve existing Download Center transfers.
+    let task_status = f
+        .fake
+        .store
+        .lock()
+        .unwrap()
+        .load_task_record(&existing_task_id)
+        .unwrap()
+        .unwrap()
+        .runtime
+        .status;
+    assert_eq!(
+        task_status,
+        insar_core::TaskLifecycleStatus::Queued,
+        "run_cancel must not cancel existing Download Center tasks"
+    );
+
+    // Release the detached tool thread cleanly before dropping the fixture.
+    let _ = release_tx.send(());
+}
+
+#[test]
+fn tool_execution_timeout_seals_tool_round_failed_and_concludes() {
+    let f = fixture("p0-tool-timeout", vec![]);
+    f.host.set_tool_exec_timeout(Duration::from_millis(120));
+    f.host
+        .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+        .unwrap();
+    *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+        name: "copernicus_pod_orbit".into(),
+        description: "slow pod orbit lookup".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+        "ok": true,
+        "tool_id": "copernicus_pod_orbit",
+    }));
+
+    let gate_id = format!(
+        "p0-timeout-{}",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_id.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "timeout-ext-call",
+            "copernicus_pod_orbit",
+            json!({"gate_id": gate_id}),
+        ),
+        raw_turn("工具已超时，已提示缩小查询范围。"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "执行超时的工具", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("extension tool did not enter wait gate");
+
+    let conclusion = f.wait_for("conclusion").payload;
+    assert_eq!(conclusion["run_id"], json!(run_id));
+    assert_eq!(f.run_status(&run_id), "completed");
+
+    let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+    assert!(
+        events.iter().any(|e| {
+            e.kind == "tool_round"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["call_id"] == json!("timeout-ext-call")
+                && e.payload["status"] == json!("failed")
+        }),
+        "timed-out tool_round must be sealed as failed: {events:?}"
+    );
+
+    let _ = release_tx.send(());
+}

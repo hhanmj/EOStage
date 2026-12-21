@@ -7819,6 +7819,10 @@ pub enum AgentToolRoundStatus {
     Done,
     #[serde(rename = "failed")]
     Failed,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "interrupted")]
+    Interrupted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

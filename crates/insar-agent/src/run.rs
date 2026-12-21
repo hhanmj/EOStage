@@ -3,9 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -745,12 +747,249 @@ pub fn delete_run(root: &Path, store: &mut TaskStore, run_id: &str) -> Result<()
     Ok(())
 }
 
+/// Formats `SystemTime` as RFC 3339 UTC with millisecond precision (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+pub fn rfc3339_ms(time: SystemTime) -> String {
+    let dur = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Scans `events.jsonl` for open `"thinking"` (status != "done") and open
+/// `"tool_round"` (status == "running") records belonging to `run_id`, returning
+/// `(max_seq, closure_events)` where each item is `(kind, payload)` ready to append.
+pub fn collect_dangling_stream_closures(
+    events_path: &Path,
+    run_id: &str,
+    tool_terminal_status: &str,
+    tool_summary_zh: &str,
+    now_ms_val: u64,
+) -> Result<(u64, Vec<(String, Value)>), RunError> {
+    let file = match File::open(events_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((0, Vec::new()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut max_seq: u64 = 0;
+    let mut open_thinking: BTreeMap<u64, Value> = BTreeMap::new();
+    let mut open_tool_rounds: Vec<(String, Value)> = Vec::new();
+    let mut tool_round_index: HashMap<String, usize> = HashMap::new();
+
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(seq) = ev.get("seq").and_then(Value::as_u64) {
+            max_seq = max_seq.max(seq);
+        }
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        let payload = ev.get("payload").cloned().unwrap_or(Value::Null);
+        if payload.get("run_id").and_then(Value::as_str) != Some(run_id) {
+            continue;
+        }
+        match kind {
+            "thinking" => {
+                let step_index = payload
+                    .get("step_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let status = payload.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "done" {
+                    open_thinking.remove(&step_index);
+                } else {
+                    open_thinking.insert(step_index, payload);
+                }
+            }
+            "tool_round" => {
+                let call_id = payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let status = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("running");
+                if status == "running" {
+                    if let Some(&idx) = tool_round_index.get(&call_id) {
+                        open_tool_rounds[idx].1 = payload;
+                    } else {
+                        let idx = open_tool_rounds.len();
+                        tool_round_index.insert(call_id.clone(), idx);
+                        open_tool_rounds.push((call_id, payload));
+                    }
+                } else if let Some(&idx) = tool_round_index.get(&call_id) {
+                    open_tool_rounds[idx].1 = Value::Null;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut closures = Vec::new();
+    for (step_index, open_payload) in open_thinking {
+        let started_at_ms = open_payload.get("started_at_ms").and_then(Value::as_u64);
+        let thinking_ms = open_payload
+            .get("thinking_ms")
+            .and_then(Value::as_u64)
+            .or_else(|| started_at_ms.map(|s| now_ms_val.saturating_sub(s)))
+            .or(Some(0));
+        let text = open_payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        closures.push((
+            "thinking".to_owned(),
+            json!({
+                "run_id": run_id,
+                "step_index": step_index,
+                "status": "done",
+                "text": text,
+                "started_at_ms": started_at_ms,
+                "thinking_ms": thinking_ms,
+            }),
+        ));
+    }
+    for (call_id, open_payload) in open_tool_rounds {
+        if open_payload.is_null() {
+            continue;
+        }
+        let tool_id = open_payload
+            .get("tool_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut closed = json!({
+            "run_id": run_id,
+            "call_id": call_id,
+            "tool_id": tool_id,
+            "status": tool_terminal_status,
+            "started_at": open_payload.get("started_at").cloned().unwrap_or(Value::Null),
+            "duration_ms": open_payload.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+            "result_count": Value::Null,
+            "summary_zh": tool_summary_zh,
+            "target_label": open_payload.get("target_label").cloned().unwrap_or(Value::Null),
+            "input_summary": open_payload.get("input_summary").cloned().unwrap_or(Value::Null),
+            "output_summary": Value::Null,
+        });
+        if let Some(ec) = open_payload.get("export_card").filter(|v| !v.is_null()) {
+            closed["export_card"] = ec.clone();
+        }
+        closures.push(("tool_round".to_owned(), closed));
+    }
+    Ok((max_seq, closures))
+}
+
+/// Seals any dangling open `"thinking"` / `"tool_round"` events in a session's
+/// `events.jsonl` on startup recovery (`mark_interrupted`).
+fn seal_open_session_events_on_disk(
+    session_dir: &Path,
+    run_id: &str,
+    tool_terminal_status: &str,
+    tool_summary_zh: &str,
+    now_ms_val: u64,
+) -> Result<(), RunError> {
+    let events_path = session_dir.join("events.jsonl");
+    let (mut seq, closures) = collect_dangling_stream_closures(
+        &events_path,
+        run_id,
+        tool_terminal_status,
+        tool_summary_zh,
+        now_ms_val,
+    )?;
+    if closures.is_empty() {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().append(true).open(&events_path)?;
+    for (kind, payload) in closures {
+        seq = seq.saturating_add(1);
+        let ev = json!({
+            "seq": seq,
+            "kind": kind,
+            "payload": payload,
+        });
+        serde_json::to_writer(&mut file, &ev)?;
+        file.write_all(b"\n")?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Seals a run directory (`journal.md`, SQLite `agent_runs`, `run.json`) directly
+/// from its persisted `trace.jsonl` when an external cancel must seal immediately.
+pub fn seal_run_dir_from_trace(
+    root: &Path,
+    store: &mut TaskStore,
+    run_id: &str,
+    status: &str,
+    ended_at: &str,
+    revision: i64,
+) -> Result<String, RunError> {
+    let row = store.agent_run(run_id)?.ok_or(StoreError::NotFound)?;
+    if row.record_dir != format!("agent/runs/{run_id}")
+        || run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(RunError::Unsafe);
+    }
+    let dir = root.join(&row.record_dir);
+    let events = read_trace(&dir)?;
+    let trace_sha = events
+        .last()
+        .map(|event| event.sha256.clone())
+        .unwrap_or_else(|| "0".repeat(64));
+    fs::write(dir.join("journal.md"), journal(&events))?;
+    store.finish_agent_run(
+        run_id,
+        status,
+        ended_at,
+        revision,
+        &trace_sha,
+        run_flags(&events),
+    )?;
+    let sealed = store.agent_run(run_id)?.ok_or(StoreError::NotFound)?;
+    let record = enrich_run_record_value(serde_json::to_value(sealed)?, &events);
+    fs::write(
+        dir.join("run.json"),
+        serde_json::to_vec_pretty(&safe_value(&record)?)?,
+    )?;
+    Ok(trace_sha)
+}
+
 pub fn mark_interrupted(
     root: &Path,
     store: &mut TaskStore,
     at: &str,
 ) -> Result<Vec<String>, RunError> {
     let ids = store.interrupt_agent_runs(at)?;
+    let now_ms_val = current_epoch_ms();
     for id in &ids {
         let dir = root.join("agent/runs").join(id);
         if let Ok(events) = read_trace(&dir) {
@@ -759,12 +998,29 @@ pub fn mark_interrupted(
                 store.set_interrupted_trace_hash(id, &last.sha256, run_flags(&events))?;
             }
             if let Some(row) = store.agent_run(id)? {
-                let record = enrich_run_record_value(serde_json::to_value(row)?, &events);
+                let record = enrich_run_record_value(serde_json::to_value(&row)?, &events);
                 fs::write(
                     dir.join("run.json"),
                     serde_json::to_vec_pretty(&safe_value(&record)?)?,
                 )?;
+                let session_dir = root.join("agent/sessions").join(&row.session_id);
+                let _ = seal_open_session_events_on_disk(
+                    &session_dir,
+                    id,
+                    "interrupted",
+                    "应用重启导致运行中断",
+                    now_ms_val,
+                );
             }
+        } else if let Some(row) = store.agent_run(id)? {
+            let session_dir = root.join("agent/sessions").join(&row.session_id);
+            let _ = seal_open_session_events_on_disk(
+                &session_dir,
+                id,
+                "interrupted",
+                "应用重启导致运行中断",
+                now_ms_val,
+            );
         }
     }
     Ok(ids)
@@ -917,5 +1173,191 @@ mod tests {
                 body
             );
         }
+    }
+
+    #[test]
+    fn rfc3339_ms_formats_millisecond_precision() {
+        let ts = UNIX_EPOCH + std::time::Duration::from_millis(1_766_294_400_345);
+        let formatted = rfc3339_ms(ts);
+        assert!(
+            formatted.ends_with(".345Z"),
+            "expected millisecond suffix .345Z, got {formatted}"
+        );
+        assert_eq!(formatted.len(), 24);
+    }
+
+    #[test]
+    fn collect_dangling_stream_closures_seals_open_thinking_and_tool_round_preserving_step_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "insar-agent-seal-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let events_path = dir.join("events.jsonl");
+        let lines = [
+            json!({
+                "seq": 1,
+                "kind": "thinking",
+                "payload": {
+                    "run_id": "run-seal",
+                    "step_index": 3,
+                    "status": "thinking",
+                    "text": "正在推演基线",
+                    "started_at_ms": 10_000u64,
+                }
+            }),
+            json!({
+                "seq": 2,
+                "kind": "tool_round",
+                "payload": {
+                    "run_id": "run-seal",
+                    "call_id": "call-open",
+                    "tool_id": "copernicus_pod_orbit",
+                    "status": "running",
+                    "started_at": "2026-12-21T00:00:00.000Z",
+                }
+            }),
+            json!({
+                "seq": 3,
+                "kind": "tool_round",
+                "payload": {
+                    "run_id": "run-seal",
+                    "call_id": "call-closed",
+                    "tool_id": "search_scenes",
+                    "status": "done",
+                    "duration_ms": 250u64,
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&events_path, body).expect("write events.jsonl");
+
+        let (max_seq, closures) = collect_dangling_stream_closures(
+            &events_path,
+            "run-seal",
+            "cancelled",
+            "工具执行已取消",
+            12_750,
+        )
+        .expect("collect closures");
+        assert_eq!(max_seq, 3);
+        assert_eq!(closures.len(), 2);
+
+        let thinking_close = closures
+            .iter()
+            .find(|(k, _)| k == "thinking")
+            .expect("thinking closure");
+        assert_eq!(thinking_close.1["step_index"], 3);
+        assert_eq!(thinking_close.1["status"], "done");
+        assert_eq!(thinking_close.1["thinking_ms"], 2_750);
+
+        let tool_close = closures
+            .iter()
+            .find(|(k, _)| k == "tool_round")
+            .expect("tool_round closure");
+        assert_eq!(tool_close.1["call_id"], "call-open");
+        assert_eq!(tool_close.1["status"], "cancelled");
+        assert_eq!(tool_close.1["summary_zh"], "工具执行已取消");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mark_interrupted_seals_dangling_events_jsonl_on_startup_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "insar-agent-interrupt-seal-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let session_dir = root.join("agent/sessions/sess-rec");
+        let run_dir = root.join("agent/runs/run-rec");
+        fs::create_dir_all(&session_dir).expect("session dir");
+        fs::create_dir_all(&run_dir).expect("run dir");
+
+        let mut store = TaskStore::open(root.join("store.sqlite")).expect("sqlite store");
+        store
+            .start_agent_run(&AgentRunRow {
+                run_id: "run-rec".into(),
+                session_id: "sess-rec".into(),
+                origin: "in_app".into(),
+                client_label: None,
+                started_at: rfc3339_ms(SystemTime::now()),
+                ended_at: None,
+                status: "running".into(),
+                model_route: Some("test-model".into()),
+                catalog_version: 1,
+                catalog_sha256: "a".repeat(64),
+                app_version: "test".into(),
+                source_commit: "fixture".into(),
+                store_revision_start: 0,
+                store_revision_end: None,
+                record_dir: "agent/runs/run-rec".into(),
+                trace_sha256: None,
+                reproduces_run_id: None,
+                reasoning_off_refused: false,
+                truncated: false,
+                usage_prompt: None,
+                usage_completion: None,
+            })
+            .expect("insert running row");
+
+        let events_path = session_dir.join("events.jsonl");
+        let open_events = format!(
+            "{}\n{}\n",
+            json!({
+                "seq": 1,
+                "kind": "thinking",
+                "payload": {
+                    "run_id": "run-rec",
+                    "step_index": 1,
+                    "status": "thinking",
+                    "text": "断电前思考",
+                    "started_at_ms": 1_000u64,
+                }
+            }),
+            json!({
+                "seq": 2,
+                "kind": "tool_round",
+                "payload": {
+                    "run_id": "run-rec",
+                    "call_id": "call-rec",
+                    "tool_id": "web_search",
+                    "status": "running",
+                }
+            })
+        );
+        fs::write(&events_path, open_events).expect("write events.jsonl");
+
+        let interrupted = mark_interrupted(&root, &mut store, &rfc3339_ms(SystemTime::now()))
+            .expect("mark_interrupted");
+        assert_eq!(interrupted, vec!["run-rec".to_owned()]);
+        let row = store.agent_run("run-rec").expect("read row").expect("row");
+        assert_eq!(row.status, "interrupted");
+
+        let (max_seq, remaining) = collect_dangling_stream_closures(
+            &events_path,
+            "run-rec",
+            "interrupted",
+            "工具执行已中断",
+            5_000,
+        )
+        .expect("re-scan");
+        assert_eq!(max_seq, 4);
+        assert!(
+            remaining.is_empty(),
+            "startup recovery must leave zero dangling thinking/tool_round events"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

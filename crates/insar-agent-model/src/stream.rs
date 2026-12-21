@@ -29,6 +29,7 @@ pub struct StreamDecoder {
     completion: Completion,
     finished: bool,
     saw_terminal_marker: bool,
+    semantic_progress_count: u64,
 }
 
 impl StreamDecoder {
@@ -44,7 +45,15 @@ impl StreamDecoder {
             completion: Completion::default(),
             finished: false,
             saw_terminal_marker: false,
+            semantic_progress_count: 0,
         }
+    }
+
+    /// Monotonically incremented only when real semantic model progress arrives
+    /// (thinking/text/tool-call deltas or terminal markers); SSE `: keep-alive`
+    /// comments and `ping` frames never advance this counter.
+    pub fn semantic_progress_count(&self) -> u64 {
+        self.semantic_progress_count
     }
 
     /// Always-on [`ThinkNormalizer`] across all routes and model families.
@@ -128,6 +137,7 @@ impl StreamDecoder {
         }
         if trimmed == "[DONE]" {
             self.finished = true;
+            self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
             return Ok(());
         }
         let value: Value = serde_json::from_str(trimmed).map_err(|_| {
@@ -301,6 +311,7 @@ impl StreamDecoder {
             if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 if !finish_reason.is_empty() {
                     self.saw_terminal_marker = true;
+                    self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
                 }
                 if finish_reason == "length" {
                     self.completion.truncated = true;
@@ -326,9 +337,13 @@ impl StreamDecoder {
                         .filter(|s| !s.is_empty())
                 })
             {
+                self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
                 self.normalizer.push_reasoning(thought, emit);
             }
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
+                if !content.is_empty() {
+                    self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
+                }
                 self.normalizer.push_content(content, emit);
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -343,13 +358,25 @@ impl StreamDecoder {
                         .unwrap_or(pos);
                     let pending = self.tools.entry(index).or_default();
                     if let Some(id) = tool.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         pending.id.push_str(id);
                     }
                     if let Some(name) = tool.pointer("/function/name").and_then(Value::as_str) {
+                        if !name.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         pending.name.push_str(name);
                     }
                     if let Some(args) = tool.pointer("/function/arguments").and_then(Value::as_str)
                     {
+                        if !args.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         pending.arguments.push_str(args);
                     }
                 }
@@ -361,6 +388,10 @@ impl StreamDecoder {
         match event {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
+                    }
                     self.normalizer.push_content(delta, emit);
                 }
             }
@@ -369,6 +400,10 @@ impl StreamDecoder {
                 || (e.starts_with("response.reasoning") && e.ends_with("_text.delta")) =>
             {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
+                    }
                     self.normalizer.push_reasoning(delta, emit);
                 }
             }
@@ -379,6 +414,10 @@ impl StreamDecoder {
                 if !self.normalizer.has_reasoned() =>
             {
                 if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
+                    }
                     self.normalizer.push_reasoning(text, emit);
                 }
             }
@@ -390,6 +429,8 @@ impl StreamDecoder {
                 {
                     let item = &value["item"];
                     if item["type"] == "function_call" {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
                         self.normalizer.on_tool_delta(emit);
                         let pending = self.tools.entry(index).or_default();
                         pending.id = item["call_id"].as_str().unwrap_or("").to_owned();
@@ -404,12 +445,17 @@ impl StreamDecoder {
                     .and_then(Value::as_u64)
                     .and_then(|n| usize::try_from(n).ok())
                 {
+                    let delta = value["delta"].as_str().unwrap_or("");
+                    if !delta.is_empty() {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
+                    }
                     self.normalizer.on_tool_delta(emit);
                     self.tools
                         .entry(index)
                         .or_default()
                         .arguments
-                        .push_str(value["delta"].as_str().unwrap_or(""));
+                        .push_str(delta);
                 }
             }
             "response.function_call_arguments.done" => {
@@ -421,6 +467,10 @@ impl StreamDecoder {
                     let pending = self.tools.entry(index).or_default();
                     if pending.arguments.is_empty() {
                         if let Some(args) = value.get("arguments").and_then(Value::as_str) {
+                            if !args.is_empty() {
+                                self.semantic_progress_count =
+                                    self.semantic_progress_count.saturating_add(1);
+                            }
                             pending.arguments.push_str(args);
                         }
                     }
@@ -428,6 +478,10 @@ impl StreamDecoder {
             }
             "response.output_text.done" if self.normalizer.text_len() == 0 => {
                 if let Some(text) = value.get("text").and_then(Value::as_str) {
+                    if !text.is_empty() {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
+                    }
                     self.normalizer.push_content(text, emit);
                 }
             }
@@ -444,6 +498,8 @@ impl StreamDecoder {
                                 .collect::<Vec<_>>()
                                 .join("\n\n");
                             if !joined.is_empty() {
+                                self.semantic_progress_count =
+                                    self.semantic_progress_count.saturating_add(1);
                                 self.normalizer.push_reasoning(&joined, emit);
                             }
                         }
@@ -463,6 +519,8 @@ impl StreamDecoder {
                                 .collect::<Vec<_>>()
                                 .join("\n\n");
                             if !joined.is_empty() {
+                                self.semantic_progress_count =
+                                    self.semantic_progress_count.saturating_add(1);
                                 self.normalizer.push_content(&joined, emit);
                             }
                         }
@@ -478,10 +536,12 @@ impl StreamDecoder {
                     == Some("max_output_tokens");
                 self.merge_responses_usage(value);
                 self.finished = true;
+                self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
             }
             "response.completed" | "response.done" => {
                 self.merge_responses_usage(value);
                 self.finished = true;
+                self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
             }
             _ => {}
         }
@@ -563,13 +623,22 @@ impl StreamDecoder {
                 let block = &value["content_block"];
                 if block["type"] == "thinking" {
                     if let Some(thinking) = block.get("thinking").and_then(Value::as_str) {
+                        if !thinking.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         self.normalizer.push_reasoning(thinking, emit);
                     }
                 } else if block["type"] == "text" {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         self.normalizer.push_content(text, emit);
                     }
                 } else if block["type"] == "tool_use" {
+                    self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
                     self.normalizer.on_tool_delta(emit);
                     if let Some(index) = index {
                         let pending = self.tools.entry(index).or_default();
@@ -591,10 +660,18 @@ impl StreamDecoder {
                         .or_else(|| delta.get("text"))
                         .and_then(Value::as_str)
                     {
+                        if !thinking.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         self.normalizer.push_reasoning(thinking, emit);
                     }
                 } else if delta["type"] == "text_delta" {
                     if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         self.normalizer.push_content(text, emit);
                     }
                 } else if delta["type"] == "input_json_delta" {
@@ -607,9 +684,12 @@ impl StreamDecoder {
                         if pending.arguments == "{}" {
                             pending.arguments.clear();
                         }
-                        pending
-                            .arguments
-                            .push_str(delta["partial_json"].as_str().unwrap_or(""));
+                        let partial = delta["partial_json"].as_str().unwrap_or("");
+                        if !partial.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
+                        pending.arguments.push_str(partial);
                     }
                 }
             }
@@ -638,7 +718,10 @@ impl StreamDecoder {
                     .pointer("/usage/output_tokens")
                     .and_then(Value::as_u64);
             }
-            "message_stop" => self.finished = true,
+            "message_stop" => {
+                self.finished = true;
+                self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
+            }
             _ => {}
         }
     }
@@ -670,6 +753,10 @@ impl StreamDecoder {
             {
                 for part in parts {
                     if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() {
+                            self.semantic_progress_count =
+                                self.semantic_progress_count.saturating_add(1);
+                        }
                         if part.get("thought").and_then(Value::as_bool) == Some(true) {
                             self.normalizer.push_reasoning(text, emit);
                         } else {
@@ -685,6 +772,8 @@ impl StreamDecoder {
                         else {
                             continue;
                         };
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
                         self.normalizer.on_tool_delta(emit);
                         let idx = self.tools.len();
                         let id = call
@@ -718,6 +807,7 @@ impl StreamDecoder {
                 }
                 self.saw_terminal_marker = true;
                 self.finished = true;
+                self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
             }
         }
     }
@@ -1082,5 +1172,94 @@ fn classify_type(error: &str) -> ErrorKind {
         | "content_policy_violation"
         | "safety" => ErrorKind::Capability,
         _ => ErrorKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod semantic_watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_and_ping_frames_do_not_advance_semantic_progress_count() {
+        let cancel = CancellationToken::new();
+        let mut decoder = StreamDecoder::new(Protocol::ChatCompletions);
+        let mut events = Vec::new();
+
+        // SSE comments (`: keep-alive`), empty data lines, and ping frames must not advance progress.
+        decoder
+            .feed(
+                ": keep-alive\n\n: heartbeat\n\ndata: ping\n\ndata: keepalive\n\ndata: [ping]\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed heartbeat frames");
+        assert_eq!(
+            decoder.semantic_progress_count(),
+            0,
+            "keep-alive and ping frames must not refresh semantic progress watchdog"
+        );
+        assert!(events.is_empty());
+
+        // Real reasoning delta advances semantic progress.
+        decoder
+            .feed(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析中\"}}]}\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed reasoning delta");
+        let after_reasoning = decoder.semantic_progress_count();
+        assert!(after_reasoning >= 1);
+
+        // Another keep-alive comment must leave semantic progress unchanged.
+        decoder
+            .feed(": keep-alive\n\ndata: ping\n\n", &cancel, &mut |ev| {
+                events.push(ev)
+            })
+            .expect("feed trailing heartbeat");
+        assert_eq!(decoder.semantic_progress_count(), after_reasoning);
+
+        // Real answer delta + [DONE] advance semantic progress again.
+        decoder
+            .feed(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"结论\"}}]}\n\ndata: [DONE]\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed content delta");
+        assert!(decoder.semantic_progress_count() > after_reasoning);
+
+        let completion = decoder
+            .finish(&cancel, &mut |ev| events.push(ev))
+            .expect("finish stream");
+        assert_eq!(completion.reasoning_text, "分析中");
+        assert_eq!(completion.text, "结论");
+    }
+
+    #[test]
+    fn transport_watchdog_defaults_and_timeout_diagnostics_are_well_formed() {
+        let err_ttfb = ModelError::new(ErrorKind::Transient, None).with_diagnostic(
+            Some("stream_read"),
+            Some("ttfb_timeout"),
+            None,
+            Some("超过 45 秒未收到首条有效语义输出"),
+        );
+        let msg_ttfb = err_ttfb.sanitized_summary_zh();
+        assert!(
+            msg_ttfb.contains("首条有效输出超时"),
+            "unexpected ttfb diagnostic: {msg_ttfb}"
+        );
+
+        let err_idle = ModelError::new(ErrorKind::Transient, None).with_diagnostic(
+            Some("stream_read"),
+            Some("semantic_idle_timeout"),
+            None,
+            Some("超过 120 秒未收到新的语义进展"),
+        );
+        let msg_idle = err_idle.sanitized_summary_zh();
+        assert!(
+            msg_idle.contains("连接假活超时"),
+            "unexpected semantic idle diagnostic: {msg_idle}"
+        );
     }
 }

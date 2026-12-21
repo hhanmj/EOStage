@@ -1744,7 +1744,7 @@ export type AgentExportCard = {
   renamed_from_existing?: boolean | null;
 };
 
-export type AgentToolRoundStatus = "running" | "done" | "failed";
+export type AgentToolRoundStatus = "running" | "done" | "failed" | "cancelled" | "interrupted";
 
 export type AgentToolRoundPayload = {
   run_id: string;
