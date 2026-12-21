@@ -2891,3 +2891,128 @@ test("3D globe rapid preview add -> remove -> re-add invalidates superseded in-f
     "removed in-flight preview callback must not revive source after pruning",
   );
 });
+
+test("onImageOverlayError notifies only for current rejecting overlays and WorkbenchMap forwards pinned preview errors", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const pendingRejects: Array<{ url: string; reject: (err: Error) => void }> = [];
+  const failingLoader = (url: string) => new Promise<HTMLImageElement>((_resolve, reject) => {
+    pendingRejects.push({ url, reject });
+  });
+
+  const directErrors: string[] = [];
+  const previewBbox: Bbox = { west: 102, south: 21, east: 103, north: 22, crs: "EPSG:4326" };
+  const baseLayers = {
+    aoi: { type: "FeatureCollection" as const, features: [] },
+    scenes: { type: "FeatureCollection" as const, features: [] },
+    selectedScenes: { type: "FeatureCollection" as const, features: [] },
+    images: [{ id: "preview:N21E099", bbox: previewBbox, url: "https://worldcover.example.test/N21E099.png" }],
+    externalVectors: [],
+  };
+
+  // 1) Direct WorkbenchGlobeMap: current rejection calls onImageOverlayError(img.id)
+  const directView = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={baseLayers}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(pendingRejects.length, 1, "first overlay load must start"));
+  await act(async () => {
+    pendingRejects[0]!.reject(new Error("CORS blocked"));
+  });
+  await waitFor(() => assert.deepEqual(directErrors, ["preview:N21E099"]));
+
+  // 2) Superseded / removed overlay rejection must NOT invoke onImageOverlayError
+  directView.rerender(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={{
+          ...baseLayers,
+          images: [{ id: "preview:N21E099", bbox: previewBbox, url: "https://worldcover.example.test/N21E099-v2.png" }],
+        }}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(pendingRejects.length, 2, "second overlay load must start"));
+
+  // Remove the overlay before load #2 settles
+  directView.rerender(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchGlobeMap
+        projection="mercator"
+        basemapKey="cartoLight"
+        tiandituToken=""
+        fitBbox={previewBbox}
+        layers={{ ...baseLayers, images: [] }}
+        onImageOverlayError={(id) => directErrors.push(id)}
+        loadRuntime={async () => globe.runtime}
+        loadImage={failingLoader}
+      />
+    </div>,
+  );
+  await act(async () => {
+    pendingRejects[1]!.reject(new Error("stale rejection"));
+  });
+  assert.deepEqual(directErrors, ["preview:N21E099"], "removed overlay rejection must not invoke onImageOverlayError");
+  directView.unmount();
+
+  // 3) End-to-end WorkbenchMap forwarding: pinned preview error triggers onPinnedPreviewError(entry.sceneId)
+  const mapGlobe = fakeRuntime();
+  const pinnedErrors: string[] = [];
+  const mapRejects: Array<(err: Error) => void> = [];
+  render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        bbox={previewBbox}
+        aoiBbox={previewBbox}
+        aoiGeometry={aoi as any}
+        scenes={[]}
+        pinnedPreviews={[{
+          identity: "ESA_WorldCover_N21E099",
+          sceneId: "N21E099",
+          productKey: "ESA_WorldCover_N21E099",
+          url: "https://nocors.example.test/N21E099.png",
+          bbox: previewBbox,
+          tileLayer: null,
+        }]}
+        onPinnedPreviewError={(sceneId) => pinnedErrors.push(sceneId)}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => mapGlobe.runtime}
+        globeImageLoader={() => new Promise<HTMLImageElement>((_resolve, reject) => {
+          mapRejects.push(reject);
+        })}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.equal(mapRejects.length, 1, "WorkbenchMap pinned preview load must start"));
+  await act(async () => {
+    mapRejects[0]!(new Error("non-CORS host"));
+  });
+  await waitFor(() => assert.deepEqual(pinnedErrors, ["N21E099"]));
+});

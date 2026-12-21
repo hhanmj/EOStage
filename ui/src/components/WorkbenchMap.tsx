@@ -4405,6 +4405,13 @@ function WorkbenchMapComponent({
             setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
           }
         }}
+        onImageOverlayError={(overlayId) => {
+          if (!onPinnedPreviewError || !pinnedPreviews?.length) return;
+          const matched = pinnedPreviews.find((entry) => `preview:${entry.identity}` === overlayId);
+          if (matched) {
+            onPinnedPreviewError(matched.sceneId);
+          }
+        }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
         drawMode={editingVertices ? "edit" : drawMode}

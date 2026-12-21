@@ -719,6 +719,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange,
   onBaseTileEvent,
   onPreviewTileEvent,
+  onImageOverlayError,
   terrainEnabled = true,
   minTerrainZoom,
   placeLabelMode = "image",
@@ -754,6 +755,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
   onPreviewTileEvent?: (sourceId: string, kind: "tileload" | "load" | "tileerror") => void;
   onBaseTileEvent?: (kind: "tileload" | "load" | "tileerror") => void;
+  onImageOverlayError?: (overlayId: string) => void;
   terrainEnabled?: boolean;
   minTerrainZoom?: number;
   placeLabelMode?: PlaceLabelMode;
@@ -789,6 +791,7 @@ export function WorkbenchGlobeMap({
   const onContextMenuChangeRef = useRef(onContextMenuChange);
   const onPreviewTileEventRef = useRef(onPreviewTileEvent);
   const onBaseTileEventRef = useRef(onBaseTileEvent);
+  const onImageOverlayErrorRef = useRef(onImageOverlayError);
   const onRectDrawRef = useRef(onRectDraw);
   const onPolygonDrawRef = useRef(onPolygonDraw);
   const onPointDrawRef = useRef(onPointDraw);
@@ -829,6 +832,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChangeRef.current = onContextMenuChange;
   onPreviewTileEventRef.current = onPreviewTileEvent;
   onBaseTileEventRef.current = onBaseTileEvent;
+  onImageOverlayErrorRef.current = onImageOverlayError;
   onRectDrawRef.current = onRectDraw;
   onPolygonDrawRef.current = onPolygonDraw;
   onPointDrawRef.current = onPointDraw;
@@ -1058,6 +1062,9 @@ export function WorkbenchGlobeMap({
             live.triggerRepaint?.();
           })
           .catch(() => {
+            const isCurrent =
+              epoch === styleEpochRef.current
+              && imageLoadTokenRef.current.get(sourceId) === token;
             if (imageLoadTokenRef.current.get(sourceId) === token) {
               imageLoadTokenRef.current.delete(sourceId);
             }
@@ -1066,6 +1073,9 @@ export function WorkbenchGlobeMap({
               if (!mapRef.current?.getSource(sourceId)) {
                 activeImageIdsRef.current.delete(sourceId);
               }
+            }
+            if (isCurrent) {
+              onImageOverlayErrorRef.current?.(img.id);
             }
           });
       }
