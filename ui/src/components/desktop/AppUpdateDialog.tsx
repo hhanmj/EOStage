@@ -376,7 +376,7 @@ export function AppUpdateDialog({
         attempt_id: attemptId,
         sequence: 0,
         phase: "connecting",
-        mirror: "gitcode",
+        mirror: activeSnapshot.gitcode_download_url ? "gitcode" : activeSnapshot.github_download_url ? "github" : undefined,
         downloaded_bytes: 0,
         total_bytes: activeSnapshot.installer_size_bytes ?? null,
         bytes_per_second: null,

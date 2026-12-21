@@ -759,11 +759,9 @@ fn is_allowed_release_check_url(host: &str, path: &str) -> bool {
 fn is_allowed_installer_initial_url(host: &str, path: &str) -> bool {
     match host {
         "github.com" => is_allowed_repo_download_path(path),
-        "api.github.com" => {
-            is_safe_release_subpath(path)
-                && path.starts_with("/repos/hhanmj/EOStage/releases/assets/")
-                && path.len() > "/repos/hhanmj/EOStage/releases/assets/".len()
-        }
+        "api.github.com" => path
+            .strip_prefix("/repos/hhanmj/EOStage/releases/assets/")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         "gitcode.com" => is_allowed_repo_download_path(path),
         "api.gitcode.com" => is_allowed_gitcode_attach_download_path(path),
         _ => false,
@@ -781,6 +779,43 @@ fn is_allowed_cdn_redirect_host(host: &str, path: &str) -> bool {
         && path != "/"
 }
 
+fn reject_encoded_traversal(raw: &str) -> Result<(), String> {
+    let path = raw
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ["%2e", "%2f", "%5c"]
+        .iter()
+        .any(|token| path.contains(token))
+    {
+        return Err("UPDATE_URL_INVALID: encoded path delimiter".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_redirect_provider(origin: &str, target: &str) -> Result<(), String> {
+    let allowed = match origin {
+        "github.com" | "api.github.com" => matches!(
+            target,
+            "github.com"
+                | "api.github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+        ),
+        "gitcode.com" | "api.gitcode.com" => matches!(
+            target,
+            "gitcode.com" | "api.gitcode.com" | "file-cdn.gitcode.com"
+        ),
+        _ => origin == target,
+    };
+    if !allowed {
+        return Err("UPDATE_URL_PROVIDER_REJECTED: cross-provider redirect".to_owned());
+    }
+    Ok(())
+}
+
 fn validate_url_against_allowlist(
     raw: &str,
     kind: UrlAllowlistKind,
@@ -794,6 +829,7 @@ fn validate_url_against_allowlist(
     {
         return Err("UPDATE_URL_INVALID: 更新地址为空或包含非法字符".to_owned());
     }
+    reject_encoded_traversal(trimmed)?;
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|e| format!("UPDATE_URL_PARSE_FAILED: 更新地址格式无效: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -1922,6 +1958,7 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
             ));
         }
 
+        validate_redirect_provider(&initial_parsed.host, &validated.host)?;
         let can_fallback_this_hop = !use_system_proxy
             && !proxy_fallback_attempted.is_some_and(|flag| flag.load(Ordering::Acquire))
             && proxy_mode == NetworkProxyMode::Direct
@@ -2008,6 +2045,7 @@ fn fetch_with_validated_redirects_with_resolver_and_caps(
                         "REDIRECT_MISSING_LOCATION: 重定向缺少目标地址".to_owned(),
                     )
                 })?;
+            reject_encoded_traversal(loc)?;
             let base = reqwest::Url::parse(&validated.canonical_url)
                 .map_err(|e| DirectFetchError::Terminal(format!("解析基准 URL 失败: {e}")))?;
             let joined = base
@@ -2657,6 +2695,7 @@ fn fetch_single_hop_redirect_tag(
                             "UPDATE_WEB_REDIRECT_MISSING_LOCATION".to_owned(),
                         )
                     })?;
+                reject_encoded_traversal(loc)?;
                 let base = reqwest::Url::parse(&validated_clone.canonical_url)
                     .map_err(|e| DirectFetchError::Terminal(format!("解析基准 URL 失败: {e}")))?;
                 let joined = base
@@ -3098,7 +3137,7 @@ fn check_latest_release_multi_channel(
         {
             return (res, None);
         }
-        if res.status != "offline_error" {
+        if res.status != "offline_error" && (!res.has_update || rec.is_some()) {
             return (res, rec);
         }
     }
@@ -3291,6 +3330,12 @@ fn check_latest_release_json_endpoint_inner(
         }
     };
 
+    let stable = parse_version(current_version).is_none_or(|v| v.prerelease.is_none());
+    if payload["draft"] == true
+        || (stable && (payload["prerelease"] == true || payload["release_status"] == "pre"))
+    {
+        return (make_offline("拒绝未正式发布的更新。".to_owned()), None);
+    }
     let tag = payload
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -3358,7 +3403,10 @@ fn check_latest_release_json_endpoint_inner(
 
     let mut sha256_from_sums: Option<String> = None;
     let mut manifest_size_hint: Option<u64> = None;
-    let mut manifest_conflict = false;
+    let mut manifest_conflict = source_is_gitcode
+        && payload["assets"]
+            .as_array()
+            .is_some_and(|assets| assets.iter().any(|a| a["name"] == "latest-release.json"));
     if has_update {
         if let Some(expected_asset) = expected_official_asset_name(latest_tag, host_os, host_arch) {
             if let Some(sums_url) =
@@ -3411,6 +3459,9 @@ fn check_latest_release_json_endpoint_inner(
                             host_os,
                             host_arch,
                         ) {
+                            if source_is_gitcode {
+                                manifest_conflict = info.sha256.is_none();
+                            }
                             if let (Some(ref sums_sha), Some(ref manifest_sha)) =
                                 (&sha256_from_sums, &info.sha256)
                             {
@@ -3431,20 +3482,21 @@ fn check_latest_release_json_endpoint_inner(
         }
     }
 
-    let mut selected_asset = if manifest_conflict {
-        None
-    } else {
-        select_installer_asset_for_platform(
-            &payload,
-            full_body,
-            latest_tag,
-            host_os,
-            host_arch,
-            allow_test_loopback,
-            sha256_from_sums,
-            source_is_gitcode,
-        )
-    };
+    let mut selected_asset =
+        if manifest_conflict || (source_is_gitcode && sha256_from_sums.is_none()) {
+            None
+        } else {
+            select_installer_asset_for_platform(
+                &payload,
+                full_body,
+                latest_tag,
+                host_os,
+                host_arch,
+                allow_test_loopback,
+                sha256_from_sums,
+                source_is_gitcode,
+            )
+        };
 
     if let Some(ref mut asset) = selected_asset {
         if asset.size_bytes.is_none() {
@@ -5294,8 +5346,6 @@ fn classify_mirror_switch_reason(err: &DirectFetchError) -> Option<&'static str>
         || msg.contains("UPDATE_METADATA_MISMATCH")
         || msg.contains("UPDATE_MISSING_SHA256")
         || msg.contains("UPDATE_SIZE_OVERFLOW")
-        || msg.contains("UPDATE_STREAM_QUOTA_EXCEEDED")
-        || msg.contains("UPDATE_SIZE_OUT_OF_RANGE")
         || msg.contains("INSTALLER_INVALID_")
         || msg.contains("UPDATE_URL_")
         || msg.contains("SSRF_")
@@ -5331,7 +5381,11 @@ fn classify_mirror_switch_reason(err: &DirectFetchError) -> Option<&'static str>
     if msg.contains("UPDATE_EMPTY_PAYLOAD") {
         return Some("empty_payload");
     }
-    if msg.contains("UPDATE_UNEXPECTED_CONTENT_TYPE") || msg.contains("UPDATE_UNEXPECTED_ENCODING")
+    if msg.contains("UPDATE_UNEXPECTED_CONTENT_TYPE")
+        || msg.contains("UPDATE_UNEXPECTED_CONTENT_ENCODING")
+        || msg.contains("UPDATE_BAD_CONTENT_ENCODING")
+        || msg.contains("UPDATE_STREAM_QUOTA_EXCEEDED")
+        || msg.contains("UPDATE_SIZE_OUT_OF_RANGE")
     {
         return Some("invalid_response");
     }
@@ -5348,7 +5402,7 @@ fn classify_mirror_switch_reason(err: &DirectFetchError) -> Option<&'static str>
         if msg.contains("HTTP 5") {
             return Some("http_5xx");
         }
-        return None;
+        return Some("http_error");
     }
     if err.is_retryable() {
         return Some("transport_error");
@@ -10900,7 +10954,13 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
     #[test]
     fn dual_mirror_download_fails_over_from_gitcode_404_and_sha_mismatch_to_github_cleaning_partial_file(
     ) {
-        for (case_name, gc_corrupt_sha) in [("http_404", false), ("sha256_mismatch", true)] {
+        for (case_name, reason) in [
+            ("http_404", "http_404"),
+            ("sha256_mismatch", "sha256_mismatch"),
+            ("http_400", "http_error"),
+            ("encoding", "invalid_response"),
+            ("zero_length", "invalid_response"),
+        ] {
             let tmp = TestTempDir::new(&format!("dual-mirror-failover-{case_name}"));
             let app = test_application(tmp.path());
             let (asset_name, payload) = build_valid_host_installer_bytes();
@@ -10933,10 +10993,18 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                 } else if path == "/gh/download/v0.2.0/latest-release.json" {
                     ("404 Not Found".to_owned(), Vec::new(), Vec::new())
                 } else if path == format!("/gc/download{asset_dl_suffix}") {
-                    if gc_corrupt_sha {
-                        ("200 OK".to_owned(), Vec::new(), bad_payload_srv.clone())
-                    } else {
-                        ("404 Not Found".to_owned(), Vec::new(), b"missing".to_vec())
+                    match case_name {
+                        "sha256_mismatch" => {
+                            ("200 OK".to_owned(), Vec::new(), bad_payload_srv.clone())
+                        }
+                        "http_400" => ("400 Bad Request".to_owned(), vec![], vec![]),
+                        "encoding" => (
+                            "200 OK".to_owned(),
+                            vec![("Content-Encoding".into(), "gzip".into())],
+                            payload_srv.clone(),
+                        ),
+                        "zero_length" => ("200 OK".to_owned(), vec![], vec![]),
+                        _ => ("404 Not Found".to_owned(), Vec::new(), b"missing".to_vec()),
                     }
                 } else if path == format!("/gh/download{asset_dl_suffix}") {
                     ("200 OK".to_owned(), Vec::new(), payload_srv.clone())
@@ -10989,18 +11057,20 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert_eq!(res.sha256, expected_sha);
 
             let updates_dir = tmp.path().join("updates");
-            if updates_dir.exists() {
-                for entry in fs::read_dir(&updates_dir)
-                    .expect("read updates dir")
-                    .flatten()
-                {
-                    let name = entry.file_name().to_string_lossy().to_string();
+            fn assert_clean(dir: &Path) {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
                     assert!(
-                        !name.ends_with(".part"),
-                        "case {case_name}: partial temp file was not cleaned up: {name}"
+                        !entry.file_name().to_string_lossy().starts_with(".part-"),
+                        "leftover {:?}",
+                        entry.path()
                     );
+                    if entry.file_type().unwrap().is_dir() {
+                        assert_clean(&entry.path());
+                    }
                 }
             }
+            assert_clean(&updates_dir);
 
             let recorded = events.lock().expect("lock events");
             let mut prev_seq = 0u64;
@@ -11018,7 +11088,7 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             assert_eq!(switch_ev.mirror.as_deref(), Some("github"));
             assert_eq!(switch_ev.downloaded_bytes, 0);
             assert_eq!(switch_ev.speed_bytes_per_sec, Some(0));
-            assert_eq!(switch_ev.switch_reason.as_deref(), Some(case_name));
+            assert_eq!(switch_ev.switch_reason.as_deref(), Some(reason));
         }
     }
 
@@ -11129,5 +11199,116 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             0,
             "user cancellation must NEVER fail over to secondary mirror"
         );
+    }
+
+    #[test]
+    fn redirect_provider_and_raw_path_guards() {
+        for (origin, target) in [
+            ("github.com", "file-cdn.gitcode.com"),
+            ("api.gitcode.com", "release-assets.githubusercontent.com"),
+            ("api.github.com", "gitcode.com"),
+            ("gitcode.com", "github.com"),
+        ] {
+            assert!(validate_redirect_provider(origin, target).is_err());
+        }
+        assert!(validate_redirect_provider("github.com", "objects.githubusercontent.com").is_ok());
+        assert!(validate_redirect_provider("gitcode.com", "file-cdn.gitcode.com").is_ok());
+        for id in ["", "12/extra", "1a", "１２", "123/"] {
+            assert!(!is_allowed_installer_initial_url(
+                "api.github.com",
+                &format!("/repos/hhanmj/EOStage/releases/assets/{id}")
+            ));
+        }
+        assert!(is_allowed_installer_initial_url(
+            "api.github.com",
+            "/repos/hhanmj/EOStage/releases/assets/123"
+        ));
+        for token in ["%2e", "%2E", "%2f", "%2F", "%5c", "%5C"] {
+            let url = format!("https://github.com/{token}/hhanmj/EOStage/releases/latest");
+            assert!(
+                validate_url_against_allowlist(&url, UrlAllowlistKind::ReleaseCheck, false)
+                    .is_err()
+            );
+            assert!(reject_encoded_traversal(&format!("../{token}/a")).is_err());
+        }
+    }
+
+    #[test]
+    fn gitcode_incomplete_or_unpublished_metadata_never_supplies_install_authority() {
+        let tmp = TestTempDir::new("gitcode-trust");
+        let app = test_application(tmp.path());
+        let (name, bytes) = build_valid_host_installer_bytes();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        for flag in [
+            "draft",
+            "prerelease",
+            "release_status",
+            "missing_sums",
+            "invalid_manifest",
+        ] {
+            let sha = digest.clone();
+            let (base, server) = spawn_multi_route_http_server(10, move |path, base| {
+                if path.ends_with("SHA256SUMS.txt") {
+                    return (
+                        "200 OK".into(),
+                        vec![],
+                        format!("{sha}  {name}\n").into_bytes(),
+                    );
+                }
+                let mut data = serde_json::json!({"tag_name":"v0.2.0","body":format!("{sha}  {name}"),"assets":[{"name":name,"browser_download_url":format!("{base}/download/{name}"),"digest":sha}]});
+                if path == "/gc" {
+                    match flag {
+                        "draft" | "prerelease" => data[flag] = true.into(),
+                        "release_status" => data[flag] = "pre".into(),
+                        "invalid_manifest" => data["assets"].as_array_mut().unwrap().push(serde_json::json!({"name":"latest-release.json","browser_download_url":format!("{base}/manifest")})),
+                        _ => {}
+                    }
+                    if flag != "missing_sums" {
+                        data["assets"].as_array_mut().unwrap().push(serde_json::json!({"name":"SHA256SUMS.txt","browser_download_url":format!("{base}/SHA256SUMS.txt")}));
+                    }
+                }
+                ("200 OK".into(), vec![], data.to_string().into_bytes())
+            });
+            let eps = ReleaseDiscoveryEndpoints {
+                github_web_latest_url: String::new(),
+                github_download_base_url: format!("{base}/gh/download"),
+                gitcode_api_latest_url: format!("{base}/gc"),
+                gitcode_download_base_url: format!("{base}/gc/download"),
+                github_api_latest_url: format!("{base}/gh"),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (gc, record) = check_latest_release_json_endpoint_inner(
+                &app,
+                "0.1.2",
+                &eps.gitcode_api_latest_url,
+                Some(&eps),
+                true,
+                deadline,
+                true,
+                false,
+                &SystemProxyLookup::Fixed(None),
+                None,
+            );
+            assert!(record.is_none() && gc.installer_sha256.is_none(), "{flag}");
+            if matches!(flag, "draft" | "prerelease" | "release_status") {
+                assert!(!gc.has_update);
+            }
+            let (_, verified) = check_latest_release_multi_channel(
+                &app,
+                "0.1.2",
+                &eps,
+                deadline,
+                true,
+                false,
+                &SystemProxyLookup::Fixed(None),
+                None,
+            );
+            assert_eq!(
+                verified.unwrap().asset.sha256.as_deref(),
+                Some(digest.as_str())
+            );
+            let _ = std::net::TcpStream::connect(base.trim_start_matches("http://"));
+            server.join().unwrap();
+        }
     }
 }

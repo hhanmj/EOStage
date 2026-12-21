@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   release:
     types:
       - published
@@ -63,16 +61,11 @@ jobs:
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           GITCODE_OWNER: ${{ env.GITCODE_OWNER }}
           GITCODE_GIT_URL: ${{ env.GITCODE_GIT_URL }}
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            TARGET_REF="refs/tags/${GITHUB_REF_NAME}"
-          else
-            TARGET_REF="refs/heads/main"
-            git fetch origin main --depth=0 2>/dev/null || true
-          fi
+          TARGET_REF="refs/heads/main"
+          git switch --detach
+          git fetch origin "refs/heads/main:refs/heads/main"
 
           ASKPASS_SCRIPT="$(mktemp)"
           trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
@@ -139,12 +132,17 @@ jobs:
       - name: Ensure release tag exists on GitCode (non-force)
         if: steps.check-token.outputs.enabled == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           GITCODE_OWNER: ${{ env.GITCODE_OWNER }}
           GITCODE_GIT_URL: ${{ env.GITCODE_GIT_URL }}
           RELEASE_TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
           set -euo pipefail
+          # A manual dispatch must not expose an unpublished tag.
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" |
+            jq -e --arg tag "${RELEASE_TAG}" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null' >/dev/null
           git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
           ASKPASS_SCRIPT="$(mktemp)"
           trap 'rm -f "${ASKPASS_SCRIPT}"' EXIT
@@ -314,6 +312,12 @@ jobs:
               print("Verified latest-release.json against SHA256SUMS.txt OK")
 
           # 3. GitCode API v5 helper (auth header fallback without leaking tokens in URLs when avoidable).
+          class NoApiRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          api_opener = urllib.request.build_opener(NoApiRedirect)
+
           def gitcode_request(method: str, path: str, payload=None, allow_statuses=(200, 201, 204)):
               url = f"{gitcode_api}/{path.lstrip('/')}"
               data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -332,7 +336,9 @@ jobs:
                       headers["Content-Type"] = "application/json"
                   req = urllib.request.Request(req_url, data=data, headers=headers, method=method)
                   try:
-                      with urllib.request.urlopen(req, timeout=30) as resp:
+                      with api_opener.open(req, timeout=30) as resp:
+                          if resp.status not in allow_statuses:
+                              raise RuntimeError(f"Unexpected GitCode {method} status {resp.status}")
                           body = resp.read().decode("utf-8", errors="replace")
                           return resp.status, (json.loads(body) if body.strip() else None)
                   except urllib.error.HTTPError as exc:
@@ -346,7 +352,7 @@ jobs:
               raise RuntimeError(f"GitCode authentication failed for {method} {path}: {last_err}")
 
           # 4. Prevent promoting an older backfill tag over a newer GitCode release.
-          status_list, existing_releases = gitcode_request("GET", "releases?per_page=100", allow_statuses=(200, 404))
+          status_list, existing_releases = gitcode_request("GET", "releases?per_page=100&direction=desc", allow_statuses=(200, 404))
           existing_releases = existing_releases if isinstance(existing_releases, list) else []
           existing_target_release = None
           newest_gitcode_semver = None
@@ -362,7 +368,7 @@ jobs:
                   newest_gitcode_semver = rver
                   newest_gitcode_tag = rtag
 
-          if existing_target_release is None and newest_gitcode_semver is not None and target_semver < newest_gitcode_semver:
+          if newest_gitcode_semver is not None and target_semver < newest_gitcode_semver:
               print(
                   f"::notice::Skipping creation of older backfill tag {tag} because newer release "
                   f"{newest_gitcode_tag} already exists on GitCode (refusing to demote latest release)."
@@ -374,7 +380,7 @@ jobs:
           rel_body = gh_release.get("body") or f"# EOStage {version}\n"
           if existing_target_release is None:
               print(f"Creating GitCode release {tag}...")
-              _, created = gitcode_request(
+              gitcode_request(
                   "POST",
                   "releases",
                   payload={
@@ -382,47 +388,28 @@ jobs:
                       "name": rel_name,
                       "body": rel_body,
                       "target_commitish": tag,
-                      "prerelease": False,
+                      "prerelease": True,
+                      "release_status": "pre",
                   },
               )
-              existing_target_release = created or {}
-          else:
-              rel_id = existing_target_release.get("id")
-              if rel_id is not None:
-                  print(f"Updating existing GitCode release {tag} (id={rel_id})...")
-                  gitcode_request(
-                      "PATCH",
-                      f"releases/{rel_id}",
-                      payload={
-                          "tag_name": tag,
-                          "name": rel_name,
-                          "body": rel_body,
-                          "prerelease": False,
-                      },
-                  )
 
-          def gitcode_attach_download_url(file_name: str) -> str:
-              return f"{gitcode_api}/releases/{urllib.parse.quote(tag, safe='')}/attach_files/{urllib.parse.quote(file_name, safe='')}/download"
+          encoded_tag = urllib.parse.quote(tag, safe="")
 
           def verify_remote_asset_sha256(file_name: str, expected_digest: str) -> bool:
               probe_path = work_dir / f".verify-{file_name}"
               probe_path.unlink(missing_ok=True)
-              dl_candidates = [
-                  (gitcode_attach_download_url(file_name), True),
-                  (f"https://gitcode.com/{os.environ['GITCODE_OWNER'] if 'GITCODE_OWNER' in os.environ else 'hhanmj'}/EOStage/releases/download/{tag}/{file_name}", False),
-              ]
-              for dl_url, with_auth in dl_candidates:
-                  cmd = ["curl", "-fsSL", "--retry", "2", "-o", str(probe_path)]
-                  if with_auth:
-                      cmd.extend(["-H", f"Authorization: Bearer {gitcode_token}"])
-                  cmd.append(dl_url)
-                  proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
-                  if proc.returncode == 0 and probe_path.is_file() and probe_path.stat().st_size > 0:
-                      actual = sha256_file(probe_path)
-                      probe_path.unlink(missing_ok=True)
-                      return actual == expected_digest
-              probe_path.unlink(missing_ok=True)
-              return False
+              public_url = f"https://gitcode.com/hhanmj/EOStage/releases/download/{encoded_tag}/{urllib.parse.quote(file_name, safe='')}"
+              try:
+                  proc = subprocess.run(
+                      ["curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https",
+                       "--retry", "2", "--max-time", "300", "-o", str(probe_path), public_url],
+                      check=False, env={"PATH": os.environ["PATH"]},
+                  )
+                  if proc.returncode != 0 or not probe_path.is_file():
+                      return False
+                  return sha256_file(probe_path) == expected_digest
+              finally:
+                  probe_path.unlink(missing_ok=True)
 
           def validate_obs_upload_url(upload_url: str) -> None:
               parsed = urllib.parse.urlparse(upload_url)
@@ -443,12 +430,13 @@ jobs:
 
           # 6. Upload each verified file via GitCode pre-signed OBS URL (HTTP/1.1, no Expect, no redirects, no auth forwarding)
           #    and verify remote SHA-256 before skipping and after uploading.
-          _, refreshed_release = gitcode_request("GET", f"releases/tags/{urllib.parse.quote(tag, safe='')}", allow_statuses=(200, 404))
-          existing_assets = set()
-          if isinstance(refreshed_release, dict):
-              for asset in refreshed_release.get("assets") or []:
-                  if isinstance(asset, dict) and asset.get("name"):
-                      existing_assets.add(str(asset["name"]))
+          _, refreshed_release = gitcode_request("GET", f"releases/tags/{encoded_tag}")
+          existing_assets = {}
+          for asset in refreshed_release.get("assets") or []:
+              if isinstance(asset, dict) and asset.get("name"):
+                  if asset["name"] in existing_assets:
+                      sys.exit("Ambiguous duplicate GitCode attachment")
+                  existing_assets[asset["name"]] = asset.get("id")
 
           for name in sync_names:
               local_path = local_files[name]
@@ -459,11 +447,14 @@ jobs:
                   if verify_remote_asset_sha256(name, expected_digest):
                       print(f"Remote asset {name} SHA-256 matches ({expected_digest}); skipping upload.")
                       continue
-                  print(f"Remote asset {name} SHA-256 mismatch or unreadable; deleting stale remote asset before re-upload...")
+                  attach_file_id = str(existing_assets[name])
+                  if not re.fullmatch(r"[1-9][0-9]*", attach_file_id):
+                      sys.exit(f"Missing or invalid GitCode attachment ID for {name}")
+                  print(f"Replacing corrupt attachment {name}...")
                   gitcode_request(
                       "DELETE",
-                      f"releases/{urllib.parse.quote(tag, safe='')}/attach_files/{urllib.parse.quote(name, safe='')}",
-                      allow_statuses=(200, 204, 404),
+                      f"releases/{encoded_tag}/attach_files/{attach_file_id}",
+                      allow_statuses=(200, 204),
                   )
 
               _, upload_info = gitcode_request(
@@ -499,12 +490,25 @@ jobs:
               curl_cmd.append(upload_url)
 
               print(f"Uploading {name} ({local_path.stat().st_size} bytes) to GitCode OBS...")
-              subprocess.run(curl_cmd, check=True)
+              if subprocess.run(curl_cmd, capture_output=True).returncode:
+                  sys.exit(f"OBS upload failed for {name}")
 
               print(f"Post-upload SHA-256 verification for {name}...")
               if not verify_remote_asset_sha256(name, expected_digest):
                   sys.exit(f"Post-upload SHA-256 verification FAILED for {name} on GitCode!")
               print(f"Verified uploaded GitCode asset {name} SHA-256={expected_digest} OK")
 
+          # Every skipped or uploaded asset has passed an anonymous SHA-256 check.
+          gitcode_request(
+              "PATCH",
+              f"releases/{encoded_tag}",
+              payload={
+                  "tag_name": tag,
+                  "name": rel_name,
+                  "body": rel_body,
+                  "prerelease": False,
+                  "release_status": "latest",
+              },
+          )
           print(f"Successfully mirrored published release {tag} to GitCode.")
           PY

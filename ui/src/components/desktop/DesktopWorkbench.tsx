@@ -1272,7 +1272,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         attempt_id: attemptId,
         sequence: 0,
         phase: "connecting",
-        mirror: "gitcode",
+        mirror: snapshot.gitcode_download_url ? "gitcode" : snapshot.github_download_url ? "github" : undefined,
         downloaded_bytes: 0,
         total_bytes: snapshot.installer_size_bytes ?? null,
         bytes_per_second: null,
