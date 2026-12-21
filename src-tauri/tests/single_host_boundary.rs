@@ -488,6 +488,7 @@ fn normal_run_registers_the_complete_named_application_surface_once() {
         "application_append_task_from_source_batch",
         "application_create_task_from_historical_source_batch",
         "application_create_burst_asset_task",
+        "application_plan_s1_burst_safe",
         "application_append_burst_asset_task",
         "application_create_historical_burst_asset_task",
         "application_task_action",

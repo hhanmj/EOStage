@@ -847,6 +847,8 @@ fn all_matching_skip_exclusions_never_change_the_digest() {
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         })
         .unwrap();
@@ -908,6 +910,8 @@ fn reacquire_requested_marks_items_for_redownload() {
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: true,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
             &NoopPreflight,
         )
@@ -971,6 +975,8 @@ fn reacquire_requested_marks_items_for_redownload() {
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
             &NoopPreflight,
         )

@@ -581,11 +581,6 @@ export function AgentConfirmCard({
                 />
                 <span>{t("agent.confirm.companionOrbit")}</span>
               </label>
-              {includePreciseOrbit && (
-                <span className="text-xs text-sp-accent font-medium">
-                  {t("agent.confirm.defaultPreciseOrbitNotice")}
-                </span>
-              )}
             </dd>
           </>
         )}

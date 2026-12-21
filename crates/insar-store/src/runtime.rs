@@ -1812,6 +1812,7 @@ impl TaskStore {
         let clean_mode = match mode.trim() {
             "rslc_along_track_concat" | "rslc_concat" => "rslc_along_track_concat",
             "l2_mosaic" | "l2_seamless_mosaic" => "l2_mosaic",
+            "s1_burst_safe" => "s1_burst_safe",
             _ => {
                 return Err(StoreError::invalid(
                     "invalid mode for multiframe synthesis event",
@@ -1819,9 +1820,16 @@ impl TaskStore {
             }
         };
         let (event_type, clean_status) = match status.trim() {
-            "fallback_separate" => ("nisar_multiframe_fallback", "fallback_separate"),
+            "fallback_separate" => {
+                if clean_mode == "s1_burst_safe" {
+                    ("s1_burst_safe_fallback", "fallback_separate")
+                } else {
+                    ("nisar_multiframe_fallback", "fallback_separate")
+                }
+            }
             "rslc_concat_completed" => ("nisar_multiframe_completed", "rslc_concat_completed"),
             "l2_mosaic_completed" => ("nisar_multiframe_completed", "l2_mosaic_completed"),
+            "s1_burst_safe_completed" => ("s1_burst_safe_completed", "s1_burst_safe_completed"),
             _ => {
                 return Err(StoreError::invalid(
                     "invalid status for multiframe synthesis event",
@@ -1838,6 +1846,7 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reject_tombstoned_task(&transaction, task_id)?;
         let Some(mut runtime) = load_runtime_snapshot_connection(&transaction, task_id)? else {
             return Ok(false);
         };
@@ -1862,6 +1871,10 @@ impl TaskStore {
         if changed != 1 {
             return Err(StoreError::RevisionConflict);
         }
+        transaction.execute(
+            "UPDATE task_history_summary SET revision=?1, updated_at=?2 WHERE task_id=?3",
+            params![revision_sql, runtime.updated_at, task_id],
+        )?;
         let event_id = format!("{event_type}:{task_id}:{next_revision}");
         let mut payload_obj = serde_json::Map::new();
         payload_obj.insert("mode".to_owned(), Value::String(clean_mode.to_owned()));
@@ -2554,6 +2567,15 @@ fn is_allowlisted_multiframe_code(code: &str) -> bool {
             | "NISAR_L2_MOSAIC_INCOMPLETE_GROUP"
             | "NISAR_L2_MOSAIC_STORE_UPDATE_FAILED"
             | "NISAR_MULTIFRAME_MANIFEST_WRITE_FAILED"
+            | "S1_BURST_SAFE_MISSING_PAIR"
+            | "S1_BURST_SAFE_GAP"
+            | "S1_BURST_SAFE_OUTPUT_EXISTS"
+            | "S1_BURST_SAFE_XML_INVALID"
+            | "S1_BURST_SAFE_TIFF_INVALID"
+            | "S1_BURST_SAFE_VERIFY_FAILED"
+            | "S1_BURST_SAFE_IO"
+            | "S1_BURST_SAFE_ESD_SINGLE_BURST"
+            | "S1_BURST_SAFE_ASSEMBLY_FAILED"
     )
 }
 
@@ -2598,6 +2620,17 @@ fn public_event_description(event_type: &str) -> (&'static str, &'static str, &'
             "跨帧合成已自动回退为分景输出 (fallback_separate)",
         ),
         "nisar_multiframe_completed" => ("success", "updated", "跨帧合成已完成"),
+        "s1_burst_safe_completed" => ("success", "updated", "Sentinel-1 Burst .SAFE 重构已完成"),
+        "s1_burst_safe_fallback" => (
+            "warning",
+            "updated",
+            "Sentinel-1 Burst .SAFE 重构已回退为分景输出 (fallback_separate)",
+        ),
+        "s1_safe_deliverables_v1" => (
+            "success",
+            "updated",
+            "已记录重构的 Sentinel-1 .SAFE 输出目录",
+        ),
         "local_reuse_applied" => (
             "success",
             "completed",

@@ -332,7 +332,7 @@ test("SAR row downloads always confirm, persist last confirmed directory across 
   assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, DEFAULT_OUTPUT);
   const orbitCheckbox = within(dialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
   assert.equal(orbitCheckbox.checked, true);
-  assert.ok(within(dialog).getByText("已默认附带精密轨道"));
+  assert.ok(within(dialog).queryByText("已默认附带精密轨道") === null);
 
   fireEvent.click(within(dialog).getByRole("button", { name: "选择目录" }));
   await waitFor(() => assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT));
@@ -409,7 +409,7 @@ test("checked downloads always confirm, create one task for all checked ids, and
 
   const checkedOrbitCheckbox = within(dialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
   assert.equal(checkedOrbitCheckbox.checked, true);
-  assert.ok(within(dialog).getByText("已默认附带精密轨道"));
+  assert.ok(within(dialog).queryByText("已默认附带精密轨道") === null);
 
   fireEvent.click(within(dialog).getByRole("button", { name: "选择目录" }));
   await waitFor(() => assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, CHOSEN_OUTPUT));
@@ -508,7 +508,7 @@ test("unchecking precise orbit in dialog cancels companion orbit, prefills next 
   const dialog = await rendered.findByRole("dialog", { name: "确认下载任务" });
   const orbitCheckbox = within(dialog).getByRole("checkbox", { name: "同时下载精密轨道（Orbit / POEORB）" }) as HTMLInputElement;
   assert.equal(orbitCheckbox.checked, true);
-  assert.ok(within(dialog).getByText("已默认附带精密轨道"));
+  assert.ok(within(dialog).queryByText("已默认附带精密轨道") === null);
 
   // Uncheck the precise orbit checkbox
   fireEvent.click(orbitCheckbox);

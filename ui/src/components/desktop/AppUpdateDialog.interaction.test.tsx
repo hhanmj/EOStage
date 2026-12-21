@@ -960,3 +960,69 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
   fireEvent.click(standaloneView.getByTestId("update-dialog-manual-download-btn"));
   assert.deepEqual(openedUrls, ["https://github.com/hhanmj/EOStage/releases/tag/v0.2.0"]);
 });
+
+test("AppUpdateDialog renders mirror badge, failover notice, monotonic sequence filtering, and dual manual links", async () => {
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  let rejectDownload!: (error: Error) => void;
+  const openedUrls: string[] = [];
+  const github = "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0";
+  const gitcode = "https://gitcode.com/hhanmj/EOStage/releases/tag/v0.2.0";
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    application: {
+      ...base.application,
+      downloadAndApplyAppUpdate: () => new Promise((_resolve, reject) => {
+        rejectDownload = reject;
+      }),
+      openExternalUrl: async (url: string) => {
+        openedUrls.push(url);
+        return { ok: true, url };
+      },
+    },
+  });
+  const view = render(
+    <I18nProvider>
+      <AppUpdateDialog
+        open
+        update={sampleUpdate({ github_release_url: github, gitcode_release_url: gitcode })}
+        onClose={() => {}}
+      />
+    </I18nProvider>
+  );
+  fireEvent.click(view.getByTestId("update-dialog-download-btn"));
+  await waitFor(() => assert.equal(typeof rejectDownload, "function"));
+  const emit = async (sequence: number, mirror: string, switching_from?: string) => {
+    await act(async () => {
+      emitLocalDesktopHostEvent("app-update:download-progress", {
+        version: "0.2.0",
+        phase: "downloading",
+        downloaded_bytes: 2097152,
+        total_bytes: 10485760,
+        bytes_per_second: 1048576,
+        speed_bytes_per_sec: 2097152,
+        mirror,
+        sequence,
+        switching_from,
+        switch_reason: switching_from ? "UPDATE_DOWNLOAD_STALLED" : undefined,
+      });
+    });
+  };
+  const badge = () => view.getByTestId("update-dialog-mirror-badge").textContent ?? "";
+  await emit(2, "gitcode");
+  assert.match(badge(), /GitCode/);
+  assert.match(view.getByTestId("update-dialog-progress-text").textContent ?? "", /2[.]0 MB\/s/);
+  await emit(3, "github", "gitcode");
+  assert.match(badge(), /GitHub/);
+  assert.match(view.getByTestId("update-dialog-mirror-switch").textContent ?? "", /GitCode.*GitHub/);
+  await emit(2, "gitcode");
+  assert.match(badge(), /GitHub/);
+  await emit(4, "github");
+  assert.ok(view.queryByTestId("update-dialog-mirror-switch"));
+  await act(async () => {
+    rejectDownload(new Error("UPDATE_DOWNLOAD_HTTP: 503"));
+  });
+  fireEvent.click(view.getByTestId("update-dialog-manual-gitcode-btn"));
+  fireEvent.click(view.getByTestId("update-dialog-manual-download-btn"));
+  await waitFor(() => assert.deepEqual(openedUrls, [gitcode, github]));
+});

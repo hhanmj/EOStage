@@ -168,7 +168,6 @@ export const agent = {
     preciseOrbit: "精密轨道",
     companionOrbit: "同时下载精密轨道",
     preciseOrbitOption: "同时下载精密轨道（Orbit / POEORB）",
-    defaultPreciseOrbitNotice: "已默认附带精密轨道",
   },
   conclusion: {
     expandDetails: "展开详情",

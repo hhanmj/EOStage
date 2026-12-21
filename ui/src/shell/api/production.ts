@@ -273,7 +273,19 @@ export async function createTask(
     throw err;
   }
 
-  return defaultUnifiedClient.createTask(batchId, revision, itemIds, {
+  return defaultUnifiedClient.createTask(
+    batchId,
+    revision,
+    itemIds,
+    buildProductionCreateTaskOptions(outputRoot, options),
+  );
+}
+
+export function buildProductionCreateTaskOptions(
+  outputRoot: string,
+  options?: CreateTaskOptions,
+): CreateTaskOptions {
+  return {
     output_root: outputRoot,
     concurrency: options?.concurrency || 2,
     layout: options?.layout || "direct",
@@ -283,7 +295,9 @@ export async function createTask(
       ? {}
       : { include_precise_orbit: options.include_precise_orbit }),
     ...(options?.reacquire_requested === true ? { reacquire_requested: true } : {}),
-  });
+    ...(options?.reconstruct_safe === true ? { reconstruct_safe: true } : {}),
+    ...(options?.enforce_esd_min_bursts === true ? { enforce_esd_min_bursts: true } : {}),
+  };
 }
 
 export async function previewAllMatchTask(

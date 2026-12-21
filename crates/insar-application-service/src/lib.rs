@@ -54,8 +54,14 @@ pub use optical_derived::{
     OpticalDerivedTaskCreatedResult,
 };
 mod retry_fallback;
+pub mod s1_burst_safe_plan;
 mod sentinel2_band_delivery;
 mod stac_fixture;
+
+pub use s1_burst_safe_plan::{
+    plan_s1_burst_safe, S1BurstSafeEsdWarning, S1BurstSafePlanBurstInput, S1BurstSafePlanReport,
+    S1BurstSafePlanRequest, S1BurstSafeSbasIncompleteDate, S1BurstSafeSbasTrackSummary,
+};
 
 static NETWORK_SETTINGS_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static NETWORK_SETTINGS_TMP_SEQ: std::sync::atomic::AtomicU64 =
@@ -845,6 +851,10 @@ pub struct BurstCreateAssetTaskRequest {
     pub layout: DownloadLayout,
     pub concurrency: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub reconstruct_safe: bool,
+    #[serde(default)]
+    pub enforce_esd_min_bursts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -10149,6 +10159,11 @@ impl ApplicationService {
                 reason: "Burst asset task input is invalid".to_owned(),
             });
         }
+        if request.reconstruct_safe && request.asset_policy != BurstAssetPolicy::All {
+            return Err(ApplicationServiceError::InvalidRequest {
+                reason: "Reconstructing standard ESA .SAFE requires paired GeoTIFF + XML assets (BurstAssetPolicy::All)".to_owned(),
+            });
+        }
 
         self.with_business_runtime(|runtime| {
             {
@@ -10191,7 +10206,18 @@ impl ApplicationService {
                     .iter()
                     .map(|item| item.item_id.clone())
                     .collect::<Vec<_>>();
-                let task_items = freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                let mut task_items =
+                    freeze_burst_task_items(&selected_products, request.asset_policy)?;
+                if request.reconstruct_safe {
+                    for item in &mut task_items {
+                        item.metadata
+                            .insert("s1_reconstruct_safe".to_owned(), Value::Bool(true));
+                        if request.enforce_esd_min_bursts {
+                            item.metadata
+                                .insert("s1_enforce_esd_min_bursts".to_owned(), Value::Bool(true));
+                        }
+                    }
+                }
                 let task_item_ids = task_items
                     .iter()
                     .map(|item| item.item_id.clone())
@@ -10225,6 +10251,86 @@ impl ApplicationService {
                 .wake();
             Self::snapshot_from_runtime(runtime)
         })
+    }
+
+    /// Read-only preflight topology, ESD guardrail, and multi-date SBAS
+    /// planner for Sentinel-1 `SLC-BURST` -> `.SAFE` reconstruction.
+    ///
+    /// When `candidate_batch_bursts` is empty and `source_batch_id` is
+    /// provided, candidate bursts are loaded read-only from the frozen Store
+    /// batch so single-burst ESD warnings can suggest contiguous neighbors.
+    pub fn plan_s1_burst_safe(&self, request: &S1BurstSafePlanRequest) -> S1BurstSafePlanReport {
+        if request.candidate_batch_bursts.is_empty() {
+            if let Some(batch_id) = request
+                .source_batch_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                let loaded_candidates = self
+                    .with_business_runtime(|runtime| {
+                        let loaded = runtime.store.lock().ok().and_then(|store| {
+                            store.load_all_batch_candidates(batch_id).ok().flatten()
+                        });
+                        Ok(loaded)
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|selection| {
+                        selection
+                            .items
+                            .into_iter()
+                            .map(|item| {
+                                let meta = &item.metadata;
+                                let burst_obj = meta.get("burst").and_then(Value::as_object);
+                                let str_field = |key: &str| -> Option<String> {
+                                    burst_obj
+                                        .and_then(|b| b.get(key))
+                                        .or_else(|| meta.get(key))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                };
+                                let u64_field = |key: &str| -> Option<u64> {
+                                    burst_obj
+                                        .and_then(|b| b.get(key))
+                                        .or_else(|| meta.get(key))
+                                        .and_then(Value::as_u64)
+                                };
+                                S1BurstSafePlanBurstInput {
+                                    burst_id: str_field("full_burst_id")
+                                        .or_else(|| str_field("product_id"))
+                                        .unwrap_or(item.item_id),
+                                    acquisition_date: str_field("acquisition_datetime")
+                                        .or_else(|| str_field("acquisition_date"))
+                                        .or_else(|| str_field("start_time"))
+                                        .map(|s| s.chars().take(10).collect()),
+                                    subswath: str_field("subswath"),
+                                    polarization: str_field("polarization"),
+                                    relative_burst_id: u64_field("relative_burst_id")
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    absolute_burst_id: u64_field("absolute_burst_id"),
+                                    relative_orbit: u64_field("relative_orbit")
+                                        .or_else(|| u64_field("path_number"))
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                    platform: str_field("platform"),
+                                    pass_direction: str_field("orbit_direction")
+                                        .or_else(|| str_field("pass_direction")),
+                                    mission_data_take_id: u64_field("mission_data_take_id")
+                                        .and_then(|v| u32::try_from(v).ok()),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                if let Some(candidate_batch_bursts) = loaded_candidates {
+                    let mut enriched = request.clone();
+                    enriched.candidate_batch_bursts = candidate_batch_bursts;
+                    return s1_burst_safe_plan::plan_s1_burst_safe(&enriched);
+                }
+            }
+        }
+        s1_burst_safe_plan::plan_s1_burst_safe(request)
     }
 
     /// Expand new parent Burst products using the policy already frozen into an

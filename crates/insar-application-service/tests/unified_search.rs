@@ -177,6 +177,8 @@ fn search_start_works_while_task_preflight_is_waiting() {
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
             &preflight,
         )

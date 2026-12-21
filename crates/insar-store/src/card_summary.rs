@@ -1693,6 +1693,13 @@ fn compute_stitch_outcome(
         == Some(true)
     {
         mode = Some(TaskCardSummaryStitchMode::L2Mosaic);
+    } else if ctx
+        .query
+        .get("s1_reconstruct_safe")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        mode = Some(TaskCardSummaryStitchMode::S1BurstSafe);
     }
 
     let mut has_any_completed = false;
@@ -1725,6 +1732,10 @@ fn compute_stitch_outcome(
                     || read_envelope_bool(meta, "mosaic_adjacent_frames")
                 {
                     mode = Some(TaskCardSummaryStitchMode::L2Mosaic);
+                } else if meta.get("s1_reconstruct_safe").and_then(Value::as_bool) == Some(true)
+                    || read_envelope_bool(meta, "s1_reconstruct_safe")
+                {
+                    mode = Some(TaskCardSummaryStitchMode::S1BurstSafe);
                 }
             }
             for key in [
@@ -1858,7 +1869,9 @@ fn compute_stitch_outcome(
             .as_ref()
             .and_then(|m| json_str(m.get("mode")))
             .map(|m| {
-                if m.contains("mosaic") {
+                if m == "s1_burst_safe" {
+                    TaskCardSummaryStitchMode::S1BurstSafe
+                } else if m.contains("mosaic") {
                     TaskCardSummaryStitchMode::L2Mosaic
                 } else {
                     TaskCardSummaryStitchMode::RslcConcat
@@ -1873,23 +1886,42 @@ fn compute_stitch_outcome(
             .and_then(|m| json_str(m.get("status")))
             .unwrap_or("");
         if ev.event_type == "nisar_multiframe_fallback"
+            || ev.event_type == "s1_burst_safe_fallback"
             || ev_status == "fallback_separate"
             || code.to_ascii_lowercase().contains("fallback_separate")
         {
             if mode.is_none() {
-                mode = ev_mode;
+                mode = ev_mode.or(if ev.event_type == "s1_burst_safe_fallback" {
+                    Some(TaskCardSummaryStitchMode::S1BurstSafe)
+                } else {
+                    None
+                });
             }
             group_outcomes.insert(gkey, false);
         } else if ev.event_type == "nisar_multiframe_completed"
-            || matches!(ev_status, "rslc_concat_completed" | "l2_mosaic_completed")
+            || ev.event_type == "s1_burst_safe_completed"
+            || matches!(
+                ev_status,
+                "rslc_concat_completed" | "l2_mosaic_completed" | "s1_burst_safe_completed"
+            )
             || code.to_ascii_uppercase().contains("MULTIFRAME")
         {
+            if ev.event_type == "s1_burst_safe_completed" || ev_status == "s1_burst_safe_completed"
+            {
+                has_canonical_output = true;
+            }
             if mode.is_none() {
-                mode = ev_mode.or(if ev_status.contains("mosaic") {
-                    Some(TaskCardSummaryStitchMode::L2Mosaic)
-                } else {
-                    Some(TaskCardSummaryStitchMode::RslcConcat)
-                });
+                mode = ev_mode.or(
+                    if ev.event_type == "s1_burst_safe_completed"
+                        || ev_status == "s1_burst_safe_completed"
+                    {
+                        Some(TaskCardSummaryStitchMode::S1BurstSafe)
+                    } else if ev_status.contains("mosaic") {
+                        Some(TaskCardSummaryStitchMode::L2Mosaic)
+                    } else {
+                        Some(TaskCardSummaryStitchMode::RslcConcat)
+                    },
+                );
             }
             group_outcomes.insert(gkey, true);
         }
@@ -1930,7 +1962,22 @@ fn compute_stitch_outcome(
     for frame in &mut constituent_frames {
         *frame = truncate_unicode_and_utf16(frame, 32);
     }
-    let scene_count = (selected_items.len() > 1).then_some(selected_items.len() as u64);
+    let scene_count = if mode == TaskCardSummaryStitchMode::S1BurstSafe {
+        let distinct_sources: HashSet<&str> = selected_items
+            .iter()
+            .filter_map(|item| {
+                item_metadata(item).and_then(|meta| json_str(meta.get("source_item_id")))
+            })
+            .collect();
+        let count = if !distinct_sources.is_empty() {
+            distinct_sources.len()
+        } else {
+            selected_items.len()
+        };
+        (count > 0).then_some(count as u64)
+    } else {
+        (selected_items.len() > 1).then_some(selected_items.len() as u64)
+    };
 
     Some(TaskCardSummaryStitchOutcome {
         mode,
@@ -3169,10 +3216,11 @@ pub(crate) fn load_task_synthesis_events(
          FROM task_events \
          WHERE task_id = ?1 \
            AND ( \
-             event_type IN ('nisar_multiframe_completed', 'nisar_multiframe_fallback') \
+             event_type IN ('nisar_multiframe_completed', 'nisar_multiframe_fallback', 's1_burst_safe_completed', 's1_burst_safe_fallback') \
              OR (json_valid(error_json) AND ( \
                json_extract(error_json, '$.code') LIKE '%MULTIFRAME%' \
                OR json_extract(error_json, '$.code') LIKE '%FALLBACK_SEPARATE%' \
+               OR json_extract(error_json, '$.code') LIKE 'S1_BURST_SAFE_%' \
              )) \
            ) \
          ORDER BY sequence ASC",

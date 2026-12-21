@@ -242,6 +242,8 @@ fn unified_create_task_from_frozen_batch_reuses_active_product_after_restart() {
         concurrency: 1,
         include_precise_orbit: None,
         reacquire_requested: false,
+        reconstruct_safe: false,
+        enforce_esd_min_bursts: false,
     };
     let first = service
         .create_task(
@@ -1395,6 +1397,8 @@ fn unwritable_storage_root_is_refused_before_any_task_row() {
                     concurrency: 1,
                     include_precise_orbit: None,
                     reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
                 },
             )
             .expect_err("an unwritable storage root is refused");
@@ -1439,6 +1443,8 @@ fn writable_storage_root_passes_and_leaves_no_probe() {
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .expect("a writable root admits the task");
@@ -1470,6 +1476,8 @@ fn admitted_as_existing_task(service: &ApplicationService, root: &std::path::Pat
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .is_ok_and(|task| !task.created)

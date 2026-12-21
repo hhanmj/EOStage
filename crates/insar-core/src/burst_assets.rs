@@ -23,6 +23,51 @@ pub fn validate_burst_task_items(
     validate_burst_task_items_for_policy(parents, policy, proposed)
 }
 
+const S1_RECONSTRUCT_SAFE_KEY: &str = "s1_reconstruct_safe";
+const S1_ENFORCE_ESD_MIN_BURSTS_KEY: &str = "s1_enforce_esd_min_bursts";
+
+fn proposed_matches_expected_burst_item(
+    expected: &SnapshotItem,
+    proposed: &SnapshotItem,
+    policy: BurstAssetPolicy,
+) -> bool {
+    if proposed == expected {
+        return true;
+    }
+    if policy != BurstAssetPolicy::All {
+        return false;
+    }
+    let reconstruct_val = proposed.metadata.get(S1_RECONSTRUCT_SAFE_KEY);
+    if let Some(val) = reconstruct_val {
+        if !val.is_boolean() {
+            return false;
+        }
+    }
+    let enforce_esd_val = proposed.metadata.get(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
+    if let Some(val) = enforce_esd_val {
+        if !val.is_boolean() {
+            return false;
+        }
+        if val.as_bool() == Some(true) && reconstruct_val.and_then(Value::as_bool) != Some(true) {
+            return false;
+        }
+    }
+
+    let mut normalized_expected = expected.clone();
+    normalized_expected.metadata.remove(S1_RECONSTRUCT_SAFE_KEY);
+    normalized_expected
+        .metadata
+        .remove(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
+
+    let mut normalized_proposed = proposed.clone();
+    normalized_proposed.metadata.remove(S1_RECONSTRUCT_SAFE_KEY);
+    normalized_proposed
+        .metadata
+        .remove(S1_ENFORCE_ESD_MIN_BURSTS_KEY);
+
+    normalized_proposed == normalized_expected
+}
+
 pub fn validate_burst_task_items_for_policy(
     parents: &[SnapshotItem],
     policy: BurstAssetPolicy,
@@ -36,9 +81,12 @@ pub fn validate_burst_task_items_for_policy(
         .collect::<std::collections::HashMap<_, _>>();
     if proposed_by_id.len() != proposed.len()
         || expected.len() != proposed.len()
-        || expected
-            .iter()
-            .any(|item| proposed_by_id.get(item.item_id.as_str()).copied() != Some(item))
+        || expected.iter().any(|item| {
+            proposed_by_id
+                .get(item.item_id.as_str())
+                .copied()
+                .is_none_or(|cand| !proposed_matches_expected_burst_item(item, cand, policy))
+        })
     {
         return Err(BurstAssetEvidenceInvalid);
     }

@@ -2387,6 +2387,7 @@ dependencies = [
  "insar-download",
  "insar-gis",
  "insar-provider",
+ "insar-s1-safe",
  "insar-service",
  "insar-store",
  "reqwest 0.12.28",
@@ -2428,6 +2429,7 @@ dependencies = [
  "insar-core",
  "insar-download",
  "insar-provider",
+ "insar-s1-safe",
  "insar-store",
  "keyring",
  "libc",
@@ -2485,6 +2487,18 @@ dependencies = [
  "uuid",
  "windows-registry",
  "zeroize",
+]
+
+[[package]]
+name = "insar-s1-safe"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "md-5",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

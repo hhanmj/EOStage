@@ -250,6 +250,8 @@ fn request(task_id: &str, policy: BurstAssetPolicy) -> BurstCreateAssetTaskReque
         layout: DownloadLayout::Direct,
         concurrency: 2,
         created_at: "2026-08-26T01:00:00Z".to_owned(),
+        reconstruct_safe: false,
+        enforce_esd_min_bursts: false,
     }
 }
 
@@ -763,6 +765,8 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
                 concurrency: 1,
                 include_precise_orbit: None,
                 reacquire_requested: false,
+                reconstruct_safe: false,
+                enforce_esd_min_bursts: false,
             },
         )
         .unwrap();
@@ -808,4 +812,116 @@ fn unified_create_task_expands_a_frozen_burst_parent_into_worker_download_items(
         primary.execution_policy.as_ref().unwrap().policy_id,
         "asf.sentinel-1.burst.asset.v1"
     );
+}
+
+#[test]
+fn reconstruct_safe_rejects_unpaired_policy_and_stamps_paired_items() {
+    let database = TempStore::new("reconstruct-safe");
+    seed(&database, vec![product("BURST-A"), product("BURST-B")]);
+    let service = service(&database);
+
+    // Fail-closed: reconstruct_safe = true with Primary-only policy MUST fail.
+    let mut bad_req = request("task-s1-safe-bad-policy", BurstAssetPolicy::Primary);
+    bad_req.reconstruct_safe = true;
+    let err = service
+        .create_burst_asset_task(&bad_req)
+        .expect_err("reconstruct_safe must reject Primary-only burst policy");
+    assert_eq!(err.code(), "V3_APPLICATION_INVALID_REQUEST");
+
+    // Paired policy succeeds and stamps s1_reconstruct_safe on every frozen item.
+    let mut good_req = request("task-s1-safe-paired", BurstAssetPolicy::All);
+    good_req.reconstruct_safe = true;
+    good_req.enforce_esd_min_bursts = true;
+    let snapshot = service
+        .create_burst_asset_task(&good_req)
+        .expect("reconstruct_safe with BurstAssetPolicy::All must succeed");
+    assert!(snapshot
+        .core
+        .tasks
+        .iter()
+        .any(|task| task.task_id == "task-s1-safe-paired"));
+
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn plan_s1_burst_safe_populates_esd_neighbors_from_source_batch_id() {
+    let database = TempStore::new("s1-safe-plan-source-batch");
+    let b1 = "S1A_135522_IW1_20250501T100928_VV_E764-BURST";
+    let b2 = "S1A_135523_IW1_20250501T100931_VV_E764-BURST";
+    let b3 = "S1A_135524_IW1_20250501T100934_VV_E764-BURST";
+    seed(
+        &database,
+        vec![
+            product("BURST-A"),
+            product("BURST-B"),
+            product(b1),
+            product(b2),
+            product(b3),
+        ],
+    );
+    let service = service(&database);
+
+    let report = service.plan_s1_burst_safe(&insar_application_service::S1BurstSafePlanRequest {
+        selected_bursts: vec![insar_application_service::S1BurstSafePlanBurstInput {
+            burst_id: format!("ASF::SLC-BURST::{b2}"),
+            acquisition_date: None,
+            subswath: None,
+            polarization: None,
+            relative_burst_id: None,
+            absolute_burst_id: None,
+            relative_orbit: None,
+            platform: None,
+            pass_direction: None,
+            mission_data_take_id: None,
+        }],
+        candidate_batch_bursts: Vec::new(),
+        source_batch_id: Some("burst-source-batch".to_owned()),
+        enforce_esd_min_bursts: false,
+    });
+
+    assert_eq!(report.selected_burst_count, 1);
+    assert_eq!(report.esd_warnings.len(), 1);
+    assert_eq!(
+        report.esd_warnings[0].suggested_neighbor_burst_ids,
+        vec![b1.to_owned(), b3.to_owned()]
+    );
+
+    service.shutdown().unwrap();
+}
+
+#[test]
+fn unified_create_task_rejects_reconstruct_safe_on_non_burst_selection() {
+    let database = TempStore::new("reconstruct-safe-non-burst");
+    let mut non_burst = product("S1A_IW_SLC__1SDV_20250501T100928");
+    non_burst
+        .metadata
+        .insert("dataset".to_owned(), json!("SLC"));
+    non_burst.metadata.remove("burst");
+    non_burst.metadata.remove("assets");
+    seed(
+        &database,
+        vec![product("BURST-A"), product("BURST-B"), non_burst],
+    );
+    let service = service(&database);
+
+    let err = service
+        .create_task(
+            "burst-source-batch".to_owned(),
+            0,
+            vec!["S1A_IW_SLC__1SDV_20250501T100928".to_owned()],
+            insar_application_service::UnifiedCreateTaskOptions {
+                output_root: database.0.parent().unwrap().join("output"),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                include_precise_orbit: Some(false),
+                reacquire_requested: false,
+                reconstruct_safe: true,
+                enforce_esd_min_bursts: false,
+            },
+        )
+        .expect_err("reconstruct_safe=true must fail closed on non-burst selections");
+    assert_eq!(err.code, "V3_APPLICATION_INVALID_REQUEST");
+
+    service.shutdown().unwrap();
 }

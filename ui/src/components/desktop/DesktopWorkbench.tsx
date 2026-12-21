@@ -283,9 +283,11 @@ import {
   readAutoUpdateEnabled,
   readLastAutoTriggeredVersion,
   readLastUpdateCheckAt,
+  mergeUpdateProgressEvent,
   readSeenUpdateNotificationVersion,
   readSkippedUpdateVersion,
   resolveInstallSuccessMessage,
+  shouldAcceptUpdateProgressEvent,
   shouldRecordUpdateCheckCooldown,
   shouldRunPeriodicUpdateCheck,
   subscribeAutoUpdatePreferenceChanged,
@@ -1136,6 +1138,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const updateInstallInFlightRef = useRef(false);
   const updateInstallBusyVersionRef = useRef<string | null>(null);
   const updateInstallAttemptIdRef = useRef<string | null>(null);
+  const updateProgressSeqRef = useRef(0);
   const updateDownloadGenRef = useRef(0);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1153,11 +1156,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (!updateSectionMountedRef.current || !payload) return;
         const activeVer = updateInstallBusyVersionRef.current;
         const activeAttempt = updateInstallAttemptIdRef.current;
-        if (!activeVer) return;
-        if (payload.version && normalizeVersionTag(payload.version) !== activeVer) return;
-        // Drop stale progress events emitted by cancelled/superseded attempts.
-        if (activeAttempt && payload.attempt_id !== activeAttempt) return;
-        setUpdateDownloadProgress(payload);
+        if (!shouldAcceptUpdateProgressEvent(payload, updateProgressSeqRef.current, activeVer, activeAttempt)) {
+          return;
+        }
+        if (typeof payload.sequence === "number" && payload.sequence > 0) {
+          updateProgressSeqRef.current = payload.sequence;
+        }
+        setUpdateDownloadProgress((prev) => mergeUpdateProgressEvent(prev, payload));
       }
     );
   }, []);
@@ -1195,6 +1200,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       updateInstallInFlightRef.current = false;
       updateInstallBusyVersionRef.current = null;
       updateInstallAttemptIdRef.current = null;
+      updateProgressSeqRef.current = 0;
       if (updateSectionMountedRef.current) {
         setUpdateInstallBusyVersion(null);
         setUpdateDownloadProgress(null);
@@ -1259,14 +1265,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       updateInstallInFlightRef.current = true;
       updateInstallBusyVersionRef.current = targetVersion || null;
       updateInstallAttemptIdRef.current = attemptId;
+      updateProgressSeqRef.current = 0;
       setUpdateInstallBusyVersion(targetVersion || null);
       setUpdateDownloadProgress({
         version: targetVersion,
         attempt_id: attemptId,
+        sequence: 0,
         phase: "connecting",
+        mirror: snapshot.gitcode_download_url ? "gitcode" : snapshot.github_download_url ? "github" : undefined,
         downloaded_bytes: 0,
         total_bytes: snapshot.installer_size_bytes ?? null,
         bytes_per_second: null,
+        speed_bytes_per_sec: null,
       });
       setUpdateInstallStatuses((prev) => {
         if (!targetVersion || !(targetVersion in prev)) return prev;
@@ -1366,6 +1376,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           updateInstallBusyVersionRef.current = null;
           updateInstallAttemptIdRef.current = null;
+          updateProgressSeqRef.current = 0;
           if (updateSectionMountedRef.current) {
             setUpdateInstallBusyVersion(null);
             setUpdateDownloadProgress(null);
@@ -8220,6 +8231,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId,
     opticalDelivery,
     reacquireRequested,
+    reconstructSafe,
     preparationId,
     managedByConfirmation,
   }: {
@@ -8249,6 +8261,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     overrideResourceId?: string | null;
     opticalDelivery?: OpticalConfirmationDelivery;
     reacquireRequested?: boolean;
+    reconstructSafe?: boolean;
     preparationId?: string;
     managedByConfirmation?: boolean;
   }) => {
@@ -8391,6 +8404,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         overrideResourceId: currentResourceId,
         opticalDelivery,
         reacquireRequested,
+        reconstructSafe,
         preparationId: prepId,
       };
       setPendingDownloadPreparations((prev) => {
@@ -8598,6 +8612,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               layout,
               ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
               ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
+              ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
             })
           : await createTask(batchId, revision, itemIds, {
           output_root: outputRoot,
@@ -8605,6 +8620,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           layout,
           ...(includePreciseOrbit !== undefined ? { include_precise_orbit: includePreciseOrbit } : {}),
           ...(reacquireRequested === true ? { reacquire_requested: true } : {}),
+          ...(reconstructSafe === true ? { reconstruct_safe: true } : {}),
         });
       }
       if (!hasTaskReceipt(taskRef)) {
@@ -14669,6 +14685,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   )
                   .filter((s): s is SceneRow => Boolean(s))
           }
+          candidateScenes={(() => {
+            const byKey = new Map<string, SceneRow>();
+            for (const s of scenes) {
+              const key = s.product_key?.trim() || s.scene_id.trim();
+              if (key && !byKey.has(key)) byKey.set(key, s);
+            }
+            for (const s of checkedScenesRef.current.values()) {
+              const key = s.product_key?.trim() || s.scene_id.trim();
+              if (key && !byKey.has(key)) byKey.set(key, s);
+            }
+            return Array.from(byKey.values());
+          })()}
           chooseDirectory={async (currentDir) => {
             const picked = await pickDirectory(
               translate("mapWorkbench.desktop.chooseTaskOutput"),
@@ -15187,12 +15215,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : (workingGeometry ? structuredClone(workingGeometry) : null);
             const frozenAoiNameSnapshot = aoiLabel;
             const frozenExtentModeSnapshot = companionStateRef.current.extentMode;
-            const frozenScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
+            const baseFrozenScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
               ? [...downloadConfirmationDraft.frozenSelectedScenes]
               : [
                   ...scenesRef.current,
                   ...Array.from(checkedScenesRef.current.values()),
                 ];
+            const frozenScenesSnapshot = confirmed.autoCompletedScenes?.length
+              ? (() => {
+                  const seen = new Set(
+                    baseFrozenScenesSnapshot.map((s) => s.product_key?.trim() || s.scene_id.trim()),
+                  );
+                  const merged = [...baseFrozenScenesSnapshot];
+                  for (const extra of confirmed.autoCompletedScenes) {
+                    const key = extra.product_key?.trim() || extra.scene_id.trim();
+                    if (key && !seen.has(key)) {
+                      seen.add(key);
+                      merged.push(extra);
+                    }
+                  }
+                  return merged;
+                })()
+              : baseFrozenScenesSnapshot;
             const includePreciseOrbit = confirmed.includePreciseOrbit
               ?? (typeof confirmed.acquisition.frozenParameters?.download_orbit === "boolean"
                 ? confirmed.acquisition.frozenParameters.download_orbit
@@ -15317,11 +15361,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   : [preparation, ...prev];
               });
               try {
-                const { itemIds, skipIds } = await resolveDownloadIdsAfterDuplicatePolicy(
+                const duplicateResolution = await resolveDownloadIdsAfterDuplicatePolicy(
                   candidateProductIds,
                   confirmed.outputRoot,
                   precheckSnapshot,
                 );
+                // When Sentinel-1 .SAFE reconstruction is enabled with duplicatePolicy === "skip",
+                // keep ALL selected bursts in itemIds (with reacquireRequested: false) so scheduler
+                // D3 local_scan reuses existing on-disk bursts in-task and assembles the complete .SAFE.
+                const { itemIds, skipIds } =
+                  confirmed.reconstructSafe === true && precheckSnapshot.duplicatePolicy === "skip"
+                    ? { itemIds: [...candidateProductIds], skipIds: [] as string[] }
+                    : duplicateResolution;
                 if (confirmed.selectionScope !== "all_matching" && itemIds.length === 0) {
                   setPendingDownloadPreparations((prev) => prev.filter((item) => item.id !== prepId));
                   setTaskOutcomeNotice({
@@ -15397,6 +15448,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   overrideResourceId: agentConfirmBatchMatch?.resourceId,
                   opticalDelivery,
                   reacquireRequested: precheckSnapshot.duplicatePolicy === "overwrite",
+                  reconstructSafe: confirmed.reconstructSafe === true,
                   preparationId: prepId,
                   managedByConfirmation: false,
                 });
