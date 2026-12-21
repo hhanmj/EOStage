@@ -427,3 +427,41 @@ test("Wayback releases project into wayback_archive results with date sort and l
     ["wayback::10842"],
   );
 });
+
+test("resolveResultListCapabilities optical_tiled supportsTrackGrouping handles Landsat, Sentinel-2, HLS, and empty states", () => {
+  const emptyS2 = resolveResultListCapabilities({
+    resourceId: "science.sentinel-2.l2a.v1",
+    sourceFamily: "optical",
+    scenes: [],
+  });
+  assert.equal(emptyS2.domain, "optical_tiled");
+  assert.equal(emptyS2.supportsStackGrouping, true);
+  assert.equal(emptyS2.supportsTrackGrouping, true);
+
+  const emptyLandsat = resolveResultListCapabilities({
+    resourceId: "science.landsat.c2l2.v1",
+    sourceFamily: "optical",
+    scenes: [],
+  });
+  assert.equal(emptyLandsat.domain, "optical_tiled");
+  assert.equal(emptyLandsat.supportsStackGrouping, true);
+  assert.equal(emptyLandsat.supportsTrackGrouping, true);
+
+  const emptyHls = resolveResultListCapabilities({
+    resourceId: "science.hls.v1",
+    sourceFamily: "optical",
+    scenes: [],
+  });
+  assert.equal(emptyHls.domain, "optical_tiled");
+  assert.equal(emptyHls.supportsStackGrouping, true);
+  assert.equal(emptyHls.supportsTrackGrouping, false);
+
+  const swath = resolveResultListCapabilities({
+    resourceId: "science.modis.ndvi.v1",
+    sourceFamily: "optical",
+    scenes: [],
+  });
+  assert.equal(swath.domain, "optical_swath");
+  assert.equal(swath.supportsStackGrouping, false);
+  assert.equal(swath.supportsTrackGrouping, false);
+});

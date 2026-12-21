@@ -2010,29 +2010,29 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
   fireEvent.click(view.getByTestId(`group-select-checkbox-${t113Key}`));
   assert.deepEqual(checkedHistory.at(-1), ["s1-t113-f20", "s1-t113-f19"]);
 
-  // 3. Eye toggle hides Track 113 footprints on map while keeping list rows intact + shows banner
+  // 3. Eye toggle hides Track 113 extents (范围) on map while keeping list rows intact + shows banner
   const eyeBtn = view.getByTestId(`group-map-eye-${t113Key}`);
   assert.ok(eyeBtn.querySelector("svg") !== null);
   fireEvent.click(eyeBtn);
-  assert.equal(mapSceneCount(), 1, "only Track 40 footprint remains visible on map");
+  assert.equal(mapSceneCount(), 1, "only Track 40 extent remains visible on map");
   assert.equal(t113Group.getAttribute("data-map-hidden"), "true");
   assert.ok(view.container.querySelector('[data-scene-id="s1-t113-f19"]') !== null, "scene row stays in list");
   const banner = view.getByTestId("map-hidden-groups-banner");
-  assert.ok((banner.textContent ?? "").includes("地图已隐藏 1 组脚印"));
+  assert.ok((banner.textContent ?? "").includes("地图已隐藏 1 组范围"));
 
-  // Restore all restores map footprints and hides banner
+  // Restore all restores map extents and hides banner
   fireEvent.click(view.getByTestId("btn-restore-all-map-groups"));
   assert.equal(mapSceneCount(), 3);
   assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
 
-  // 4. Solo toggle isolates Track 113 on map (2 footprints) and hides Track 40
+  // 4. Solo toggle isolates Track 113 on map (2 extents) and hides Track 40
   const soloBtn = view.getByTestId(`group-map-solo-${t113Key}`);
   assert.ok(soloBtn.querySelector("svg") !== null);
   fireEvent.click(soloBtn);
   assert.equal(mapSceneCount(), 2);
   assert.equal(t113Group.getAttribute("data-map-solo"), "true");
   assert.equal(t40Group.getAttribute("data-map-hidden"), "true");
-  assert.ok(view.getByTestId("map-hidden-groups-banner").textContent?.includes("地图仅显示 1 组脚印（已隐藏 1 组）"));
+  assert.ok(view.getByTestId("map-hidden-groups-banner").textContent?.includes("地图仅显示 1 组范围（已隐藏 1 组）"));
 
   // 5. Locale switching to EN and JA updates dock, track header, tooltips, and banner with zero Chinese
   fireEvent.click(view.getByTestId("switch-locale-en"));
@@ -2058,16 +2058,16 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
   fireEvent.click(view.getByTestId("switch-locale-zh-CN"));
   view.unmount();
 
-  // 6. Optical tiled source shows Flat | Frame only (no Track segment)
-  const opticalView = render(
+  // 6. HLS without track/path metadata shows Flat | Frame only (no Track segment)
+  const hlsView = render(
     <Harness
       scientificMode="optical"
-      activeResourceId="science.sentinel-2.l2a.v1"
+      activeResourceId="science.hls.v1"
       availableSources={[
         {
-          resource_id: "science.sentinel-2.l2a.v1",
-          group_id: "sentinel-2",
-          display_name_zh: "Sentinel-2 L2A",
+          resource_id: "science.hls.v1",
+          group_id: "hls",
+          display_name_zh: "HLS v2.0",
           family: "optical",
           search_mode: "catalogue_intent",
           filter_schema_id: null,
@@ -2081,29 +2081,84 @@ test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map foo
       ]}
       scenes={[
         {
-          scene_id: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102",
-          file_name: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102.SAFE",
-          platform: "Sentinel-2A",
-          product_type: "L2A",
+          scene_id: "HLS.S30.T50SNA.2026306T030000.v2.0",
+          file_name: "HLS.S30.T50SNA.2026306T030000.v2.0",
+          platform: "HLS",
+          product_type: "S30",
           beam_mode: "",
           polarization: "",
           acquisition_datetime: "2026-11-02T03:00:00Z",
           absolute_orbit: null,
-          relative_orbit: 32,
-          path: 32,
+          relative_orbit: null,
+          path: null,
           frame: null,
-          orbit_direction: "descending",
+          orbit_direction: "",
           has_url: true,
         },
       ]}
       resultTotalCount={1}
     />
   );
-  const optDock = opticalView.getByTestId("result-grouping-dock");
-  assert.ok(within(optDock).getByTestId("grouping-mode-flat"));
-  assert.ok(within(optDock).getByTestId("grouping-mode-frame"));
-  assert.equal(within(optDock).queryByTestId("grouping-mode-track"), null);
-  opticalView.unmount();
+  const hlsDock = hlsView.getByTestId("result-grouping-dock");
+  assert.ok(within(hlsDock).getByTestId("grouping-mode-flat"));
+  assert.ok(within(hlsDock).getByTestId("grouping-mode-frame"));
+  assert.equal(within(hlsDock).queryByTestId("grouping-mode-track"), null);
+  hlsView.unmount();
+
+  // 7. DEM and optical_swath render no grouping dock
+  const demView = render(
+    <Harness
+      scientificMode="dem"
+      activeResourceId="dem.copernicus.glo30.v1"
+      availableSources={[
+        {
+          resource_id: "dem.copernicus.glo30.v1",
+          group_id: "dem",
+          display_name_zh: "Copernicus DEM GLO-30",
+          family: "dem",
+          search_mode: "catalogue_intent",
+          filter_schema_id: null,
+          filter_schema_revision: null,
+          result_cap: 100,
+          accounts: [],
+          network_default: "direct",
+          availability: "available",
+          availability_reason_zh: null,
+        },
+      ]}
+      scenes={[]}
+      resultTotalCount={0}
+    />
+  );
+  assert.equal(demView.queryByTestId("result-grouping-dock"), null);
+  demView.unmount();
+
+  const swathView = render(
+    <Harness
+      scientificMode="optical"
+      activeResourceId="science.modis.ndvi.v1"
+      availableSources={[
+        {
+          resource_id: "science.modis.ndvi.v1",
+          group_id: "modis",
+          display_name_zh: "MODIS NDVI",
+          family: "optical",
+          search_mode: "catalogue_intent",
+          filter_schema_id: null,
+          filter_schema_revision: null,
+          result_cap: 100,
+          accounts: [],
+          network_default: "direct",
+          availability: "available",
+          availability_reason_zh: null,
+        },
+      ]}
+      scenes={[]}
+      resultTotalCount={0}
+    />
+  );
+  assert.equal(swathView.queryByTestId("result-grouping-dock"), null);
+  swathView.unmount();
 });
 
 test("track mode EyeOff/Solo filters hidden scenes out of stackScenesFor passed to WorkbenchMap", async () => {
@@ -2211,4 +2266,208 @@ test("track mode EyeOff/Solo filters hidden scenes out of stackScenesFor passed 
     "hidden Scene A must never leak into visibleStackScenesFor(B) after Solo"
   );
   view.unmount();
+});
+
+test("optical tiled track mode merges Landsat WRS-2 Path and Sentinel-2 Relative Orbit with Eye/Solo filtering", async () => {
+  const makePoly = (lon: number, lat: number) => ({
+    type: "Polygon",
+    coordinates: [[[lon, lat], [lon + 0.5, lat], [lon + 0.5, lat + 0.5], [lon, lat + 0.5], [lon, lat]]],
+  });
+
+  // 1. Landsat WRS-2: Path 123 (R034 + R035) merges into 1 group, Path 124 stays separate
+  const landsatView = render(
+    <I18nProvider>
+      <Harness
+        scientificMode="optical"
+        activeResourceId="science.landsat.c2l2.v1"
+        availableSources={[
+          {
+            resource_id: "science.landsat.c2l2.v1",
+            group_id: "landsat",
+            display_name_zh: "Landsat C2L2",
+            family: "optical",
+            search_mode: "catalogue_intent",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 100,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+        ]}
+        scenes={[
+          {
+            scene_id: "LC09_L2SP_123034_20260501_02_T1",
+            file_name: "LC09_L2SP_123034_20260501_02_T1",
+            dataset: "science.landsat.c2l2.v1",
+            platform: "Landsat-9",
+            product_type: "L2SP",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-01T02:50:00Z",
+            absolute_orbit: null,
+            relative_orbit: null,
+            path: null,
+            frame: null,
+            orbit_direction: "",
+            has_url: true,
+            native_metadata: { wrs_path: 123, wrs_row: 34 },
+            footprint_geojson: makePoly(116, 37),
+          },
+          {
+            scene_id: "LC09_L2SP_123035_20260501_02_T1",
+            file_name: "LC09_L2SP_123035_20260501_02_T1",
+            dataset: "science.landsat.c2l2.v1",
+            platform: "Landsat-9",
+            product_type: "L2SP",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-01T02:50:24Z",
+            absolute_orbit: null,
+            relative_orbit: null,
+            path: null,
+            frame: null,
+            orbit_direction: "",
+            has_url: true,
+            native_metadata: { wrs_path: 123, wrs_row: 35 },
+            footprint_geojson: makePoly(115.5, 35.5),
+          },
+          {
+            scene_id: "LC08_L2SP_124034_20260502_02_T1",
+            file_name: "LC08_L2SP_124034_20260502_02_T1",
+            dataset: "science.landsat.c2l2.v1",
+            platform: "Landsat-8",
+            product_type: "L2SP",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-02T02:56:00Z",
+            absolute_orbit: null,
+            relative_orbit: null,
+            path: null,
+            frame: null,
+            orbit_direction: "",
+            has_url: true,
+            native_metadata: { wrs_path: 124, wrs_row: 34 },
+            footprint_geojson: makePoly(114.5, 37),
+          },
+        ]}
+        resultTotalCount={3}
+      />
+    </I18nProvider>
+  );
+  const landsatDock = landsatView.getByTestId("result-grouping-dock");
+  const landsatTrackBtn = within(landsatDock).getByTestId("grouping-mode-track");
+  fireEvent.click(landsatTrackBtn);
+
+  const landsatGroups = Array.from(
+    landsatView.container.querySelectorAll('[data-testid^="sar-stack-group-"]')
+  ) as HTMLElement[];
+  assert.equal(landsatGroups.length, 2);
+  assert.ok((landsatGroups[0]!.textContent ?? "").includes("WRS-2 Path 123 · R034/R035"));
+
+  const p123Eye = landsatView.getByTestId("group-map-eye-WRS-PATH:123");
+  fireEvent.click(p123Eye);
+  assert.equal(landsatView.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "1");
+  assert.ok((landsatView.getByTestId("map-hidden-groups-banner").textContent ?? "").includes("地图已隐藏 1 组范围"));
+  fireEvent.click(landsatView.getByTestId("group-map-solo-WRS-PATH:123"));
+  assert.equal(landsatView.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "2");
+  assert.ok(
+    (landsatView.getByTestId("map-hidden-groups-banner").textContent ?? "").includes("地图仅显示 1 组范围（已隐藏 1 组）")
+  );
+  landsatView.unmount();
+
+  // 2. Sentinel-2: _R104_ (T47SQV + T47SQU) merges into 1 group, _R061_ stays separate
+  const s2View = render(
+    <I18nProvider>
+      <Harness
+        scientificMode="optical"
+        activeResourceId="science.sentinel-2.l2a.v1"
+        availableSources={[
+          {
+            resource_id: "science.sentinel-2.l2a.v1",
+            group_id: "sentinel-2",
+            display_name_zh: "Sentinel-2 L2A",
+            family: "optical",
+            search_mode: "catalogue_intent",
+            filter_schema_id: null,
+            filter_schema_revision: null,
+            result_cap: 100,
+            accounts: [],
+            network_default: "direct",
+            availability: "available",
+            availability_reason_zh: null,
+          },
+        ]}
+        scenes={[
+          {
+            scene_id: "S2A_MSIL2A_20260501T032541_N0511_R104_T47SQV_20260501",
+            file_name: "S2A_MSIL2A_20260501T032541_N0511_R104_T47SQV_20260501.SAFE",
+            dataset: "science.sentinel-2.l2a.v1",
+            platform: "Sentinel-2A",
+            product_type: "L2A",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-01T03:25:41Z",
+            absolute_orbit: null,
+            relative_orbit: 104,
+            path: 104,
+            frame: null,
+            orbit_direction: "DESCENDING",
+            has_url: true,
+            footprint_geojson: makePoly(101, 31),
+          },
+          {
+            scene_id: "S2B_MSIL2A_20260506T032539_N0511_R104_T47SQU_20260506",
+            file_name: "S2B_MSIL2A_20260506T032539_N0511_R104_T47SQU_20260506.SAFE",
+            dataset: "science.sentinel-2.l2a.v1",
+            platform: "Sentinel-2B",
+            product_type: "L2A",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-06T03:25:39Z",
+            absolute_orbit: null,
+            relative_orbit: 104,
+            path: 104,
+            frame: null,
+            orbit_direction: "DESCENDING",
+            has_url: true,
+            footprint_geojson: makePoly(101, 30),
+          },
+          {
+            scene_id: "S2A_MSIL2A_20260504T033541_N0511_R061_T47SQV_20260504",
+            file_name: "S2A_MSIL2A_20260504T033541_N0511_R061_T47SQV_20260504.SAFE",
+            dataset: "science.sentinel-2.l2a.v1",
+            platform: "Sentinel-2A",
+            product_type: "L2A",
+            beam_mode: "",
+            polarization: "",
+            acquisition_datetime: "2026-05-04T03:35:41Z",
+            absolute_orbit: null,
+            relative_orbit: 61,
+            path: 61,
+            frame: null,
+            orbit_direction: "DESCENDING",
+            has_url: true,
+            footprint_geojson: makePoly(101, 31),
+          },
+        ]}
+        resultTotalCount={3}
+      />
+    </I18nProvider>
+  );
+  const s2Dock = s2View.getByTestId("result-grouping-dock");
+  fireEvent.click(within(s2Dock).getByTestId("grouping-mode-track"));
+
+  const s2Groups = Array.from(
+    s2View.container.querySelectorAll('[data-testid^="sar-stack-group-"]')
+  ) as HTMLElement[];
+  assert.equal(s2Groups.length, 2);
+  assert.ok((s2Groups[0]!.textContent ?? "").includes("Track 104 · T47SQU/T47SQV"));
+
+  fireEvent.click(s2View.getByTestId("group-map-eye-S2-TRACK:104"));
+  assert.equal(s2View.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "1");
+  fireEvent.click(s2View.getByTestId("group-map-solo-S2-TRACK:104"));
+  assert.equal(s2View.container.querySelector("[data-scene-count]")?.getAttribute("data-scene-count"), "2");
+  s2View.unmount();
 });

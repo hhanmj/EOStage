@@ -1214,7 +1214,7 @@ export function ManualWorkbench({
 
   // W5-3e: 悬停高亮、同轨同幅分堆、快视图与点选定位（统一复用 useWorkbenchMapPreview）
   const [adminPreviewGeometry, setAdminPreviewGeometry] = useState<Record<string, unknown> | null>(null);
-  // Item 125: 固定三态分组坞（平铺 / 同幅 / 同轨）+ 组级地图脚印显隐（Eye / Solo）
+  // 固定三态分组坞（平铺 / 同幅 / 同轨）+ 组级地图范围显隐（Eye / Solo）
   const [groupingMode, setGroupingMode] = useState<ResultGroupingMode>("flat");
   const [collapsedStackKeys, setCollapsedStackKeys] = useState<Set<string>>(new Set());
   const [groupMapVisibility, setGroupMapVisibility] = useState<GroupMapVisibilityState>(
@@ -2431,7 +2431,7 @@ export function ManualWorkbench({
           </div>
         )}
 
-        {/* 组级地图脚印隐藏/Solo 提醒横幅 */}
+        {/* 组级地图范围隐藏/Solo 提醒横幅 */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" && hiddenMapGroupCount > 0 && (
           <div
             data-testid="map-hidden-groups-banner"

@@ -234,7 +234,15 @@ function extractSarPolarization(
 
 function extractMgrsTile(row: StackableRowInput, meta: Record<string, unknown> | null): string | null {
   const props = recordObject(meta?.properties);
-  const direct = [props?.mgrs_tile, props?.tile_id, props?.grid_code, meta?.mgrs_tile, meta?.tile_id];
+  const direct = [
+    props?.mgrs_tile,
+    props?.["mgrs:tile"],
+    props?.tile_id,
+    props?.grid_code,
+    meta?.mgrs_tile,
+    meta?.["mgrs:tile"],
+    meta?.tile_id,
+  ];
   for (const val of direct) {
     if (typeof val === "string") {
       const m = /\b(T?\d{2}[A-Z]{3})\b/i.exec(val.trim());
@@ -260,8 +268,8 @@ function extractWrsPathRow(
   meta: Record<string, unknown> | null,
 ): { path: string; row: string } | null {
   const props = recordObject(meta?.properties);
-  const pRaw = props?.wrs_path ?? meta?.wrs_path;
-  const rRaw = props?.wrs_row ?? meta?.wrs_row;
+  const pRaw = props?.wrs_path ?? props?.["landsat:wrs_path"] ?? meta?.wrs_path ?? meta?.["landsat:wrs_path"];
+  const rRaw = props?.wrs_row ?? props?.["landsat:wrs_row"] ?? meta?.wrs_row ?? meta?.["landsat:wrs_row"];
   const parsePart = (v: unknown): string | null => {
     if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
       return String(Math.trunc(v)).padStart(3, "0");
@@ -530,25 +538,176 @@ function extractSarOrbitNumber(
   return null;
 }
 
-/** 提取单景影像的紧凑图幅/Burst 展示标签（供同轨分组标题汇总相邻图幅）。 */
+function collectSceneHints(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): string {
+  return [
+    row.dataset,
+    row.platform,
+    strField(meta, ["dataset", "resource_id", "platform", "short_name", "collection_short_name"]),
+    strField(props, ["dataset", "platform", "spacecraft", "short_name", "collection_short_name"]),
+    row.scene_id,
+    row.file_name,
+    row.product_id,
+    row.product_name,
+  ]
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .join(" ")
+    .toUpperCase();
+}
+
+function isSarTrackScene(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): boolean {
+  if (extractSarSpatialUnit(row, meta, props) !== null) return true;
+  const hints = collectSceneHints(row, meta, props);
+  if (!hints) return false;
+  return (
+    hints.includes("SENTINEL-1") ||
+    hints.includes("SENTINEL_1") ||
+    hints.includes("SENTINEL1") ||
+    /(?:^|[\s/:-])S1[ABCD]_/.test(hints) ||
+    hints.includes("NISAR") ||
+    hints.includes("ALOS") ||
+    hints.includes("PALSAR") ||
+    hints.includes("RADARSAT") ||
+    hints.includes("TERRASAR") ||
+    /(?:^|[\s/_:-])TSX/.test(hints) ||
+    hints.includes("SEASAT") ||
+    hints.includes("OPERA") ||
+    hints.includes("EOS-04") ||
+    hints.includes("EOS04") ||
+    hints.includes("S1-GUNW") ||
+    /(?:^|[\s._/-])SAR(?:$|[\s._/-])/.test(hints)
+  );
+}
+
+function isSentinel2SceneHint(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): boolean {
+  const hints = collectSceneHints(row, meta, props);
+  if (!hints) return false;
+  return (
+    hints.includes("SENTINEL-2") ||
+    hints.includes("SENTINEL_2") ||
+    hints.includes("SENTINEL2") ||
+    /(?:^|[\s/:-])S2[ABCD]_/.test(hints) ||
+    hints.includes(".S2.") ||
+    hints.includes("HLS.S30") ||
+    hints.includes("HLS_S30") ||
+    hints.includes("HLS S30")
+  );
+}
+
+function isKnownOpticalNonSarScene(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): boolean {
+  if (meta?.product_kind === "optical_scene") return true;
+  const hints = collectSceneHints(row, meta, props);
+  if (!hints) return false;
+  return (
+    isSentinel2SceneHint(row, meta, props) ||
+    hints.includes("LANDSAT") ||
+    /\bL[CEOT]\d{2}_L\d/.test(hints) ||
+    hints.includes("HLS") ||
+    hints.includes("SENTINEL-3") ||
+    hints.includes("SENTINEL_3") ||
+    hints.includes("MODIS") ||
+    hints.includes("EMIT") ||
+    hints.includes("ENMAP") ||
+    hints.includes("ECOSTRESS") ||
+    hints.includes("BLACK-MARBLE") ||
+    hints.includes("RESOURCESAT") ||
+    hints.includes("IRS1A") ||
+    hints.includes("OPTICAL.")
+  );
+}
+
+function extractSentinel2RelativeOrbit(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): number | null {
+  const candidates: unknown[] = [
+    row.relative_orbit,
+    row.path,
+    row.track,
+    meta?.relative_orbit,
+    meta?.relative_orbit_number,
+    meta?.["sat:relative_orbit"],
+    props?.relative_orbit,
+    props?.relative_orbit_number,
+    props?.["sat:relative_orbit"],
+  ];
+  for (const candidate of candidates) {
+    const num = parseFiniteOrbit(candidate);
+    if (num !== null && num > 0) return num;
+  }
+  const names = [row.file_name, row.scene_id, row.product_id, row.product_name];
+  for (const name of names) {
+    if (typeof name !== "string" || !name.trim()) continue;
+    const m = /_R(\d{3})_/i.exec(name.trim());
+    if (m) {
+      const parsed = Number.parseInt(m[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return null;
+}
+
+/** 提取单景影像的紧凑图幅/Burst/WRS Row/MGRS 展示标签（供同轨分组标题汇总相邻图幅）。 */
 export function extractSceneFrameTag(row?: StackableRowInput | null): string | null {
   if (!row) return null;
   const meta = recordObject(row.native_metadata);
   const props = recordObject(meta?.properties);
   const unit = extractSarSpatialUnit(row, meta, props);
-  if (!unit) return null;
-  return unit.kind === "F" ? `F${unit.value}` : unit.value;
+  if (unit) return unit.kind === "F" ? `F${unit.value}` : unit.value;
+  if (isSarTrackScene(row, meta, props)) return null;
+
+  const wrs = extractWrsPathRow(row, meta);
+  if (wrs) return `R${wrs.row}`;
+
+  const mgrs = extractMgrsTile(row, meta);
+  if (mgrs) return mgrs;
+
+  return null;
 }
 
 /**
  * 计算同轨（Same-Track）归组键：
- * 仅按任务族 + 轨道方向 + 相对轨道号（Path/Track）聚合，沿轨相邻图幅（Frames）合并入同一组。
- * 缺失轨道号时返回 null（不错误合并）。
+ * - SAR：按任务族 + 轨道方向 + 相对轨道号（Path/Track）聚合沿轨相邻图幅；
+ * - Landsat WRS-2：按 `WRS-PATH:<path>` 聚合沿轨相邻 Row；
+ * - Sentinel-2（及含相对轨道元数据的光学 MGRS 瓦片）：按 `S2-TRACK:<orbit>` 聚合沿轨相邻 MGRS 图幅；
+ * 缺失确认轨道/条带号时返回 null（不错误合并）。
  */
 export function trackKey(row?: StackableRowInput | null): string | null {
   if (!row) return null;
   const meta = recordObject(row.native_metadata);
   const props = recordObject(meta?.properties);
+
+  if (!isSarTrackScene(row, meta, props)) {
+    const wrs = extractWrsPathRow(row, meta);
+    if (wrs) return `WRS-PATH:${wrs.path}`;
+
+    const mgrs = extractMgrsTile(row, meta);
+    if (mgrs || isSentinel2SceneHint(row, meta, props)) {
+      const s2Orbit = extractSentinel2RelativeOrbit(row, meta, props);
+      return s2Orbit !== null ? `S2-TRACK:${s2Orbit}` : null;
+    }
+
+    if (isKnownOpticalNonSarScene(row, meta, props)) {
+      return null;
+    }
+  }
+
   const orbitPart = extractSarOrbitNumber(row, meta, props);
   if (orbitPart === null) return null;
   const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
@@ -561,10 +720,10 @@ function summarizeTrackFrames(frameTags: readonly string[]): string {
   const unique = Array.from(new Set(frameTags.map((tag) => tag.trim()).filter(Boolean)));
   if (unique.length === 0) return "";
   unique.sort((a, b) => {
-    const ma = /^F(\d+)$/i.exec(a);
-    const mb = /^F(\d+)$/i.exec(b);
-    if (ma && mb) {
-      return Number.parseInt(ma[1], 10) - Number.parseInt(mb[1], 10);
+    const ma = /^([FR])(\d+)$/i.exec(a);
+    const mb = /^([FR])(\d+)$/i.exec(b);
+    if (ma && mb && ma[1].toUpperCase() === mb[1].toUpperCase()) {
+      return Number.parseInt(ma[2], 10) - Number.parseInt(mb[2], 10);
     }
     return a.localeCompare(b, undefined, { numeric: true });
   });
@@ -573,7 +732,10 @@ function summarizeTrackFrames(frameTags: readonly string[]): string {
 }
 
 /**
- * 生成同轨分组的本地化标题（例如 `Track 113 · 升轨 · F19/F20` / `Track 113 · Ascending · F19/F20`）。
+ * 生成同轨分组的本地化标题：
+ * - SAR：`Track 113 · 升轨 · F19/F20` / `Track 113 · Ascending · F19/F20`
+ * - Landsat WRS-2：`WRS-2 Path 121 · R034/R035`
+ * - Sentinel-2：`Track 104 · T47SQU/T47SQV`
  */
 export function describeSceneTrack(
   row: StackableRowInput,
@@ -584,6 +746,42 @@ export function describeSceneTrack(
 } {
   const meta = recordObject(row.native_metadata);
   const props = recordObject(meta?.properties);
+
+  if (!isSarTrackScene(row, meta, props)) {
+    const wrs = extractWrsPathRow(row, meta);
+    if (wrs) {
+      const fallbackTag = `R${wrs.row}`;
+      const frameSummary = summarizeTrackFrames(
+        frameTags.length > 0 ? frameTags : [fallbackTag],
+      );
+      const parts = [`WRS-2 Path ${wrs.path}`, frameSummary].filter(Boolean);
+      return {
+        groupLabel: parts.join(" · "),
+        shortTag: `P${wrs.path}`,
+      };
+    }
+
+    const mgrs = extractMgrsTile(row, meta);
+    if (mgrs || isSentinel2SceneHint(row, meta, props)) {
+      const s2Orbit = extractSentinel2RelativeOrbit(row, meta, props);
+      if (s2Orbit === null) {
+        return { groupLabel: unconfirmedTrackLabel(), shortTag: "" };
+      }
+      const frameSummary = summarizeTrackFrames(
+        frameTags.length > 0 ? frameTags : mgrs ? [mgrs] : [],
+      );
+      const parts = [`Track ${s2Orbit}`, frameSummary].filter(Boolean);
+      return {
+        groupLabel: parts.join(" · "),
+        shortTag: `R${String(s2Orbit).padStart(3, "0")}`,
+      };
+    }
+
+    if (isKnownOpticalNonSarScene(row, meta, props)) {
+      return { groupLabel: unconfirmedTrackLabel(), shortTag: "" };
+    }
+  }
+
   const orbitPart = extractSarOrbitNumber(row, meta, props);
   if (orbitPart === null) {
     return { groupLabel: unconfirmedTrackLabel(), shortTag: "" };

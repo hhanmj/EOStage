@@ -199,7 +199,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     groupModeFrame: "Frame",
     groupModeFrameTitle: "Same-frame: stack overlapping SAR frames, MGRS tiles, or WRS paths",
     groupModeTrack: "Track",
-    groupModeTrackTitle: "Same-track: group adjacent frames along the same orbital track and direction",
+    groupModeTrackTitle: "Same-track: group adjacent frames along the same SAR track, Landsat WRS-2 Path, or Sentinel-2 relative orbit",
     collapseAllGroups: "Collapse all groups",
     expandAllGroups: "Expand all groups",
     collapseAllDisabledTitle: "Switch to Frame or Track grouping to collapse or expand all",

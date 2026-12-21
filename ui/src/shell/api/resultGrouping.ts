@@ -196,7 +196,7 @@ export function countHiddenGroupsOnMap(
 }
 
 /**
- * 切换指定分组的地图脚印显示/隐藏状态（Eye 按钮）。
+ * 切换指定分组的地图范围显示/隐藏状态（Eye 按钮）。
  * 若当前处于 Solo 隔离模式，点击任意分组的 Eye 会平滑退出 Solo 并仅反转该组的显隐。
  */
 export function toggleGroupMapVisibility(
@@ -232,7 +232,7 @@ export function toggleGroupMapVisibility(
 }
 
 /**
- * 切换指定分组的地图脚印 Solo（仅显示此组）状态。
+ * 切换指定分组的地图范围 Solo（仅显示此组）状态。
  * 再次点击同一分组的 Solo 恢复全部显示；点击另一分组则直接切换 Solo 目标。
  */
 export function toggleGroupMapSolo(
@@ -249,8 +249,8 @@ export function toggleGroupMapSolo(
 }
 
 /**
- * 按当前分组模式与 Eye/Solo 显隐状态过滤要在 MapLibre 地图上展示脚印的影像集合。
- * 仅过滤地图脚印，绝不影响结果列表展示或用户勾选集合。
+ * 按当前分组模式与 Eye/Solo 显隐状态过滤要在 MapLibre 地图上展示范围的影像集合。
+ * 仅过滤地图范围，绝不影响结果列表展示或用户勾选集合。
  */
 export function filterVisibleScenesForMap(
   scenes: readonly SceneRow[],

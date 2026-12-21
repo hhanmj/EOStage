@@ -197,7 +197,7 @@ export const mapWorkbench: Messages["mapWorkbench"] = {
     groupModeFrame: "同フレーム",
     groupModeFrameTitle: "同フレーム：同軌道フレーム・MGRSタイル・WRSパスで重なるシーンを集約",
     groupModeTrack: "同軌道",
-    groupModeTrackTitle: "同軌道：同じ軌道番号・軌道方向の隣接フレームを統合",
+    groupModeTrackTitle: "同軌道：同じ SAR 軌道・Landsat WRS-2 Path・Sentinel-2 相対軌道の隣接フレームを統合",
     collapseAllGroups: "すべてのグループを折りたたむ",
     expandAllGroups: "すべてのグループを展開",
     collapseAllDisabledTitle: "同フレームまたは同軌道グループ化で一括開閉できます",
