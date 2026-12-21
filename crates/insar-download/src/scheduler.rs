@@ -2528,6 +2528,8 @@ fn coordinate(
     );
     let mut last_remaining: HashMap<(String, String), Option<u64>> = HashMap::new();
     let mut live_item_rates: HashMap<(String, String), f64> = HashMap::new();
+    let mut active_lookahead_tasks: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut last_network_check = Instant::now();
     let mut observed_network_generation = control
         .network_policy
@@ -2568,6 +2570,9 @@ fn coordinate(
                     worker.cancel_task_lookahead(tid);
                 }
                 running.values().for_each(|worker| worker.control.cancel());
+                for task_id in active_lookahead_tasks.drain() {
+                    worker.cancel_task_lookahead(&task_id);
+                }
                 for (_, worker) in running.drain() {
                     let _ = worker.handle.join();
                 }
@@ -2626,20 +2631,33 @@ fn coordinate(
                         &report,
                         scans.scan_pending(&report.task_id),
                     );
-                    if store_guard
+                    match store_guard
                         .load_scheduler_control_runtime(&report.task_id)
                         .ok()
                         .flatten()
-                        .is_some_and(|rt| rt.status == TaskLifecycleStatus::Completed)
                     {
-                        try_prepare_s1_safe_for_task(
-                            &store_guard,
-                            &report.task_id,
-                            &control.stopping,
-                            &s1_safe_in_flight,
-                        )
-                    } else {
-                        None
+                        Some(rt)
+                            if matches!(
+                                rt.status,
+                                TaskLifecycleStatus::Completed
+                                    | TaskLifecycleStatus::Failed
+                                    | TaskLifecycleStatus::Cancelled
+                            ) =>
+                        {
+                            worker.cancel_task_lookahead(&report.task_id);
+                            active_lookahead_tasks.remove(&report.task_id);
+                            if rt.status == TaskLifecycleStatus::Completed {
+                                try_prepare_s1_safe_for_task(
+                                    &store_guard,
+                                    &report.task_id,
+                                    &control.stopping,
+                                    &s1_safe_in_flight,
+                                )
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     }
                 } else {
                     None
@@ -3064,6 +3082,15 @@ fn coordinate(
                         };
                         tail_retries.remove_if_terminal(&store, &result);
                         if let Some(updated_runtime) = updated_runtime {
+                            if matches!(
+                                updated_runtime.status,
+                                TaskLifecycleStatus::Completed
+                                    | TaskLifecycleStatus::Failed
+                                    | TaskLifecycleStatus::Cancelled
+                            ) {
+                                worker.cancel_task_lookahead(&result.task_id);
+                                active_lookahead_tasks.remove(&result.task_id);
+                            }
                             let prepared =
                                 if updated_runtime.status == TaskLifecycleStatus::Completed {
                                     try_prepare_s1_safe_for_task(
@@ -3106,13 +3133,33 @@ fn coordinate(
                                     &mut tail_retries,
                                     other_bhoonidhi_active,
                                 );
-                                sync_burst_lookahead_for_tasks(&store, worker.as_ref());
+                                sync_burst_lookahead_for_tasks(
+                                    &store,
+                                    worker.as_ref(),
+                                    &mut active_lookahead_tasks,
+                                );
                                 true
                             } else {
                                 false
                             };
                             (scheduled, prepared)
                         } else {
+                            if store
+                                .load_scheduler_control_runtime(&result.task_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|rt| {
+                                    matches!(
+                                        rt.status,
+                                        TaskLifecycleStatus::Completed
+                                            | TaskLifecycleStatus::Failed
+                                            | TaskLifecycleStatus::Cancelled
+                                    )
+                                })
+                            {
+                                worker.cancel_task_lookahead(&result.task_id);
+                                active_lookahead_tasks.remove(&result.task_id);
+                            }
                             (false, None)
                         }
                     }
@@ -3243,8 +3290,9 @@ fn coordinate(
                 }
                 last_network_check = now;
             }
-            if retry_pending_cancelled_finishes(
+            if retry_pending_cancelled_finishes_with_lookahead(
                 &mut store,
+                Some((worker.as_ref(), &mut active_lookahead_tasks)),
                 &mut pending_cancelled,
                 &mut finish_backoff,
                 now,
@@ -3295,7 +3343,11 @@ fn coordinate(
                     orbit_clock.now_utc_seconds(),
                     &mut tail_retries,
                 );
-                sync_burst_lookahead_for_tasks(&store, worker.as_ref());
+                sync_burst_lookahead_for_tasks(
+                    &store,
+                    worker.as_ref(),
+                    &mut active_lookahead_tasks,
+                );
             }
         }
         if disk.has_wanted() {
@@ -3304,8 +3356,25 @@ fn coordinate(
     }
 }
 
+#[cfg(test)]
 fn retry_pending_cancelled_finishes(
     store: &mut TaskStore,
+    pending_cancelled: &mut HashMap<(String, String), PendingCancelledFinish>,
+    finish_backoff: &mut UnrecordedFinishBackoff,
+    now: Instant,
+) -> bool {
+    retry_pending_cancelled_finishes_with_lookahead(
+        store,
+        None,
+        pending_cancelled,
+        finish_backoff,
+        now,
+    )
+}
+
+fn retry_pending_cancelled_finishes_with_lookahead(
+    store: &mut TaskStore,
+    mut lookahead: Option<(&dyn DownloadWorker, &mut std::collections::HashSet<String>)>,
     pending_cancelled: &mut HashMap<(String, String), PendingCancelledFinish>,
     finish_backoff: &mut UnrecordedFinishBackoff,
     now: Instant,
@@ -3334,7 +3403,26 @@ fn retry_pending_cancelled_finishes(
             },
         };
         match outcome {
-            Ok(SchedulerCancelledFinish::Retried(_)) | Ok(SchedulerCancelledFinish::Settled(_)) => {
+            Ok(SchedulerCancelledFinish::Retried(_)) => {
+                pending_cancelled.remove(&key);
+                finish_backoff.blocked.remove(&key);
+                finish_backoff.observe(key, true, now);
+                run_schedule = true;
+            }
+            Ok(SchedulerCancelledFinish::Settled(runtime)) => {
+                if runtime.is_none_or(|rt| {
+                    matches!(
+                        rt.status,
+                        TaskLifecycleStatus::Completed
+                            | TaskLifecycleStatus::Failed
+                            | TaskLifecycleStatus::Cancelled
+                    )
+                }) {
+                    if let Some((worker, active_tasks)) = lookahead.as_mut() {
+                        worker.cancel_task_lookahead(&key.0);
+                        active_tasks.remove(&key.0);
+                    }
+                }
                 pending_cancelled.remove(&key);
                 finish_backoff.blocked.remove(&key);
                 finish_backoff.observe(key, true, now);
@@ -3351,6 +3439,10 @@ fn retry_pending_cancelled_finishes(
                     pending.retry_at = now + UnrecordedFinishBackoff::delay(pending.failures);
                     pending.failures = pending.failures.saturating_add(1);
                     continue;
+                }
+                if let Some((worker, active_tasks)) = lookahead.as_mut() {
+                    worker.cancel_task_lookahead(&key.0);
+                    active_tasks.remove(&key.0);
                 }
                 pending_cancelled.remove(&key);
                 finish_backoff.blocked.remove(&key);
@@ -3736,15 +3828,23 @@ fn is_burst_primary_snapshot_item(item: &insar_core::SnapshotItem) -> bool {
     is_burst && is_primary
 }
 
-fn sync_burst_lookahead_for_tasks(store: &TaskStore, worker: &dyn DownloadWorker) {
+fn sync_burst_lookahead_for_tasks(
+    store: &TaskStore,
+    worker: &dyn DownloadWorker,
+    active_lookahead_tasks: &mut std::collections::HashSet<String>,
+) {
     let Ok(tasks) = store.load_scheduler_tasks() else {
         return;
     };
+    let mut still_running_with_queue: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     for stored in tasks {
+        let task_id = stored.snapshot.task_id.clone();
         if stored.runtime.task_paused
             || stored.runtime.status != insar_core::TaskLifecycleStatus::Running
         {
-            worker.cancel_task_lookahead(&stored.snapshot.task_id);
+            worker.cancel_task_lookahead(&task_id);
+            active_lookahead_tasks.remove(&task_id);
             continue;
         }
         if stored.runtime.active_item_ids.is_empty() || stored.runtime.queued_item_ids.is_empty() {
@@ -3771,8 +3871,19 @@ fn sync_burst_lookahead_for_tasks(store: &TaskStore, worker: &dyn DownloadWorker
             }
         }
         if !lookahead.is_empty() {
-            worker.notify_queued_lookahead(&stored.snapshot.task_id, &lookahead);
+            still_running_with_queue.insert(task_id.clone());
+            active_lookahead_tasks.insert(task_id.clone());
+            worker.notify_queued_lookahead(&task_id, &lookahead);
         }
+    }
+    let stale_tasks: Vec<String> = active_lookahead_tasks
+        .iter()
+        .filter(|task_id| !still_running_with_queue.contains(*task_id))
+        .cloned()
+        .collect();
+    for stale_task_id in stale_tasks {
+        worker.cancel_task_lookahead(&stale_task_id);
+        active_lookahead_tasks.remove(&stale_task_id);
     }
 }
 
@@ -6230,6 +6341,248 @@ mod tests {
             "normal Drop must stay within the 2s bounded budget ({drop_elapsed:?})"
         );
         std::fs::remove_file(&db).expect("remove db immediately after clean Drop");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scheduler_cleans_up_task_lookahead_tokens_on_completed_failed_and_cancelled_terminal_states()
+    {
+        struct LookaheadLifecycleWorker {
+            tokens: Mutex<std::collections::HashSet<String>>,
+            cancelled_calls: Mutex<Vec<String>>,
+            cancel_gate_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+
+        impl DownloadWorker for LookaheadLifecycleWorker {
+            fn notify_queued_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+                if !queued_work.is_empty() {
+                    self.tokens.lock().unwrap().insert(task_id.to_owned());
+                }
+            }
+
+            fn cancel_task_lookahead(&self, task_id: &str) {
+                self.tokens.lock().unwrap().remove(task_id);
+                self.cancelled_calls
+                    .lock()
+                    .unwrap()
+                    .push(task_id.to_owned());
+            }
+
+            fn execute(
+                &self,
+                work: DownloadWork,
+                control: WorkerControl,
+                _progress: &mut dyn FnMut(insar_core::DownloadItemProgress),
+            ) -> DownloadItemResult {
+                let destination = work.task.output_root.join(&work.item.item_id);
+                if work.task.task_id == "task-cancel" {
+                    if let Some(tx) = self.cancel_gate_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !control.is_cancelled() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Cancelled,
+                        destination,
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: None,
+                        finished_at: timestamp_now(),
+                    };
+                }
+                if work.task.task_id == "task-fail" {
+                    // Give coordinator one scheduling tick to observe queued item 2 before failing.
+                    std::thread::sleep(Duration::from_millis(15));
+                    return DownloadItemResult {
+                        task_id: work.task.task_id,
+                        item_id: work.item.item_id,
+                        outcome: DownloadOutcome::Failed,
+                        destination,
+                        bytes_written: 0,
+                        attempt_count: 1,
+                        failure: Some(insar_core::DownloadFailure {
+                            code: "DL004".to_owned(),
+                            reason_zh: "non-retryable test failure".to_owned(),
+                            retryable: false,
+                        }),
+                        finished_at: timestamp_now(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                DownloadItemResult {
+                    task_id: work.task.task_id,
+                    item_id: work.item.item_id,
+                    outcome: DownloadOutcome::Completed,
+                    destination,
+                    bytes_written: 128,
+                    attempt_count: 1,
+                    failure: None,
+                    finished_at: timestamp_now(),
+                }
+            }
+        }
+
+        fn make_burst_item(id: &str) -> insar_core::SnapshotItem {
+            insar_core::SnapshotItem {
+                item_id: id.to_owned(),
+                provider_id: "asf.catalog".to_owned(),
+                display_name: id.to_owned(),
+                acquisition_datetime: None,
+                footprint_geojson: None,
+                metadata: serde_json::Map::new(),
+                payload: serde_json::json!({
+                    "burst_asset": true,
+                    "asset_role": "primary",
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+                asset_access: None,
+                execution_policy: Some(insar_core::AssetExecutionPolicy {
+                    authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                    policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                    collection_profile_id: Some("asf.sentinel-1.burst.v1".to_owned()),
+                }),
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "insar-sched-lookahead-cleanup-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp root");
+        let db = root.join("tasks.sqlite3");
+        let mut store = TaskStore::open(&db).expect("open store");
+        let candidates = vec![make_burst_item("b1"), make_burst_item("b2")];
+        store
+            .save_search_batch(&insar_core::StoreSearchBatchRequest {
+                batch: insar_core::FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-burst".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "aoi".to_owned(),
+                    aoi_geojson: None,
+                    query: serde_json::Map::new(),
+                    search_stats: None,
+                    candidates,
+                },
+                workbench: insar_core::SearchWorkbenchState {
+                    batch_id: "batch-burst".to_owned(),
+                    checked_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: false,
+            })
+            .expect("save batch");
+
+        for (idx, task_id) in ["task-complete", "task-fail", "task-cancel"]
+            .iter()
+            .enumerate()
+        {
+            store
+                .create_task(&insar_core::StoreCreateTaskRequest {
+                    task_id: (*task_id).to_owned(),
+                    batch_id: "batch-burst".to_owned(),
+                    selected_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    checked_item_ids: vec!["b1".to_owned(), "b2".to_owned()],
+                    page_index: 0,
+                    page_size: 25,
+                    output_root: root.join(task_id),
+                    layout: insar_core::DownloadLayout::Direct,
+                    concurrency: 1,
+                    created_at: format!("2026-12-21T00:00:0{}Z", idx + 1),
+                })
+                .expect("create task");
+        }
+
+        let shared_store = Arc::new(Mutex::new(store));
+        let (cancel_started_tx, cancel_started_rx) = std::sync::mpsc::channel();
+        let worker = Arc::new(LookaheadLifecycleWorker {
+            tokens: Mutex::new(std::collections::HashSet::new()),
+            cancelled_calls: Mutex::new(Vec::new()),
+            cancel_gate_started: Mutex::new(Some(cancel_started_tx)),
+        });
+        let scheduler = DownloadScheduler::start_with_store(
+            Arc::clone(&shared_store),
+            Arc::clone(&worker) as Arc<dyn DownloadWorker>,
+            Duration::from_millis(10),
+        );
+        scheduler.wake();
+
+        cancel_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("task-cancel item started");
+        {
+            let mut guard = shared_store.lock().unwrap();
+            let rt = guard
+                .load_scheduler_control_runtime("task-cancel")
+                .expect("load runtime")
+                .expect("runtime exists");
+            guard
+                .update_task(&StoreUpdateTaskRequest {
+                    task_id: "task-cancel".to_owned(),
+                    expected_revision: rt.revision,
+                    command: StoreTaskCommand {
+                        kind: TaskStateCommandKind::CancelTask,
+                        item_ids: vec![],
+                    },
+                    event_id: "evt-cancel-task".to_owned(),
+                    occurred_at: timestamp_now(),
+                })
+                .expect("cancel task");
+        }
+        scheduler.wake();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_terminal = {
+                let guard = shared_store.lock().unwrap();
+                [
+                    ("task-complete", TaskLifecycleStatus::Completed),
+                    ("task-fail", TaskLifecycleStatus::Failed),
+                    ("task-cancel", TaskLifecycleStatus::Cancelled),
+                ]
+                .iter()
+                .all(|(tid, expected)| {
+                    guard
+                        .load_scheduler_control_runtime(tid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|rt| rt.status == *expected)
+                })
+            };
+            let leaked = worker.tokens.lock().unwrap().clone();
+            if all_terminal && leaked.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for terminal lookahead cleanup; all_terminal={all_terminal}, leaked_tokens={leaked:?}"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let cancelled_calls = worker.cancelled_calls.lock().unwrap().clone();
+        for tid in ["task-complete", "task-fail", "task-cancel"] {
+            assert!(
+                cancelled_calls.iter().any(|c| c == tid),
+                "expected cancel_task_lookahead({tid}) on terminal transition, got {cancelled_calls:?}"
+            );
+        }
+        assert!(worker.tokens.lock().unwrap().is_empty());
+
+        drop(scheduler);
         let _ = std::fs::remove_dir_all(root);
     }
 }

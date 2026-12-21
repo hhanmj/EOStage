@@ -1306,4 +1306,58 @@ test("Platform-tier silent account monitoring: static local hydrates once, sessi
   await waitFor(() => {
     assert.equal(bhoonidhiProbeCalls, 1);
   });
+
+  // 6. Scoped eostage:credentials-changed for another platform MUST NOT clear Bhoonidhi passive yellow warning;
+  // only accountId === "bhoonidhi" (or an unscoped global reset event) clears it.
+  await act(async () => {
+    notifyAccountAuthInvalidated("bhoonidhi");
+  });
+  assert.ok(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null);
+
+  const statusesBeforeScoped = sessionStatusesCalls;
+  await act(async () => {
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "earthdata" },
+      }),
+    );
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "gee" },
+      }),
+    );
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "tianditu" },
+      }),
+    );
+  });
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, statusesBeforeScoped + 1);
+  });
+  assert.equal(bhoonidhiProbeCalls, 1, "scoped credentials-changed on other accounts must never probe Bhoonidhi");
+  assert.ok(
+    mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null,
+    "saving credentials on earthdata/gee/tianditu must preserve Bhoonidhi passiveAuthFailed yellow badge",
+  );
+
+  // Scoped event for bhoonidhi itself clears Bhoonidhi passiveAuthFailed.
+  await act(async () => {
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "bhoonidhi" },
+      }),
+    );
+  });
+  assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
+
+  // Re-flag Bhoonidhi and verify unscoped legacy eostage:credentials-changed clears all as fallback.
+  await act(async () => {
+    notifyAccountAuthInvalidated("bhoonidhi");
+  });
+  assert.ok(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null);
+  await act(async () => {
+    window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+  });
+  assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
 });

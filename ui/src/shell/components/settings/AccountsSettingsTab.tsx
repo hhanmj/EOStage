@@ -255,6 +255,29 @@ export type AccountMonitoringTier =
 export const ACCOUNT_AUTH_INVALIDATED_EVENT = "eostage:account-auth-invalidated";
 export const DEFAULT_SESSION_ACCOUNT_MONITORING_TTL_MS = 5 * 60 * 1000;
 
+export interface CredentialsChangedEventDetail {
+  accountId?: AccountMonitoringPlatformId | null;
+}
+
+function extractCredentialsChangedAccountId(event?: Event): AccountMonitoringPlatformId | null {
+  const raw = (event as CustomEvent<CredentialsChangedEventDetail> | undefined)?.detail?.accountId;
+  return typeof raw === "string" && raw.trim().length > 0
+    ? (raw.trim() as AccountMonitoringPlatformId)
+    : null;
+}
+
+function dispatchCredentialsChangedEvent(accountId?: AccountMonitoringPlatformId | null): void {
+  if (typeof window === "undefined") return;
+  const EventCtor =
+    typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+  window.dispatchEvent(
+    new EventCtor<CredentialsChangedEventDetail>(
+      "eostage:credentials-changed",
+      accountId ? { detail: { accountId } } : undefined,
+    ),
+  );
+}
+
 export function getAccountMonitoringTier(
   accountId: AccountMonitoringPlatformId,
 ): AccountMonitoringTier {
@@ -755,20 +778,51 @@ function ensureGlobalAccountsCacheListeners(): void {
     ensureScopedMonitoringMeta().tiandituStaticHydrated = true;
     updateAccountsSettingsCache({ savedTiandituToken: nextToken }, accountsCacheScope);
   });
-  window.addEventListener("eostage:credentials-changed", () => {
+  window.addEventListener("eostage:credentials-changed", (event: Event) => {
     if (!accountsCacheHydrated || resolveAccountsCacheScope() !== accountsCacheScope) return;
+    const changedAccountId = extractCredentialsChangedAccountId(event);
     const meta = ensureScopedMonitoringMeta();
-    meta.statusesInvalidated = true;
-    meta.geeInvalidated = true;
-    meta.gacosStaticHydrated = false;
-    for (const id of ["bhoonidhi", "earthdata", "cdse", "usgs_m2m", "gee", "opentopography", "gacos"]) {
-      setAccountVerificationFailed(id, false);
+    if (!changedAccountId || (changedAccountId !== "gee" && changedAccountId !== "tianditu")) {
+      meta.statusesInvalidated = true;
     }
-    updateAccountsSettingsCache({ passiveAuthFailed: {} }, accountsCacheScope);
+    if (!changedAccountId || changedAccountId === "gee") {
+      meta.geeInvalidated = true;
+    }
+    if (!changedAccountId || changedAccountId === "gacos") {
+      meta.gacosStaticHydrated = false;
+    }
+    if (changedAccountId) {
+      setAccountVerificationFailed(changedAccountId, false);
+      const nextPassive = { ...ensureScopedAccountsCache().passiveAuthFailed };
+      delete nextPassive[changedAccountId];
+      updateAccountsSettingsCache({ passiveAuthFailed: nextPassive }, accountsCacheScope);
+    } else {
+      for (const id of [
+        "bhoonidhi",
+        "earthdata",
+        "cdse",
+        "usgs_m2m",
+        "gee",
+        "opentopography",
+        "gacos",
+        "tianditu",
+      ]) {
+        setAccountVerificationFailed(id, false);
+      }
+      updateAccountsSettingsCache({ passiveAuthFailed: {} }, accountsCacheScope);
+    }
     // When AccountsSettingsTab is currently unmounted, refresh the cache silently
     // so remounting renders the latest credential state on frame 0 without flash.
     if (activeMountedAccountsTabsCount === 0) {
-      void syncAccountsSettingsTabCache({ force: true });
+      if (changedAccountId === "gee") {
+        void syncAccountsSettingsTabCache({ force: true, onlyGeeStatus: true });
+      } else if (changedAccountId === "tianditu") {
+        // Tianditu token cache is already updated synchronously via TIANDITU_TOKEN_UPDATED_EVENT.
+      } else if (changedAccountId) {
+        void syncAccountsSettingsTabCache({ force: true, onlySessionStatuses: true });
+      } else {
+        void syncAccountsSettingsTabCache({ force: true });
+      }
     }
   });
 }
@@ -1021,7 +1075,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
             window.dispatchEvent(
               new EventCtor(TIANDITU_TOKEN_UPDATED_EVENT, { detail: { token: nextToken } }),
             );
-            window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+            dispatchCredentialsChangedEvent("tianditu");
           }
           if (accountsMountedRef.current) {
             setSavedTiandituToken(nextToken);
@@ -1121,7 +1175,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     onSaved: async () => {
       setOtgDraftVisible(false);
       await loadStatuses(true);
-      window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+      dispatchCredentialsChangedEvent("opentopography");
     },
   });
   const gacosAutoSave = useAutoSaveDraft({
@@ -1135,7 +1189,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       ensureScopedMonitoringMeta().gacosStaticHydrated = true;
       updateAccountsSettingsCache({ gacosEmail: gacosEmail.trim() });
       await loadStatuses(true);
-      window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+      dispatchCredentialsChangedEvent("gacos");
     },
   });
 
@@ -1145,10 +1199,24 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     // Tab switches within TTL execute zero RPCs and never probe Bhoonidhi.
     void loadStatuses(false);
     void loadGeeStatus(false);
-    const onChanged = () => {
-      setPassiveAuthFailed({});
-      void loadStatuses(true);
-      void loadGeeStatus(true);
+    const onChanged = (event: Event) => {
+      const changedAccountId = extractCredentialsChangedAccountId(event);
+      if (changedAccountId) {
+        setPassiveAuthFailed((prev) => {
+          if (!prev[changedAccountId]) return prev;
+          const next = { ...prev };
+          delete next[changedAccountId];
+          return next;
+        });
+      } else {
+        setPassiveAuthFailed({});
+      }
+      if (!changedAccountId || (changedAccountId !== "gee" && changedAccountId !== "tianditu")) {
+        void loadStatuses(true);
+      }
+      if (!changedAccountId || changedAccountId === "gee") {
+        void loadGeeStatus(true);
+      }
     };
     const onPassiveAuth = (event: Event) => {
       if (!accountsMountedRef.current || resolveAccountsCacheScope() !== scopeAtMount) return;
@@ -1276,7 +1344,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       }
       setOtgKey("");
       await loadStatuses();
-      window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+      dispatchCredentialsChangedEvent("opentopography");
     } catch (error) {
       setOtgError(formatBridgeErrorValue(error));
     } finally {
@@ -1356,7 +1424,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       updateAccountsSettingsCache({ gacosEmail: "" });
       setGacosEmail("");
       await loadStatuses(true);
-      window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+      dispatchCredentialsChangedEvent("gacos");
     } catch (error) {
       setGacosError(formatBridgeErrorValue(error));
     } finally {
@@ -2061,7 +2129,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                             });
                             await loadGeeStatus();
                             await loadGeeQuota(true);
-                            window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+                            dispatchCredentialsChangedEvent("gee");
                           } else {
                             setGeeFeedback({
                               ok: false,
@@ -2147,7 +2215,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                             setGeeSecretMasked(false);
                             setGeeClientEmail(null);
                             setGeeFeedback({ ok: true, message: t("accounts.gee.clearedDefaultMsg") });
-                            window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+                            dispatchCredentialsChangedEvent("gee");
                           }
                         } catch (err) {
                           setGeeFeedback({ ok: false, message: formatBridgeErrorValue(err) });

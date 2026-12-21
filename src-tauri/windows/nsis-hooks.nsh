@@ -3,7 +3,7 @@
 ; Upgrade design notes:
 ; 1. `bundle.windows.nsis.installMode` is pinned to `currentUser` (`HKCU`) and
 ;    `bundle.publisher` is intentionally omitted so `MANUFACTURER` remains the
-;    stable identifier segment (`eostage` from `com.eostage.desktop`) used since
+;    stable identifier segment (`eostage` from `org.eostage.desktop`) used since
 ;    v0.1.2. Changing `MANUFACTURER` without registry migration would leave
 ;    `MANUPRODUCTKEY` empty during `PageLeaveReinstall`, producing an empty
 ;    `_?=` argument to `uninstall.exe` that aborts upgrade continuation.

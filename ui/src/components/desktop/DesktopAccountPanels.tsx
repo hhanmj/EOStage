@@ -161,7 +161,11 @@ function useCredentialStatus(
     const next = await fetchScopedPanelCredentialStatus(scopeAtStart, true, accountId);
     if (next) setStatus(next);
     onChanged?.();
-    window.dispatchEvent(new window.Event(CREDENTIALS_CHANGED_EVENT));
+    const EventCtor =
+      typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+    window.dispatchEvent(
+      new EventCtor(CREDENTIALS_CHANGED_EVENT, { detail: { accountId } }),
+    );
   }, [accountId, onChanged]);
   useEffect(() => {
     let cancelled = false;
