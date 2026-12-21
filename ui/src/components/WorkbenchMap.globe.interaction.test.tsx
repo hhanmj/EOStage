@@ -853,41 +853,9 @@ test("3D globe footprints use data-driven colors matching 2D ascending, descendi
   const selectedOutline = globe.layers.get("globe-selected-fill-outline");
   const selectedHalo = globe.layers.get("globe-selected-halo");
   assert.deepEqual(sceneFill.paint["fill-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
-  const baseFillOpacityExpr = [
-    "case",
-    ["boolean", ["get", "selected"], false],
-    0,
-    ["boolean", ["get", "isGeneral"], false],
-    ["case", ["boolean", ["get", "hovered"], false], 0.14, 0.08],
-    0,
-  ];
-  assert.deepEqual(sceneFill.paint["fill-opacity"], baseFillOpacityExpr);
-  const evalExpr = (expr: unknown, props: Record<string, unknown>): unknown => {
-    if (!Array.isArray(expr)) return expr;
-    const [op, ...args] = expr;
-    if (op === "get") return props[String(args[0])];
-    if (op === "boolean") return typeof evalExpr(args[0], props) === "boolean" ? evalExpr(args[0], props) : evalExpr(args[1], props);
-    if (op === "case") {
-      for (let i = 0; i < args.length - 1; i += 2) {
-        if (evalExpr(args[i], props)) return evalExpr(args[i + 1], props);
-      }
-      return evalExpr(args[args.length - 1], props);
-    }
-    return expr;
-  };
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: false }), 0);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: true, hovered: true }), 0);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: false }), 0.08);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: true, selected: false, hovered: true }), 0.14);
-  assert.equal(evalExpr(sceneFill.paint["fill-opacity"], { isGeneral: false, selected: false, hovered: false }), 0);
-  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: true, selected: true }), 0.14);
-  assert.equal(evalExpr(selectedFill.paint["fill-opacity"], { isGeneral: false, selected: true }), 0);
-  assert.deepEqual(selectedFill.paint["fill-opacity"], [
-    "case",
-    ["boolean", ["get", "isGeneral"], false],
-    0.14,
-    0,
-  ]);
+  // All footprints (SAR, optical, and general/cyan datasets like Sentinel-5P/WorldCover) render as 0-fill pure wireframes.
+  assert.equal(sceneFill.paint["fill-opacity"], 0);
+  assert.equal(selectedFill.paint["fill-opacity"], 0);
   assert.deepEqual(sceneOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
   assert.deepEqual(selectedOutline.paint["line-color"], ["coalesce", ["get", "color"], "#22d3ee"]);
   assert.equal(selectedOutline.paint["line-width"], 4.8);
@@ -1193,10 +1161,8 @@ test("3D footprint opacity slider restores and hides fill, outline and halos at 
     });
     await waitFor(() => {
       const scale = opacity;
-      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity") as any[];
-      assert.ok(Array.isArray(fillOpacity), "scene fill opacity must track the slider");
-      assert.deepEqual(fillOpacity[2], 0, "selected branch stays 0");
-      assert.deepEqual(fillOpacity[4][2], 0.14 * scale, "fill general hovered branch must scale");
+      const fillOpacity = globe.state.paints.get("globe-scene-fill:fill-opacity");
+      assert.equal(fillOpacity, 0, "all search footprints stay 0-fill wireframes at every opacity step");
       const outlineOpacity = globe.state.paints.get("globe-scene-fill-outline:line-opacity") as any[];
       assert.ok(Array.isArray(outlineOpacity), "scene outline opacity must track the slider");
       assert.deepEqual(outlineOpacity[5], 0.82 * scale, "outline default branch must scale");
@@ -2729,4 +2695,89 @@ test("WorkbenchMap intersects stackScenesFor with rendered scenes so hidden memb
   });
   assert.equal(view.queryByRole("dialog"), null, "hidden scene A must not cause stack picker to open");
   assert.deepEqual(selectedIds, [sceneB.scene_id], "visible scene B must be selected directly");
+});
+
+test("3D globe static image preview survives concurrent hover/selection syncs and mounts cleanly", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  let resolveImg!: (img: HTMLImageElement) => void;
+  const deferredImageLoader = () => new Promise<HTMLImageElement>((resolve) => {
+    resolveImg = resolve;
+  });
+  const previewBbox = { west: 110, south: 30, east: 111, north: 31, crs: "EPSG:4326" };
+  const view = render(
+    <Harness
+      globe={globe}
+      overlayEnabled={false}
+      imageLoader={deferredImageLoader}
+      pinnedPreviews={[{
+        identity: "worldcover-2021",
+        sceneId: "ESA_WorldCover_2021",
+        url: "data:image/png;base64,iVBORw0KGgo=",
+        bbox: previewBbox,
+        tileLayer: null,
+      }]}
+      sceneList={[{
+        scene_id: "ESA_WorldCover_2021",
+        product_key: "ESA_WorldCover_2021",
+        dataset: "landcover.esa_worldcover",
+        platform: "ESA WorldCover",
+        product_type: "MAP",
+        beam_mode: "",
+        polarization: "",
+        acquisition_datetime: "2021-01-01T00:00:00Z",
+        orbit_direction: "",
+        footprint_bbox: previewBbox,
+      }]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill")));
+  await waitFor(() => assert.equal(typeof resolveImg, "function", "image loader must be invoked"));
+
+  // Trigger a concurrent store/layer sync (updating opacity while the preview image
+  // is still in-flight). The in-flight load must survive and mount with the latest opacity.
+  await act(async () => {
+    setLayerOpacity("manual", "preview:worldcover-2021", 0.85);
+  });
+
+  // Resolve the in-flight image load; it must NOT be silently dropped by an unrelated sync.
+  await act(async () => {
+    resolveImg({ width: 64, height: 64 } as HTMLImageElement);
+  });
+  await waitFor(() => {
+    const previewLayerId = Array.from(globe.layers.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-2021"));
+    assert.ok(previewLayerId, "3D globe image preview layer must mount after in-flight sync");
+    const mountedOpacity = globe.state.paints.get(`${previewLayerId}:raster-opacity`)
+      ?? globe.layers.get(previewLayerId)?.paint?.["raster-opacity"];
+    assert.equal(mountedOpacity, 0.85);
+  });
+});
+
+test("3D globe raster tile preview clamps polar bounds into valid Web Mercator range", async () => {
+  resetMapLayerStoreForTest();
+  const globe = fakeRuntime();
+  const view = render(
+    <Harness
+      globe={globe}
+      pinnedPreviews={[{
+        identity: "worldcover-tile",
+        sceneId: "ESA_WorldCover_Tile",
+        url: null,
+        bbox: { west: -180, south: -90, east: 180, north: 90, crs: "EPSG:4326" },
+        tileLayer: {
+          identity: "worldcover-tile",
+          urlTemplate: "https://tiles.example.test/{z}/{x}/{y}.png",
+          attribution: "ESA",
+        },
+      }]}
+    />,
+  );
+  fireEvent.click(view.getByTestId("btn-toggle-map-mode"));
+  await waitFor(() => {
+    const tileSourceId = Array.from(globe.sources.keys()).find((id) => id.startsWith("globe-image-preview:worldcover-tile"));
+    assert.ok(tileSourceId, "3D globe raster tile preview source must mount");
+    const spec = globe.sources.get(tileSourceId)!;
+    assert.deepEqual(spec.bounds, [-180, -85.051129, 180, 85.051129]);
+  });
 });

@@ -516,3 +516,108 @@ test("buildGlobeLayers attaches 2D-parity footprint colors for ascending, descen
   assert.equal(layers.selectedScenes.features.length, 1);
   assert.equal(layers.selectedScenes.features[0]?.properties?.color, "#2563eb");
 });
+
+test("imageCoordinates clamps polar latitudes to Web Mercator limits while preserving normal bboxes", () => {
+  const normal = imageCoordinates({ west: 110, south: 20, east: 120, north: 30, crs: "EPSG:4326" });
+  assert.deepEqual(normal, [[[110, 30], [120, 30], [120, 20], [110, 20]]]);
+
+  const polar = imageCoordinates({ west: -180, south: -90, east: 180, north: 90, crs: "EPSG:4326" });
+  assert.deepEqual(polar, [[[-180, 85.051129], [180, 85.051129], [180, -85.051129], [-180, -85.051129]]]);
+});
+
+test("Sentinel-5P polar-encircling & antimeridian-crossing footprints split cleanly in 2D and 3D without global horizontal streaks", () => {
+  const polarAntarcticaRing: Position[] = [
+    [-170, -80],
+    [-80, -82],
+    [10, -84],
+    [100, -86],
+    [170, -89.2],
+    [-170, -80],
+  ];
+  const s5pPolarScene: SceneRow = {
+    scene_id: "S5P_OFFL_L2__NO2____20261220",
+    product_key: "S5P_OFFL_L2__NO2____20261220",
+    dataset: "atmosphere.sentinel5p.no2",
+    platform: "Sentinel-5P",
+    product_type: "L2__NO2___",
+    beam_mode: "TROPOMI",
+    polarization: "",
+    acquisition_datetime: "2026-12-20T05:00:00Z",
+    orbit_direction: "ASCENDING",
+    footprint_bbox: { west: -180, south: -89.2, east: 180, north: -80, crs: "EPSG:4326" },
+    footprint_geojson: { type: "Polygon", coordinates: [polarAntarcticaRing] },
+  } as any;
+
+  const s5pDatelineStrip: SceneRow = {
+    scene_id: "S5P_OFFL_L2__O3_____20261220",
+    product_key: "S5P_OFFL_L2__O3_____20261220",
+    dataset: "atmosphere.sentinel5p.o3",
+    platform: "Sentinel-5P",
+    product_type: "L2__O3____",
+    beam_mode: "TROPOMI",
+    polarization: "",
+    acquisition_datetime: "2026-12-20T06:00:00Z",
+    orbit_direction: "ASCENDING",
+    footprint_bbox: { west: -180, south: -88, east: 180, north: 88, crs: "EPSG:4326" },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[
+        [168, -88],
+        [-168, -88],
+        [-162, 88],
+        [174, 88],
+        [168, -88],
+      ]],
+    },
+  } as any;
+
+  for (const preserveWorldCopy of [true, false]) {
+    const layers = buildGlobeLayers({
+      preserveWorldCopy,
+      scenes: [s5pPolarScene, s5pDatelineStrip],
+    });
+    assert.equal(layers.scenes.features.length, 2);
+    for (const feature of layers.scenes.features) {
+      assert.equal(feature.geometry.type, "MultiPolygon", `expected split MultiPolygon for ${feature.properties?.sceneId} (preserveWorldCopy=${preserveWorldCopy})`);
+      const polys = (feature.geometry as { type: "MultiPolygon"; coordinates: Position[][][] }).coordinates;
+      assert.ok(polys.length >= 2);
+      for (const poly of polys) {
+        for (const ring of poly) {
+          for (let i = 0; i < ring.length; i += 1) {
+            const [lon, lat] = ring[i]!;
+            assert.ok(lon >= -180 - 1e-9 && lon <= 180 + 1e-9, `lon ${lon} out of [-180, 180]`);
+            if (preserveWorldCopy) {
+              assert.ok(Math.abs(lat) <= 85.051129 + 1e-9, `2D lat ${lat} exceeds Mercator limit`);
+            }
+            if (i > 0) {
+              const prevLon = ring[i - 1]![0]!;
+              assert.ok(Math.abs(lon - prevLon) <= 180 + 1e-9, `adjacent lon jump ${prevLon} -> ${lon} exceeds 180°`);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("preserveWorldCopy still preserves ordinary local continuous antimeridian world copies (e.g. New Zealand)", () => {
+  const nzScene: SceneRow = {
+    scene_id: "S1A_NZ_LOCAL",
+    product_key: "S1A_NZ_LOCAL",
+    platform: "Sentinel-1A",
+    product_type: "SLC",
+    beam_mode: "IW",
+    polarization: "VV",
+    acquisition_datetime: "2026-12-20T05:00:00Z",
+    orbit_direction: "ASCENDING",
+    footprint_bbox: { west: 174, south: -42, east: 184, north: -36, crs: "EPSG:4326" },
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[174, -42], [184, -42], [184, -36], [174, -36], [174, -42]]],
+    },
+  } as any;
+  const layers = buildGlobeLayers({ preserveWorldCopy: true, scenes: [nzScene] });
+  assert.equal(layers.scenes.features[0]?.geometry.type, "Polygon");
+  const ring = (layers.scenes.features[0]?.geometry as { type: "Polygon"; coordinates: Position[][] }).coordinates[0]!;
+  assert.equal(ring[1]![0], 184);
+});

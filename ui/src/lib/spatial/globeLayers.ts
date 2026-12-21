@@ -117,6 +117,15 @@ function collection(features: Feature[]): FeatureCollection {
 type Ring = Position[];
 
 const RING_EPSILON = 1e-12;
+const MAX_MERCATOR_LAT = 85.051129;
+
+function clampMercatorLatitude(lat: number): number {
+  return Math.max(-MAX_MERCATOR_LAT, Math.min(MAX_MERCATOR_LAT, lat));
+}
+
+function clampRingLatitudes(ring: Ring): Ring {
+  return ring.map((point) => [Number(point[0]), clampMercatorLatitude(Number(point[1])), ...point.slice(2)]);
+}
 
 function samePosition2D(a: Position, b: Position): boolean {
   return Math.abs(Number(a[0]) - Number(b[0])) <= RING_EPSILON
@@ -185,10 +194,11 @@ function closeRing(ring: Ring): Ring {
   return samePosition2D(first, last) ? ring : [...ring, [...first]];
 }
 
-function unwrapRing(ring: Ring, shouldClose = true): Ring {
+function unwrapRing(ring: Ring, shouldClose = true, clampPolarLatitude = false): Ring {
   const source = shouldClose ? openRing(ring) : ring;
   if (source.length === 0) return [];
-  const result: Ring = [[...source[0]!]];
+  const startLat = clampPolarLatitude ? clampMercatorLatitude(Number(source[0]![1])) : Number(source[0]![1]);
+  const result: Ring = [[Number(source[0]![0]), startLat, ...source[0]!.slice(2)]];
   for (let index = 1; index < source.length; index += 1) {
     const previous = result[index - 1]!;
     const previousRaw = source[index - 1]!;
@@ -202,9 +212,44 @@ function unwrapRing(ring: Ring, shouldClose = true): Ring {
       while (longitude - Number(previous[0]) > 180) longitude -= 360;
       while (longitude - Number(previous[0]) < -180) longitude += 360;
     }
-    result.push([longitude, ...point.slice(1)]);
+    const latitude = clampPolarLatitude ? clampMercatorLatitude(Number(point[1])) : Number(point[1]);
+    result.push([longitude, latitude, ...point.slice(2)]);
   }
-  return shouldClose ? closeRing(result) : result;
+  if (!shouldClose) return result;
+  if (result.length >= 3) {
+    const first = result[0]!;
+    const last = result[result.length - 1]!;
+    const firstRaw = source[0]!;
+    const lastRaw = source[source.length - 1]!;
+    const closingRawDelta = Number(firstRaw[0]) - Number(lastRaw[0]);
+    let closingLon: number;
+    if (Math.abs(Math.abs(closingRawDelta) - 360) <= RING_EPSILON) {
+      closingLon = Number(last[0]) + closingRawDelta;
+    } else {
+      closingLon = Number(firstRaw[0]);
+      while (closingLon - Number(last[0]) > 180) closingLon -= 360;
+      while (closingLon - Number(last[0]) < -180) closingLon += 360;
+    }
+    // A closed ring whose unwrapped closing vertex winds by ±360° encircles a pole.
+    // Close it along the polar Mercator boundary instead of drawing a 360° horizontal streak.
+    if (Math.abs(closingLon - Number(first[0])) > 180) {
+      const avgLat = result.reduce((sum, pt) => sum + Number(pt[1]), 0) / result.length;
+      const poleLat = avgLat < 0 ? -MAX_MERCATOR_LAT : MAX_MERCATOR_LAT;
+      const clampedResult = clampRingLatitudes(result);
+      const clampedFirst = clampedResult[0]!;
+      const startLon = Number(clampedFirst[0]);
+      clampedResult.push([closingLon, Number(clampedFirst[1]), ...clampedFirst.slice(2)]);
+      clampedResult.push([closingLon, poleLat]);
+      const span = startLon - closingLon;
+      const steps = Math.max(1, Math.ceil(Math.abs(span) / 60));
+      for (let s = 1; s < steps; s += 1) {
+        clampedResult.push([closingLon + (span * s) / steps, poleLat]);
+      }
+      clampedResult.push([startLon, poleLat]);
+      return closeRing(clampedResult);
+    }
+  }
+  return closeRing(result);
 }
 
 function shiftRingLongitude(ring: Ring, deltaLon: number, clampToWorld = false): Ring {
@@ -418,16 +463,20 @@ function clipPolygonsVerticalHalfPlane(
   return clipped.map((polygon) => polygon.map(rotateRing180));
 }
 
-function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | null {
+function splitPolygonAtDateline(
+  coordinates: Position[][],
+  options?: { clampPolarLatitude?: boolean },
+): Position[][][] | null {
   if (!coordinates[0] || coordinates[0]!.length < 3) return null;
-  const outer = unwrapRing(coordinates[0]!);
+  const clampPolar = Boolean(options?.clampPolarLatitude);
+  const outer = unwrapRing(coordinates[0]!, true, clampPolar);
   if (outer.length < 4) return null;
   const outerLongitudes = outer.map((point) => Number(point[0]));
   const outerCenter = (Math.min(...outerLongitudes) + Math.max(...outerLongitudes)) / 2;
 
   const holes = coordinates.slice(1).flatMap((rawHole) => {
     if (rawHole.length < 3) return [];
-    const unwrappedHole = unwrapRing(rawHole);
+    const unwrappedHole = unwrapRing(rawHole, true, clampPolar);
     if (unwrappedHole.length < 4) return [];
     const holeLongitudes = unwrappedHole.map((point) => Number(point[0]));
     const holeCenter = (Math.min(...holeLongitudes) + Math.max(...holeLongitudes)) / 2;
@@ -464,24 +513,81 @@ function splitPolygonAtDateline(coordinates: Position[][]): Position[][][] | nul
   return polygons.length > 0 ? polygons : null;
 }
 
+function ringNeedsPolarOrDatelineNormalization(ring: Ring): boolean {
+  const open = openRing(ring);
+  if (open.length < 3) return false;
+  let unwrappedLon = Number(open[0]![0]);
+  const startLon = unwrappedLon;
+  for (let index = 0; index < open.length; index += 1) {
+    const pt = open[index]!;
+    const lon = Number(pt[0]);
+    const lat = Number(pt[1]);
+    if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+    if (Math.abs(lat) > MAX_MERCATOR_LAT + RING_EPSILON) return true;
+    if (index > 0) {
+      const prevLon = Number(open[index - 1]![0]);
+      const rawDelta = lon - prevLon;
+      if (Math.abs(rawDelta) > 180 && Math.abs(Math.abs(rawDelta) - 360) > RING_EPSILON) {
+        return true;
+      }
+      let nextUnwrapped = lon;
+      while (nextUnwrapped - unwrappedLon > 180) nextUnwrapped -= 360;
+      while (nextUnwrapped - unwrappedLon < -180) nextUnwrapped += 360;
+      unwrappedLon = nextUnwrapped;
+    }
+  }
+  const closingRawDelta = Number(open[0]![0]) - Number(open[open.length - 1]![0]);
+  if (Math.abs(closingRawDelta) > 180 && Math.abs(Math.abs(closingRawDelta) - 360) > RING_EPSILON) {
+    return true;
+  }
+  let closingLon = Number(open[0]![0]);
+  while (closingLon - unwrappedLon > 180) closingLon -= 360;
+  while (closingLon - unwrappedLon < -180) closingLon += 360;
+  if (Math.abs(closingLon - startLon) > 180) return true;
+  return false;
+}
+
+function geometryNeedsPolarOrDatelineNormalization(geometry: Geometry): boolean {
+  switch (geometry.type) {
+    case "Polygon":
+      return geometry.coordinates.some(ringNeedsPolarOrDatelineNormalization);
+    case "MultiPolygon":
+      return geometry.coordinates.some((poly) => poly.some(ringNeedsPolarOrDatelineNormalization));
+    case "GeometryCollection":
+      return geometry.geometries.some(geometryNeedsPolarOrDatelineNormalization);
+    default:
+      return false;
+  }
+}
+
 /** Splits ±180° polygons into world-local pieces before MapLibre sees them. */
-export function unwrapDatelineGeometry(geometry: Geometry): Geometry {
+export function unwrapDatelineGeometry(
+  geometry: Geometry,
+  options?: { clampPolarLatitude?: boolean },
+): Geometry {
+  const clampPolar = Boolean(options?.clampPolarLatitude);
   switch (geometry.type) {
     case "Polygon": {
-      const polygons = splitPolygonAtDateline(geometry.coordinates);
+      const polygons = splitPolygonAtDateline(geometry.coordinates, options);
       if (!polygons) return geometry;
       return polygons.length === 1 ? { type: "Polygon", coordinates: polygons[0]! } : { type: "MultiPolygon", coordinates: polygons };
     }
     case "MultiPolygon": {
-      const polygons = geometry.coordinates.flatMap((polygon) => splitPolygonAtDateline(polygon) ?? []);
+      const polygons = geometry.coordinates.flatMap((polygon) => splitPolygonAtDateline(polygon, options) ?? []);
       return { type: "MultiPolygon", coordinates: polygons };
     }
     case "GeometryCollection":
-      return { type: "GeometryCollection", geometries: geometry.geometries.map(unwrapDatelineGeometry) };
+      return {
+        type: "GeometryCollection",
+        geometries: geometry.geometries.map((child) => unwrapDatelineGeometry(child, options)),
+      };
     case "LineString":
-      return { type: "LineString", coordinates: unwrapRing(geometry.coordinates, false) };
+      return { type: "LineString", coordinates: unwrapRing(geometry.coordinates, false, clampPolar) };
     case "MultiLineString":
-      return { type: "MultiLineString", coordinates: geometry.coordinates.map((ring) => unwrapRing(ring, false)) };
+      return {
+        type: "MultiLineString",
+        coordinates: geometry.coordinates.map((ring) => unwrapRing(ring, false, clampPolar)),
+      };
     default:
       return geometry;
   }
@@ -517,9 +623,12 @@ export function buildGlobeLayers(input: {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
   const displayAoiGeometry = aoiGeometry && !input.preserveWorldCopy ? unwrapDatelineGeometry(aoiGeometry) : aoiGeometry;
   const sceneFeatures = input.scenes.flatMap((scene) => {
-    const geometry = input.preserveWorldCopy
+    let geometry = input.preserveWorldCopy
       ? geometryOf(scene.footprint_geojson, scene.footprint_bbox)
       : footprintFor(scene);
+    if (geometry && input.preserveWorldCopy && geometryNeedsPolarOrDatelineNormalization(geometry)) {
+      geometry = unwrapDatelineGeometry(geometry, { clampPolarLatitude: true });
+    }
     if (!geometry) return [];
     const id = sceneProductKey(scene);
     const color = sceneFootprintColor(scene);
@@ -562,8 +671,10 @@ export function buildGlobeLayers(input: {
 }
 
 export function imageCoordinates(bbox: Bbox): Position[][] {
+  const north = clampMercatorLatitude(bbox.north);
+  const south = clampMercatorLatitude(bbox.south);
   return [[
-    [bbox.west, bbox.north], [bbox.east, bbox.north], [bbox.east, bbox.south],
-    [bbox.west, bbox.south],
+    [bbox.west, north], [bbox.east, north], [bbox.east, south],
+    [bbox.west, south],
   ]];
 }
