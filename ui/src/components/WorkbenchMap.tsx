@@ -170,7 +170,26 @@ import {
 } from "./desktop/GeeLayerStackAndSwipe";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
-import { buildGlobeLayers, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { buildGlobeLayers, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+
+function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
+  if (!geometry || typeof geometry !== "object") return false;
+  const obj = geometry as Record<string, unknown>;
+  if (obj.type === "Feature") return isEditableSingleRingAoiGeometry(obj.geometry as Json | null);
+  if (obj.type === "FeatureCollection" && Array.isArray(obj.features)) {
+    return isEditableSingleRingAoiGeometry(obj.features[0] as Json | null);
+  }
+  if (obj.type !== "Polygon" || !Array.isArray(obj.coordinates) || obj.coordinates.length !== 1) {
+    return false;
+  }
+  const ring = obj.coordinates[0];
+  if (!Array.isArray(ring) || ring.length < 4) return false;
+  const unwrapped = unwrapDatelineGeometry({
+    type: "Polygon",
+    coordinates: obj.coordinates as number[][][],
+  });
+  return unwrapped.type === "Polygon" && Array.isArray(unwrapped.coordinates) && unwrapped.coordinates.length === 1;
+}
 import { resolveGlobeBasemap, TERRAIN_ATTRIBUTION } from "@/lib/spatial/globeProtocol";
 import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import {
@@ -3739,9 +3758,13 @@ function WorkbenchMapComponent({
   useEffect(() => {
     if (drawActive) setEditingVertices(false);
   }, [drawActive]);
+  const canEditAoi = useMemo(
+    () => (aoiGeometry ? isEditableSingleRingAoiGeometry(aoiGeometry) : isValidBbox(aoiBbox)),
+    [aoiBbox, aoiGeometry],
+  );
   useEffect(() => {
-    if (!aoiBbox && !aoiGeometry) setEditingVertices(false);
-  }, [aoiBbox, aoiGeometry]);
+    if (!canEditAoi) setEditingVertices(false);
+  }, [canEditAoi]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
   const geeLayerSnap = useSyncExternalStore(
     subscribeGeeLayerStore,
@@ -4442,11 +4465,7 @@ function WorkbenchMapComponent({
     setMapHoveredSceneId(null);
     hideSceneTooltip();
   }, [hideSceneTooltip]);
-  const handleAoiTooltipShow = useCallback((event: LeafletMouseEvent) => {
-    hideSceneTooltip();
-    scheduleAoiTooltip({ anchor: { x: event.containerPoint.x, y: event.containerPoint.y } });
-  }, [hideSceneTooltip, scheduleAoiTooltip]);
-  const handleAoiTooltipHide = hideAoiTooltip;
+
   const layerBackdropRef = useRef<HTMLDivElement | null>(null);
   const layerPanelRef = useRef<HTMLDivElement | null>(null);
   const visibleScenes = useMemo(() => {
@@ -5232,17 +5251,25 @@ function WorkbenchMapComponent({
         opacity: 0.9,
       });
     }
-    const storeSwipeActive = Boolean(geeStoreBridge.enabled && geeLayerSnap.swipe.enabled);
-    const storeSwipeLeft = storeSwipeActive && geeLayerSnap.swipe.leftLayerId
-      ? geeLayerSnap.layers.find((layer) => layer.id === geeLayerSnap.swipe.leftLayerId) ?? null
-      : null;
-    const storeSwipeRight = storeSwipeActive && geeLayerSnap.swipe.rightLayerId
-      ? geeLayerSnap.layers.find((layer) => layer.id === geeLayerSnap.swipe.rightLayerId) ?? null
-      : null;
-    const effectiveSwipeLeft = swipeLeftLayer ?? storeSwipeLeft;
-    const effectiveSwipeRight = swipeRightLayer ?? storeSwipeRight;
+    const hasControlledPair = Boolean(
+      swipeLeftLayer && swipeRightLayer && swipeLeftLayer.id !== swipeRightLayer.id,
+    );
+    const storeSwipeActive = Boolean(
+      geeStoreBridge.enabled && geeLayerSnap.swipe.enabled && !geeStoreBridge.groupHidden.overlay,
+    );
+    const findVisibleStoreSwipeLayer = (layerId: string | null | undefined) => {
+      if (!storeSwipeActive || !layerId) return null;
+      const found = geeLayerSnap.layers.find((layer) => layer.id === layerId) ?? null;
+      if (!found || !found.visible) return null;
+      if (geeStoreBridge.layers[found.id]?.visible === false) return null;
+      return found;
+    };
+    const storeSwipeLeft = findVisibleStoreSwipeLayer(geeLayerSnap.swipe.leftLayerId);
+    const storeSwipeRight = findVisibleStoreSwipeLayer(geeLayerSnap.swipe.rightLayerId);
+    const effectiveSwipeLeft = hasControlledPair ? swipeLeftLayer : storeSwipeLeft;
+    const effectiveSwipeRight = hasControlledPair ? swipeRightLayer : storeSwipeRight;
     const activeSwipeEnabled = Boolean(
-      effectiveSwipeLeft || effectiveSwipeRight || storeSwipeActive,
+      hasControlledPair || (storeSwipeActive && (storeSwipeLeft || storeSwipeRight)),
     );
     const swipedLayerIds = new Set<string>();
     if (activeSwipeEnabled) {
@@ -5452,7 +5479,7 @@ function WorkbenchMapComponent({
       ? {
           id: effectiveSwipeLeft.id,
           label: effectiveSwipeLeft.title,
-          url: effectiveSwipeLeft.previewDataUrl ?? effectiveSwipeLeft.tileUrlTemplate ?? "",
+          url: effectiveSwipeLeft.tileUrlTemplate ?? effectiveSwipeLeft.previewDataUrl ?? "",
           bbox: normalizeSwipeBbox(effectiveSwipeLeft.bbox),
           opacity: effectiveSwipeLeft.opacity ?? 1,
         }
@@ -5461,7 +5488,7 @@ function WorkbenchMapComponent({
       ? {
           id: effectiveSwipeRight.id,
           label: effectiveSwipeRight.title,
-          url: effectiveSwipeRight.previewDataUrl ?? effectiveSwipeRight.tileUrlTemplate ?? "",
+          url: effectiveSwipeRight.tileUrlTemplate ?? effectiveSwipeRight.previewDataUrl ?? "",
           bbox: normalizeSwipeBbox(effectiveSwipeRight.bbox),
           opacity: effectiveSwipeRight.opacity ?? 1,
         }
@@ -5497,7 +5524,7 @@ function WorkbenchMapComponent({
             enabled: true,
             leftLayer: resolvedSwipeLeft,
             rightLayer: resolvedSwipeRight,
-            positionPct: (swipeLeftLayer || swipeRightLayer) ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50),
+            positionPct: hasControlledPair ? swipePosition : (geeLayerSnap.swipe.positionPct ?? swipePosition ?? 50),
           }
         : null,
       aoiVisible,
@@ -5611,6 +5638,14 @@ function WorkbenchMapComponent({
             scheduleSceneTooltip({ scene: found.scene, index: found.index, anchor: point });
           }
         }}
+        onAoiHover={(point) => {
+          if (!point) {
+            hideAoiTooltip();
+            return;
+          }
+          hideSceneTooltip();
+          scheduleAoiTooltip({ anchor: point });
+        }}
         onZoomControlsChange={setGlobeZoomControls}
         onStatusChange={setGlobeStatus}
         onContextMenuChange={setMapContextMenu}
@@ -5693,7 +5728,7 @@ function WorkbenchMapComponent({
       />
       <BoundedAoiTooltip
         containerRef={containerRef}
-        state={drawActive || sceneTooltip ? null : aoiTooltip}
+        state={drawActive || editingVertices || sceneTooltip ? null : aoiTooltip}
         name={aoiName}
         kind={aoiKind}
         areaKm2={aoiAreaKm2}
@@ -5842,7 +5877,7 @@ function WorkbenchMapComponent({
           drawMode={drawMode}
           drawActive={!drawDisabled && drawActive}
           drawDisabled={drawDisabled}
-          canEditAoi={Boolean(aoiGeometry || isValidBbox(aoiBbox))}
+          canEditAoi={canEditAoi}
           editingVertices={editingVertices}
           onToggleEditVertices={() => {
             if (drawActive) onDrawActiveChange(false);

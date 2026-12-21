@@ -706,6 +706,7 @@ export function WorkbenchGlobeMap({
   onSceneSelect,
   onSceneDoubleClick,
   onSceneHover,
+  onAoiHover,
   onZoomControlsChange,
   onStatusChange,
   onContextMenuChange,
@@ -739,6 +740,7 @@ export function WorkbenchGlobeMap({
   onSceneSelect?: (sceneId: string) => void;
   onSceneDoubleClick?: (sceneId: string) => void;
   onSceneHover?: (sceneId: string | null, point: { x: number; y: number } | null) => void;
+  onAoiHover?: (point: { x: number; y: number } | null) => void;
   onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
   onStatusChange?: (status: GlobeMapStatus | null) => void;
   onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
@@ -773,6 +775,7 @@ export function WorkbenchGlobeMap({
   const onSceneSelectRef = useRef(onSceneSelect);
   const onSceneDoubleClickRef = useRef(onSceneDoubleClick);
   const onSceneHoverRef = useRef(onSceneHover);
+  const onAoiHoverRef = useRef(onAoiHover);
   const onStatusChangeRef = useRef(onStatusChange);
   const onContextMenuChangeRef = useRef(onContextMenuChange);
   const onBaseTileEventRef = useRef(onBaseTileEvent);
@@ -806,6 +809,7 @@ export function WorkbenchGlobeMap({
   onSceneSelectRef.current = onSceneSelect;
   onSceneDoubleClickRef.current = onSceneDoubleClick;
   onSceneHoverRef.current = onSceneHover;
+  onAoiHoverRef.current = onAoiHover;
   onStatusChangeRef.current = onStatusChange;
   onContextMenuChangeRef.current = onContextMenuChange;
   onBaseTileEventRef.current = onBaseTileEvent;
@@ -1007,7 +1011,8 @@ export function WorkbenchGlobeMap({
       if (!styleReadyRef.current) return;
       const cur = layersRef.current;
       const aoiOpacity = Math.max(0, Math.min(1, cur.aoiOpacity ?? 1));
-      const isAoiEditing = drawActiveRef.current && drawModeRef.current === "edit";
+      const hasEditableAoiPolygon = Boolean(machineRef.current.snapshot().activePolygon);
+      const isAoiEditing = drawActiveRef.current && drawModeRef.current === "edit" && hasEditableAoiPolygon;
       const aoiVisible = cur.aoiVisible !== false && !isAoiEditing;
       const scenesVisible = cur.scenesVisible !== false;
       const scenesOpacity = cur.scenesOpacity ?? 1;
@@ -1158,18 +1163,33 @@ export function WorkbenchGlobeMap({
         pointerRef.current = coord ? [coord[0], coord[1]] : null;
         emitStatus(map);
 
-        if (!drawActiveRef.current && coord && styleReadyRef.current && map.getLayer("globe-scene-fill")) {
-          const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
-          const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
-          onSceneHoverRef.current?.(typeof sceneId === "string" ? sceneId : null, event.point);
-        } else if (!coord) {
+        if (!drawActiveRef.current && coord && styleReadyRef.current) {
+          let hitSceneId: string | null = null;
+          if (map.getLayer("globe-scene-fill")) {
+            const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+            const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
+            hitSceneId = typeof sceneId === "string" ? sceneId : null;
+          }
+          onSceneHoverRef.current?.(hitSceneId, event.point);
+          if (hitSceneId) {
+            onAoiHoverRef.current?.(null);
+          } else {
+            const aoiLayers = ["globe-aoi-fill", "globe-aoi-fill-outline"].filter((id) => Boolean(map.getLayer(id)));
+            const aoiHits = aoiLayers.length > 0
+              ? map.queryRenderedFeatures(event.point as never, { layers: aoiLayers })
+              : [];
+            onAoiHoverRef.current?.(aoiHits.length > 0 ? { x: event.point.x, y: event.point.y } : null);
+          }
+        } else {
           onSceneHoverRef.current?.(null, null);
+          onAoiHoverRef.current?.(null);
         }
       };
 
       const onMouseOut = () => {
         pointerRef.current = undefined;
         onSceneHoverRef.current?.(null, null);
+        onAoiHoverRef.current?.(null);
         emitStatus(map);
       };
 
@@ -1416,19 +1436,28 @@ export function WorkbenchGlobeMap({
   useEffect(() => {
     const controller = aoiControllerRef.current;
     if (!controller) return;
+    let editSynced = false;
     if (drawActive && drawMode === "edit") {
       if (!machineRef.current.isDragging()) {
         const aoiFeature = layers.aoi.features[0];
         if (aoiFeature?.geometry) {
-          machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+          editSynced = machineRef.current.syncFromExternalGeometry(aoiFeature.geometry as never);
+          if (!editSynced) {
+            machineRef.current.clear();
+          }
         } else {
           machineRef.current.clear();
         }
+      } else {
+        editSynced = Boolean(machineRef.current.snapshot().activePolygon);
       }
     } else if (!drawActive) {
       machineRef.current.clear();
     }
-    controller.setMode(drawModeToInteraction(drawMode, drawActive));
+    const nextMode = drawActive && drawMode === "edit" && !editSynced
+      ? "idle"
+      : drawModeToInteraction(drawMode, drawActive);
+    controller.setMode(nextMode);
     controller.setLegacyPointMode(drawActive && drawMode === "point");
     if (mapRef.current && styleReadyRef.current) {
       syncAllLayers(mapRef.current);

@@ -2169,7 +2169,7 @@ test("BoundedSceneTooltip renders via containerRef on scene hover without Leafle
   Object.defineProperty(HTMLElement.prototype, "clientHeight", { value: 600, configurable: true });
   try {
     const view = render(<Harness globe={globe} />);
-    await waitFor(() => assert.ok(globe.state.map, "map must mount"));
+    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
     globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
       if (opts?.layers?.includes("globe-scene-fill")) {
         return [{ properties: { sceneId: sceneKey } }];
@@ -2260,4 +2260,278 @@ test("Carto keyless fallback swaps MapLibre basemap source to Esri Gray Canvas",
   assert.equal(view.container.querySelector("[data-carto-fallback]")?.getAttribute("data-carto-fallback"), "true");
   const tiles: string[] = globe.state.styles[0].sources.basemap.tiles;
   assert.ok(tiles.every((u) => u.includes("World_Dark_Gray_Base")), "Carto dark keyless fallback must use Esri Dark Gray Canvas");
+});
+
+test("BoundedAoiTooltip renders on AOI hover in MapLibre and clears on mouseout", async () => {
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 110.5, lat: 30.5 });
+  const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { value: 900, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", { value: 600, configurable: true });
+  try {
+    const view = render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        aoiName="Yangtze Study Area"
+        aoiKind="polygon"
+        aoiAreaKm2={1234.5}
+        scenes={scenes}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "aoi layer must mount"));
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("globe-aoi-fill")) {
+        return [{ properties: { kind: "aoi" } }];
+      }
+      return [];
+    };
+    act(() => {
+      globe.emit("mousemove", { point: { x: 240, y: 190 }, lngLat: { lng: 110.5, lat: 30.5 } });
+    });
+    await waitFor(() => {
+      const tooltip = view.getByRole("tooltip");
+      assert.ok(tooltip.textContent?.includes("Yangtze Study Area"), "BoundedAoiTooltip must render AOI name");
+    }, { timeout: 1500 });
+    act(() => {
+      globe.emit("mouseout", {});
+    });
+    await waitFor(() => {
+      assert.equal(view.queryByRole("tooltip"), null, "mouseout must clear BoundedAoiTooltip");
+    }, { timeout: 1500 });
+  } finally {
+    if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+    if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+  }
+});
+
+test("Swipe prefers high-res XYZ tileUrlTemplate over low-res previewDataUrl", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  const loadedUrls: string[] = [];
+  const trackingImageLoader = async (url: string) => {
+    loadedUrls.push(url);
+    return fakeImageLoader(url);
+  };
+  try {
+    const globe = fakeRuntime();
+    render(
+      <Harness
+        globe={globe}
+        imageLoader={trackingImageLoader}
+        swipeLeftLayer={{
+          id: "hi-res-left",
+          title: "Before",
+          tileUrlTemplate: "/mock-highres-left/{z}/{x}/{y}.png",
+          previewDataUrl: "data:image/png;base64,LOWRESLEFT",
+          bbox,
+        }}
+        swipeRightLayer={{
+          id: "hi-res-right",
+          title: "After",
+          tileUrlTemplate: "/mock-highres-right/{z}/{x}/{y}.png",
+          previewDataUrl: "data:image/png;base64,LOWRESRIGHT",
+          bbox,
+        }}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "left swipe layer must mount");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "right swipe layer must mount");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-highres-left/")), "left swipe must load XYZ tiles");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-highres-right/")), "right swipe must load XYZ tiles");
+    });
+    assert.equal(loadedUrls.includes("data:image/png;base64,LOWRESLEFT"), false, "low-res previewDataUrl must not override left XYZ tiles");
+    assert.equal(loadedUrls.includes("data:image/png;base64,LOWRESRIGHT"), false, "low-res previewDataUrl must not override right XYZ tiles");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("Hidden GEE swipe layer is not rendered in MapLibreSwipeController", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  try {
+    pushGeeMapLayer({
+      id: "swipe-hidden-left",
+      title: "Hidden Left",
+      datasetId: "S2_HIDDEN",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-hidden-left/{z}/{x}/{y}.png",
+      visible: false,
+      opacity: 0.9,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "swipe-visible-right",
+      title: "Visible Right",
+      datasetId: "S2_VISIBLE",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-visible-right/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    setGeeSwipeState({ enabled: true, leftLayerId: "swipe-hidden-left", rightLayerId: "swipe-visible-right", positionPct: 45 });
+
+    const globe = fakeRuntime();
+    render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "visible right swipe layer must mount");
+    });
+    assert.equal(globe.layers.has(SWIPE_LEFT_LAYER_ID), false, "hidden left swipe layer must not render");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("Single-side controlled swipe prop does not override store swipe or desync positionPct", async () => {
+  resetGeeLayerStoreForTest();
+  resetMapLayerStoreForTest();
+  const loadedUrls: string[] = [];
+  const trackingImageLoader = async (url: string) => {
+    loadedUrls.push(url);
+    return fakeImageLoader(url);
+  };
+  try {
+    pushGeeMapLayer({
+      id: "store-left-id",
+      title: "Store Left",
+      datasetId: "S2_LEFT",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-store-left/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    pushGeeMapLayer({
+      id: "store-right-id",
+      title: "Store Right",
+      datasetId: "S2_RIGHT",
+      bbox: [110, 30, 111, 31],
+      tileUrlTemplate: "/mock-store-right/{z}/{x}/{y}.png",
+      visible: true,
+      opacity: 0.9,
+      pinned: false,
+    });
+    setGeeSwipeState({ enabled: true, leftLayerId: "store-left-id", rightLayerId: "store-right-id", positionPct: 33 });
+
+    const globe = fakeRuntime();
+    const view = render(
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={[]}
+        layerKey="tiandituImg"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        swipeLeftLayer={{
+          id: "orphan-controlled-left",
+          title: "Orphan Controlled",
+          tileUrlTemplate: "/mock-orphan-left/{z}/{x}/{y}.png",
+          bbox,
+        }}
+        swipePosition={82}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={trackingImageLoader}
+      />,
+    );
+    await waitFor(() => {
+      assert.ok(globe.layers.has(SWIPE_LEFT_LAYER_ID), "store left swipe layer must mount");
+      assert.ok(globe.layers.has(SWIPE_RIGHT_LAYER_ID), "store right swipe layer must mount");
+      assert.ok(loadedUrls.some((u) => u.startsWith("/mock-store-left/")), "store left layer must win over unpaired controlled prop");
+    });
+    assert.equal(loadedUrls.some((u) => u.startsWith("/mock-orphan-left/")), false, "unpaired controlled swipeLeftLayer must not override store swipe");
+    const divider = view.getByTestId("gee-swipe-divider");
+    assert.equal(divider.getAttribute("aria-valuenow"), "33", "unpaired controlled prop must not desync positionPct from store");
+  } finally {
+    resetGeeLayerStoreForTest();
+    resetMapLayerStoreForTest();
+  }
+});
+
+test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", async () => {
+  const globe = fakeRuntime();
+  const multiAoi = {
+    type: "MultiPolygon",
+    coordinates: [
+      [[[110, 30], [110.5, 30], [110.5, 30.5], [110, 30.5], [110, 30]]],
+      [[[110.6, 30.6], [111, 30.6], [111, 31], [110.6, 31], [110.6, 30.6]]],
+    ],
+  };
+  const view = render(
+    <WorkbenchMap
+      mapWorkspaceId="manual"
+      bbox={bbox}
+      aoiBbox={bbox}
+      aoiGeometry={multiAoi}
+      scenes={[]}
+      layerKey="tiandituImg"
+      tiandituToken=""
+      drawMode="rect"
+      drawActive={false}
+      onLayerChange={() => {}}
+      onDrawModeChange={() => {}}
+      onDrawActiveChange={() => {}}
+      onClearLayers={() => {}}
+      onRectDraw={() => {}}
+      onPolygonDraw={() => {}}
+      onPointDraw={() => {}}
+      globeRuntimeLoader={async () => globe.runtime}
+      globeImageLoader={fakeImageLoader}
+    />,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "MultiPolygon AOI layer must mount"));
+  assert.equal(view.queryByTestId("map-tool-btn-edit-vertices"), null, "MultiPolygon AOI must disable vertex-edit toggle");
+  assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
+  assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
 });
