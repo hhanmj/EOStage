@@ -1617,6 +1617,73 @@ test("Sentinel-1 Burst tasks normalize to clean Sentinel-1 title, SLC-BURST badg
     }),
     { done: 2, total: 131, unit: "files" },
   );
+  // Materialized card_summary burst logical counts resolve collapsed cards accurately with zero IPC.
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 6,
+      completedItemsCount: 6,
+      taskStatus: "completed",
+      itemsUnit: "files",
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: undefined,
+      groupedSceneItems: undefined,
+      hiddenCount: 0,
+      burstLogicalCount: 3,
+      burstCompletedCount: 3,
+    }),
+    { done: 3, total: 3, unit: "scenes" },
+  );
+  // Partial completion uses authoritative burstCompletedCount (0/3 scenes, NOT floor(2/2)=1).
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 6,
+      completedItemsCount: 2,
+      taskStatus: "running",
+      itemsUnit: "files",
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: undefined,
+      groupedSceneItems: undefined,
+      hiddenCount: 0,
+      burstLogicalCount: 3,
+      burstCompletedCount: 0,
+    }),
+    { done: 0, total: 3, unit: "scenes" },
+  );
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 6,
+      completedItemsCount: 3,
+      taskStatus: "running",
+      itemsUnit: "files",
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: undefined,
+      groupedSceneItems: undefined,
+      hiddenCount: 0,
+      burstLogicalCount: 3,
+      burstCompletedCount: 1,
+    }),
+    { done: 1, total: 3, unit: "scenes" },
+  );
+  // Single-asset burst policy (3 tiffs = 3 logical bursts).
+  assert.deepEqual(
+    computeBurstDisplayCounts({
+      itemsCount: 3,
+      completedItemsCount: 2,
+      taskStatus: "running",
+      itemsUnit: "files",
+      isOrbitTask: false,
+      isBurstTask: true,
+      rawSceneItems: undefined,
+      groupedSceneItems: undefined,
+      hiddenCount: 0,
+      burstLogicalCount: 3,
+      burstCompletedCount: 2,
+    }),
+    { done: 2, total: 3, unit: "scenes" },
+  );
 });
 
 test("Round 3: fixed-code allowlist rejects unknown prefix codes, latest event per group_id supersedes stale fallback, and mixed groups stay accurate", () => {

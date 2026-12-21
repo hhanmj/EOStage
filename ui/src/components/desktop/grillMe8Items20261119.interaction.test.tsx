@@ -408,7 +408,7 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
   );
 
   await suite.test(
-    "条目 6: 伴随精轨并组计数(1 而非 2)、折叠精轨胶囊、「成果与核验」与模型 3 层托底续跑",
+    "条目 6: 伴随精轨独立任务卡计数(2 而非折叠 1)、无折叠精轨胶囊、「成果与核验」独立卡与模型 3 层托底续跑",
     () => {
       const parent = makeTask({
         task_id: "parent-s1",
@@ -420,7 +420,7 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
         status: "queued",
         auxiliary_kind: "AUX_POEORB",
         source_task_id: "parent-s1",
-        dataset: "Sentinel-1",
+        dataset: "POEORB",
         name: "伴随精密轨道",
       });
       const doneTask = makeTask({
@@ -444,11 +444,19 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
       );
       assert.match(
         barView.getByTestId("download-status-filter-all").textContent ?? "",
-        /全部.*1/
+        /全部.*2/
       );
       assert.match(
         barView.getByTestId("download-status-filter-active").textContent ?? "",
-        /进行中.*1/
+        /进行中.*2/
+      );
+      assert.match(
+        barView.getByTestId("download-dataset-filter-bar").textContent ?? "",
+        /Sentinel-1.*1/
+      );
+      assert.match(
+        barView.getByTestId("download-dataset-filter-bar").textContent ?? "",
+        /精密轨道.*1/
       );
       cleanup();
 
@@ -457,13 +465,10 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
           <DownloadTaskRow
             task={parent}
             compact={false}
-            companions={[companion]}
+            companions={[]}
           />
         </I18nProvider>
       );
-      const pill = rowView.getByTestId("task-companion-summary-pill");
-      assert.ok(pill.textContent?.includes("含 1 项伴随精轨"));
-      fireEvent.click(pill);
       assert.equal(rowView.queryByTestId("task-companion-summary-pill"), null);
       cleanup();
 
@@ -479,6 +484,9 @@ test("2026-11-19 8项 /grill-me 全面回归套件", async (suite) => {
         </I18nProvider>
       );
       assert.ok(artifactsView.getByTestId("artifacts-independent-transfer-banner"));
+      assert.ok(artifactsView.getByTestId("artifact-verification-card-parent-s1"));
+      assert.ok(artifactsView.getByTestId("artifact-verification-card-orbit-s1"));
+      assert.ok(artifactsView.getByTestId("artifact-verification-card-done-l8"));
       assert.ok(artifactsView.getByTestId("artifact-status-verified"));
       fireEvent.click(artifactsView.getAllByTestId("artifact-open-folder-btn")[0]);
       assert.ok(openedFolder.length > 0);

@@ -758,6 +758,8 @@ fn stitch_outcome_and_dem_deliverables_update_on_settlement_and_archive() {
         task_type: None,
         status: None,
         selected_item_ids: &["gacos-1".to_owned()],
+        completed_item_ids: Some(&[]),
+        skipped_item_ids: &[],
         selected_products: &[atmo_item],
         query: &map(json!({ "utc_hour": 6, "dates": ["2026-10-03"] })),
         operation: None,
@@ -1138,6 +1140,8 @@ fn supplementary_plane_unicode_130_chars_serializes_within_bounds() {
         task_type: Some("sentinel1_slc"),
         status: None,
         selected_item_ids: &selected_ids,
+        completed_item_ids: Some(&[]),
+        skipped_item_ids: &[],
         selected_products: &[item],
         query: &Map::new(),
         operation: None,
@@ -1458,4 +1462,180 @@ fn appended_task_hits_cache_and_local_reuse_refreshes_terminal_and_cold_backfill
         )
         .unwrap();
     assert_eq!(populated_2, 36);
+}
+
+#[test]
+fn cold_restore_backfills_legacy_burst_card_summary_with_logical_counts() {
+    let db = TempDatabase::new("burst-legacy-backfill");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    seed_burst_task(&mut store);
+    drop(store);
+
+    // Simulate a pre-fix persisted card_summary_json omitting burst_logical_count/burst_completed_count
+    {
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute(
+            "UPDATE task_snapshots SET card_summary_json = ?1 WHERE task_id = 'burst-legacy-backfill'",
+            [r#"{"schema_version":1,"is_burst_task":true}"#],
+        )
+        .unwrap();
+    }
+
+    let cold = TaskStore::open(db.path()).unwrap();
+    let restored = cold.core_restore(true).unwrap();
+    let task = restored
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "burst-legacy-backfill")
+        .expect("restored burst task");
+    let cs = task.card_summary.as_ref().expect("backfilled card summary");
+    assert!(cs.is_burst_task);
+    assert_eq!(cs.burst_logical_count, Some(3));
+    assert_eq!(cs.burst_completed_count, Some(0));
+
+    // Confirm the backfilled summary was persisted to SQLite so next restart needs zero recompute
+    let conn = Connection::open(db.path()).unwrap();
+    let persisted: String = conn
+        .query_row(
+            "SELECT card_summary_json FROM task_snapshots WHERE task_id = 'burst-legacy-backfill'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed = parse_card_summary_json(&persisted).unwrap();
+    assert_eq!(parsed.burst_logical_count, Some(3));
+    assert_eq!(parsed.burst_completed_count, Some(0));
+}
+
+fn seed_burst_task(store: &mut TaskStore) {
+    let burst_ids = [
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B001-BURST",
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B002-BURST",
+        "S1A_IW_SLC__1SDV_20261201T000000_IW1_VV_B003-BURST",
+    ];
+    let mut candidates = Vec::new();
+    for (idx, bid) in burst_ids.iter().enumerate() {
+        candidates.push(make_item(
+            &format!("b-{idx}-tiff"),
+            "asf.catalog",
+            &format!("{}.tiff", idx + 1),
+            map(json!({
+                "dataset": "SLC-BURST",
+                "product_family": "BURST",
+                "source_item_id": format!("ASF::SLC-BURST::{bid}"),
+                "asset_role": "primary",
+                "asset_basename": format!("{}.tiff", idx + 1),
+                "burst_asset_policy": "all",
+            })),
+            Map::new(),
+        ));
+        candidates.push(make_item(
+            &format!("b-{idx}-xml"),
+            "asf.catalog",
+            &format!("{}.xml", idx + 1),
+            map(json!({
+                "dataset": "SLC-BURST",
+                "product_family": "BURST",
+                "source_item_id": format!("ASF::SLC-BURST::{bid}"),
+                "asset_role": "metadata",
+                "asset_basename": format!("{}.xml", idx + 1),
+                "burst_asset_policy": "all",
+            })),
+            Map::new(),
+        ));
+    }
+    seed_batch_and_create_task(
+        store,
+        SeedTaskSpec {
+            task_id: "burst-legacy-backfill",
+            batch_id: "b-burst-legacy",
+            provider_id: "asf.catalog",
+            query: map(json!({ "dataset": "SLC-BURST" })),
+            candidates,
+            layout: DownloadLayout::Direct,
+            created_at: "2026-12-01T00:00:00Z",
+        },
+    );
+}
+
+#[test]
+fn reused_burst_pairs_count_until_reacquired() {
+    let db = TempDatabase::new("burst-reuse");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    seed_burst_task(&mut store);
+    for (revision, kind, id, expected) in [
+        (0, TaskStateCommandKind::MarkSkipped, "b-0-tiff", 0),
+        (1, TaskStateCommandKind::MarkSkipped, "b-0-xml", 1),
+        (2, TaskStateCommandKind::MarkSkipped, "b-1-tiff", 1),
+        (3, TaskStateCommandKind::MarkSkipped, "b-1-xml", 2),
+        (4, TaskStateCommandKind::MarkFailed, "b-2-tiff", 2),
+        (5, TaskStateCommandKind::ReacquireItems, "b-0-tiff", 1),
+    ] {
+        let request = StoreUpdateTaskRequest {
+            task_id: "burst-legacy-backfill".into(),
+            expected_revision: revision,
+            command: StoreTaskCommand {
+                kind,
+                item_ids: vec![id.into()],
+            },
+            event_id: format!("burst-{revision}"),
+            occurred_at: format!("2026-12-01T00:01:0{revision}Z"),
+        };
+        if revision == 5 {
+            store.update_task(&request).unwrap();
+        } else {
+            store.update_scheduler_runtime(&request).unwrap();
+        }
+        let restored = store.core_restore(true).unwrap();
+        assert_eq!(
+            restored.tasks[0]
+                .card_summary
+                .as_ref()
+                .unwrap()
+                .burst_completed_count,
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn orbit_overrides_parent_burst_on_create_and_cold_restore() {
+    let db = TempDatabase::new("orbit-burst");
+    let mut store = TaskStore::open(db.path()).unwrap();
+    let raw = "IW1_111436-BURST::ASSET::IW1_111436-BURST:0.tiff";
+    let file = "S1D_OPER_AUX_POEORB_OPOD_20261218T071415.EOF";
+    seed_batch_and_create_task(
+        &mut store,
+        SeedTaskSpec {
+            task_id: "orbit-burst",
+            batch_id: "orbit-batch",
+            provider_id: "sentinel1.orbit",
+            query: map(json!({"dataset":"SLC-BURST","auxiliary_kind":"AUX_POEORB"})),
+            candidates: vec![make_item(
+                "orbit-item",
+                "sentinel1.orbit",
+                raw,
+                map(
+                    json!({"dataset":"SLC-BURST","scene_id":raw,"destination":format!("/orbit/{file}")}),
+                ),
+                Map::new(),
+            )],
+            layout: DownloadLayout::Direct,
+            created_at: "2026-12-01T00:00:00Z",
+        },
+    );
+    for legacy in [false, true] {
+        if legacy {
+            drop(store);
+            let conn = Connection::open(db.path()).unwrap();
+            conn.execute("UPDATE task_snapshots SET card_summary_json = ?1", [json!({"schema_version":1,"is_burst_task":true,"burst_logical_count":1,"burst_completed_count":1,"single_scene_name":raw}).to_string()]).unwrap();
+            drop(conn);
+            store = TaskStore::open(db.path()).unwrap();
+        }
+        let restored = store.core_restore(true).unwrap();
+        let cs = restored.tasks[0].card_summary.as_ref().unwrap();
+        assert!(!cs.is_burst_task);
+        assert_eq!(cs.burst_logical_count, None);
+        assert_eq!(cs.single_scene_name.as_deref(), Some(file));
+    }
 }
