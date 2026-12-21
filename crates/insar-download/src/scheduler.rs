@@ -737,6 +737,11 @@ pub struct NisarExecutionPlanFreezeAuthority {
 }
 
 impl NisarExecutionPlanFreezeAuthority {
+    /// True once the scheduler coordinator is stopping/shutting down.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.coordinator_stopping.load(Ordering::SeqCst)
+    }
+
     /// Downloader D3: reads the ledger row of a planned destination and the
     /// item's earlier local reuse decision; a pause or cancellation stops it.
     pub(crate) fn load_local_reuse(
@@ -3039,6 +3044,15 @@ fn coordinate(
                                     cached_snapshot,
                                     updated_runtime,
                                 ) {
+                                let other_bhoonidhi_active =
+                                    if is_bhoonidhi_task_snapshot(&updated_task.snapshot) {
+                                        count_other_active_bhoonidhi_items(
+                                            &store,
+                                            &updated_task.snapshot.task_id,
+                                        )
+                                    } else {
+                                        0
+                                    };
                                 schedule_stored_task(
                                     &mut store,
                                     updated_task,
@@ -3053,6 +3067,7 @@ fn coordinate(
                                     &orbit_gate,
                                     orbit_clock.now_utc_seconds(),
                                     &mut tail_retries,
+                                    other_bhoonidhi_active,
                                 );
                                 true
                             } else {
@@ -4073,8 +4088,22 @@ fn schedule(
     // Item 49: drop tail-retry entries whose task left the schedulable set or
     // whose item settled or was user-held; a user retry starts clean.
     tail_retries.reconcile(store, &stored);
+    // Cross-task Bhoonidhi serialization gate: count active items across ALL
+    // Bhoonidhi tasks so two separate S-Band tasks never run concurrent HDF5
+    // Range discovery streams against APISIX.
+    let mut bhoonidhi_active_total: usize = stored
+        .iter()
+        .filter(|t| is_bhoonidhi_task_snapshot(&t.snapshot))
+        .map(|t| t.runtime.active_item_ids.len())
+        .sum();
     for stored_task in stored {
-        schedule_stored_task(
+        let task_is_bhoonidhi = is_bhoonidhi_task_snapshot(&stored_task.snapshot);
+        let other_bhoonidhi_active = if task_is_bhoonidhi {
+            bhoonidhi_active_total.saturating_sub(stored_task.runtime.active_item_ids.len())
+        } else {
+            0
+        };
+        let newly_activated = schedule_stored_task(
             store,
             stored_task,
             worker,
@@ -4088,7 +4117,11 @@ fn schedule(
             orbit_gate,
             orbit_now,
             tail_retries,
+            other_bhoonidhi_active,
         );
+        if task_is_bhoonidhi {
+            bhoonidhi_active_total = bhoonidhi_active_total.saturating_add(newly_activated);
+        }
     }
 }
 
@@ -4115,9 +4148,43 @@ fn commit_local_scan_report(
     released
 }
 
+fn is_bhoonidhi_task_snapshot(task: &insar_core::FrozenTaskSnapshot) -> bool {
+    task.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
+        || task
+            .candidates
+            .iter()
+            .any(|item| item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID)
+}
+
+fn count_other_active_bhoonidhi_items(store: &TaskStore, exclude_task_id: &str) -> usize {
+    match store.load_scheduler_tasks() {
+        Ok(tasks) => tasks
+            .iter()
+            .filter(|t| {
+                t.snapshot.task_id != exclude_task_id && is_bhoonidhi_task_snapshot(&t.snapshot)
+            })
+            .map(|t| t.runtime.active_item_ids.len())
+            .sum(),
+        Err(_) => 1,
+    }
+}
+
+#[cfg(test)]
 fn effective_base_concurrency(is_bhoonidhi_task: bool, raw_ceiling: u64) -> u64 {
+    effective_bhoonidhi_base_concurrency(is_bhoonidhi_task, raw_ceiling, 0)
+}
+
+fn effective_bhoonidhi_base_concurrency(
+    is_bhoonidhi_task: bool,
+    raw_ceiling: u64,
+    other_bhoonidhi_active: usize,
+) -> u64 {
     if is_bhoonidhi_task {
-        raw_ceiling.min(1)
+        if other_bhoonidhi_active > 0 {
+            0
+        } else {
+            raw_ceiling.min(1)
+        }
     } else {
         raw_ceiling
     }
@@ -4169,15 +4236,20 @@ fn schedule_stored_task(
     orbit_gate: &OrbitRecheckGate,
     orbit_now: u64,
     tail_retries: &mut TailRetryBookkeeping,
-) {
+    other_bhoonidhi_active: usize,
+) -> usize {
     let runtime = stored_task.runtime;
     let task = stored_task.snapshot;
     if runtime.task_paused {
         scans.pause(&task.task_id);
-        return;
+        return 0;
     }
     if !dem_task_has_slot(&task, running, dem_limits) {
-        return;
+        return 0;
+    }
+    let is_bhoonidhi_task = is_bhoonidhi_task_snapshot(&task);
+    if is_bhoonidhi_task && other_bhoonidhi_active > 0 && runtime.active_item_ids.is_empty() {
+        return 0;
     }
     if would_open_item(&runtime, running) {
         // Before any item is opened for writing: no worker starts on a low
@@ -4185,13 +4257,13 @@ fn schedule_stored_task(
         // measurement younger than one second; otherwise one is taken outside
         // the lock and the task is scheduled again right after.
         match disk.cached_verdict(&task.task_id, &task.output_root, Instant::now()) {
-            CachedDiskVerdict::Pending => return,
+            CachedDiskVerdict::Pending => return 0,
             CachedDiskVerdict::Allow => {}
             CachedDiskVerdict::Low(reason) => {
                 if pause_for_disk_low(store, &runtime.task_id, runtime.revision, &reason) {
                     let _ = reconcile_live_controls(store, running);
                 }
-                return;
+                return 0;
             }
         }
     }
@@ -4208,11 +4280,6 @@ fn schedule_stored_task(
         );
     }
     let engine_prefs = active_transfer_engine_prefs();
-    let is_bhoonidhi_task = task.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID
-        || task
-            .candidates
-            .iter()
-            .any(|item| item.provider_id == insar_provider::catalog::BHOONIDHI_PROVIDER_ID);
     let raw_ceiling: u64 = match active_transfer_engine_prefs_override() {
         Some(prefs) => runtime
             .concurrency
@@ -4220,9 +4287,14 @@ fn schedule_stored_task(
         None => runtime.concurrency,
     };
     // Bhoonidhi APISIX strictly rate-limits concurrent HDF5 Range discovery
-    // requests; serialize Bhoonidhi tasks to 1 active scene at a time (including
-    // already-persisted tasks created with higher concurrency).
-    let base_ceiling: u64 = effective_base_concurrency(is_bhoonidhi_task, raw_ceiling);
+    // requests; serialize Bhoonidhi tasks globally to 1 active scene at a time
+    // across ALL tasks (including already-persisted tasks created with higher
+    // concurrency).
+    let base_ceiling: u64 = effective_bhoonidhi_base_concurrency(
+        is_bhoonidhi_task,
+        raw_ceiling,
+        other_bhoonidhi_active,
+    );
     let effective_concurrency: u64 = if !engine_prefs.smart_concurrency || base_ceiling <= 1 {
         base_ceiling
     } else {
@@ -4256,6 +4328,12 @@ fn schedule_stored_task(
     let capacity = usize::try_from(effective_concurrency)
         .unwrap_or(usize::MAX)
         .saturating_sub(runtime.active_item_ids.len());
+    if is_bhoonidhi_task
+        && (other_bhoonidhi_active > 0
+            || crate::asset_resolver::bhoonidhi::is_bhoonidhi_execution_permit_held())
+    {
+        return 0;
+    }
     // Downloader D3-2: only queued items the pre-scan released are claimed.
     let (claimable, scanning) = scans.claimable(
         &task,
@@ -4290,7 +4368,7 @@ fn schedule_stored_task(
         finish_backoff,
         orbit_now,
     ) {
-        return;
+        return 0;
     }
     // Item 49 claim gate: while healthy sibling work remains, a deferred
     // (pending) tail-retry item stays out of the ordinary claims; once the
@@ -4330,8 +4408,9 @@ fn schedule_stored_task(
         .take(capacity)
         .collect();
     if claims.is_empty() {
-        return;
+        return 0;
     }
+    let claim_count = claims.len();
     let request = StoreUpdateTaskRequest {
         task_id: runtime.task_id.clone(),
         expected_revision: runtime.revision,
@@ -4346,7 +4425,7 @@ fn schedule_stored_task(
         Ok(activated) => activated,
         Err(error) => {
             log_scheduler_error("activate_items", Some(&runtime.task_id), error.code());
-            return;
+            return 0;
         }
     };
     for item_id in claims {
@@ -4371,6 +4450,7 @@ fn schedule_stored_task(
             );
         }
     }
+    claim_count
 }
 
 /// Whether scheduling this task would start a worker: an active item without
@@ -5696,6 +5776,12 @@ mod tests {
         assert_eq!(effective_base_concurrency(true, 0), 0);
         assert_eq!(effective_base_concurrency(false, 4), 4);
         assert_eq!(effective_base_concurrency(false, 2), 2);
+        // Cross-task serialization: second Bhoonidhi task gets 0 slots while another is active.
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 1), 0);
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 2), 0);
+        assert_eq!(effective_bhoonidhi_base_concurrency(true, 4, 0), 1);
+        // Non-Bhoonidhi tasks remain unaffected by active Bhoonidhi work.
+        assert_eq!(effective_bhoonidhi_base_concurrency(false, 4, 1), 4);
     }
 
     #[test]

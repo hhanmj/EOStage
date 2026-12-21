@@ -565,7 +565,10 @@ import { thumbnailUrlFor } from "@/shell/api/thumbnailLogic";
 import { NisarSubsetWorkspace } from "@/components/NisarSubsetWorkspace";
 import { NisarSubsetConfirmation } from "@/components/NisarSubsetConfirmation";
 import { NisarMultiLevelSubsetModal } from "@/components/desktop/NisarMultiLevelSubsetModal";
-import { groupSamePassAdjacentFrames } from "@/lib/nisarMultiframe";
+import {
+  groupSamePassAdjacentFrames,
+  resolveCanonicalNisarGranuleId,
+} from "@/lib/nisarMultiframe";
 import { OpticalAoiClipModal } from "@/components/desktop/OpticalAoiClipModal";
 import {
   precheckOpticalAoiCoverage,
@@ -15981,7 +15984,12 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
             }
             if (
               concatAdjacentFrames !== true
-              && groupSamePassAdjacentFrames(targetSceneIds).length > 0
+              && groupSamePassAdjacentFrames(
+                session.scenes
+                  .filter((sc) => targetSceneIds.includes(sc.scene_id))
+                  .map((sc) => resolveCanonicalNisarGranuleId(sc))
+                  .filter((id) => id.length > 0),
+              ).length > 0
             ) {
               void writeNisarMultiframeManifest({
                 output_dir: cleanOut,
@@ -16013,6 +16021,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
               requests.map((req) => ({
                 url: req.url,
                 granule_id: req.scene.scene_id,
+                canonical_scene_id: req.canonicalSceneId || undefined,
                 product_level: req.productLevel,
                 band: req.band,
                 bbox_wgs84: [req.bbox.west, req.bbox.south, req.bbox.east, req.bbox.north],

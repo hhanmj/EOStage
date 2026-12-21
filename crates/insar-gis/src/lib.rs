@@ -57,15 +57,17 @@ pub use stream_ops::{
 pub use vector_ops::VectorProcessRequest;
 
 pub use runtime::{
-    apply_no_window, measure_directory_usage, NativeGisRuntimeIdentity, NativeGisRuntimeManifest,
-    RuntimeFileManifest, SubprocessScratchBudget, SubprocessScratchOutcome, SUPPORTED_GIS_DRIVERS,
+    apply_no_window, measure_directory_usage, probe_runtime_capabilities, NativeGisRuntimeIdentity,
+    NativeGisRuntimeManifest, RuntimeFileManifest, SubprocessScratchBudget,
+    SubprocessScratchOutcome, REQUIRED_EXTENDED_GIS_DRIVERS, SUPPORTED_GIS_DRIVERS,
 };
 pub use runtime_roots::{
-    has_any_runtime_component, probe_gis_runtime_libraries, probe_gis_runtime_loadable,
-    probe_gis_runtime_proj_library, resolve_lossless, runtime_id_matches_host,
-    validate_and_select_grid_root, validate_gis_runtime_dir, validate_legacy_runtime_root,
-    validate_vertical_grid_dir, validate_vertical_grid_model, RuntimeRootInputs,
-    LEGACY_APPDATA_RUNTIME_BRANDS, LEGACY_HOME_RUNTIME_BRANDS,
+    has_any_runtime_component, is_benign_os_metadata_file, is_empty_or_benign_grid_shell,
+    probe_gis_runtime_libraries, probe_gis_runtime_loadable, probe_gis_runtime_proj_library,
+    resolve_lossless, runtime_id_matches_host, validate_and_select_grid_root,
+    validate_gis_runtime_dir, validate_legacy_runtime_root, validate_vertical_grid_dir,
+    validate_vertical_grid_model, RuntimeRootInputs, LEGACY_APPDATA_RUNTIME_BRANDS,
+    LEGACY_HOME_RUNTIME_BRANDS,
 };
 pub use vector::{import_vector, normalize_geojson_polygon_rings};
 pub use vertical::{VerticalGridManifest, VerticalGridReadiness, VerticalGridRegistry};
@@ -297,7 +299,15 @@ impl NativeGisEngine {
         let root = identity.root().to_path_buf();
         let native_runtime = runtime::NativeGisRuntime::load_identity(identity)?;
         raster::verify_runtime_capabilities(&native_runtime)?;
-        let vertical_grids = vertical::VerticalGridRegistry::load(vertical_grid_root)?;
+        let primary_grid_root = vertical_grid_root.as_ref().to_path_buf();
+        let bundled_grid_root = root.join("vertical-grids");
+        let mut grid_roots = vec![primary_grid_root.clone()];
+        if bundled_grid_root != primary_grid_root
+            && bundled_grid_root.join("manifest.json").is_file()
+        {
+            grid_roots.push(bundled_grid_root);
+        }
+        let vertical_grids = vertical::VerticalGridRegistry::load_overlaid(&grid_roots)?;
         Ok(Self {
             runtime_root: Some(root),
             runtime: Some(std::sync::Arc::new(native_runtime)),

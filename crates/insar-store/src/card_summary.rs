@@ -976,15 +976,30 @@ fn parse_nisar_granule_filename(raw: &str) -> ParsedNisarFilename {
                 && parts[7].bytes().all(|b| b.is_ascii_digit())
                 && parts[8].split('.').next().unwrap_or(parts[8]).len() == 3
             {
+                let (freq, pol) = if parts.len() >= 11
+                    && parts[9].len() == 4
+                    && parts[9].bytes().all(|b| b.is_ascii_digit())
+                {
+                    let pol_raw = parts[10].split('.').next().unwrap_or(parts[10]);
+                    if (pol_raw.len() == 2 || pol_raw.len() == 4)
+                        && pol_raw.bytes().all(|b| b.is_ascii_alphabetic())
+                    {
+                        decode_nisar_pol_code(pol_raw)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
                 return ParsedNisarFilename {
-                    freq: None,
-                    pol: None,
+                    freq,
+                    pol,
                     orbit: Some(if parts[6] == "A" {
                         "ascending"
                     } else {
                         "descending"
                     }),
-                    track: json_pos_int_str(Some(&Value::String(parts[7].to_owned()))),
+                    track: json_pos_int_str(Some(&Value::String(parts[5].to_owned()))),
                 };
             }
         }
@@ -3734,6 +3749,61 @@ mod tests {
         let bands = summary.optical_bands.as_ref().unwrap();
         assert_eq!(bands.values.len(), 12);
         assert_eq!(bands.total_unique_count, 14);
+    }
+
+    #[test]
+    fn sband_compact_pol_concat_and_gunw_pair_summarize_accurately() {
+        // S-Band L1 RSLC compact-pol CRNA _CONCAT_SUBSET.h5 stitch badge parity.
+        let mut rslc_meta = Map::new();
+        rslc_meta.insert(
+            "output_filename".to_owned(),
+            json!("NISAR_S1_PR_RSLC_032_077_D_F074-075_3700_CRNA_A_20261005T131450_20261005T131559_P00500_M_F_I_001_CONCAT_SUBSET.h5"),
+        );
+        let rslc_item = sample_item(
+            "ssar-concat-1",
+            "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001",
+            rslc_meta,
+        );
+        let mut q = Map::new();
+        q.insert("concat_adjacent_rslc_frames".to_owned(), json!(true));
+        let ids = vec!["ssar-concat-1".to_owned()];
+        let summary = compute_task_card_summary(&TaskCardSummaryContext {
+            task_id: "t-ssar-concat",
+            batch_id: "b-ssar-concat",
+            provider_id: "isro.nrsc.bhoonidhi",
+            dataset_id: Some("NISAR_SSAR_RSLC"),
+            task_type: Some("nisar_rslc_subset"),
+            status: Some(&TaskLifecycleStatus::Completed),
+            selected_item_ids: &ids,
+            selected_products: &[rslc_item],
+            completed_item_ids: Some(&ids),
+            skipped_item_ids: &[],
+            query: &q,
+            operation: None,
+            destinations_by_item: &HashMap::new(),
+            dem_deliverables_by_item: &HashMap::new(),
+            synthesis_events: &[],
+        });
+        let stitch = summary.stitch_outcome.as_ref().expect("stitch outcome");
+        assert_eq!(stitch.mode, TaskCardSummaryStitchMode::RslcConcat);
+        assert!(stitch.has_canonical_output);
+        assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+        assert_eq!(stitch.frame_span.as_deref(), Some("F074-075"));
+        let nisar_bands = summary.nisar_bands.as_ref().expect("nisar bands summary");
+        assert_eq!(nisar_bands.values, vec!["S-Band".to_owned()]);
+        let nisar_pols = summary
+            .nisar_polarizations
+            .as_ref()
+            .expect("nisar polarizations summary");
+        assert!(nisar_pols.values.iter().any(|p| p.contains("RH")));
+
+        // Live Bhoonidhi S2 GUNW CR pair filename decodes track 092 (not frame 070) and RH+RV.
+        let parsed = parse_nisar_granule_filename(
+            "NISAR_S2_PR_GUNW_037_092_D_070_038_2500_CR_20261205T141053_20261205T141130_20261217T141054_20261217T141131_P00500_M_F_I_001_MOSAIC_SUBSET.h5",
+        );
+        assert_eq!(parsed.track.as_deref(), Some("92"));
+        assert_eq!(parsed.orbit, Some("descending"));
+        assert_eq!(parsed.pol.as_deref(), Some("RH+RV"));
     }
 
     #[test]

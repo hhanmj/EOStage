@@ -1161,3 +1161,129 @@ test("Item 102: non-RSLC L1 adjacent same-pass frames (RIFG) keep pass-grouped b
   assert.ok(view.queryByTestId("nisar-multiframe-l2-card") === null);
   assert.ok(view.getByText(/F073\+F074/) !== null);
 });
+
+test("Item 112: Bhoonidhi S-Band scenes with wrapper/nested canonical IDs activate concat toggle and flag ambiguous duplicates", () => {
+  const s74 =
+    "NISAR_S1_PR_RSLC_032_077_D_074_3700_CRNA_A_20261005T131450_20261005T131527_P00500_M_F_I_001";
+  const s75 =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00500_M_F_I_001";
+  const s75Conflict =
+    "NISAR_S1_PR_RSLC_032_077_D_075_3700_CRNA_A_20261005T131523_20261005T131559_P00501_M_F_I_001";
+
+  const wrappedA = makeNisarScene(1);
+  wrappedA.scene_id = "bhoonidhi-item-074";
+  wrappedA.product_id = "opaque-074";
+  wrappedA.native_metadata = { properties: { ID: `bhoonidhi:${s74}` } };
+
+  const wrappedB = makeNisarScene(2);
+  wrappedB.scene_id = "bhoonidhi-item-075";
+  wrappedB.product_id = `isro.nrsc.bhoonidhi/${s75}.h5`;
+  wrappedB.native_metadata = {};
+
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[wrappedA, wrappedB]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(view.getByTestId("nisar-multiframe-rslc-concat-toggle") !== null);
+  assert.ok(view.queryByTestId("nisar-multiframe-ambiguous-warning") === null);
+  view.unmount();
+
+  // Adding a conflicting duplicate version on frame 75 suppresses concat toggle and shows warning.
+  const wrappedBConflict = makeNisarScene(3);
+  wrappedBConflict.scene_id = "bhoonidhi-item-075-v2";
+  wrappedBConflict.product_id = s75Conflict;
+  wrappedBConflict.native_metadata = {};
+
+  const viewConflict = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="RSLC"
+      band="S"
+      scenes={[wrappedA, wrappedB, wrappedBConflict]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(viewConflict.queryByTestId("nisar-multiframe-rslc-concat-toggle") === null);
+  assert.ok(viewConflict.getByTestId("nisar-multiframe-ambiguous-warning") !== null);
+  viewConflict.unmount();
+});
+
+test("Item 112 P1-2: L2 opaque Bhoonidhi scene_id keeps Store identity and forwards query-free canonicalSceneId", async () => {
+  const c11 =
+    "NISAR_S2_UR_GCOV_038_127_A_011_3700_DHNA_A_20261219T235311_20261219T235348_P00500_N_F_I_001";
+  const c12 =
+    "NISAR_S2_UR_GCOV_038_127_A_012_3700_DHNA_A_20261219T235344_20261219T235421_P00500_N_F_I_001";
+  const sc11 = makeNisarScene(1);
+  sc11.scene_id = "bhoonidhi-opaque-011";
+  sc11.product_id = "bhoonidhi-opaque-011";
+  sc11.native_metadata = { properties: { ID: `bhoonidhi:${c11}?token=SECRET` } };
+  sc11.assets = [
+    {
+      role: "data",
+      url: `https://bhoonidhi-api.nrsc.gov.in/download/${c11}.h5?token=SECRET`,
+      file_name: `${c11}.h5`,
+      media_type: "application/x-hdf5",
+      size_bytes: 2_000_000_000,
+    },
+  ];
+  const sc12 = makeNisarScene(2);
+  sc12.scene_id = "bhoonidhi-opaque-012";
+  sc12.product_id = "bhoonidhi-opaque-012";
+  sc12.native_metadata = { properties: { ID: c12 } };
+  sc12.assets = [
+    {
+      role: "data",
+      url: `https://bhoonidhi-api.nrsc.gov.in/download/${c12}.h5?token=SECRET`,
+      file_name: `${c12}.h5`,
+      media_type: "application/x-hdf5",
+      size_bytes: 2_000_000_000,
+    },
+  ];
+
+  let captured: {
+    mosaicAdjacentFrames?: boolean;
+    requests: Array<{ sceneId: string; canonicalSceneId?: string }>;
+  } | null = null;
+  const view = render(
+    <NisarMultiLevelSubsetModal
+      productLevel="GCOV"
+      band="S"
+      scenes={[sc11, sc12]}
+      aoiBbox={{ west: 74.0, south: 18.0, east: 76.0, north: 20.0, crs: "EPSG:4326" }}
+      aoiLabel="Deccan"
+      initialOutputRoot="/data/eostage-test-output"
+      onSubmitBackgroundBatchSubset={async (payload) => {
+        captured = {
+          mosaicAdjacentFrames: payload.mosaicAdjacentFrames,
+          requests: payload.requests.map((r) => ({
+            sceneId: r.scene.scene_id,
+            canonicalSceneId: r.canonicalSceneId,
+          })),
+        };
+        return { ok: true, queued: true };
+      }}
+      onClose={() => {}}
+      onSubmitted={() => {}}
+    />,
+  );
+  assert.ok(view.getByTestId("nisar-multiframe-mosaic-toggle") !== null);
+  fireEvent.click(view.getByTestId("nisar-multilevel-submit-btn"));
+  await waitFor(() => assert.ok(captured !== null));
+  assert.equal(captured!.mosaicAdjacentFrames, true);
+  assert.deepEqual(captured!.requests, [
+    { sceneId: "bhoonidhi-opaque-011", canonicalSceneId: c11 },
+    { sceneId: "bhoonidhi-opaque-012", canonicalSceneId: c12 },
+  ]);
+  view.unmount();
+});

@@ -207,19 +207,35 @@ def collect_unix_library_closure(
             continue
         visited_real[real_path] = staged_name
 
-        if os_tag == "macos" and otool_bin:
+        if os_tag == "macos":
+            if not otool_bin:
+                raise RuntimeError("Required tool 'otool' not found on macOS")
             proc = subprocess.run(
                 [otool_bin, "-L", str(real_path)],
                 check=False,
                 capture_output=True,
                 text=True,
             )
-            if proc.returncode == 0:
-                for dep in parse_otool_dependencies(proc.stdout, real_path):
-                    resolved = resolve_macos_dependency_path(dep, real_path, search_dirs)
-                    if resolved is not None and resolved.is_file():
-                        dep_name = os.path.basename(dep)
-                        queue.append((dep_name, resolved.resolve()))
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"otool -L failed for {real_path}: {proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            dep_lines = proc.stdout.splitlines()
+            otool_deps_text = (
+                "\n".join([dep_lines[0], *dep_lines[2:]])
+                if len(dep_lines) >= 2
+                else proc.stdout
+            )
+            for dep in parse_otool_dependencies(otool_deps_text, real_path):
+                if is_macos_system_library(dep):
+                    continue
+                resolved = resolve_macos_dependency_path(dep, real_path, search_dirs)
+                if resolved is None or not resolved.is_file():
+                    raise RuntimeError(
+                        f"Unresolved non-system macOS dependency '{dep}' referenced by {real_path}"
+                    )
+                dep_name = os.path.basename(dep)
+                queue.append((dep_name, resolved.resolve()))
         elif os_tag == "linux" and ldd_bin:
             proc = subprocess.run(
                 [ldd_bin, str(real_path)],
@@ -227,54 +243,171 @@ def collect_unix_library_closure(
                 capture_output=True,
                 text=True,
             )
-            if proc.returncode == 0:
-                for soname, resolved_str in parse_ldd_dependencies(proc.stdout):
-                    if is_linux_system_library(soname):
-                        continue
-                    resolved = Path(resolved_str)
-                    if resolved.is_file():
-                        queue.append((os.path.basename(soname), resolved.resolve()))
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ldd failed for {real_path}: {proc.stderr.strip() or proc.stdout.strip()}"
+                )
+            for soname, resolved_str in parse_ldd_dependencies(proc.stdout):
+                if is_linux_system_library(soname):
+                    continue
+                resolved = Path(resolved_str)
+                if not resolved.is_file():
+                    raise RuntimeError(
+                        f"Unresolved non-system Linux dependency '{soname}' referenced by {real_path}"
+                    )
+                queue.append((os.path.basename(soname), resolved.resolve()))
+
+    # On macOS, deduplicate aliases pointing to the same real binary (keeping
+    # root names like libgdal.dylib / libproj.dylib canonical) so only one
+    # physical copy is staged and rewrite_macos_loader_paths rewrites edges to
+    # `@loader_path/<canonical>`.
+    # On Linux, SONAME aliases (e.g. libproj.so.25) and dev links (libproj.so)
+    # legitimately resolve to the same target: preserve both dereferenced names
+    # so `ld.so` satisfies DT_NEEDED while manifest.json's library paths exist.
+    if os_tag == "macos":
+        canonical_for_real: dict[Path, str] = {
+            gdal_lib.resolve(): gdal_lib.name,
+            proj_lib.resolve(): proj_lib.name,
+        }
+        deduped: dict[str, Path] = {}
+        for staged_name, real_path in sorted(staged.items()):
+            resolved = real_path.resolve()
+            if resolved in canonical_for_real:
+                canonical_name = canonical_for_real[resolved]
+                deduped.setdefault(canonical_name, resolved)
+            else:
+                canonical_for_real[resolved] = staged_name
+                deduped[staged_name] = resolved
+        staged = deduped
 
     return staged, gdal_lib.name, proj_lib.name
 
 
-def rewrite_macos_loader_paths(lib_dir: Path, staged_names: set[str]) -> None:
+def list_macos_rpaths(lib_path: Path, otool: str) -> list[str]:
+    proc = subprocess.run(
+        [otool, "-l", str(lib_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    rpaths: list[str] = []
+    lines = proc.stdout.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "cmd LC_RPATH":
+            for j in range(i + 1, min(i + 5, len(lines))):
+                match = re.match(r"\s*path\s+(.*?)\s+\(offset\s+\d+\)", lines[j])
+                if match:
+                    rpaths.append(match.group(1))
+                    break
+    return rpaths
+
+
+def rewrite_macos_loader_paths(
+    lib_dir: Path,
+    staged_names: set[str],
+    signing_identity: str = "-",
+    alias_to_canonical: dict[str, str] | None = None,
+) -> None:
     install_name_tool = shutil.which("install_name_tool")
     codesign = shutil.which("codesign")
     otool = shutil.which("otool")
-    if not install_name_tool or not otool:
-        return
+    strip_bin = shutil.which("strip")
+    for tool_name, tool_path in (
+        ("install_name_tool", install_name_tool),
+        ("codesign", codesign),
+        ("otool", otool),
+        ("strip", strip_bin),
+    ):
+        if not tool_path:
+            raise RuntimeError(f"Required macOS relocation tool missing: {tool_name}")
 
+    assert install_name_tool and codesign and otool and strip_bin
     for lib_name in sorted(staged_names):
         lib_path = lib_dir / lib_name
         os.chmod(lib_path, 0o755)
         proc = subprocess.run(
             [otool, "-L", str(lib_path)],
-            check=False,
+            check=True,
             capture_output=True,
             text=True,
         )
-        if proc.returncode != 0:
-            continue
-        changes: list[str] = ["-id", f"@loader_path/{lib_name}"]
-        for dep in parse_otool_dependencies(proc.stdout, lib_path):
+        # Skip the LC_ID_DYLIB line (index 1) when rewriting dependencies
+        dep_lines = proc.stdout.splitlines()
+        raw_deps = (
+            parse_otool_dependencies("\n".join([dep_lines[0], *dep_lines[2:]]), lib_path)
+            if len(dep_lines) >= 2
+            else []
+        )
+        changes: list[str] = ["-id", f"@rpath/{lib_name}"]
+        for dep in raw_deps:
             if is_macos_system_library(dep):
                 continue
             dep_base = os.path.basename(dep)
-            if dep_base in staged_names and dep != f"@loader_path/{dep_base}":
-                changes.extend(["-change", dep, f"@loader_path/{dep_base}"])
-        subprocess.run(
+            if dep_base not in staged_names and alias_to_canonical:
+                dep_base = alias_to_canonical.get(dep_base, dep_base)
+            if dep_base not in staged_names:
+                raise RuntimeError(
+                    f"Unresolved non-system macOS dependency '{dep}' in staged library {lib_name}"
+                )
+            desired = f"@loader_path/{dep_base}"
+            if dep != desired:
+                changes.extend(["-change", dep, desired])
+
+        for rpath in list_macos_rpaths(lib_path, otool):
+            changes.extend(["-delete_rpath", rpath])
+
+        reloc_proc = subprocess.run(
             [install_name_tool, *changes, str(lib_path)],
             check=False,
             capture_output=True,
             text=True,
         )
-        if codesign:
-            subprocess.run(
-                [codesign, "--force", "--sign", "-", str(lib_path)],
-                check=False,
-                capture_output=True,
-                text=True,
+        if reloc_proc.returncode != 0:
+            raise RuntimeError(
+                f"install_name_tool failed for {lib_name}: "
+                f"{reloc_proc.stderr.strip() or reloc_proc.stdout.strip()}"
+            )
+
+        remaining_rpaths = list_macos_rpaths(lib_path, otool)
+        if remaining_rpaths:
+            raise RuntimeError(
+                f"Residual LC_RPATH entries left in {lib_name}: {remaining_rpaths}"
+            )
+
+        strip_proc = subprocess.run(
+            [strip_bin, "-x", str(lib_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if strip_proc.returncode != 0:
+            raise RuntimeError(
+                f"strip -x failed for {lib_name}: "
+                f"{strip_proc.stderr.strip() or strip_proc.stdout.strip()}"
+            )
+
+        sign_proc = subprocess.run(
+            [codesign, "--force", "--sign", signing_identity, str(lib_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if sign_proc.returncode != 0:
+            raise RuntimeError(
+                f"codesign failed for {lib_name}: "
+                f"{sign_proc.stderr.strip() or sign_proc.stdout.strip()}"
+            )
+
+        verify_proc = subprocess.run(
+            [codesign, "--verify", "--strict", str(lib_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if verify_proc.returncode != 0:
+            raise RuntimeError(
+                f"codesign --verify --strict failed for {lib_name}: "
+                f"{verify_proc.stderr.strip() or verify_proc.stdout.strip()}"
             )
 
 
@@ -449,7 +582,17 @@ def stage_unix_native_gis_runtime(
         os.chmod(dest_file, 0o755)
 
     if resolved_os == "macos":
-        rewrite_macos_loader_paths(lib_out, set(closure.keys()))
+        alias_to_canonical: dict[str, str] = {}
+        for staged_name, real_src in closure.items():
+            resolved_src = real_src.resolve()
+            alias_to_canonical[staged_name] = staged_name
+            alias_to_canonical[resolved_src.name] = staged_name
+            for sibling in real_src.parent.iterdir():
+                if sibling.suffix == ".dylib" and sibling.resolve() == resolved_src:
+                    alias_to_canonical[sibling.name] = staged_name
+        rewrite_macos_loader_paths(
+            lib_out, set(closure.keys()), alias_to_canonical=alias_to_canonical
+        )
     elif resolved_os == "linux":
         rewrite_linux_rpaths(lib_out, set(closure.keys()))
 
@@ -505,10 +648,11 @@ def auto_discover_unix_inputs(
     if source_root:
         candidate_roots.append(source_root)
     if os_tag == "macos":
-        for prefix in ("/opt/homebrew", "/usr/local"):
-            p = Path(prefix)
-            if p.is_dir() and p not in candidate_roots:
-                candidate_roots.append(p)
+        raise RuntimeError(
+            "Homebrew / /usr/local auto-discovery on macOS is disabled. "
+            "Use scripts/build_macos_native_gis_runtime.py for a self-contained "
+            "source build or pass explicit --gdal-lib/--proj-lib/--proj-data/--gdal-data paths."
+        )
     else:
         for prefix in ("/usr", "/usr/local"):
             p = Path(prefix)

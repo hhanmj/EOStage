@@ -6667,6 +6667,14 @@ where
 {
     let current_exe = std::env::current_exe().ok();
     let root = root.to_path_buf();
+    // Best-effort crash recovery on writable roots; try_lock avoids deadlocking
+    // when invoked from inside an active install holding RUNTIME_COMPONENT_INSTALL_LOCK.
+    if let Ok(_guard) = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .try_lock()
+    {
+        recover_interrupted_runtime_swaps_locked(&root, None);
+    }
 
     let manifest_path = root.join("components-manifest.json");
     let packaging_manifest_path = root.join("packaging/component_manifest.v3.json");
@@ -7172,6 +7180,11 @@ fn is_pe_executable_header(path: &std::path::Path) -> bool {
 pub const DEFAULT_EXTENSION_REGISTRY_URL: &str =
     "https://api.gitcode.com/api/v5/repos/hhanmj/eostage-hub/raw/registry.json";
 pub const MAX_COMPONENT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 20_000;
+const MAX_ZIP_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ZIP_TOTAL_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+static RUNTIME_COMPONENT_INSTALL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
 const MAX_REGISTRY_BYTES: u64 = 12 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -9818,8 +9831,24 @@ fn download_component_with_plan(
     if plan.allow_local_hub_fallback && !plan.file_name.is_empty() {
         let local_fallback = root.join("_hub_dist/components").join(&plan.file_name);
         if local_fallback.is_file() {
-            return std::fs::read(&local_fallback)
-                .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED: {e}"));
+            let meta = std::fs::metadata(&local_fallback)
+                .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED: {e}"))?;
+            if meta.len() > MAX_COMPONENT_BYTES {
+                return Err(
+                    "RUNTIME_COMPONENT_TOO_LARGE: 本地回退安装包体积超过 512 MiB 上限".to_string(),
+                );
+            }
+            let buf = std::fs::read(&local_fallback)
+                .map_err(|e| format!("RUNTIME_COMPONENT_FILE_READ_FAILED: {e}"))?;
+            if let Some(exp) = expected_sha {
+                let actual_sha = format!("{:x}", Sha256::digest(&buf));
+                if !actual_sha.eq_ignore_ascii_case(exp) {
+                    return Err(format!(
+                        "RUNTIME_COMPONENT_SHA256_MISMATCH: 期望 {exp}，实际 {actual_sha}"
+                    ));
+                }
+            }
+            return Ok(buf);
         }
     }
 
@@ -9829,6 +9858,70 @@ fn download_component_with_plan(
         (None, Some(f)) => f,
         (None, None) => "RUNTIME_COMPONENT_DOWNLOAD_FAILED: 未找到可用镜像地址".to_string(),
     })
+}
+
+/// Probe a staged `native-gis-runtime` directory inside an isolated child
+/// process (`--probe-gis-runtime <staged_dir>`) with scrubbed loader/GIS env
+/// vars and a bounded wall-time budget before touching live `runtime/gis`.
+fn probe_native_gis_runtime_subprocess(staged_dir: &std::path::Path) -> Result<(), String> {
+    insar_gis::validate_gis_runtime_dir(staged_dir)
+        .map_err(|err| format!("RUNTIME_COMPONENT_VERIFY_FAILED: 清单或文件闭包校验失败: {err}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("RUNTIME_COMPONENT_PROBE_FAILED: 无法定位宿主可执行文件: {err}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--probe-gis-runtime").arg(staged_dir);
+    for key in [
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_LIBRARY_PATH",
+        "GDAL_DATA",
+        "GDAL_DRIVER_PATH",
+        "PROJ_DATA",
+        "PROJ_LIB",
+        "PROJ_AUX_DB",
+        "PROJ_NETWORK",
+        "HDF5_PLUGIN_PATH",
+    ] {
+        cmd.env_remove(key);
+    }
+    let scratch_dir = staged_dir
+        .parent()
+        .unwrap_or(staged_dir)
+        .join(format!(".probe-scratch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    std::fs::create_dir_all(&scratch_dir)
+        .map_err(|err| format!("RUNTIME_COMPONENT_PROBE_FAILED: 无法创建探测临时目录: {err}"))?;
+    let budget = insar_gis::SubprocessScratchBudget {
+        max_scratch_bytes: 64 * 1024 * 1024,
+        max_scratch_files: 128,
+        timeout: std::time::Duration::from_secs(30),
+        poll_interval: std::time::Duration::from_millis(25),
+    };
+    let outcome = budget.execute_command(&mut cmd, &scratch_dir);
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+    let outcome = outcome
+        .map_err(|err| format!("RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测异常终止: {err}"))?;
+    if outcome.status_code != Some(0) {
+        let stderr = String::from_utf8_lossy(&outcome.stderr).trim().to_string();
+        return Err(format!(
+            "RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测失败 (exit={:?}): {}",
+            outcome.status_code,
+            if stderr.is_empty() {
+                "未知错误"
+            } else {
+                &stderr
+            }
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).map_err(|err| {
+        format!("RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测输出无效 JSON: {err}")
+    })?;
+    if parsed.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("RUNTIME_COMPONENT_VERIFY_FAILED: 隔离进程探测未返回 ok=true".to_string());
+    }
+    Ok(())
 }
 
 pub fn install_runtime_component(
@@ -9851,6 +9944,17 @@ pub(crate) fn install_runtime_component_at(
     root: &std::path::Path,
     request: &RuntimeComponentInstallRequest,
 ) -> Result<RuntimeComponentInstallResult, String> {
+    install_runtime_component_at_with_probe(root, request, probe_native_gis_runtime_subprocess)
+}
+
+pub(crate) fn install_runtime_component_at_with_probe<F>(
+    root: &std::path::Path,
+    request: &RuntimeComponentInstallRequest,
+    staged_gis_probe: F,
+) -> Result<RuntimeComponentInstallResult, String>
+where
+    F: Fn(&std::path::Path) -> Result<(), String>,
+{
     use sha2::{Digest, Sha256};
 
     insar_gis::RuntimeRootInputs::from_process().ensure_writable_target_not_legacy(root)?;
@@ -9883,6 +9987,11 @@ pub(crate) fn install_runtime_component_at(
                     .to_string(),
             );
         }
+    } else if component_id == "native-gis-runtime" {
+        return Err(
+            "RUNTIME_COMPONENT_SHA256_REQUIRED: 安装 Native GIS 运行时必须提供可信的 SHA-256 校验摘要"
+                .to_string(),
+        );
     }
 
     let source = request.source.trim();
@@ -9935,7 +10044,13 @@ pub(crate) fn install_runtime_component_at(
         }
     }
 
-    // 3. Stage and apply with .old backup + self-check + rollback
+    // 3. Stage and apply under the install mutex so concurrent inspections or
+    // installs can never delete or collide with an active `.staging-*` dir.
+    let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let runtime_dir = root.join("runtime");
     std::fs::create_dir_all(&runtime_dir).map_err(|e| format!("RUNTIME_DIR_CREATE_FAILED: {e}"))?;
     let staging_dir = runtime_dir.join(format!(
@@ -9949,6 +10064,11 @@ pub(crate) fn install_runtime_component_at(
     ));
     let _ = std::fs::remove_dir_all(&staging_dir);
     std::fs::create_dir_all(&staging_dir).map_err(|e| format!("STAGING_DIR_CREATE_FAILED: {e}"))?;
+
+    // Crash recovery: restore orphaned .old / .old-* backup and prune stale
+    // .staging-* dirs while preserving this install's active staging directory,
+    // even if extraction or platform validation fails below.
+    recover_interrupted_runtime_swaps_locked(root, Some(&staging_dir));
 
     let is_zip = bytes.starts_with(b"PK\x03\x04");
     if is_zip {
@@ -9981,13 +10101,14 @@ pub(crate) fn install_runtime_component_at(
             &actual_sha256,
         ),
         "native-gis-runtime" | "compat-worker" | "whitebox-cli" | "duckdb-cli" | "rustgis-cli" => {
-            install_directory_component_staged(
+            install_directory_component_staged_with_probe(
                 root,
                 component_id,
                 &bytes,
                 is_zip,
                 &staging_dir,
                 &actual_sha256,
+                &staged_gis_probe,
             )
         }
         _ => unreachable!(),
@@ -9998,18 +10119,43 @@ pub(crate) fn install_runtime_component_at(
 }
 
 fn extract_zip_safely(bytes: &[u8], dest: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+
     let cursor = std::io::Cursor::new(bytes);
     let mut archive =
         zip::ZipArchive::new(cursor).map_err(|e| format!("RUNTIME_COMPONENT_INVALID_ZIP: {e}"))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "RUNTIME_COMPONENT_ZIP_BOMB: 压缩包条目数 {} 超过上限 {MAX_ZIP_ENTRIES}",
+            archive.len()
+        ));
+    }
+
+    std::fs::create_dir_all(dest).map_err(|e| format!("RUNTIME_COMPONENT_MKDIR_FAILED: {e}"))?;
+    let canonical_dest =
+        std::fs::canonicalize(dest).map_err(|e| format!("RUNTIME_COMPONENT_MKDIR_FAILED: {e}"))?;
+    let mut total_extracted: u64 = 0;
 
     for idx in 0..archive.len() {
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| format!("RUNTIME_COMPONENT_ZIP_ENTRY_ERROR: {e}"))?;
-        let raw_name = entry
+        let raw_name_orig = entry
             .name()
             .map_err(|e| format!("RUNTIME_COMPONENT_ZIP_ENTRY_ERROR: {e}"))?
-            .replace('\\', "/");
+            .to_string();
+        if raw_name_orig.contains('\0') {
+            return Err(
+                "RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: 拒绝包含空字节的压缩包条目".to_string(),
+            );
+        }
+        let raw_name = raw_name_orig.replace('\\', "/");
+        if raw_name.starts_with('/') {
+            return Err(format!(
+                "RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: 拒绝绝对路径压缩包条目 '{raw_name}'"
+            ));
+        }
         let entry_path = std::path::Path::new(&raw_name);
         if entry_path.components().any(|c| {
             matches!(
@@ -10023,21 +10169,72 @@ fn extract_zip_safely(bytes: &[u8], dest: &std::path::Path) -> Result<(), String
                 "RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: 拒绝包含路径穿越的压缩包条目 '{raw_name}'"
             ));
         }
-        let out_path = dest.join(entry_path);
+
+        // Reject symbolic links embedded in ZIP archives.
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+        {
+            return Err(format!(
+                "RUNTIME_COMPONENT_ZIP_UNSAFE_SYMLINK: 拒绝包含符号链接的压缩包条目 '{raw_name}'"
+            ));
+        }
+
+        let out_path = canonical_dest.join(entry_path);
         if entry.is_dir() || raw_name.ends_with('/') {
             std::fs::create_dir_all(&out_path)
                 .map_err(|e| format!("RUNTIME_COMPONENT_MKDIR_FAILED: {e}"))?;
+            let can_dir = std::fs::canonicalize(&out_path)
+                .map_err(|e| format!("RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: {e}"))?;
+            if !can_dir.starts_with(&canonical_dest) {
+                return Err(format!(
+                    "RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: 压缩包目录越界 '{raw_name}'"
+                ));
+            }
         } else {
+            let declared_size = entry.size();
+            if declared_size > MAX_ZIP_SINGLE_FILE_BYTES {
+                return Err(format!(
+                    "RUNTIME_COMPONENT_ZIP_BOMB: 单文件 '{raw_name}' 声明大小超过 256 MiB 上限"
+                ));
+            }
+            let remaining_total = MAX_ZIP_TOTAL_EXTRACTED_BYTES.saturating_sub(total_extracted);
+            let file_budget = MAX_ZIP_SINGLE_FILE_BYTES.min(remaining_total);
+
             if let Some(parent) = out_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("RUNTIME_COMPONENT_MKDIR_FAILED: {e}"))?;
+                let can_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| format!("RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: {e}"))?;
+                if !can_parent.starts_with(&canonical_dest) {
+                    return Err(format!(
+                        "RUNTIME_COMPONENT_ZIP_UNSAFE_PATH: 压缩包路径越界 '{raw_name}'"
+                    ));
+                }
             }
-            {
+            if let Ok(meta) = std::fs::symlink_metadata(&out_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "RUNTIME_COMPONENT_ZIP_UNSAFE_SYMLINK: 目标路径为符号链接 '{raw_name}'"
+                    ));
+                }
+            }
+            let written = {
                 let mut out_file = std::fs::File::create(&out_path)
                     .map_err(|e| format!("RUNTIME_COMPONENT_FILE_CREATE_FAILED: {e}"))?;
-                std::io::copy(&mut entry, &mut out_file)
-                    .map_err(|e| format!("RUNTIME_COMPONENT_EXTRACT_WRITE_FAILED: {e}"))?;
+                let mut limited = (&mut entry).take(file_budget.saturating_add(1));
+                std::io::copy(&mut limited, &mut out_file)
+                    .map_err(|e| format!("RUNTIME_COMPONENT_EXTRACT_WRITE_FAILED: {e}"))?
+            };
+            if written > file_budget {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(
+                    "RUNTIME_COMPONENT_ZIP_BOMB: 解压体积超过安全上限（单文件 256 MiB / 总计 512 MiB）"
+                        .to_string(),
+                );
             }
+            total_extracted = total_extracted.saturating_add(written);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -10421,14 +10618,18 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
     Ok(())
 }
 
-fn install_directory_component_staged(
+fn install_directory_component_staged_with_probe<F>(
     root: &std::path::Path,
     component_id: &str,
     raw_bytes: &[u8],
     is_zip: bool,
     staging_dir: &std::path::Path,
     actual_sha256: &str,
-) -> Result<RuntimeComponentInstallResult, String> {
+    staged_gis_probe: &F,
+) -> Result<RuntimeComponentInstallResult, String>
+where
+    F: Fn(&std::path::Path) -> Result<(), String>,
+{
     let target_dir = match component_id {
         "native-gis-runtime" => root.join("runtime/gis"),
         "whitebox-cli" => root.join("runtime/whitebox-cli"),
@@ -10465,6 +10666,12 @@ fn install_directory_component_staged(
         ));
     };
 
+    // For native-gis-runtime, run the isolated subprocess probe against the
+    // staged directory BEFORE touching live runtime/gis (even if live is broken 0.1.0).
+    if component_id == "native-gis-runtime" {
+        staged_gis_probe(&prepared_source_dir)?;
+    }
+
     // Backup target_dir -> old_dir (if a previous .old backup is locked on Windows, use a unique backup dir)
     let _ = std::fs::remove_dir_all(&old_dir);
     let active_old_dir = if old_dir.exists() {
@@ -10494,7 +10701,18 @@ fn install_directory_component_staged(
         })?;
     }
 
-    if let Err(err) = copy_dir_recursive(&prepared_source_dir, &target_dir) {
+    // Atomic same-volume directory swap (fallback to recursive copy only on cross-device error).
+    let swap_res = match std::fs::rename(&prepared_source_dir, &target_dir) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if rename_err.raw_os_error() == Some(libc_exdev_code()) {
+                copy_dir_recursive(&prepared_source_dir, &target_dir)
+            } else {
+                Err(format!("COMPONENT_ATOMIC_SWAP_FAILED: {rename_err}"))
+            }
+        }
+    };
+    if let Err(err) = swap_res {
         let _ = std::fs::remove_dir_all(&target_dir);
         if had_old_dir {
             let _ = std::fs::rename(&active_old_dir, &target_dir);
@@ -10502,8 +10720,12 @@ fn install_directory_component_staged(
         return Err(err);
     }
 
-    // Post-install self-check via inspect_runtime_components_at (rollback on either Err or unverified)
-    let report = match inspect_runtime_components_at(root) {
+    // Post-swap verification via inspect_runtime_components_at_with_probe
+    let report = match if component_id == "native-gis-runtime" {
+        inspect_runtime_components_at_with_probe(root, |gis_dir, _| staged_gis_probe(gis_dir))
+    } else {
+        inspect_runtime_components_at(root)
+    } {
         Ok(r) => r,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&target_dir);
@@ -10543,6 +10765,17 @@ fn install_directory_component_staged(
                 "RUNTIME_COMPONENT_VERIFY_FAILED: 组件 {component_id} 安装后自检未通过，已自动回滚至先前版本"
             ))
         }
+    }
+}
+
+fn libc_exdev_code() -> i32 {
+    #[cfg(unix)]
+    {
+        libc::EXDEV
+    }
+    #[cfg(windows)]
+    {
+        17 // ERROR_NOT_SAME_DEVICE
     }
 }
 
@@ -10660,6 +10893,139 @@ fn format_uninstall_remove_error(prefix: &str, err: &std::io::Error) -> String {
         ""
     };
     format!("{prefix}: {err}{busy_hint}")
+}
+
+fn remove_benign_shell_metadata(
+    runtime_dir: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<(), String> {
+    if !dir.is_dir() || !ensure_safe_path_inside_runtime(runtime_dir, dir)? {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            remove_benign_shell_metadata(runtime_dir, &p)?;
+            let _ = std::fs::remove_dir(&p);
+        } else if meta.is_file() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if insar_gis::is_benign_os_metadata_file(&name_str)
+                && ensure_safe_path_inside_runtime(runtime_dir, &p)?
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Recover interrupted runtime component swaps on a writable non-legacy,
+/// non-bundle root: restores orphaned `<component>.old` / `<component>.old-*`
+/// directories when the live `<component>` directory is absent, and removes
+/// stale `.staging-*` / `.probe-scratch-*` directories.
+pub fn recover_interrupted_runtime_swaps(root: &std::path::Path) {
+    let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    recover_interrupted_runtime_swaps_locked(root, None);
+}
+
+fn recover_interrupted_runtime_swaps_locked(
+    root: &std::path::Path,
+    active_staging: Option<&std::path::Path>,
+) {
+    if is_inside_macos_app_bundle(root) {
+        return;
+    }
+    if insar_gis::RuntimeRootInputs::from_process()
+        .ensure_writable_target_not_legacy(root)
+        .is_err()
+    {
+        return;
+    }
+    let runtime_dir = root.join("runtime");
+    if !runtime_dir.is_dir() {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&runtime_dir) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+    }
+
+    for folder in [
+        "gis",
+        "whitebox-cli",
+        "duckdb-cli",
+        "rustgis-cli",
+        "compat-worker",
+    ] {
+        let live_dir = runtime_dir.join(folder);
+        if live_dir.exists() {
+            continue;
+        }
+        let exact_old = runtime_dir.join(format!("{folder}.old"));
+        if exact_old.is_dir()
+            && ensure_safe_path_inside_runtime(&runtime_dir, &exact_old).unwrap_or(false)
+        {
+            let _ = std::fs::rename(&exact_old, &live_dir);
+            continue;
+        }
+        let old_prefix = format!("{folder}.old-");
+        let mut candidates: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with(&old_prefix) {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                candidates.push((mtime, p));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        if let Some((_, newest_old)) = candidates.into_iter().next() {
+            if ensure_safe_path_inside_runtime(&runtime_dir, &newest_old).unwrap_or(false) {
+                let _ = std::fs::rename(&newest_old, &live_dir);
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !(name_str.starts_with(".staging-") || name_str.starts_with(".probe-scratch-")) {
+                continue;
+            }
+            let p = entry.path();
+            if active_staging.is_some_and(|active| p == active) {
+                continue;
+            }
+            if ensure_safe_path_inside_runtime(&runtime_dir, &p).unwrap_or(false) {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+        }
+    }
 }
 
 fn uninstall_vertical_grid_at_dir(
@@ -10789,6 +11155,7 @@ fn uninstall_vertical_grid_at_dir(
                     bytes_freed = bytes_freed.saturating_add(bb);
                 }
             }
+            let _ = remove_benign_shell_metadata(runtime_dir, vg_dir);
         } else if manifest_had_target {
             let encoded = serde_json::to_vec_pretty(&kept)
                 .map_err(|e| format!("RUNTIME_COMPONENT_MANIFEST_SERIALIZE_FAILED: {e}"))?;
@@ -10826,6 +11193,11 @@ pub(crate) fn uninstall_runtime_component_at(
             "RUNTIME_COMPONENT_READONLY_BUNDLE: 组件 {component_id} 位于只读应用目录内，无法卸载"
         ));
     }
+
+    let _install_guard = RUNTIME_COMPONENT_INSTALL_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let runtime_dir = root.join("runtime");
     let mut files_removed = 0usize;
@@ -15152,6 +15524,457 @@ mod extension_hub_and_component_install_tests {
             .unwrap();
         assert_eq!(rustgis_after.status, "ready");
         assert_eq!(rustgis_after.version, "0.2.1");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gis_install_requires_trusted_sha256_before_touching_disk() {
+        let root = temp_test_root("gis-require-sha256");
+        let fake_zip = root.join("gis.zip");
+        std::fs::write(&fake_zip, b"PK\x03\x04dummy").unwrap();
+
+        for missing in [None, Some("".to_string()), Some("   ".to_string())] {
+            let err = install_runtime_component_at(
+                &root,
+                &RuntimeComponentInstallRequest {
+                    component_id: "native-gis-runtime".to_string(),
+                    source: fake_zip.to_string_lossy().to_string(),
+                    expected_sha256: missing,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("RUNTIME_COMPONENT_SHA256_REQUIRED"),
+                "expected SHA256 required error, got: {err}"
+            );
+        }
+        assert!(!root.join("runtime").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_zip_safely_rejects_zip_slip_absolute_nul_and_symlink_entries() {
+        use std::io::Write;
+        let dest = temp_test_root("zip-safety-guards");
+
+        let build_zip = |name: &str, mode: Option<u32>| -> Vec<u8> {
+            let mut buf = Vec::new();
+            {
+                let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                let mut opts = zip::write::SimpleFileOptions::default();
+                if let Some(m) = mode {
+                    opts = opts.unix_permissions(m);
+                }
+                z.start_file(name, opts).unwrap();
+                z.write_all(b"payload").unwrap();
+                z.finish().unwrap();
+            }
+            buf
+        };
+
+        let traversal = build_zip("../escape.txt", None);
+        assert!(extract_zip_safely(&traversal, &dest)
+            .unwrap_err()
+            .contains("RUNTIME_COMPONENT_ZIP_UNSAFE_PATH"));
+
+        let absolute = build_zip("/etc/passwd", None);
+        assert!(extract_zip_safely(&absolute, &dest)
+            .unwrap_err()
+            .contains("RUNTIME_COMPONENT_ZIP_UNSAFE_PATH"));
+
+        let nul_name = build_zip("lib/good\0bad.dylib", None);
+        assert!(extract_zip_safely(&nul_name, &dest)
+            .unwrap_err()
+            .contains("RUNTIME_COMPONENT_ZIP_UNSAFE_PATH"));
+
+        let symlink = {
+            let mut buf = Vec::new();
+            {
+                let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+                z.add_symlink(
+                    "lib/link.dylib",
+                    "/etc/passwd",
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                z.finish().unwrap();
+            }
+            buf
+        };
+        assert!(extract_zip_safely(&symlink, &dest)
+            .unwrap_err()
+            .contains("RUNTIME_COMPONENT_ZIP_UNSAFE_SYMLINK"));
+
+        let _ = std::fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn native_gis_install_probe_failure_preserves_live_runtime_and_cleans_staging() {
+        use std::io::Write;
+        let root = temp_test_root("gis-probe-rollback");
+        let live_gis = root.join("runtime/gis");
+        std::fs::create_dir_all(&live_gis).unwrap();
+        std::fs::write(live_gis.join("legacy-0.1.0.marker"), b"old-legacy").unwrap();
+
+        let host_runtime_id = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "native-gis-gdal3.10.3-proj9.5.1-macos-aarch64-0.1.3"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "native-gis-gdal3.10.3-proj9.5.1-macos-x86_64-0.1.3"
+        } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            "native-gis-gdal3.10.3-proj9.5.1-windows-x86_64-0.1.3"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "native-gis-gdal3.10.3-proj9.5.1-linux-aarch64-0.1.3"
+        } else {
+            "native-gis-gdal3.10.3-proj9.5.1-linux-x86_64-0.1.3"
+        };
+        let (lib_gdal_rel, lib_proj_rel) = if cfg!(target_os = "windows") {
+            ("bin/gdal.dll", "bin/proj.dll")
+        } else if cfg!(target_os = "macos") {
+            ("lib/libgdal.dylib", "lib/libproj.dylib")
+        } else {
+            ("lib/libgdal.so", "lib/libproj.so")
+        };
+
+        let (zip_bytes, sha) = {
+            let mut buf = Vec::new();
+            let gdal_bytes = if cfg!(target_os = "windows") {
+                &b"MZFAKE_GDAL"[..]
+            } else {
+                &b"\xcf\xfa\xed\xfeFAKE_GDAL"[..]
+            };
+            let proj_bytes = if cfg!(target_os = "windows") {
+                &b"MZFAKE_PROJ"[..]
+            } else {
+                &b"\xcf\xfa\xed\xfeFAKE_PROJ"[..]
+            };
+            let db_bytes = b"proj-db";
+            let gdal_data = b"gdal-data";
+            let manifest = serde_json::json!({
+                "schema_version": 1,
+                "runtime_id": host_runtime_id,
+                "gdal_version": "3.10.3",
+                "proj_version": "9.5.1",
+                "gdal_library": lib_gdal_rel,
+                "proj_library": lib_proj_rel,
+                "proj_data_dir": "share/proj",
+                "gdal_data_dir": "share/gdal",
+                "proj_network": "disabled",
+                "drivers": ["GTiff", "ENVI"],
+                "files": [
+                    { "relative_path": lib_gdal_rel, "bytes": gdal_bytes.len(), "sha256": format!("{:x}", Sha256::digest(gdal_bytes)) },
+                    { "relative_path": lib_proj_rel, "bytes": proj_bytes.len(), "sha256": format!("{:x}", Sha256::digest(proj_bytes)) },
+                    { "relative_path": "share/proj/proj.db", "bytes": db_bytes.len(), "sha256": format!("{:x}", Sha256::digest(db_bytes)) },
+                    { "relative_path": "share/gdal/pcs.csv", "bytes": gdal_data.len(), "sha256": format!("{:x}", Sha256::digest(gdal_data)) }
+                ]
+            });
+            let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opt = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                (lib_gdal_rel, gdal_bytes),
+                (lib_proj_rel, proj_bytes),
+                ("share/proj/proj.db", &db_bytes[..]),
+                ("share/gdal/pcs.csv", &gdal_data[..]),
+            ] {
+                z.start_file(name, opt).unwrap();
+                z.write_all(data).unwrap();
+            }
+            z.start_file("manifest.json", opt).unwrap();
+            z.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            z.finish().unwrap();
+            let digest = format!("{:x}", Sha256::digest(&buf));
+            (buf, digest)
+        };
+        let zip_path = root.join("gis-0.1.3.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let err = install_runtime_component_at_with_probe(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "native-gis-runtime".to_string(),
+                source: zip_path.to_string_lossy().to_string(),
+                expected_sha256: Some(sha.clone()),
+            },
+            |_staged| Err("RUNTIME_COMPONENT_VERIFY_FAILED: simulated probe crash".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("simulated probe crash"), "{err}");
+        assert_eq!(
+            std::fs::read(live_gis.join("legacy-0.1.0.marker")).unwrap(),
+            b"old-legacy"
+        );
+        let runtime_entries: Vec<_> = std::fs::read_dir(root.join("runtime"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !runtime_entries.iter().any(|n| n.starts_with(".staging-")),
+            "staging dir must be cleaned up on probe failure: {runtime_entries:?}"
+        );
+
+        // Now verify atomic upgrade succeeds over the broken legacy 0.1.0 directory
+        let ok = install_runtime_component_at_with_probe(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "native-gis-runtime".to_string(),
+                source: zip_path.to_string_lossy().to_string(),
+                expected_sha256: Some(sha),
+            },
+            |dir| {
+                insar_gis::validate_gis_runtime_dir(dir)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .expect("atomic swap over broken legacy 0.1.0 should succeed");
+        assert!(ok.ok);
+        assert_eq!(ok.version, host_runtime_id);
+        assert!(!live_gis.join("legacy-0.1.0.marker").exists());
+        assert!(!root.join("runtime/gis.old").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gis_install_recovers_interrupted_swap_backup() {
+        use std::io::Write;
+        let root = temp_test_root("gis-recover-backup");
+        let old_gis = root.join("runtime/gis.old");
+        std::fs::create_dir_all(&old_gis).unwrap();
+        std::fs::write(old_gis.join("recovered.marker"), b"prev").unwrap();
+
+        let (fake_lib_rel, fake_lib_bytes): (&str, &[u8]) = if cfg!(target_os = "windows") {
+            ("bin/gdal.dll", b"MZBAD")
+        } else if cfg!(target_os = "macos") {
+            ("lib/libgdal.dylib", b"\xcf\xfa\xed\xfeBAD")
+        } else {
+            ("lib/libgdal.so", b"\x7fELFBAD")
+        };
+
+        let fake_zip = root.join("bad.zip");
+        {
+            let f = std::fs::File::create(&fake_zip).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            z.start_file(fake_lib_rel, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(fake_lib_bytes).unwrap();
+            z.finish().unwrap();
+        }
+        let sha = format!("{:x}", Sha256::digest(std::fs::read(&fake_zip).unwrap()));
+        let err = install_runtime_component_at_with_probe(
+            &root,
+            &RuntimeComponentInstallRequest {
+                component_id: "native-gis-runtime".to_string(),
+                source: fake_zip.to_string_lossy().to_string(),
+                expected_sha256: Some(sha),
+            },
+            |_| Err("probe failed".to_string()),
+        )
+        .unwrap_err();
+        assert!(err.contains("probe failed"), "unexpected error: {err}");
+        // Crash recovery must have restored runtime/gis from runtime/gis.old before probing!
+        assert_eq!(
+            std::fs::read(root.join("runtime/gis/recovered.marker")).unwrap(),
+            b"prev"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recover_interrupted_runtime_swaps_restores_old_dash_suffix_and_cleans_staging() {
+        let root = temp_test_root("gis-recover-old-dash");
+        let rt = root.join("runtime");
+        let old_dash = rt.join("gis.old-12345-99999");
+        let staging = rt.join(".staging-native-gis-runtime-123-456");
+        std::fs::create_dir_all(&old_dash).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(old_dash.join("marker.txt"), b"restored-from-old-dash").unwrap();
+        std::fs::write(staging.join("partial.tmp"), b"stale").unwrap();
+
+        recover_interrupted_runtime_swaps(&root);
+
+        assert_eq!(
+            std::fs::read(rt.join("gis/marker.txt")).unwrap(),
+            b"restored-from-old-dash"
+        );
+        assert!(!old_dash.exists());
+        assert!(!staging.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_egm2008_with_ds_store_cleans_shell_and_preserves_bundled_egm96() {
+        let root = temp_test_root("dual-grid-ds-store");
+        let gis_dir = root.join("runtime/gis");
+        let bundled_vg = gis_dir.join("vertical-grids");
+        let user_vg = root.join("runtime/vertical-grids");
+        std::fs::create_dir_all(bundled_vg.join("egm96")).unwrap();
+        std::fs::create_dir_all(user_vg.join("egm2008")).unwrap();
+
+        let egm96_bytes = b"II\x2a\x00\x08\x00\x00\x00EGM96_BUNDLED";
+        let egm2008_bytes = b"II\x2a\x00\x08\x00\x00\x00EGM2008_USER";
+        std::fs::write(bundled_vg.join("egm96/us_nga_egm96_15.tif"), egm96_bytes).unwrap();
+        std::fs::write(user_vg.join("egm2008/us_nga_egm08_25.tif"), egm2008_bytes).unwrap();
+        std::fs::write(user_vg.join(".DS_Store"), b"finder-meta").unwrap();
+        std::fs::write(user_vg.join("egm2008/.DS_Store"), b"finder-sub").unwrap();
+
+        let make_entry = |model: &str, rel: &str, bytes: &[u8]| {
+            serde_json::json!({
+                "grid_id": format!("{}-global", model.to_ascii_lowercase()),
+                "model": model,
+                "vertical_crs": if model == "EGM96" { "EPSG:5773" } else { "EPSG:3855" },
+                "target_vertical_crs": if model == "EGM96" { "EPSG:5773" } else { "EPSG:3855" },
+                "source_horizontal_crs": "EPSG:4326",
+                "source_vertical_crs": "EPSG:4979",
+                "target_horizontal_crs": "EPSG:4326",
+                "direction": "bidirectional",
+                "filename": rel,
+                "version": "fixture",
+                "source": "fixture",
+                "sha256": format!("{:x}", Sha256::digest(bytes)),
+                "expected_bytes": bytes.len(),
+                "coverage": "world",
+                "resolution": "fixture",
+                "license": "public-domain",
+                "bundled": true,
+                "production_admitted": true,
+                "applicable_transformations": [format!("{model}_TO_WGS84_ELLIPSOID")]
+            })
+        };
+
+        std::fs::write(
+            bundled_vg.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!([make_entry(
+                "EGM96",
+                "egm96/us_nga_egm96_15.tif",
+                egm96_bytes
+            )]))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            user_vg.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!([make_entry(
+                "EGM2008",
+                "egm2008/us_nga_egm08_25.tif",
+                egm2008_bytes
+            )]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Both grids load together in overlaid registry before uninstall.
+        let overlaid =
+            insar_gis::VerticalGridRegistry::load_overlaid(&[&user_vg, &bundled_vg]).unwrap();
+        assert_eq!(
+            overlaid.required_path("EGM96").unwrap(),
+            bundled_vg.join("egm96/us_nga_egm96_15.tif")
+        );
+        assert_eq!(
+            overlaid.required_path("EGM2008").unwrap(),
+            user_vg.join("egm2008/us_nga_egm08_25.tif")
+        );
+
+        // Uninstall EGM2008; leftover .DS_Store files must be cleaned so user_vg dir disappears.
+        let res = uninstall_runtime_component_at(&root, "vertical-grid-egm2008").unwrap();
+        assert!(res.ok);
+        assert!(!user_vg.exists(), "empty/.DS_Store shell should be removed");
+        assert!(bundled_vg.join("egm96/us_nga_egm96_15.tif").is_file());
+
+        // Even if a fresh .DS_Store reappears in runtime/vertical-grids, grid selection still succeeds on bundled EGM96!
+        std::fs::create_dir_all(&user_vg).unwrap();
+        std::fs::write(user_vg.join(".DS_Store"), b"finder-meta-again").unwrap();
+        let selected = insar_gis::validate_and_select_grid_root(&gis_dir, &[]).unwrap();
+        assert_eq!(selected, bundled_vg);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inspect_runtime_components_does_not_deadlock_while_install_lock_is_held() {
+        let root = temp_test_root("inspect-trylock");
+        let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let report = inspect_runtime_components_at(&root).expect("inspect must not deadlock");
+        assert!(!report.components.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_staging_dir_is_preserved_during_inspection_and_recovery() {
+        let root = temp_test_root("active-staging-preserved");
+        let rt = root.join("runtime");
+        let active_staging = rt.join(".staging-native-gis-runtime-active");
+        let stale_staging = rt.join(".staging-native-gis-runtime-stale");
+        std::fs::create_dir_all(&active_staging).unwrap();
+        std::fs::create_dir_all(&stale_staging).unwrap();
+        std::fs::write(active_staging.join("extracting.part"), b"in-flight").unwrap();
+        std::fs::write(stale_staging.join("orphan.part"), b"stale").unwrap();
+
+        // Simulate holding the install lock across ZIP extraction while a concurrent
+        // inspection runs: inspect must skip recovery and leave active_staging intact.
+        {
+            let _guard = RUNTIME_COMPONENT_INSTALL_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let report = inspect_runtime_components_at(&root)
+                .expect("concurrent inspect must succeed without deleting staging");
+            assert!(!report.components.is_empty());
+            assert!(
+                active_staging.join("extracting.part").is_file(),
+                "concurrent inspect must not delete active staging directory"
+            );
+
+            // Recovery invoked inside the install must preserve active_staging and clean stale_staging.
+            recover_interrupted_runtime_swaps_locked(&root, Some(&active_staging));
+            assert!(
+                active_staging.join("extracting.part").is_file(),
+                "in-install recovery must preserve its own active staging directory"
+            );
+            assert!(
+                !stale_staging.exists(),
+                "in-install recovery must still clean unrelated stale staging directories"
+            );
+        }
+
+        // Also confirm a concurrent thread calling recover_interrupted_runtime_swaps blocks
+        // until the lock is dropped rather than racing during extraction.
+        let root_clone = root.clone();
+        let active_clone = active_staging.clone();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let started_clone = std::sync::Arc::clone(&started);
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = std::sync::Arc::clone(&completed);
+        let handle = {
+            let guard = RUNTIME_COMPONENT_INSTALL_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let h = std::thread::spawn(move || {
+                started_clone.wait();
+                recover_interrupted_runtime_swaps(&root_clone);
+                completed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            assert!(
+                !completed.load(std::sync::atomic::Ordering::SeqCst),
+                "recover_interrupted_runtime_swaps must wait for install lock"
+            );
+            assert!(active_clone.join("extracting.part").is_file());
+            drop(guard);
+            h
+        };
+        handle.join().unwrap();
+        assert!(completed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!active_staging.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
