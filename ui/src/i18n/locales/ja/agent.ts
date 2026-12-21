@@ -170,7 +170,6 @@ export const agent: Messages["agent"] = {
     preciseOrbit: "精密軌道",
     companionOrbit: "精密軌道も同時にダウンロード",
     preciseOrbitOption: "精密軌道（Orbit / POEORB）も同時にダウンロード",
-    defaultPreciseOrbitNotice: "精密軌道はデフォルトで追加されています",
   },
   conclusion: {
     expandDetails: "詳細を展開",

@@ -56,7 +56,7 @@ function makeBurstDraft(productIds: string[], extraParams: Record<string, unknow
   });
 }
 
-test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, shows ESD warning, SBAS summary, SARscape tip, and passes reconstructSafe=true", async () => {
+test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, shows ESD warning, SBAS summary, no verbose tip, and passes reconstructSafe=true", async () => {
   setCurrentLocale("zh-CN");
   let confirmed: ConfirmedDownloadTaskDraft | null = null;
 
@@ -75,7 +75,7 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
   );
 
   const section = screen.getByTestId("confirm-s1-safe-section");
-  assert.ok(section.textContent?.includes("重构为标准 ESA .SAFE（SARscape / GAMMA / SNAP 就绪）"));
+  assert.ok(section.textContent?.includes("重构为标准 ESA .SAFE（ISCE / GAMMA / GMTSAR / SNAP / SARscape）"));
 
   const checkbox = screen.getByTestId("confirm-checkbox-s1-reconstruct-safe") as HTMLInputElement;
   assert.equal(checkbox.checked, false);
@@ -86,8 +86,7 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
   assert.equal(checkbox.checked, true);
 
   assert.ok(screen.getByTestId("confirm-s1-safe-paired-lock"));
-  assert.ok(screen.getByTestId("confirm-s1-safe-sarscape-tip").textContent?.includes("AUX_POEORB"));
-  assert.ok(screen.getByTestId("confirm-s1-safe-sarscape-tip").textContent?.includes("WGS84"));
+  assert.equal(screen.queryByTestId("confirm-s1-safe-sarscape-tip"), null);
 
   await waitFor(() => {
     assert.ok(screen.getByTestId("confirm-s1-safe-esd-warning"));
@@ -108,8 +107,8 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
 
 test("DownloadDestinationConfirmation: exact en and ja labels with zero Chinese leak", async () => {
   for (const [lang, expectedLabel] of [
-    ["en", "Reconstruct standard ESA .SAFE (SARscape / GAMMA / SNAP ready)"],
-    ["ja", "標準 ESA .SAFE を再構成（SARscape / GAMMA / SNAP 対応）"],
+    ["en", "Reconstruct standard ESA .SAFE (ISCE / GAMMA / GMTSAR / SNAP / SARscape)"],
+    ["ja", "標準 ESA .SAFE を再構成（ISCE / GAMMA / GMTSAR / SNAP / SARscape）"],
   ] as const) {
     setCurrentLocale(lang);
     const { unmount } = render(

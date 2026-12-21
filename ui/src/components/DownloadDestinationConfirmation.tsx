@@ -1136,11 +1136,6 @@ export function DownloadDestinationConfirmation({
               />
               <span>{t("panels.downloadDestination.companionOrbitOption")}</span>
             </label>
-            {state.draft.acquisition.frozenParameters.download_orbit === true && (
-              <span className="inline-block rounded-full bg-sp-surface-muted text-sp-accent px-2 py-0.5 text-xs font-medium">
-                {t("panels.downloadDestination.defaultPreciseOrbitNotice")}
-              </span>
-            )}
             <p className="text-xs text-muted-foreground break-all">
               {t("panels.downloadDestination.sarscapeDirectory", { path: state.outputRoot.replace(/[\/]+$/, "") || t("panels.downloadDestination.selectedSlcDirectory") })}
             </p>
@@ -1268,12 +1263,6 @@ export function DownloadDestinationConfirmation({
                     ))}
                   </div>
                 )}
-                <p
-                  data-testid="confirm-s1-safe-sarscape-tip"
-                  className="text-sp-text-muted leading-relaxed"
-                >
-                  {t("panels.downloadDestination.s1SafeSarscapeTip")}
-                </p>
               </div>
             )}
           </div>

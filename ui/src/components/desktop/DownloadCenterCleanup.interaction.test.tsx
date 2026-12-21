@@ -2600,7 +2600,7 @@ test("Item 89 helpers: resolveDeliveredFilePath, formatAcquisitionTimestamp, and
   assert.ok(lines[1]?.includes('"连接超时"'));
 });
 
-test("Item 89 UI: failed directory-only destination shows scene name, disables copy-all-file-paths, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
+test("Item 89 UI: failed directory-only destination shows scene name, disables copy path, and Tauri CSV export writes to destination with confirmation + open folder", async () => {
   const base = createBrowserFixtureDesktopShellBridge();
   const clipboardWrites: string[] = [];
   const originalClipboard = navigator.clipboard;
@@ -2722,7 +2722,7 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
   });
 
   try {
-    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy-all-file-paths
+    // 1. All-failed task: never displays EXT_DRIVE as filename, hides single copy-path, disables copy path
     const allFailedTask = makeParentSarTask({
       task_id: activeTaskId,
       revision: 3,
@@ -2753,13 +2753,13 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     assert.equal(imagerySection.textContent?.includes(".000000Z"), false);
     assert.ok(failedView.queryByTestId("imagery-item-timestamps-item-fail") !== null);
 
-    const copyAllBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtnDisabled.disabled, true);
-    assert.equal(copyAllBtnDisabled.textContent?.includes("复制全部文件路径"), true);
-    assert.equal(copyAllBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
+    const copyDeliveryBtnDisabled = failedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyDeliveryBtnDisabled.disabled, true);
+    assert.equal(copyDeliveryBtnDisabled.textContent, "复制路径");
+    assert.equal(copyDeliveryBtnDisabled.getAttribute("title"), "暂无已落盘文件可复制");
     cleanup();
 
-    // 2. Mixed task: single copy-path works for completed item only, copy-all copies only delivered file path, CSV export writes via desktop bridge
+    // 2. Mixed task: single copy-path works for completed item only, the list button copies only delivered file path, CSV export writes via desktop bridge
     activeTaskId = "task-mixed-89";
     let openedFolderCount = 0;
     const mixedTask = makeParentSarTask({
@@ -2802,9 +2802,9 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
     });
     assert.equal(clipboardWrites[0], "/mnt/EXT_DRIVE/NISAR_L2_PR_GSLC_OK_SUBSET.h5");
 
-    const copyAllBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtnEnabled.disabled, false);
-    fireEvent.click(copyAllBtnEnabled);
+    const copyDeliveryBtnEnabled = mixedView.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    assert.equal(copyDeliveryBtnEnabled.disabled, false);
+    fireEvent.click(copyDeliveryBtnEnabled);
     await waitFor(() => {
       assert.equal(clipboardWrites.length, 2);
     });
@@ -2852,7 +2852,7 @@ test("Item 89 UI: failed directory-only destination shows scene name, disables c
   }
 });
 
-test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
+test("Item 89 multi-page: copy path and CSV export load all pages unfiltered and abort cleanly on page-1 failure", async () => {
   const base = createBrowserFixtureDesktopShellBridge();
   const clipboardWrites: string[] = [];
   const originalClipboard = navigator.clipboard;
@@ -2994,24 +2994,24 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
     });
     assert.deepEqual(fetchedPageIndices, [0]);
 
-    // Filter down to only failed items in the list UI — task-wide Copy All Paths and CSV Export must ignore UI filter & page truncation.
+    // Filter down to only failed items in the list UI — task-wide Copy path and CSV Export must ignore UI filter & page truncation.
     const filterInput = view.getByTestId("imagery-list-search-input") as HTMLInputElement;
     fireEvent.change(filterInput, { target: { value: "NO_SUCH_FILTER_MATCH" } });
 
-    const copyAllBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
+    const copyDeliveryBtn = view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement;
     const exportCsvBtn = view.getByTestId("imagery-export-csv-btn") as HTMLButtonElement;
-    assert.equal(copyAllBtn.disabled, false);
+    assert.equal(copyDeliveryBtn.disabled, false);
     assert.equal(exportCsvBtn.disabled, false);
 
-    // 1. Copy All File Paths fetches page 1 without redundantly re-fetching page 0 and copies page 0 + page 1 concrete paths
-    fireEvent.click(copyAllBtn);
+    // 1. Copy path checks both pages and copies the output folder once
+    fireEvent.click(copyDeliveryBtn);
     await waitFor(() => {
       assert.equal(clipboardWrites.length, 1);
     });
     assert.deepEqual(fetchedPageIndices, [0, 1]);
     assert.equal(
       clipboardWrites[0],
-      "/mnt/EXT_DRIVE/NISAR_PAGE0_ITEM99.h5\n/mnt/EXT_DRIVE/NISAR_PAGE1_ITEM100.h5",
+      "/mnt/EXT_DRIVE",
     );
 
     // 2. CSV Export disables button while loading page 1, fetches page 1, and exports all 102 rows (header + 102 items)
@@ -3063,9 +3063,9 @@ test("Item 89 multi-page: copy-all-file-paths and CSV export load all pages unfi
       });
       assert.equal(exportCalls.length, prevExports);
 
-      fireEvent.click(copyAllBtn);
+      fireEvent.click(copyDeliveryBtn);
       await waitFor(() => {
-        assert.equal(copyAllBtn.disabled, false);
+        assert.equal(copyDeliveryBtn.disabled, false);
       });
       assert.equal(clipboardWrites.length, prevClipboard);
     }
@@ -3244,7 +3244,7 @@ test("Item 89 multi-page: 1000-page safety cap fails closed without copying or e
     assert.equal(maxPageRequested, 999);
     assert.equal(exportCalls.length, 0);
 
-    // Copy All File Paths also fails closed without writing partial paths to clipboard
+    // Copy path also fails closed without writing partial paths to clipboard
     fireEvent.click(view.getByTestId("imagery-copy-all-paths-btn"));
     await waitFor(() => {
       assert.equal((view.getByTestId("imagery-copy-all-paths-btn") as HTMLButtonElement).disabled, false);

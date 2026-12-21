@@ -2073,7 +2073,7 @@ export function TaskDetailView({
   const [previewItem, setPreviewItem] = useState<{ itemId: string; title: string; url: string | null } | null>(null);
   const [itemQuery, setItemQuery] = useState("");
   const [itemStatusFilter, setItemStatusFilter] = useState<"all" | "completed" | "failed">("all");
-  const [listCopyCount, setListCopyCount] = useState<number | null>(null);
+  const [deliveryPathCopied, setDeliveryPathCopied] = useState(false);
   const [pathsCopying, setPathsCopying] = useState(false);
   const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
   const [csvExporting, setCsvExporting] = useState(false);
@@ -2560,7 +2560,7 @@ export function TaskDetailView({
   );
   const hasCompletedTaskItems =
     (task.completed_items_count ?? 0) > 0 || itemCounts.completed > 0 || itemCounts.skipped > 0;
-  const canCopyAllPaths =
+  const canCopyDeliveryPath =
     loadedDeliveredPaths.length > 0 || (isPageTruncated && hasCompletedTaskItems);
 
   const loadAllTaskItems = async (
@@ -2633,8 +2633,8 @@ export function TaskDetailView({
     return { ok: true, items: collected };
   };
 
-  const handleCopyAllPaths = async () => {
-    if (!canCopyAllPaths || pathsCopying) return;
+  const handleCopyDeliveryPath = async () => {
+    if (!canCopyDeliveryPath || pathsCopying) return;
     const requestEpoch = activeTaskEpochRef.current;
     setPathsCopying(true);
     setActionError(null);
@@ -2651,10 +2651,15 @@ export function TaskDetailView({
       if (allDeliveredPaths.length === 0) return;
       const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
       if (!clipboard || typeof clipboard.writeText !== "function") return;
-      await clipboard.writeText(allDeliveredPaths.join("\n"));
+      const path = allDeliveredPaths.length === 1 ? allDeliveredPaths[0] : outputDir;
+      if (!path) {
+        setActionError(t("downloads.detail.copyFailed"));
+        return;
+      }
+      await clipboard.writeText(path);
       if (activeTaskEpochRef.current !== requestEpoch) return;
-      setListCopyCount(allDeliveredPaths.length);
-      window.setTimeout(() => setListCopyCount(null), 2000);
+      setDeliveryPathCopied(true);
+      window.setTimeout(() => setDeliveryPathCopied(false), 2000);
     } catch (err: unknown) {
       if (activeTaskEpochRef.current === requestEpoch) {
         setActionError(
@@ -3712,26 +3717,26 @@ export function TaskDetailView({
                   <button
                     type="button"
                     data-testid="imagery-copy-all-paths-btn"
-                    disabled={!canCopyAllPaths || pathsCopying}
+                    disabled={!canCopyDeliveryPath || pathsCopying}
                     aria-busy={pathsCopying}
                     title={
-                      !canCopyAllPaths
+                      !canCopyDeliveryPath
                         ? t("downloads.detail.noDeliveredFilesToCopy")
-                        : t("downloads.detail.copyAllPaths")
+                        : t("downloads.detail.copyPath")
                     }
-                    onClick={() => void handleCopyAllPaths()}
+                    onClick={() => void handleCopyDeliveryPath()}
                     className={cn(
                       "inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-canvas px-2 text-[13px] font-semibold",
-                      !canCopyAllPaths || pathsCopying
+                      !canCopyDeliveryPath || pathsCopying
                         ? "text-sp-text-muted opacity-50 cursor-not-allowed"
                         : "text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text cursor-pointer",
                     )}
                   >
                     {pathsCopying ? <Loader2 className="h-3 w-3 animate-spin" /> : <Copy className="h-3 w-3" />}
                     <span>
-                      {listCopyCount !== null
-                        ? t("downloads.detail.copiedCount", { count: listCopyCount })
-                        : t("downloads.detail.copyAllPaths")}
+                      {deliveryPathCopied
+                        ? t("downloads.detail.copied")
+                        : t("downloads.detail.copyPath")}
                     </span>
                   </button>
                   <button
