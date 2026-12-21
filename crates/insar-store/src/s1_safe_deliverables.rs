@@ -250,11 +250,23 @@ mod tests {
 
     #[test]
     fn rejects_invalid_paths_and_zero_burst_count() {
+        let valid_path = std::env::temp_dir()
+            .join("out")
+            .join("S1A_IW_SLC__1SDV.SAFE")
+            .to_string_lossy()
+            .into_owned();
+        let traversal_path = std::env::temp_dir()
+            .join("..")
+            .join("escape")
+            .join("S1A.SAFE")
+            .to_string_lossy()
+            .into_owned();
+
         let base = StoreTaskS1SafeDeliverablesRequest {
             task_id: "task-s1".to_owned(),
             occurred_at: "2026-12-20T00:00:00Z".to_owned(),
             deliverables: vec![StoreTaskS1SafeDeliverable {
-                path: "/tmp/out/S1A_IW_SLC__1SDV.SAFE".to_owned(),
+                path: valid_path,
                 group_key: "S1A:12345".to_owned(),
                 burst_count: 2,
                 subswaths: vec!["IW1".to_owned()],
@@ -283,7 +295,7 @@ mod tests {
 
         let traversal = StoreTaskS1SafeDeliverablesRequest {
             deliverables: vec![StoreTaskS1SafeDeliverable {
-                path: "/tmp/../escape/S1A.SAFE".to_owned(),
+                path: traversal_path,
                 ..base.deliverables[0].clone()
             }],
             ..base

@@ -953,3 +953,189 @@ fn archived_completed_burst_task_persists_safe_deliverables_and_keeps_history_re
         Some(safe_path.as_str())
     );
 }
+
+#[test]
+fn recovery_after_shutdown_accepts_preexisting_verified_safe_directory() {
+    use insar_download::s1_burst_safe::{
+        execute_s1_burst_safe_synthesis, prepare_s1_burst_safe_synthesis,
+    };
+
+    let dir = make_temp_dir("shutdown_recovery_valid");
+    let db_path = dir.join("store.sqlite");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b2_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135523u32, "2025-05-01T10:09:30.758273", 102.758273f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b2_tiff = output_root.join(format!("{b2_id}.tiff"));
+    let b2_xml = output_root.join(format!("{b2_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b2_tiff, 16, 8, 20);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-shutdown-race",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff, b1_xml),
+            (b2_id.clone(), b2_tiff, b2_xml),
+        ],
+    );
+
+    // Simulate shutdown occurring right after `execute_s1_burst_safe_synthesis`
+    // publishes the verified `.SAFE` directory to disk, discarding the in-memory
+    // result before `commit_s1_burst_safe_synthesis` runs.
+    let prepared = prepare_s1_burst_safe_synthesis(&store, "task-s1-safe-shutdown-race")
+        .expect("prepare should succeed")
+        .expect("task should be eligible");
+    let unpublished_commit = execute_s1_burst_safe_synthesis(&prepared, || false)
+        .expect("initial off-lock synthesis should publish .SAFE on disk");
+    assert_eq!(unpublished_commit.outcome.deliverables.len(), 1);
+    let published_safe_path = unpublished_commit.outcome.deliverables[0].path.clone();
+    assert!(Path::new(&published_safe_path).is_dir());
+    assert!(
+        !store
+            .has_s1_burst_safe_synthesis_event("task-s1-safe-shutdown-race")
+            .unwrap(),
+        "no synthesis event should be committed before simulated shutdown"
+    );
+
+    // Restart recovery reruns synthesis against the same output_root where the
+    // deterministic `.SAFE` directory already exists; it must verify and adopt
+    // the valid directory instead of failing with OutputAlreadyExists.
+    let recovered = maybe_synthesize_completed_burst_task(&mut store, "task-s1-safe-shutdown-race")
+        .expect("recovery synthesis should succeed")
+        .expect("recovery synthesis should produce outcome");
+    assert!(
+        recovered.fallback_groups.is_empty(),
+        "valid pre-existing .SAFE must not fall back: {:?}",
+        recovered.fallback_groups
+    );
+    assert_eq!(recovered.deliverables.len(), 1);
+    assert_eq!(recovered.deliverables[0].path, published_safe_path);
+    assert_eq!(recovered.deliverables[0].burst_count, 2);
+
+    let restore = store.core_restore(true).expect("core restore");
+    let stitch = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-shutdown-race")
+        .and_then(|t| t.card_summary.as_ref())
+        .and_then(|cs| cs.stitch_outcome.as_ref())
+        .expect("stitch_outcome must exist after recovery");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::Stitched);
+    assert!(stitch.has_canonical_output);
+}
+
+#[test]
+fn recovery_after_shutdown_fails_closed_on_corrupted_preexisting_safe_directory() {
+    use insar_download::s1_burst_safe::{
+        execute_s1_burst_safe_synthesis, prepare_s1_burst_safe_synthesis,
+    };
+
+    let dir = make_temp_dir("shutdown_recovery_corrupt");
+    let db_path = dir.join("store.sqlite");
+    let output_root = dir.join("out");
+    fs::create_dir_all(&output_root).unwrap();
+
+    let b1_id = "S1A_135522_IW1_20250501T100928_VV_E764-BURST".to_owned();
+    let b2_id = "S1A_135523_IW1_20250501T100931_VV_E764-BURST".to_owned();
+    let specs = [
+        (135522u32, "2025-05-01T10:09:28.000000", 100.0f64),
+        (135523u32, "2025-05-01T10:09:30.758273", 102.758273f64),
+    ];
+    let xml = build_asf_burst_xml(
+        Platform::S1A,
+        Subswath::IW1,
+        Polarization::VV,
+        &specs,
+        8,
+        16,
+    );
+
+    let b1_tiff = output_root.join(format!("{b1_id}.tiff"));
+    let b1_xml = output_root.join(format!("{b1_id}.xml"));
+    let b2_tiff = output_root.join(format!("{b2_id}.tiff"));
+    let b2_xml = output_root.join(format!("{b2_id}.xml"));
+    write_cint16_tiff(&b1_tiff, 16, 8, 10);
+    write_cint16_tiff(&b2_tiff, 16, 8, 20);
+    fs::write(&b1_xml, &xml).unwrap();
+    fs::write(&b2_xml, &xml).unwrap();
+
+    let mut store = TaskStore::open(&db_path).expect("open store");
+    setup_completed_burst_task(
+        &mut store,
+        "task-s1-safe-corrupt-existing",
+        &output_root,
+        &[
+            (b1_id.clone(), b1_tiff, b1_xml),
+            (b2_id.clone(), b2_tiff, b2_xml),
+        ],
+    );
+
+    let prepared = prepare_s1_burst_safe_synthesis(&store, "task-s1-safe-corrupt-existing")
+        .expect("prepare should succeed")
+        .expect("task should be eligible");
+    let unpublished_commit = execute_s1_burst_safe_synthesis(&prepared, || false)
+        .expect("initial off-lock synthesis should publish .SAFE on disk");
+    let safe_dir = PathBuf::from(&unpublished_commit.outcome.deliverables[0].path);
+
+    // Corrupt a measurement TIFF byte inside the pre-existing `.SAFE` directory.
+    let measurement_tiff = fs::read_dir(safe_dir.join("measurement"))
+        .expect("read measurement dir")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("tiff"))
+        .expect("measurement tiff must exist");
+    let mut bytes = fs::read(&measurement_tiff).expect("read measurement tiff");
+    assert!(!bytes.is_empty());
+    let last_idx = bytes.len() - 1;
+    bytes[last_idx] ^= 0xFF;
+    fs::write(&measurement_tiff, &bytes).expect("write corrupted measurement tiff");
+
+    // Recovery must fail closed (never adopt a corrupted `.SAFE` directory).
+    let recovered =
+        maybe_synthesize_completed_burst_task(&mut store, "task-s1-safe-corrupt-existing")
+            .expect("recovery synthesis call should succeed")
+            .expect("recovery synthesis should produce fallback outcome");
+    assert!(
+        recovered.deliverables.is_empty(),
+        "corrupted pre-existing .SAFE must never be recorded as a deliverable"
+    );
+    assert_eq!(recovered.fallback_groups.len(), 1);
+    assert_eq!(
+        recovered.fallback_groups[0].1,
+        "S1_BURST_SAFE_VERIFY_FAILED"
+    );
+
+    let restore = store.core_restore(true).expect("core restore");
+    let stitch = restore
+        .tasks
+        .iter()
+        .find(|t| t.task_id == "task-s1-safe-corrupt-existing")
+        .and_then(|t| t.card_summary.as_ref())
+        .and_then(|cs| cs.stitch_outcome.as_ref())
+        .expect("stitch_outcome must exist");
+    assert_eq!(stitch.mode, TaskCardSummaryStitchMode::S1BurstSafe);
+    assert_eq!(stitch.status, TaskCardSummaryStitchStatus::FallbackSeparate);
+    assert!(!stitch.has_canonical_output);
+}

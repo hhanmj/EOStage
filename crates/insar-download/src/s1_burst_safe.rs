@@ -278,13 +278,38 @@ where
         }
         let group_key = format!("{}:{mission_data_take_id:06}", platform.as_str());
         let assembly_result = plan_burst_topology(bursts, &planner_options).and_then(|plan| {
-            let report = assemble_safe_product(&plan, &prepared.output_root, &assemble_options)?;
-            verify_safe_directory(&report.safe_dir)?;
-            Ok((plan, report))
+            let safe_dir =
+                match assemble_safe_product(&plan, &prepared.output_root, &assemble_options) {
+                    Ok(report) => {
+                        verify_safe_directory(&report.safe_dir)?;
+                        report.safe_dir
+                    }
+                    Err(S1SafeError::OutputAlreadyExists { path }) => {
+                        // Recovery after a shutdown/crash that occurred after an
+                        // atomic `.SAFE` publish but before Store commit: verify
+                        // the existing directory on disk fail-closed before
+                        // accepting it as the canonical deliverable.
+                        let existing_dir = PathBuf::from(&path);
+                        let is_real_dir = std::fs::symlink_metadata(&existing_dir)
+                            .map(|meta| meta.file_type().is_dir())
+                            .unwrap_or(false);
+                        if !is_real_dir {
+                            return Err(S1SafeError::VerificationFailed {
+                                reason: format!(
+                                "pre-existing SAFE output path is not a regular directory: {path}"
+                            ),
+                            });
+                        }
+                        verify_safe_directory(&existing_dir)?;
+                        existing_dir
+                    }
+                    Err(err) => return Err(err),
+                };
+            Ok((plan, safe_dir))
         });
 
         match assembly_result {
-            Ok((plan, report)) => {
+            Ok((plan, safe_dir)) => {
                 let mut subswaths = BTreeSet::new();
                 let mut polarizations = BTreeSet::new();
                 let mut burst_count = 0u64;
@@ -294,7 +319,7 @@ where
                     burst_count = burst_count.saturating_add(group.bursts.len() as u64);
                 }
                 deliverables.push(StoreTaskS1SafeDeliverable {
-                    path: report.safe_dir.to_string_lossy().into_owned(),
+                    path: safe_dir.to_string_lossy().into_owned(),
                     group_key: group_key.clone(),
                     burst_count: burst_count.max(1),
                     subswaths: subswaths.into_iter().collect(),

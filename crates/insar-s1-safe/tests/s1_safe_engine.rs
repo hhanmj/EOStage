@@ -447,9 +447,12 @@ fn parses_canonical_burst_ids_for_all_s1_platforms() {
 
 #[test]
 fn validates_asset_pairs_fail_closed() {
+    let base = std::env::temp_dir();
     let valid = vec![
-        PathBuf::from("/tmp/S1_053833_IW1_20261128T111436_VV_D20B-BURST/0.tiff"),
-        PathBuf::from("/tmp/S1_053833_IW1_20261128T111436_VV_D20B-BURST/0.xml"),
+        base.join("S1_053833_IW1_20261128T111436_VV_D20B-BURST")
+            .join("0.tiff"),
+        base.join("S1_053833_IW1_20261128T111436_VV_D20B-BURST")
+            .join("0.xml"),
     ];
     let pairs = validate_asset_pairs(&valid).expect("valid pair");
     assert_eq!(pairs.len(), 1);
@@ -458,22 +461,22 @@ fn validates_asset_pairs_fail_closed() {
         Some("S1_053833_IW1_20261128T111436_VV_D20B-BURST")
     );
 
-    let orphan_tiff = vec![PathBuf::from("/tmp/a/0.tiff")];
+    let orphan_tiff = vec![base.join("a").join("0.tiff")];
     assert!(matches!(
         validate_asset_pairs(&orphan_tiff),
         Err(S1SafeError::InvalidAssetPair { .. })
     ));
 
-    let orphan_xml = vec![PathBuf::from("/tmp/a/0.xml")];
+    let orphan_xml = vec![base.join("a").join("0.xml")];
     assert!(matches!(
         validate_asset_pairs(&orphan_xml),
         Err(S1SafeError::InvalidAssetPair { .. })
     ));
 
     let dup_tiff = vec![
-        PathBuf::from("/tmp/a/0.tiff"),
-        PathBuf::from("/tmp/a/0.tif"),
-        PathBuf::from("/tmp/a/0.xml"),
+        base.join("a").join("0.tiff"),
+        base.join("a").join("0.tif"),
+        base.join("a").join("0.xml"),
     ];
     assert!(matches!(
         validate_asset_pairs(&dup_tiff),
