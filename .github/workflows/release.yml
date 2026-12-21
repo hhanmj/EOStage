@@ -502,15 +502,72 @@ jobs:
               check=True,
           )
 
+          sha_by_name = {}
+          for line in lines:
+              digest, fname = line.split("  ", 1)
+              sha_by_name[fname] = digest
+
+          if sha_by_name.get(win_name) is None or sha_by_name.get(mac_name) is None:
+              sys.exit("Combined SHA256SUMS.txt is missing expected Windows or macOS entry")
+
+          # Derive a deterministic UTC timestamp from the checked-out commit.
+          commit_ts = subprocess.run(
+              ["git", "show", "-s", "--format=%cI", "HEAD"],
+              check=True,
+              capture_output=True,
+              text=True,
+              encoding="utf-8",
+          ).stdout.strip()
+          from datetime import datetime, timezone
+          published_at = (
+              datetime.fromisoformat(commit_ts.replace("Z", "+00:00"))
+              .astimezone(timezone.utc)
+              .strftime("%Y-%m-%dT%H:%M:%SZ")
+          )
+
+          manifest = {
+              "schema_version": 1,
+              "version": version,
+              "tag_name": target_tag or expected_tag,
+              "published_at": published_at,
+              "assets": {
+                  "windows_x64": {
+                      "name": win_name,
+                      "size": win_dst.stat().st_size,
+                      "sha256": sha_by_name[win_name],
+                  },
+                  "macos_aarch64": {
+                      "name": mac_name,
+                      "size": mac_dst.stat().st_size,
+                      "sha256": sha_by_name[mac_name],
+                  },
+              },
+          }
+          manifest_bytes = (
+              json.dumps(manifest, indent=2, ensure_ascii=True, sort_keys=False) + "\n"
+          ).encode("utf-8")
+          manifest_path = bundle_dir / "latest-release.json"
+          manifest_path.write_bytes(manifest_bytes)
+
+          parsed_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          if (
+              parsed_manifest["assets"]["windows_x64"]["sha256"] != sha_by_name[win_name]
+              or parsed_manifest["assets"]["macos_aarch64"]["sha256"] != sha_by_name[mac_name]
+          ):
+              sys.exit("latest-release.json SHA-256 verification failed against SHA256SUMS.txt")
+
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_fh:
               env_fh.write(f"EOSTAGE_VERSION={version}\n")
               env_fh.write(f"EOSTAGE_TARGET_TAG={target_tag}\n")
               env_fh.write(f"EOSTAGE_WIN_EXE={win_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_MAC_DMG={mac_dst.as_posix()}\n")
               env_fh.write(f"EOSTAGE_COMBINED_SHA256={combined_path.as_posix()}\n")
+              env_fh.write(f"EOSTAGE_LATEST_MANIFEST={manifest_path.as_posix()}\n")
 
           print("Combined SHA256SUMS.txt:")
           print(combined_bytes.decode("utf-8"), end="")
+          print("Generated latest-release.json:")
+          print(manifest_bytes.decode("utf-8"), end="")
           PY
 
       - name: Upload combined release bundle artifact
@@ -521,6 +578,7 @@ jobs:
             ${{ env.EOSTAGE_WIN_EXE }}
             ${{ env.EOSTAGE_MAC_DMG }}
             ${{ env.EOSTAGE_COMBINED_SHA256 }}
+            ${{ env.EOSTAGE_LATEST_MANIFEST }}
           if-no-files-found: error
           retention-days: 7
 
@@ -535,6 +593,7 @@ jobs:
           WIN_EXE: ${{ env.EOSTAGE_WIN_EXE }}
           MAC_DMG: ${{ env.EOSTAGE_MAC_DMG }}
           COMBINED_SHA256: ${{ env.EOSTAGE_COMBINED_SHA256 }}
+          LATEST_MANIFEST: ${{ env.EOSTAGE_LATEST_MANIFEST }}
         run: |
           set -euo pipefail
           if [ -z "$TARGET_TAG" ] || [ "$TARGET_TAG" != "v${EXPECTED_VERSION}" ]; then
@@ -662,7 +721,8 @@ jobs:
             gh release upload "$TARGET_TAG" --clobber \
               "$WIN_EXE" \
               "$MAC_DMG" \
-              "$COMBINED_SHA256"
+              "$COMBINED_SHA256" \
+              "$LATEST_MANIFEST"
             gh release edit "$TARGET_TAG" \
               --draft \
               --title "EOStage ${EXPECTED_VERSION}" \
@@ -687,7 +747,8 @@ jobs:
             gh release create "${CREATE_ARGS[@]}" \
               "$WIN_EXE" \
               "$MAC_DMG" \
-              "$COMBINED_SHA256"
+              "$COMBINED_SHA256" \
+              "$LATEST_MANIFEST"
           fi
 
           FINAL_IS_DRAFT="$(gh release view "$TARGET_TAG" --json isDraft --jq '.isDraft')"

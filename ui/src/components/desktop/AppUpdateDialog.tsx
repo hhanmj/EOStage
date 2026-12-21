@@ -15,13 +15,18 @@ import {
   computeUpdateDownloadPercent,
   createUpdateAttemptId,
   formatReleaseDate,
+  formatUpdateMirrorLabel,
   formatUpdateProgressReadout,
+  formatUpdateSwitchNotice,
   formatVersionDisplay,
   isUpdateCancelledError,
   isUpdateStalledError,
+  mergeUpdateProgressEvent,
   normalizeVersionTag,
   readAutoUpdateEnabled,
   resolveInstallSuccessMessage,
+  resolveManualDownloadLinks,
+  shouldAcceptUpdateProgressEvent,
   subscribeAutoUpdatePreferenceChanged,
   writeAutoUpdateEnabled,
 } from "@/shell/api/appUpdateUi";
@@ -53,6 +58,7 @@ export interface AppUpdateDialogProps {
 // Fallback version-scoped single-flight state when AppUpdateDialog is rendered standalone without controlled props.
 let standaloneDownloadingVersion: string | null = null;
 let standaloneDownloadingAttemptId: string | null = null;
+let standaloneDownloadProgressSeq = 0;
 let standaloneDownloadProgress: AppUpdateDownloadProgress | null = null;
 let standaloneDownloadGen = 0;
 let standaloneExitingForUpdate = false;
@@ -211,16 +217,20 @@ export function AppUpdateDialog({
     return subscribeDesktopHostEvent<AppUpdateDownloadProgress>(
       "app-update:download-progress",
       (payload) => {
-        if (!payload || !standaloneDownloadingVersion) return;
-        if (normalizeVersionTag(payload.version) !== standaloneDownloadingVersion) return;
         if (
-          standaloneDownloadingAttemptId &&
-          payload.attempt_id &&
-          payload.attempt_id !== standaloneDownloadingAttemptId
+          !shouldAcceptUpdateProgressEvent(
+            payload,
+            standaloneDownloadProgressSeq,
+            standaloneDownloadingVersion,
+            standaloneDownloadingAttemptId
+          )
         ) {
           return;
         }
-        standaloneDownloadProgress = payload;
+        if (typeof payload.sequence === "number" && payload.sequence > 0) {
+          standaloneDownloadProgressSeq = payload.sequence;
+        }
+        standaloneDownloadProgress = mergeUpdateProgressEvent(standaloneDownloadProgress, payload);
         notifyStandaloneStateListeners();
       }
     );
@@ -269,6 +279,9 @@ export function AppUpdateDialog({
   const releaseDateText = formatReleaseDate(activeSnapshot.published_at, locale);
   const progressPercent = computeUpdateDownloadPercent(effectiveProgress);
   const progressReadout = formatUpdateProgressReadout(effectiveProgress, t);
+  const mirrorLabel = formatUpdateMirrorLabel(effectiveProgress?.mirror, t);
+  const mirrorSwitchNotice = formatUpdateSwitchNotice(effectiveProgress, t);
+  const manualLinks = resolveManualDownloadLinks(activeSnapshot);
   const canStartInApp = canInstallInApp(activeSnapshot);
   const canDownloadInBackgroundOnClick =
     !effectiveDownloading && !anyControlledDownloadInFlight && canStartInApp;
@@ -293,6 +306,7 @@ export function AppUpdateDialog({
     if (standaloneDownloadingVersion === targetVersionKey) {
       standaloneDownloadingVersion = null;
       standaloneDownloadingAttemptId = null;
+      standaloneDownloadProgressSeq = 0;
       standaloneDownloadProgress = null;
     }
     if (recordCancelledNotice) {
@@ -356,13 +370,17 @@ export function AppUpdateDialog({
       const attemptId = createUpdateAttemptId();
       standaloneDownloadingVersion = targetVersionKey;
       standaloneDownloadingAttemptId = attemptId;
+      standaloneDownloadProgressSeq = 0;
       standaloneDownloadProgress = {
         version: targetVersionKey,
         attempt_id: attemptId,
+        sequence: 0,
         phase: "connecting",
+        mirror: activeSnapshot.gitcode_download_url ? "gitcode" : activeSnapshot.github_download_url ? "github" : undefined,
         downloaded_bytes: 0,
         total_bytes: activeSnapshot.installer_size_bytes ?? null,
         bytes_per_second: null,
+        speed_bytes_per_sec: null,
       };
       delete standaloneStatusByVersion[targetVersionKey];
       notifyStandaloneStateListeners();
@@ -414,6 +432,7 @@ export function AppUpdateDialog({
         if (myGen === standaloneDownloadGen) {
           standaloneDownloadingVersion = null;
           standaloneDownloadingAttemptId = null;
+          standaloneDownloadProgressSeq = 0;
           standaloneDownloadProgress = null;
           notifyStandaloneStateListeners();
         }
@@ -517,12 +536,22 @@ export function AppUpdateDialog({
             className="mt-4 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-2.5 space-y-2"
           >
             <div className="flex items-center justify-between gap-2 text-xs">
-              <span
-                data-testid="update-dialog-progress-text"
-                className="min-w-0 truncate text-sp-text tabular-nums"
-              >
-                {progressReadout}
-              </span>
+              <div className="flex min-w-0 items-center gap-2">
+                {mirrorLabel && (
+                  <span
+                    data-testid="update-dialog-mirror-badge"
+                    className="shrink-0 rounded-[4px] border border-sp-line bg-sp-card px-1.5 py-0.5 text-xs font-medium text-sp-text-secondary"
+                  >
+                    {mirrorLabel}
+                  </span>
+                )}
+                <span
+                  data-testid="update-dialog-progress-text"
+                  className="min-w-0 truncate text-sp-text tabular-nums"
+                >
+                  {progressReadout}
+                </span>
+              </div>
               <button
                 type="button"
                 data-testid="update-dialog-cancel-btn"
@@ -532,6 +561,14 @@ export function AppUpdateDialog({
                 {t("shell.appUpdate.cancelDownloadBtn")}
               </button>
             </div>
+            {mirrorSwitchNotice && (
+              <div
+                data-testid="update-dialog-mirror-switch"
+                className="text-xs leading-snug text-sp-text-muted"
+              >
+                {mirrorSwitchNotice}
+              </div>
+            )}
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-sp-line">
               {progressPercent !== null ? (
                 <div
@@ -570,21 +607,45 @@ export function AppUpdateDialog({
               )}
               <span className="leading-relaxed">{effectiveStatusMessage.text}</span>
             </div>
-            {effectiveStatusMessage.kind === "error" && activeSnapshot.release_url && (
-              <button
-                type="button"
-                data-testid="update-dialog-manual-download-btn"
-                onClick={() => {
-                  if (activeSnapshot.release_url) {
-                    void openExternalUrl(activeSnapshot.release_url);
-                  }
-                }}
-                className="inline-flex w-fit items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
-              >
-                <ExternalLink className="h-3 w-3 shrink-0" />
-                <span>{t("shell.appUpdate.manualDownloadBtn")}</span>
-              </button>
-            )}
+            {effectiveStatusMessage.kind === "error" &&
+              (manualLinks.gitcodeUrl || manualLinks.githubUrl) && (
+                <div className="flex flex-wrap items-center gap-3">
+                  {manualLinks.gitcodeUrl && (
+                    <button
+                      type="button"
+                      data-testid="update-dialog-manual-gitcode-btn"
+                      onClick={() => {
+                        if (manualLinks.gitcodeUrl) {
+                          void openExternalUrl(manualLinks.gitcodeUrl);
+                        }
+                      }}
+                      className="inline-flex w-fit items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span>{t("shell.appUpdate.manualDownloadGitcodeBtn")}</span>
+                    </button>
+                  )}
+                  {manualLinks.githubUrl && (
+                    <button
+                      type="button"
+                      data-testid="update-dialog-manual-download-btn"
+                      onClick={() => {
+                        if (manualLinks.githubUrl) {
+                          void openExternalUrl(manualLinks.githubUrl);
+                        }
+                      }}
+                      className="inline-flex w-fit items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                    >
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                      <span>
+                        {manualLinks.gitcodeUrl
+                          ? t("shell.appUpdate.manualDownloadGithubBtn")
+                          : t("shell.appUpdate.manualDownloadBtn")}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
           </div>
         )}
 

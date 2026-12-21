@@ -25,9 +25,11 @@ import {
   UPDATE_CHECK_STARTUP_DELAY_MS,
   UPDATE_LAST_CHECK_AT_STORAGE_KEY,
   computeNextUpdateCheckDelayMs,
+  formatUpdateProgressReadout,
   readAutoCheckEnabled,
   readAutoUpdateEnabled,
   readLastUpdateCheckAt,
+  shouldAcceptUpdateProgressEvent,
   shouldRecordUpdateCheckCooldown,
   shouldRunPeriodicUpdateCheck,
   writeLastUpdateCheckAt,
@@ -365,4 +367,20 @@ test("DesktopWorkbench coalesces concurrent background and manual About update c
     cleanup();
     clearTestDesktopShellBridge();
   }
+});
+
+test("Update progress rejects stale attempts and sequences and formats live speeds", () => {
+  const event = { version: "0.2.0", attempt_id: "active", phase: "downloading", downloaded_bytes: 512, sequence: 2 } as const;
+  const accepts = (patch: Partial<import("@/shell/api/appUpdateUi").AppUpdateDownloadProgress>) =>
+    shouldAcceptUpdateProgressEvent({ ...event, ...patch }, 1, "v0.2.0", "active");
+  assert.equal(accepts({}), true);
+  assert.equal(accepts({ attempt_id: "old" }), false);
+  assert.equal(accepts({ version: "0.1.0" }), false);
+  assert.equal(accepts({ sequence: 1 }), false);
+  assert.equal(accepts({ sequence: undefined }), true);
+  const speed = (bps: number) =>
+    formatUpdateProgressReadout({ ...event, speed_bytes_per_sec: bps }, () => "progress");
+  assert.equal(speed(2 * 1024 * 1024), "progress · 2.0 MB/s");
+  assert.equal(speed(512 * 1024), "progress · 512 KB/s");
+  assert.equal(speed(0), "progress");
 });

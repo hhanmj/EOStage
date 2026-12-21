@@ -6,10 +6,14 @@ export interface AppUpdateCheckResultView {
   latest_version: string | null;
   has_update: boolean;
   release_url: string | null;
+  github_release_url?: string | null;
+  gitcode_release_url?: string | null;
   release_notes: string | null;
   published_at?: string | null;
   installer_asset_name?: string | null;
   installer_download_url?: string | null;
+  github_download_url?: string | null;
+  gitcode_download_url?: string | null;
   installer_sha256?: string | null;
   installer_size_bytes?: number | null;
   install_strategy?: string | null;
@@ -53,13 +57,61 @@ export interface AppUpdateInstallResult {
 
 export type AppUpdateDownloadPhase = "connecting" | "downloading" | "verifying" | "installing";
 
+export type AppUpdateMirror = "gitcode" | "github";
+
 export interface AppUpdateDownloadProgress {
   version: string;
   attempt_id?: string | null;
+  sequence?: number;
   phase: AppUpdateDownloadPhase;
+  mirror?: AppUpdateMirror | string | null;
   downloaded_bytes: number;
   total_bytes?: number | null;
   bytes_per_second?: number | null;
+  speed_bytes_per_sec?: number | null;
+  switching_from?: AppUpdateMirror | string | null;
+  switch_reason?: string | null;
+}
+
+export function shouldAcceptUpdateProgressEvent(
+  incoming: AppUpdateDownloadProgress | null | undefined,
+  lastAcceptedSeq: number,
+  activeVersion: string | null | undefined,
+  activeAttemptId?: string | null
+): boolean {
+  if (!incoming || !activeVersion) return false;
+  if (normalizeVersionTag(incoming.version) !== normalizeVersionTag(activeVersion)) {
+    return false;
+  }
+  if (activeAttemptId && incoming.attempt_id && incoming.attempt_id !== activeAttemptId) {
+    return false;
+  }
+  if (typeof incoming.sequence === "number" && incoming.sequence > 0 && incoming.sequence <= lastAcceptedSeq) {
+    return false;
+  }
+  return true;
+}
+
+export function mergeUpdateProgressEvent(
+  previous: AppUpdateDownloadProgress | null | undefined,
+  incoming: AppUpdateDownloadProgress
+): AppUpdateDownloadProgress {
+  if (incoming.switching_from) {
+    return incoming;
+  }
+  if (
+    previous?.switching_from &&
+    previous.mirror &&
+    incoming.mirror === previous.mirror &&
+    incoming.phase !== "installing"
+  ) {
+    return {
+      ...incoming,
+      switching_from: previous.switching_from,
+      switch_reason: previous.switch_reason ?? incoming.switch_reason ?? null,
+    };
+  }
+  return incoming;
 }
 
 export interface AppUpdateCancelResult {
@@ -108,7 +160,48 @@ export type AppUpdateProgressMessageKey =
   | "shell.appUpdate.pillDownloadingPct"
   | "shell.appUpdate.pillVerifying"
   | "shell.appUpdate.pillConnecting"
-  | "shell.appUpdate.pillInstalling";
+  | "shell.appUpdate.pillInstalling"
+  | "shell.appUpdate.mirrorGitcode"
+  | "shell.appUpdate.mirrorGithub"
+  | "shell.appUpdate.mirrorSwitching";
+
+export function formatUpdateMirrorLabel(
+  mirror: string | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string | null {
+  const normalized = (mirror ?? "").trim().toLowerCase();
+  if (normalized === "gitcode") {
+    return translateFn("shell.appUpdate.mirrorGitcode");
+  }
+  if (normalized === "github") {
+    return translateFn("shell.appUpdate.mirrorGithub");
+  }
+  return null;
+}
+
+export function formatUpdateSwitchNotice(
+  progress: AppUpdateDownloadProgress | null | undefined,
+  translateFn: (key: AppUpdateProgressMessageKey, params?: Record<string, string | number>) => string
+): string | null {
+  if (!progress?.switching_from || !progress?.mirror) return null;
+  const fromLabel = formatUpdateMirrorLabel(progress.switching_from, translateFn);
+  const toLabel = formatUpdateMirrorLabel(progress.mirror, translateFn);
+  if (!fromLabel || !toLabel || fromLabel === toLabel) return null;
+  return translateFn("shell.appUpdate.mirrorSwitching", { from: fromLabel, to: toLabel });
+}
+
+export function resolveManualDownloadLinks(
+  update: AppUpdateCheckResultView | null | undefined
+): { gitcodeUrl: string | null; githubUrl: string | null } {
+  if (!update) return { gitcodeUrl: null, githubUrl: null };
+  const rawRelease = update.release_url?.trim() || null;
+  const explicitGitcode = update.gitcode_release_url?.trim() || null;
+  const explicitGithub = update.github_release_url?.trim() || null;
+  const isReleaseGitcode = Boolean(rawRelease && rawRelease.toLowerCase().includes("gitcode.com"));
+  const gitcodeUrl = explicitGitcode ?? (isReleaseGitcode ? rawRelease : null);
+  const githubUrl = explicitGithub ?? (!isReleaseGitcode ? rawRelease : null);
+  return { gitcodeUrl, githubUrl };
+}
 
 export function formatUpdateProgressReadout(
   progress: AppUpdateDownloadProgress | null | undefined,
@@ -143,7 +236,7 @@ export function formatUpdateProgressReadout(
             downloaded: formatUpdateBytes(done),
           })
         : translateFn("shell.appUpdate.phaseDownloading");
-  const bps = progress.bytes_per_second;
+  const bps = progress.speed_bytes_per_sec ?? progress.bytes_per_second;
   if (typeof bps === "number" && Number.isFinite(bps) && bps > 0) {
     return `${base} · ${formatUpdateBytes(bps)}/s`;
   }

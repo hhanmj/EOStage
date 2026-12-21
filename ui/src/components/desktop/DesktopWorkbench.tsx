@@ -283,9 +283,11 @@ import {
   readAutoUpdateEnabled,
   readLastAutoTriggeredVersion,
   readLastUpdateCheckAt,
+  mergeUpdateProgressEvent,
   readSeenUpdateNotificationVersion,
   readSkippedUpdateVersion,
   resolveInstallSuccessMessage,
+  shouldAcceptUpdateProgressEvent,
   shouldRecordUpdateCheckCooldown,
   shouldRunPeriodicUpdateCheck,
   subscribeAutoUpdatePreferenceChanged,
@@ -1136,6 +1138,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
   const updateInstallInFlightRef = useRef(false);
   const updateInstallBusyVersionRef = useRef<string | null>(null);
   const updateInstallAttemptIdRef = useRef<string | null>(null);
+  const updateProgressSeqRef = useRef(0);
   const updateDownloadGenRef = useRef(0);
   const autoTriggeredInFlightVersionRef = useRef<string | null>(null);
   const updateDialogOpenRef = useRef(false);
@@ -1153,11 +1156,13 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
         if (!updateSectionMountedRef.current || !payload) return;
         const activeVer = updateInstallBusyVersionRef.current;
         const activeAttempt = updateInstallAttemptIdRef.current;
-        if (!activeVer) return;
-        if (payload.version && normalizeVersionTag(payload.version) !== activeVer) return;
-        // Drop stale progress events emitted by cancelled/superseded attempts.
-        if (activeAttempt && payload.attempt_id !== activeAttempt) return;
-        setUpdateDownloadProgress(payload);
+        if (!shouldAcceptUpdateProgressEvent(payload, updateProgressSeqRef.current, activeVer, activeAttempt)) {
+          return;
+        }
+        if (typeof payload.sequence === "number" && payload.sequence > 0) {
+          updateProgressSeqRef.current = payload.sequence;
+        }
+        setUpdateDownloadProgress((prev) => mergeUpdateProgressEvent(prev, payload));
       }
     );
   }, []);
@@ -1195,6 +1200,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       updateInstallInFlightRef.current = false;
       updateInstallBusyVersionRef.current = null;
       updateInstallAttemptIdRef.current = null;
+      updateProgressSeqRef.current = 0;
       if (updateSectionMountedRef.current) {
         setUpdateInstallBusyVersion(null);
         setUpdateDownloadProgress(null);
@@ -1259,14 +1265,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
       updateInstallInFlightRef.current = true;
       updateInstallBusyVersionRef.current = targetVersion || null;
       updateInstallAttemptIdRef.current = attemptId;
+      updateProgressSeqRef.current = 0;
       setUpdateInstallBusyVersion(targetVersion || null);
       setUpdateDownloadProgress({
         version: targetVersion,
         attempt_id: attemptId,
+        sequence: 0,
         phase: "connecting",
+        mirror: snapshot.gitcode_download_url ? "gitcode" : snapshot.github_download_url ? "github" : undefined,
         downloaded_bytes: 0,
         total_bytes: snapshot.installer_size_bytes ?? null,
         bytes_per_second: null,
+        speed_bytes_per_sec: null,
       });
       setUpdateInstallStatuses((prev) => {
         if (!targetVersion || !(targetVersion in prev)) return prev;
@@ -1366,6 +1376,7 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
           }
           updateInstallBusyVersionRef.current = null;
           updateInstallAttemptIdRef.current = null;
+          updateProgressSeqRef.current = 0;
           if (updateSectionMountedRef.current) {
             setUpdateInstallBusyVersion(null);
             setUpdateDownloadProgress(null);
