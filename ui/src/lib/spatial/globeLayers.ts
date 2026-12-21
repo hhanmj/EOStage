@@ -16,6 +16,10 @@ export type GlobeRasterOverlay = {
   opacity?: number;
 };
 
+export function rasterSourceId(image: Pick<GlobeRasterOverlay, "id" | "tileUrlTemplate" | "url">) {
+  return `globe-image-${image.id}-${image.tileUrlTemplate ?? image.url ?? ""}`;
+}
+
 export type GlobeGeeRasterLayer = {
   id: string;
   urlTemplate: string;
@@ -491,6 +495,8 @@ function footprintFor(scene: SceneRow): Geometry | null {
 
 /** Canonical WGS84 layer projection shared by both map renderers. */
 export function buildGlobeLayers(input: {
+  /** Validated continuous WGS84 copies for the flat map, already placed in the AOI world. */
+  preserveWorldCopy?: boolean;
   aoiGeometry?: Json | null;
   aoiBbox?: Bbox | null;
   scenes: readonly SceneRow[];
@@ -509,9 +515,11 @@ export function buildGlobeLayers(input: {
   scenesOpacity?: number;
 }): GlobeLayers {
   const aoiGeometry = geometryOf(input.aoiGeometry, input.aoiBbox);
-  const displayAoiGeometry = aoiGeometry ? unwrapDatelineGeometry(aoiGeometry) : null;
+  const displayAoiGeometry = aoiGeometry && !input.preserveWorldCopy ? unwrapDatelineGeometry(aoiGeometry) : aoiGeometry;
   const sceneFeatures = input.scenes.flatMap((scene) => {
-    const geometry = footprintFor(scene);
+    const geometry = input.preserveWorldCopy
+      ? geometryOf(scene.footprint_geojson, scene.footprint_bbox)
+      : footprintFor(scene);
     if (!geometry) return [];
     const id = sceneProductKey(scene);
     const color = sceneFootprintColor(scene);

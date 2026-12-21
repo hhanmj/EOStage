@@ -230,6 +230,16 @@ export function computeSceneFocusCamera(opts: {
   const duration = reducedMotion ? 0 : 300;
   const bearing = Number.isFinite(currentBearing) ? currentBearing : 0;
 
+  // Opposite edges of a full world coincide on the sphere. Treating them
+  // as a narrow seam makes its centroid degenerate to the first corner.
+  if (resolved.east - resolved.west === 360) {
+    return {
+      kind: "fitBounds",
+      bounds: [[resolved.west, resolved.south], [resolved.east, resolved.north]],
+      padding, maxZoom, bearing, duration,
+    };
+  }
+
   // Wide AOIs (>90° span) or antimeridian-crossing bboxes fly to their spherical centroid.
   if (span.lonSpan > SPHERICAL_FLYTO_SPAN_DEG || span.latSpan > SPHERICAL_FLYTO_SPAN_DEG || span.crossesAntimeridian) {
     const geomPts = geojson ? extractPositions(geojson) : [];

@@ -14,6 +14,7 @@ import {
   type GlobeLocalPmTilesLayer,
   type GlobeRasterOverlay,
   imageCoordinates,
+  rasterSourceId,
   unwrapDatelineGeometry,
 } from "@/lib/spatial/globeLayers";
 import {
@@ -668,6 +669,16 @@ function syncLocalPmTilesLayer(
   }
 }
 
+function orderRasterLayers(map: MapLibreMap, layers: GlobeLayers) {
+  // External vectors sit above the raster group and below the AOI.
+  const anchor = layers.externalVectors?.map(vector => `globe-external-vector:${vector.id}`)
+    .find(id => map.getLayer(id)) ?? (map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined);
+  for (const image of layers.images) {
+    const id = rasterSourceId(image);
+    if (map.getLayer(id)) map.moveLayer(id, anchor);
+  }
+}
+
 function ensureAoiOnTop(map: MapLibreMap): void {
   const topOrder = [
     "globe-aoi-fill",
@@ -717,6 +728,7 @@ export function WorkbenchGlobeMap({
   onStatusChange,
   onContextMenuChange,
   onBaseTileEvent,
+  onPreviewTileEvent,
   terrainEnabled = true,
   minTerrainZoom,
   placeLabelMode = "image",
@@ -750,6 +762,7 @@ export function WorkbenchGlobeMap({
   onZoomControlsChange?: (controls: GlobeZoomControls | null) => void;
   onStatusChange?: (status: GlobeMapStatus | null) => void;
   onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
+  onPreviewTileEvent?: (sourceId: string, kind: "tileload" | "load" | "tileerror") => void;
   onBaseTileEvent?: (kind: "tileload" | "load" | "tileerror") => void;
   terrainEnabled?: boolean;
   minTerrainZoom?: number;
@@ -784,6 +797,7 @@ export function WorkbenchGlobeMap({
   const onAoiHoverRef = useRef(onAoiHover);
   const onStatusChangeRef = useRef(onStatusChange);
   const onContextMenuChangeRef = useRef(onContextMenuChange);
+  const onPreviewTileEventRef = useRef(onPreviewTileEvent);
   const onBaseTileEventRef = useRef(onBaseTileEvent);
   const onRectDrawRef = useRef(onRectDraw);
   const onPolygonDrawRef = useRef(onPolygonDraw);
@@ -819,6 +833,7 @@ export function WorkbenchGlobeMap({
   onAoiHoverRef.current = onAoiHover;
   onStatusChangeRef.current = onStatusChange;
   onContextMenuChangeRef.current = onContextMenuChange;
+  onPreviewTileEventRef.current = onPreviewTileEvent;
   onBaseTileEventRef.current = onBaseTileEvent;
   onRectDrawRef.current = onRectDraw;
   onPolygonDrawRef.current = onPolygonDraw;
@@ -848,6 +863,7 @@ export function WorkbenchGlobeMap({
   }, []);
 
   const applyCameraFocus = useCallback((map: MapLibreMap, targetBbox: Bbox, geojson?: unknown, durationOverride?: number) => {
+    pendingZoomTargetRef.current = null;
     const container = map.getContainer?.();
     const width = container?.clientWidth || 640;
     const cmd = computeSceneFocusCamera({
@@ -898,7 +914,7 @@ export function WorkbenchGlobeMap({
       const seq = ++imageSeqRef.current;
       const desired = new Map<string, GlobeRasterOverlay>();
       for (const img of images) {
-        const key = `globe-image-${img.id}-${img.tileUrlTemplate ?? img.url ?? ""}`;
+        const key = rasterSourceId(img);
         desired.set(key, img);
       }
 
@@ -938,13 +954,6 @@ export function WorkbenchGlobeMap({
             );
           } else {
             map.setPaintProperty(sourceId, "raster-opacity", opacity);
-            if (anchor && map.getLayer(anchor)) {
-              try {
-                map.moveLayer(sourceId, anchor);
-              } catch {
-                // Ignore ordering race.
-              }
-            }
           }
           activeImageIdsRef.current.set(sourceId, img.tileUrlTemplate);
           continue;
@@ -955,13 +964,6 @@ export function WorkbenchGlobeMap({
         if (activeImageIdsRef.current.get(sourceId) === img.url && map.getSource(sourceId)) {
           if (map.getLayer(sourceId)) {
             map.setPaintProperty(sourceId, "raster-opacity", opacity);
-            if (anchor && map.getLayer(anchor)) {
-              try {
-                map.moveLayer(sourceId, anchor);
-              } catch {
-                // Ignore ordering race.
-              }
-            }
           }
           continue;
         }
@@ -995,14 +997,10 @@ export function WorkbenchGlobeMap({
               );
             } else {
               live.setPaintProperty(sourceId, "raster-opacity", opacity);
-              if (liveAnchor && live.getLayer(liveAnchor)) {
-                try {
-                  live.moveLayer(sourceId, liveAnchor);
-                } catch {
-                  // Ignore ordering race.
-                }
-              }
             }
+            // Loading order is independent of the store. Re-stack every
+            // mounted raster (including tiles) in this generation's order.
+            orderRasterLayers(live, layersRef.current);
             ensureAoiOnTop(live);
           })
           .catch(() => {
@@ -1067,6 +1065,7 @@ export function WorkbenchGlobeMap({
       if (drawActiveRef.current) {
         aoiControllerRef.current?.syncVisuals();
       }
+      orderRasterLayers(map, cur);
       ensureAoiOnTop(map);
       markUiSmoke("aoi_overlay_rendered", cur.aoi.features.length > 0);
     },
@@ -1135,11 +1134,11 @@ export function WorkbenchGlobeMap({
           GLOBE_ZOOM_CONFIG.minZoom,
           Math.min(21, Number((base + direction * step).toFixed(4))),
         );
-        pendingZoomTargetRef.current = nextZoom;
-        map.easeTo({
-          zoom: nextZoom,
-          duration: prefersReducedMotion() ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs,
-        });
+        // easeTo can synchronously end the previous animation. Record the
+        // new target after that cancellation, only for animated steps.
+        const duration = prefersReducedMotion() ? 0 : GLOBE_ZOOM_CONFIG.buttonDurationMs;
+        map.easeTo({ zoom: nextZoom, duration });
+        pendingZoomTargetRef.current = duration ? nextZoom : null;
       };
 
       onZoomControlsChangeRef.current?.({
@@ -1307,7 +1306,11 @@ export function WorkbenchGlobeMap({
         });
       };
 
-      const onSourceData = (event: { sourceId?: string; isSourceLoaded?: boolean; tile?: unknown }) => {
+      const onSourceData = (event: { sourceId?: string; isSourceLoaded?: boolean; tile?: { state?: string } }) => {
+        if (event?.sourceId?.startsWith("globe-image-catalog-")) {
+          if (event.tile?.state === "loaded") onPreviewTileEventRef.current?.(event.sourceId, "tileload");
+          if (event.isSourceLoaded) onPreviewTileEventRef.current?.(event.sourceId, "load");
+        }
         if (event?.sourceId === "basemap") {
           if (event.tile || event.isSourceLoaded) {
             onBaseTileEventRef.current?.("tileload");
@@ -1319,6 +1322,9 @@ export function WorkbenchGlobeMap({
       };
 
       const onMapError = (event: { sourceId?: string }) => {
+        if (event?.sourceId?.startsWith("globe-image-catalog-")) {
+          onPreviewTileEventRef.current?.(event.sourceId, "tileerror");
+        }
         if (!event?.sourceId || event.sourceId === "basemap") {
           markUiSmoke("tile_error_handled", true);
           onBaseTileEventRef.current?.("tileerror");
@@ -1328,7 +1334,7 @@ export function WorkbenchGlobeMap({
       // Middle-mouse or Shift/Alt+left-click direct orbit in 3D globe mode
       const canvas = map.getCanvas();
       let orbitStart: { x: number; y: number; bearing: number; pitch: number; dragWasEnabled: boolean } | null = null;
-      const onWheelReset = () => {
+      const resetButtonZoom = () => {
         pendingZoomTargetRef.current = null;
       };
       const onCanvasPointerDown = (e: MouseEvent) => {
@@ -1376,6 +1382,10 @@ export function WorkbenchGlobeMap({
       map.on("zoom", onMoveOrZoom as never);
       map.on("rotate", onMoveOrZoom as never);
       map.on("pitch", onMoveOrZoom as never);
+      map.on("zoomend", resetButtonZoom);
+      map.on("moveend", resetButtonZoom);
+      map.on("zoomstart", resetButtonZoom);
+      canvas?.addEventListener("touchstart", resetButtonZoom, { passive: true });
       map.on("movestart", onCameraMoveStart as never);
       map.on("zoomstart", onCameraMoveStart as never);
       map.on("rotatestart", onCameraMoveStart as never);
@@ -1387,7 +1397,7 @@ export function WorkbenchGlobeMap({
       map.on("contextmenu", onContextMenu as never);
       map.on("sourcedata", onSourceData as never);
       map.on("error", onMapError as never);
-      canvas?.addEventListener("wheel", onWheelReset, { passive: true } as AddEventListenerOptions);
+      canvas?.addEventListener("wheel", resetButtonZoom, { passive: true } as AddEventListenerOptions);
       canvas?.addEventListener("mousedown", onCanvasPointerDown as EventListener);
       canvas?.addEventListener("auxclick", onCanvasAuxClick as EventListener);
       window.addEventListener("mousemove", onWindowPointerMove);
@@ -1405,6 +1415,11 @@ export function WorkbenchGlobeMap({
         map.off?.("zoom", onMoveOrZoom as never);
         map.off?.("rotate", onMoveOrZoom as never);
         map.off?.("pitch", onMoveOrZoom as never);
+        map.off?.("zoomend", resetButtonZoom);
+        map.off?.("moveend", resetButtonZoom);
+        map.off?.("zoomstart", resetButtonZoom);
+        canvas?.removeEventListener("touchstart", resetButtonZoom);
+        resetButtonZoom();
         map.off?.("movestart", onCameraMoveStart as never);
         map.off?.("zoomstart", onCameraMoveStart as never);
         map.off?.("rotatestart", onCameraMoveStart as never);
@@ -1416,7 +1431,7 @@ export function WorkbenchGlobeMap({
         map.off?.("contextmenu", onContextMenu as never);
         map.off?.("sourcedata", onSourceData as never);
         map.off?.("error", onMapError as never);
-        canvas?.removeEventListener("wheel", onWheelReset);
+        canvas?.removeEventListener("wheel", resetButtonZoom);
         canvas?.removeEventListener("mousedown", onCanvasPointerDown as EventListener);
         canvas?.removeEventListener("auxclick", onCanvasAuxClick as EventListener);
         window.removeEventListener("mousemove", onWindowPointerMove);
@@ -1541,6 +1556,7 @@ export function WorkbenchGlobeMap({
     const focusToken = focusBoundsRequest ? (focusBoundsRequest.nonce ?? focusBoundsRequest.seq ?? 0) : -1;
     if (focusBoundsRequest && focusToken !== lastFocusSeqRef.current && validBbox(focusBoundsRequest.bbox)) {
       lastFocusSeqRef.current = focusToken;
+      if (validBbox(fitBbox)) lastFitSigRef.current = bboxSignature(fitBbox);
       applyCameraFocus(map, focusBoundsRequest.bbox);
       return;
     }

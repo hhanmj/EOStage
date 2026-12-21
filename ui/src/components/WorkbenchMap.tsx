@@ -170,7 +170,7 @@ import {
 } from "./desktop/GeeLayerStackAndSwipe";
 
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
-import { buildGlobeLayers, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
   if (!geometry || typeof geometry !== "object") return false;
@@ -3643,6 +3643,7 @@ function WorkbenchMapComponent({
         : (!aoiEnvelope && !aoiDisplayAuthority && !aoiGeometry ? authoritativeFootprint : null);
       return footprint ? [{
         scene,
+        displayGeometry: renderedGeometry ?? canonicalGeometry,
         displayFootprint: footprint,
         footprint: projectSceneFootprintForMapProvider(footprint, providerCrs),
         index,
@@ -3905,10 +3906,22 @@ function WorkbenchMapComponent({
   // Newer Zoom-to-Layer request always wins: merge parent, panel and store
   // requests by the shared sequence counter (ties prefer the later source).
   const gisViewportCommand = gisWorkspace.viewportCommand;
+  // Use the sequence assigned when the command was issued. Re-rendering
+  // an older GEE snapshot must not supersede a newer workspace request.
+  const geeZoomTarget = geeLayerSnap.zoomTarget;
+  const geeFocusRequest = useMemo(() => {
+    if (!geeZoomTarget) return null;
+    const { sourceKind, nonce } = geeZoomTarget;
+    if (!geeStoreBridge.enabled && sourceKind !== "local_raster" && sourceKind !== "local_vector") return null;
+    const [west, south, east, north] = geeZoomTarget.bbox;
+    const target = { west, south, east, north, crs: "EPSG:4326" };
+    return isValidBbox(target) ? { bbox: target, nonce } : null;
+  }, [geeStoreBridge.enabled, geeZoomTarget]);
   const effectiveFocusBoundsRequest = resolveEffectiveFocusRequest([
     stampedParentFocus,
     gisFocusRequest,
     gisViewportCommand,
+    geeFocusRequest,
   ].filter((request): request is { bbox: Bbox; nonce: number } => request !== null));
 
   const handleGisToggleGeeLayer = useCallback((geeLayerId: string, visible: boolean) => {
@@ -5241,16 +5254,16 @@ function WorkbenchMapComponent({
         });
       }
     } else {
-      if (previewTileLayerVisible && previewTileLayer && isValidBbox(previewBbox)) {
+      if (previewTileLayerVisible && previewTileStatus !== "failed" && previewTileLayer && isValidBbox(displayPreviewBbox)) {
         images.push({
           id: `catalog-${previewTileLayer.identity}`,
-          bbox: previewBbox,
+          bbox: displayPreviewBbox,
           tileUrlTemplate: previewTileLayer.urlTemplate,
           maxZoom: 15,
           attribution: previewTileLayer.attribution,
         });
-      } else if (previewMapVisible && preview?.url && isValidBbox(previewBbox)) {
-        images.push({ id: "catalog-preview", bbox: previewBbox, url: preview.url });
+      } else if (previewMapVisible && preview?.url && isLocalDisplayBbox(displayPreviewBbox)) {
+        images.push({ id: "catalog-preview", bbox: displayPreviewBbox, url: preview.url });
       }
     }
     if (adminPreviewGeometry) {
@@ -5506,9 +5519,16 @@ function WorkbenchMapComponent({
     const footprintsVisible = gisEffectiveVisible("workbench:scene-footprints");
     const aoiVisible = gisEffectiveVisible("aoi:active");
     return buildGlobeLayers({
-      aoiGeometry: aoiVisible ? aoiGeometry : null,
-      aoiBbox: aoiVisible ? aoiBbox : null,
-      scenes: footprintsVisible ? scenes : [],
+      // Gaode is corrected by the tile protocol. Keep overlays in WGS84
+      // and preserve native page copies instead of splitting them again.
+      preserveWorldCopy: !globeMode,
+      aoiGeometry: aoiVisible ? (globeMode ? aoiGeometry : displayAoi) : null,
+      aoiBbox: aoiVisible && (globeMode || !aoiGeometry) ? aoiBbox : null,
+      scenes: !footprintsVisible ? [] : globeMode ? scenes : admittedSceneEntries.map(
+        ({ scene, displayGeometry, displayFootprint }) => ({
+          ...scene, footprint_geojson: displayGeometry, footprint_bbox: displayFootprint.bbox,
+        }),
+      ),
       selectedSceneId,
       hoveredSceneId: effectiveHoveredSceneId ?? hoveredSceneId,
       images,
@@ -5543,7 +5563,8 @@ function WorkbenchMapComponent({
     });
   }, [gisRenderable, gisEffectiveVisible, gisLayerOpacity, gisWorkspace.revision,
     hasGeodataOverlayAvailable, effectiveGeodataOverlay, pinnedPreviews,
-    previewTileLayerVisible, previewTileLayer, previewBbox, previewMapVisible, preview?.url,
+    previewTileLayerVisible, previewTileStatus, previewTileLayer, displayPreviewBbox, previewMapVisible, preview?.url,
+    globeMode, displayAoi, admittedSceneEntries,
     aoiGeometry, aoiBbox, bbox, scenes, selectedSceneId, effectiveHoveredSceneId, hoveredSceneId,
     adminPreviewGeometry, geeStoreBridge, geeLayerSnap.layers, geeLayerSnap.swipe,
     renderedDemEnvelopeBbox, renderedCandidateBboxes, extraFootprintLayers,
@@ -5659,6 +5680,24 @@ function WorkbenchMapComponent({
         onZoomControlsChange={setGlobeZoomControls}
         onStatusChange={setGlobeStatus}
         onContextMenuChange={setMapContextMenu}
+        onPreviewTileEvent={(sourceId, kind) => {
+          if (!previewTileLayer || sourceId !== rasterSourceId({
+            id: `catalog-${previewTileLayer.identity}`,
+            tileUrlTemplate: previewTileLayer.urlTemplate,
+          })) return;
+          setPreviewTileRuntime(current => {
+            if (!current || current.identity !== previewTileLayer.identity || current.status === "failed") return current;
+            if (kind === "load" && (current.loadedCount || !current.errorCount)) return current;
+            const loadedCount = current.loadedCount + Number(kind === "tileload");
+            const errorCount = current.errorCount + Number(kind === "tileerror");
+            // Source completion alone is not evidence of a rendered tile.
+            const failed = errorCount >= 4 || (kind === "load" && errorCount > 0);
+            return {
+              ...current, loadedCount, errorCount,
+              status: loadedCount > 0 ? "ready" : failed ? "failed" : "loading",
+            };
+          });
+        }}
         onBaseTileEvent={(kind) => {
           if (kind === "tileload") setBaseTileRuntime((rt) => baseTileOnTileload(rt));
           else if (kind === "load") setBaseTileRuntime((rt) => baseTileOnLoadEvent(rt));
