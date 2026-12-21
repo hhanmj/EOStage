@@ -805,6 +805,7 @@ export function WorkbenchGlobeMap({
   const lastFitSigRef = useRef("");
   const lastFocusSeqRef = useRef(-1);
   const pendingZoomTargetRef = useRef<number | null>(null);
+  const pendingDblClickFocusTimerRef = useRef<ReturnType<typeof globalThis.setTimeout> | null>(null);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
 
   projectionRef.current = projection;
@@ -1255,8 +1256,20 @@ export function WorkbenchGlobeMap({
           Array.isArray(propBbox) && propBbox.length === 4
             ? { west: propBbox[0], south: propBbox[1], east: propBbox[2], north: propBbox[3], crs: "EPSG:4326" }
             : bboxFromGeometry(feature?.geometry);
+        if (pendingDblClickFocusTimerRef.current !== null) {
+          globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
+          pendingDblClickFocusTimerRef.current = null;
+        }
         if (targetBbox) {
-          applyCameraFocus(map, targetBbox, feature?.geometry);
+          // Defer camera focus past MapLibre's synchronous dblclick handler dispatch:
+          // HandlerManager calls map.stop() immediately after synchronous event dispatch,
+          // which would cancel a synchronous flyTo/fitBounds animation on frame 0.
+          const focusGeometry = feature?.geometry;
+          pendingDblClickFocusTimerRef.current = globalThis.setTimeout(() => {
+            pendingDblClickFocusTimerRef.current = null;
+            if (mapRef.current !== map || !styleReadyRef.current) return;
+            applyCameraFocus(map, targetBbox, focusGeometry);
+          }, 0);
         }
         onSceneDoubleClickRef.current?.(sceneId);
       };
@@ -1384,6 +1397,10 @@ export function WorkbenchGlobeMap({
       emitStatus(map);
 
       cleanupListenersRef.current = () => {
+        if (pendingDblClickFocusTimerRef.current !== null) {
+          globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
+          pendingDblClickFocusTimerRef.current = null;
+        }
         map.off?.("move", onMoveOrZoom as never);
         map.off?.("zoom", onMoveOrZoom as never);
         map.off?.("rotate", onMoveOrZoom as never);
@@ -1427,6 +1444,10 @@ export function WorkbenchGlobeMap({
   );
 
   const handleMapDispose = useCallback(() => {
+    if (pendingDblClickFocusTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
+      pendingDblClickFocusTimerRef.current = null;
+    }
     cleanupListenersRef.current?.();
     cleanupListenersRef.current = null;
     aoiControllerRef.current?.detach();
@@ -1437,6 +1458,13 @@ export function WorkbenchGlobeMap({
     onStatusChangeRef.current?.(null);
     mapRef.current = null;
     styleReadyRef.current = false;
+  }, []);
+
+  useEffect(() => () => {
+    if (pendingDblClickFocusTimerRef.current !== null) {
+      globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
+      pendingDblClickFocusTimerRef.current = null;
+    }
   }, []);
 
   // Re-sync layers whenever `layers` or `styleVersion` changes.

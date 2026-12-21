@@ -90,6 +90,9 @@ function fakeRuntime(styleLoaded = true) {
     projections: [] as any[],
     fits: [] as any[],
     flies: [] as any[],
+    stops: 0,
+    activeCameraAnimation: false,
+    lastAnimationCancelled: false,
     options: [] as any[],
     maps: 0,
     controls: 0,
@@ -194,6 +197,8 @@ function fakeRuntime(styleLoaded = true) {
     isStyleLoaded() { return styleLoaded; }
     fitBounds(bounds: unknown, options: any) {
       state.fits.push({ bounds, options });
+      state.activeCameraAnimation = true;
+      state.lastAnimationCancelled = false;
       const [[west, south], [east, north]] = bounds as [[number, number], [number, number]];
       state.center = { lng: (west + east) / 2, lat: (south + north) / 2 };
       state.zoom = 5;
@@ -203,12 +208,22 @@ function fakeRuntime(styleLoaded = true) {
     }
     flyTo(options: any) {
       state.flies.push(options);
+      state.activeCameraAnimation = true;
+      state.lastAnimationCancelled = false;
       if (Array.isArray(options?.center)) state.center = { lng: options.center[0], lat: options.center[1] };
       state.zoom = options?.zoom ?? state.zoom;
       state.pitch = options?.pitch ?? state.pitch;
       state.bearing = options?.bearing ?? state.bearing;
       if (options?.zoom !== undefined) emit("zoom");
       emit("move");
+    }
+    stop() {
+      state.stops += 1;
+      if (state.activeCameraAnimation) {
+        state.activeCameraAnimation = false;
+        state.lastAnimationCancelled = true;
+      }
+      return this;
     }
     scrollZoom = {
       setWheelZoomRate: (rate: number) => { state.wheelZoomRates.push(rate); },
@@ -1724,10 +1739,16 @@ test("scene footprint double-click focuses the scene bounds and notifies onScene
       point: { x: 112.8, y: 32.0 },
       preventDefault() { prevented = true; },
     });
+    // Simulate MapLibre HandlerManager calling map.stop() synchronously right after dblclick dispatch.
+    globe.state.map.stop();
   });
   assert.equal(prevented, true);
   assert.deepEqual(doubleClicked, ["scene-dbl-1"]);
-  assert.ok(globe.state.fits.length > fitsBefore, "double-click on scene footprint must focus camera via fitBounds");
+  assert.equal(globe.state.fits.length, fitsBefore, "camera focus must be deferred past synchronous dblclick dispatch");
+  await waitFor(() => {
+    assert.ok(globe.state.fits.length > fitsBefore, "double-click on scene footprint must focus camera via fitBounds");
+  });
+  assert.equal(globe.state.lastAnimationCancelled, false, "synchronous map.stop() after dblclick must not cancel deferred camera focus");
   assert.deepEqual(globe.state.fits.at(-1).bounds, [[112.2, 31.4], [113.6, 32.8]]);
 });
 
@@ -2732,7 +2753,7 @@ test("double-clicking a stacked scene footprint focuses camera and closes active
   assert.equal(prevented, true, "dblclick must preventDefault on MapLibre event");
   assert.equal(origPrevented, true, "dblclick must preventDefault on originalEvent");
   await waitFor(() => assert.equal(view.queryByRole("dialog"), null, "dblclick must close activeStackScenes popover"));
-  assert.ok(globe.state.fits.length > fitsBeforeDbl, "dblclick on stacked footprint must focus camera via fitBounds");
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDbl, "dblclick on stacked footprint must focus camera via fitBounds"));
   assert.deepEqual(globe.state.fits.at(-1).bounds, [[112.0, 31.0], [114.5, 33.2]]);
   assert.equal(selectedIds.at(-1), "S1A_STACK_1", "dblclick must select the focused scene");
 });
