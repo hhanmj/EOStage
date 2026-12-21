@@ -14671,6 +14671,18 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   )
                   .filter((s): s is SceneRow => Boolean(s))
           }
+          candidateScenes={(() => {
+            const byKey = new Map<string, SceneRow>();
+            for (const s of scenes) {
+              const key = s.product_key?.trim() || s.scene_id.trim();
+              if (key && !byKey.has(key)) byKey.set(key, s);
+            }
+            for (const s of checkedScenesRef.current.values()) {
+              const key = s.product_key?.trim() || s.scene_id.trim();
+              if (key && !byKey.has(key)) byKey.set(key, s);
+            }
+            return Array.from(byKey.values());
+          })()}
           chooseDirectory={async (currentDir) => {
             const picked = await pickDirectory(
               translate("mapWorkbench.desktop.chooseTaskOutput"),
@@ -15189,12 +15201,28 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                 : (workingGeometry ? structuredClone(workingGeometry) : null);
             const frozenAoiNameSnapshot = aoiLabel;
             const frozenExtentModeSnapshot = companionStateRef.current.extentMode;
-            const frozenScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
+            const baseFrozenScenesSnapshot = downloadConfirmationDraft?.frozenSelectedScenes
               ? [...downloadConfirmationDraft.frozenSelectedScenes]
               : [
                   ...scenesRef.current,
                   ...Array.from(checkedScenesRef.current.values()),
                 ];
+            const frozenScenesSnapshot = confirmed.autoCompletedScenes?.length
+              ? (() => {
+                  const seen = new Set(
+                    baseFrozenScenesSnapshot.map((s) => s.product_key?.trim() || s.scene_id.trim()),
+                  );
+                  const merged = [...baseFrozenScenesSnapshot];
+                  for (const extra of confirmed.autoCompletedScenes) {
+                    const key = extra.product_key?.trim() || extra.scene_id.trim();
+                    if (key && !seen.has(key)) {
+                      seen.add(key);
+                      merged.push(extra);
+                    }
+                  }
+                  return merged;
+                })()
+              : baseFrozenScenesSnapshot;
             const includePreciseOrbit = confirmed.includePreciseOrbit
               ?? (typeof confirmed.acquisition.frozenParameters?.download_orbit === "boolean"
                 ? confirmed.acquisition.frozenParameters.download_orbit

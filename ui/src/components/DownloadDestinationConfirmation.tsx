@@ -47,6 +47,7 @@ import {
   estimateNisarSubsetBatch,
   formatNisarSubsetEstimateSummary,
 } from "@/lib/nisarSubsetEstimate";
+import { autoCompleteS1BurstSafeEsdNeighbors } from "@/lib/s1BurstSafePlanFallback";
 import { CATALOG_METADATA_REGISTRY } from "@/lib/dataSourceCatalogLogic";
 import {
   formatHumanSceneLabel,
@@ -227,6 +228,7 @@ export interface DownloadDestinationConfirmationProps {
     },
   ) => Promise<void>;
   selectedScenes?: SceneRow[];
+  candidateScenes?: readonly SceneRow[];
   aoiBbox?: Bbox | null;
   aoiGeometry?: Record<string, unknown> | null;
   activeResourceId?: string | null;
@@ -272,6 +274,7 @@ export function DownloadDestinationConfirmation({
   preparationRequestId,
   onConfirm,
   selectedScenes,
+  candidateScenes,
   aoiBbox,
   aoiGeometry,
   activeResourceId,
@@ -340,26 +343,79 @@ export function DownloadDestinationConfirmation({
     showS1SafeReconstructToggle &&
     state.draft.acquisition.frozenParameters.reconstruct_safe === true;
 
+  const s1EsdAutoCompletion = useMemo(
+    () =>
+      autoCompleteS1BurstSafeEsdNeighbors({
+        reconstructSafe,
+        selectedScenes: effSelectedScenes,
+        selectedProductIds: state.status !== "idle" ? state.draft.selectedProductIds : draft.selectedProductIds,
+        candidateScenes: candidateScenes ?? [],
+      }),
+    [reconstructSafe, effSelectedScenes, state, draft.selectedProductIds, candidateScenes],
+  );
+  const effectiveScenesForModal = useMemo(() => {
+    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedScenes.length > 0) {
+      return s1EsdAutoCompletion.effectiveScenes;
+    }
+    return effSelectedScenes;
+  }, [reconstructSafe, s1EsdAutoCompletion, effSelectedScenes]);
+  const effectiveProductCount = useMemo(() => {
+    if (reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0) {
+      return draft.selectedProductCount + s1EsdAutoCompletion.autoCompletedProductIds.length;
+    }
+    return draft.selectedProductCount;
+  }, [reconstructSafe, s1EsdAutoCompletion.autoCompletedProductIds.length, draft.selectedProductCount]);
+
   useEffect(() => {
     if (!showS1SafeReconstructToggle || !reconstructSafe) {
       setS1SafePlan(null);
       return;
     }
     let cancelled = false;
+    const sceneById = new Map<string, SceneRow>();
+    for (const scene of [...(candidateScenes ?? []), ...(effectiveScenesForModal ?? [])]) {
+      const pk = scene.product_key?.trim();
+      const sid = scene.scene_id?.trim();
+      if (pk) sceneById.set(pk, scene);
+      if (sid) sceneById.set(sid, scene);
+    }
     const selectedInputs =
-      effSelectedScenes && effSelectedScenes.length > 0
-        ? effSelectedScenes.map((scene) => ({
+      s1EsdAutoCompletion.effectiveProductIds.length > 0
+        ? s1EsdAutoCompletion.effectiveProductIds.map((id) => {
+            const scene = sceneById.get(id);
+            return scene
+              ? {
+                  burst_id: scene.scene_id,
+                  acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+                  subswath: null,
+                  polarization: scene.polarization ?? null,
+                  relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+                  platform: scene.platform ?? null,
+                  pass_direction: scene.orbit_direction ?? null,
+                }
+              : { burst_id: id };
+          })
+        : (effectiveScenesForModal ?? []).map((scene) => ({
             burst_id: scene.scene_id,
             acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
             subswath: null,
             polarization: scene.polarization ?? null,
             relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
-            platform: null,
+            platform: scene.platform ?? null,
             pass_direction: scene.orbit_direction ?? null,
-          }))
-        : state.draft.selectedProductIds.map((id) => ({ burst_id: id }));
+          }));
+    const candidateInputs = (candidateScenes ?? []).map((scene) => ({
+      burst_id: scene.scene_id,
+      acquisition_date: scene.acquisition_datetime?.slice(0, 10) ?? null,
+      subswath: null,
+      polarization: scene.polarization ?? null,
+      relative_orbit: typeof scene.relative_orbit === "number" ? scene.relative_orbit : null,
+      platform: scene.platform ?? null,
+      pass_direction: scene.orbit_direction ?? null,
+    }));
     void planApplicationS1BurstSafe({
       selected_bursts: selectedInputs,
+      ...(candidateInputs.length > 0 ? { candidate_batch_bursts: candidateInputs } : {}),
       source_batch_id: state.draft.sourceBatchId || null,
     })
       .then((report) => {
@@ -371,7 +427,7 @@ export function DownloadDestinationConfirmation({
     return () => {
       cancelled = true;
     };
-  }, [showS1SafeReconstructToggle, reconstructSafe, effSelectedScenes, state]);
+  }, [showS1SafeReconstructToggle, reconstructSafe, effectiveScenesForModal, s1EsdAutoCompletion.effectiveProductIds, candidateScenes, state]);
 
   const showSubmittingSpinner = useDelayedFlag(state.status === "submitting");
   const showPrecheckLoading = useDelayedFlag(Boolean(precheckLoading), 300);
@@ -624,8 +680,16 @@ export function DownloadDestinationConfirmation({
     if (submittingRef.current || state.status !== "reviewing" || confirmDisabled) return;
     submittingRef.current = true;
     setCancelError(null); setCancelPending(false);
-    const submitting = downloadDestinationConfirmationReducer(state, { type: "confirm" });
-    dispatch({ type: "confirm" });
+    const confirmEvent =
+      reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0
+        ? ({
+            type: "confirm",
+            autoCompletedProductIds: s1EsdAutoCompletion.autoCompletedProductIds,
+            autoCompletedScenes: s1EsdAutoCompletion.autoCompletedScenes,
+          } as const)
+        : ({ type: "confirm" } as const);
+    const submitting = downloadDestinationConfirmationReducer(state, confirmEvent);
+    dispatch(confirmEvent);
     if (submitting.status !== "submitting") {
       submittingRef.current = false;
       return;
@@ -759,7 +823,7 @@ export function DownloadDestinationConfirmation({
         <div className="min-h-0 flex-1 overflow-y-auto sp-scroll-gutter px-5 py-4">
           <div className="grid gap-1.5 rounded-sp-md border border-sp-line bg-sp-surface-muted/60 px-3.5 py-2.5 text-xs sm:grid-cols-2">
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.product")}</span>{summary.label}</div>
-          <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: draft.selectedProductCount })}</div>
+          <div><span className="text-muted-foreground">{t("panels.downloadDestination.content")}</span>{t("panels.downloadDestination.productCount", { products: effectiveProductCount })}</div>
           {summary.details.map((detail) => <div key={detail}>{detail}</div>)}
           <div>
             <span className="text-muted-foreground">{t("panels.downloadDestination.layout")}</span>
@@ -865,7 +929,7 @@ export function DownloadDestinationConfirmation({
           </p>
         )}
 
-        {effSelectedScenes && effSelectedScenes.length > 0 && (
+        {effectiveScenesForModal && effectiveScenesForModal.length > 0 && (
           <div className="mt-4 rounded-sp-md border border-sp-line bg-sp-surface-muted/40">
             <button
               type="button"
@@ -875,13 +939,13 @@ export function DownloadDestinationConfirmation({
             >
               <span className="inline-flex items-center gap-1.5">
                 {manifestOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                {t("panels.downloadDestination.selectedScenesManifest", { count: effSelectedScenes.length })}
+                {t("panels.downloadDestination.selectedScenesManifest", { count: effectiveScenesForModal.length })}
               </span>
               <span className="text-sp-text-muted">{manifestOpen ? t("panels.downloadDestination.collapseDetails") : t("panels.downloadDestination.expandDetails")}</span>
             </button>
             {manifestOpen && (
               <div className="max-h-40 divide-y divide-sp-line overflow-y-auto border-t border-sp-line px-3 py-1.5 text-xs">
-                {effSelectedScenes.map((scene) => {
+                {effectiveScenesForModal.map((scene) => {
                   const displayName = formatHumanSceneLabel(scene);
                   return (
                     <div key={scene.scene_id} className="flex items-center justify-between gap-2 py-1">
@@ -1162,31 +1226,42 @@ export function DownloadDestinationConfirmation({
                     })}
                   </div>
                 )}
-                {s1SafePlan && s1SafePlan.esd_warnings.length > 0 && (
+                {s1EsdAutoCompletion.autoCompletedGroups.length > 0 && (
                   <div
-                    data-testid="confirm-s1-safe-esd-warning"
-                    className="rounded-sp-sm border border-sp-warning-border bg-sp-warning-bg px-2.5 py-2 text-sp-warning-text space-y-1"
+                    data-testid="confirm-s1-safe-esd-auto-completed"
+                    className="rounded-sp-sm border border-sp-accent/30 bg-sp-accent/10 px-2.5 py-2 text-sp-text space-y-1"
                   >
-                    <div className="font-semibold">
-                      {t("panels.downloadDestination.s1SafeEsdWarningTitle")}
+                    <div className="font-semibold text-sp-accent">
+                      {t("panels.downloadDestination.s1SafeEsdAutoCompletedTitle")}
                     </div>
-                    {s1SafePlan.esd_warnings.map((warn) => (
-                      <div key={`${warn.group_key}:${warn.subswath}:${warn.polarization}`} className="space-y-0.5">
-                        <div>
-                          {t("panels.downloadDestination.s1SafeEsdWarningItem", {
-                            date: warn.acquisition_date,
-                            subswath: warn.subswath,
-                            pol: warn.polarization,
-                            count: warn.burst_count,
-                          })}
-                        </div>
-                        {warn.suggested_neighbor_burst_ids.length > 0 && (
-                          <div className="font-mono text-[11px] opacity-90">
-                            {t("panels.downloadDestination.s1SafeEsdNeighbors", {
-                              ids: warn.suggested_neighbor_burst_ids.join(", "),
-                            })}
-                          </div>
-                        )}
+                    {s1EsdAutoCompletion.autoCompletedGroups.map((group) => (
+                      <div
+                        key={`${group.group_key}:${group.subswath}:${group.polarization}`}
+                        className="text-sp-text-secondary"
+                      >
+                        {t("panels.downloadDestination.s1SafeEsdAutoCompletedItem", {
+                          date: group.acquisition_date,
+                          subswath: group.subswath,
+                          pol: group.polarization,
+                          count: group.added_burst_ids.length,
+                          ids: group.added_burst_ids.join(", "),
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {s1EsdAutoCompletion.unresolvedSingleBurstGroups.length > 0 && (
+                  <div
+                    data-testid="confirm-s1-safe-esd-unavailable"
+                    className="rounded-sp-sm border border-sp-line bg-sp-surface-muted/70 px-2.5 py-2 text-sp-text-secondary space-y-1"
+                  >
+                    {s1EsdAutoCompletion.unresolvedSingleBurstGroups.map((group) => (
+                      <div key={`${group.group_key}:${group.subswath}:${group.polarization}`}>
+                        {t("panels.downloadDestination.s1SafeEsdUnavailableItem", {
+                          date: group.acquisition_date,
+                          subswath: group.subswath,
+                          pol: group.polarization,
+                        })}
                       </div>
                     ))}
                   </div>

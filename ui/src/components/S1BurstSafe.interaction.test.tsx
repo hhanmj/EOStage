@@ -56,7 +56,7 @@ function makeBurstDraft(productIds: string[], extraParams: Record<string, unknow
   });
 }
 
-test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, shows ESD warning, SBAS summary, no verbose tip, and passes reconstructSafe=true", async () => {
+test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, shows neutral ESD unavailable note (no nagging warning), SBAS summary, and passes reconstructSafe=true", async () => {
   setCurrentLocale("zh-CN");
   let confirmed: ConfirmedDownloadTaskDraft | null = null;
 
@@ -87,11 +87,15 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
 
   assert.ok(screen.getByTestId("confirm-s1-safe-paired-lock"));
   assert.equal(screen.queryByTestId("confirm-s1-safe-sarscape-tip"), null);
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-warning"), null);
 
   await waitFor(() => {
-    assert.ok(screen.getByTestId("confirm-s1-safe-esd-warning"));
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-unavailable"));
     assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
   });
+  const unavailableText = screen.getByTestId("confirm-s1-safe-esd-unavailable").textContent ?? "";
+  assert.ok(unavailableText.includes("未在当前检索结果中找到相邻 Burst"));
+  assert.equal(unavailableText.includes("建议"), false);
 
   const confirmBtn = screen.getByRole("button", { name: /创建下载任务/ });
   await act(async () => {
@@ -103,6 +107,128 @@ test("DownloadDestinationConfirmation: .SAFE toggle locks paired .tiff+.xml, sho
   });
   assert.equal(confirmed!.reconstructSafe, true);
   assert.equal(confirmed!.acquisition.frozenParameters.asset_policy, "all");
+});
+
+test("DownloadDestinationConfirmation: real adjacent-burst ESD auto-completion adds neighbor when .SAFE is checked and drops it when unchecked", async () => {
+  setCurrentLocale("zh-CN");
+  const iw1a = "S1A_135522_IW1_20261128T100928_VV_E764-BURST";
+  const iw1b = "S1A_135523_IW1_20261128T100931_VV_E764-BURST";
+  const iw2a = "S1A_053833_IW2_20261128T100930_VV_A111-BURST";
+  const iw2Neighbor = "S1A_053834_IW2_20261128T100933_VV_A112-BURST";
+  const unrelated = "S1B_053835_IW2_20261128T100936_VV_B999-BURST";
+
+  const makeScene = (id: string, _subswath: string, platform: string) => ({
+    scene_id: id,
+    product_key: id,
+    provider: "ASF",
+    dataset: "SLC-BURST",
+    acquisition_datetime: "2026-11-28T10:09:30Z",
+    platform,
+    orbit_direction: "ASCENDING",
+    relative_orbit: 128,
+    polarization: "VV",
+  });
+
+  const selectedScenes = [
+    makeScene(iw1a, "IW1", "S1A"),
+    makeScene(iw1b, "IW1", "S1A"),
+    makeScene(iw2a, "IW2", "S1A"),
+  ];
+  const candidateScenes = [
+    ...selectedScenes,
+    makeScene(iw2Neighbor, "IW2", "S1A"),
+    makeScene(unrelated, "IW2", "S1B"),
+  ];
+
+  let confirmed: ConfirmedDownloadTaskDraft | null = null;
+  const view = render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([iw1a, iw1b, iw2a]),
+      selectedScenes,
+      candidateScenes,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        confirmed = c;
+      },
+    }),
+  );
+
+  const checkbox = screen.getByTestId("confirm-checkbox-s1-reconstruct-safe") as HTMLInputElement;
+  assert.equal(checkbox.checked, false);
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-auto-completed"), null);
+
+  // Check .SAFE -> auto-completes iw2Neighbor, updates burst count from 3 to 4.
+  await act(async () => {
+    fireEvent.click(checkbox);
+  });
+
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-auto-completed"));
+  });
+  const autoBlock = screen.getByTestId("confirm-s1-safe-esd-auto-completed");
+  assert.ok(autoBlock.textContent?.includes("已自动补齐相邻 Burst（满足 TOPS ESD 配准）"));
+  assert.ok(autoBlock.textContent?.includes("IW2"));
+  assert.ok(autoBlock.textContent?.includes(iw2Neighbor));
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-unavailable"), null);
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-warning"), null);
+
+  const planSummary = screen.getByTestId("confirm-s1-safe-plan-summary");
+  assert.ok(planSummary.textContent?.includes("4"), `expected updated 4 bursts in plan summary, got: ${planSummary.textContent}`);
+
+  // Confirm with .SAFE checked -> payload includes the auto-completed neighbor burst.
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(confirmed !== null);
+  });
+  assert.equal(confirmed!.reconstructSafe, true);
+  assert.equal(confirmed!.selectedProductCount, 4);
+  assert.deepEqual(confirmed!.selectedProductIds, [iw1a, iw1b, iw2a, iw2Neighbor]);
+  assert.deepEqual(confirmed!.autoCompletedProductIds, [iw2Neighbor]);
+  assert.equal(confirmed!.autoCompletedScenes?.length, 1);
+  assert.equal(confirmed!.autoCompletedScenes?.[0]?.scene_id, iw2Neighbor);
+
+  view.unmount();
+
+  // Re-render, check then uncheck .SAFE -> neighbor burst is dropped cleanly.
+  let uncheckedConfirmed: ConfirmedDownloadTaskDraft | null = null;
+  render(
+    React.createElement(DownloadDestinationConfirmation, {
+      draft: makeBurstDraft([iw1a, iw1b, iw2a]),
+      selectedScenes,
+      candidateScenes,
+      chooseDirectory: async () => null,
+      onCancel: () => {},
+      onConfirm: async (c) => {
+        uncheckedConfirmed = c;
+      },
+    }),
+  );
+  const cb2 = screen.getByTestId("confirm-checkbox-s1-reconstruct-safe") as HTMLInputElement;
+  await act(async () => {
+    fireEvent.click(cb2);
+  });
+  await waitFor(() => {
+    assert.ok(screen.getByTestId("confirm-s1-safe-esd-auto-completed"));
+  });
+  await act(async () => {
+    fireEvent.click(cb2);
+  });
+  assert.equal(cb2.checked, false);
+  assert.equal(screen.queryByTestId("confirm-s1-safe-esd-auto-completed"), null);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /创建下载任务/ }));
+  });
+  await waitFor(() => {
+    assert.ok(uncheckedConfirmed !== null);
+  });
+  assert.notEqual(uncheckedConfirmed!.reconstructSafe, true);
+  assert.equal(uncheckedConfirmed!.selectedProductCount, 3);
+  assert.deepEqual(uncheckedConfirmed!.selectedProductIds, [iw1a, iw1b, iw2a]);
+  assert.deepEqual(uncheckedConfirmed!.autoCompletedProductIds ?? [], []);
 });
 
 test("DownloadDestinationConfirmation: .SAFE primary option renders ABOVE orbit, GACOS, and DEM companion options with concise wording", () => {
@@ -141,15 +267,26 @@ test("DownloadDestinationConfirmation: .SAFE primary option renders ABOVE orbit,
   assert.equal(screen.queryByTestId("confirm-s1-safe-sarscape-tip"), null);
 });
 
-test("DownloadDestinationConfirmation: exact en and ja labels with zero Chinese leak", async () => {
-  for (const [lang, expectedLabel] of [
-    ["en", "Reconstruct standard ESA .SAFE (ISCE / GAMMA / GMTSAR / SNAP / SARscape)"],
-    ["ja", "標準 ESA .SAFE を再構成（ISCE / GAMMA / GMTSAR / SNAP / SARscape）"],
+test("DownloadDestinationConfirmation: exact en and ja labels with zero Chinese leak (both auto-completed and unavailable)", async () => {
+  const selectedId = "S1A_135523_IW1_20230502T100931_VV_E764-BURST";
+  const neighborId = "S1A_135524_IW1_20230502T100934_VV_E765-BURST";
+  for (const [lang, expectedLabel, expectedAutoTitle] of [
+    [
+      "en",
+      "Reconstruct standard ESA .SAFE (ISCE / GAMMA / GMTSAR / SNAP / SARscape)",
+      "Adjacent Burst auto-added (for TOPS ESD coregistration)",
+    ],
+    [
+      "ja",
+      "標準 ESA .SAFE を再構成（ISCE / GAMMA / GMTSAR / SNAP / SARscape）",
+      "隣接バーストを自動補完しました（TOPS ESD 整合対応）",
+    ],
   ] as const) {
     setCurrentLocale(lang);
+    // 1. Unavailable case (no candidate neighbor)
     const { unmount } = render(
       React.createElement(DownloadDestinationConfirmation, {
-        draft: makeBurstDraft(["S1A_135523_IW1_20230502T100931_VV_E764-BURST"]),
+        draft: makeBurstDraft([selectedId]),
         chooseDirectory: async () => null,
         onCancel: () => {},
         onConfirm: async () => {},
@@ -161,12 +298,39 @@ test("DownloadDestinationConfirmation: exact en and ja labels with zero Chinese 
       fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
     });
     await waitFor(() => {
-      assert.ok(screen.getByTestId("confirm-s1-safe-esd-warning"));
+      assert.ok(screen.getByTestId("confirm-s1-safe-esd-unavailable"));
     });
     if (lang === "en") {
       assert.equal(CJK_RE.test(section.textContent ?? ""), false, "no CJK characters in en confirmation section");
     }
     unmount();
+
+    // 2. Auto-completed case (neighbor available in candidateScenes)
+    const autoView = render(
+      React.createElement(DownloadDestinationConfirmation, {
+        draft: makeBurstDraft([selectedId]),
+        candidateScenes: [
+          { scene_id: selectedId, product_key: selectedId, provider: "ASF", dataset: "SLC-BURST", acquisition_datetime: "2023-05-02T10:09:31Z", platform: "S1A", polarization: "VV" },
+          { scene_id: neighborId, product_key: neighborId, provider: "ASF", dataset: "SLC-BURST", acquisition_datetime: "2023-05-02T10:09:34Z", platform: "S1A", polarization: "VV" },
+        ],
+        chooseDirectory: async () => null,
+        onCancel: () => {},
+        onConfirm: async () => {},
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("confirm-checkbox-s1-reconstruct-safe"));
+    });
+    await waitFor(() => {
+      assert.ok(screen.getByTestId("confirm-s1-safe-esd-auto-completed"));
+    });
+    const autoSection = screen.getByTestId("confirm-s1-safe-section");
+    assert.ok(autoSection.textContent?.includes(expectedAutoTitle), `expected ${lang} auto-completed title`);
+    assert.equal(/[{}]/.test(autoSection.textContent ?? ""), false, `zero brace residue in ${lang}`);
+    if (lang === "en") {
+      assert.equal(CJK_RE.test(autoSection.textContent ?? ""), false, "no CJK characters in en auto-completed section");
+    }
+    autoView.unmount();
   }
 });
 
@@ -275,7 +439,7 @@ test("i18n interpolation across zh-CN, en, ja leaves zero literal '{' or '}' bra
     });
     await waitFor(() => {
       assert.ok(screen.getByTestId("confirm-s1-safe-plan-summary"));
-      assert.ok(screen.getByTestId("confirm-s1-safe-esd-warning"));
+      assert.ok(screen.getByTestId("confirm-s1-safe-esd-unavailable"));
       assert.ok(screen.getByTestId("confirm-s1-safe-sbas-summary"));
     });
     const sectionText = screen.getByTestId("confirm-s1-safe-section").textContent ?? "";
@@ -294,6 +458,19 @@ test("i18n interpolation across zh-CN, en, ja leaves zero literal '{' or '}' bra
       }),
       t("panels.downloadDestination.s1SafeEsdNeighbors", {
         ids: "S1A_135522_IW1_20230502T100928_VV_E764-BURST",
+      }),
+      t("panels.downloadDestination.s1SafeEsdAutoCompletedTitle"),
+      t("panels.downloadDestination.s1SafeEsdAutoCompletedItem", {
+        date: "2023-05-02",
+        subswath: "IW1",
+        pol: "VV",
+        count: 1,
+        ids: "S1A_135522_IW1_20230502T100928_VV_E764-BURST",
+      }),
+      t("panels.downloadDestination.s1SafeEsdUnavailableItem", {
+        date: "2023-05-02",
+        subswath: "IW1",
+        pol: "VV",
       }),
       t("panels.downloadDestination.s1SafeSbasIncompleteDates", {
         details: "2023-05-14 (-135524)",
@@ -575,11 +752,12 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
       );
 
       await waitFor(() => {
-        assert.ok(view.getByTestId("detail-s1-safe-deliverables"), `expected .SAFE deliverables in ${lang}`);
+        assert.ok(view.getByTestId("detail-s1-safe-subtitle"), `expected .SAFE subtitle in ${lang}`);
       });
 
-      // .SAFE directory block must appear exactly once.
-      assert.equal(view.getAllByTestId("detail-s1-safe-deliverables").length, 1);
+      // Requirement 1: ONLY ONE directory section (zero duplicate stacked .SAFE directory block).
+      assert.equal(view.queryByTestId("detail-s1-safe-deliverables"), null);
+      assert.equal(view.getAllByTestId("detail-output-dir-section").length, 1);
 
       const fullText = view.container.textContent ?? "";
       assert.equal(fullText.includes("L1 RSLC"), false, `must never render L1 RSLC in ${lang}`);
@@ -590,29 +768,29 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
         `expected '${expectedModeLabel}' in ${lang}, got: ${fullText}`,
       );
 
-      const deliverableSection = view.getByTestId("detail-s1-safe-deliverables");
-      assert.ok(deliverableSection.textContent?.includes(safeDirName));
+      const outputDirSection = view.getByTestId("detail-output-dir-section");
+      const outputDirPath = view.getByTestId("detail-output-dir-path");
+      assert.equal((outputDirPath.textContent ?? "").trim(), safePath);
+      assert.ok(outputDirSection.textContent?.includes(safeDirName));
+      assert.ok(view.getByTestId("detail-s1-safe-subtitle").textContent?.includes("ESA .SAFE"));
       if (lang === "en") {
         assert.equal(
-          CJK_RE.test(deliverableSection.textContent ?? ""),
+          CJK_RE.test(outputDirSection.textContent ?? ""),
           false,
-          `zero CJK leak in en .SAFE deliverables section: ${deliverableSection.textContent}`,
+          `zero CJK leak in en Save Directory section: ${outputDirSection.textContent}`,
         );
       }
 
-      // Unified action controls across .SAFE directory & Save directory.
-      const copyBtn = view.getByTestId("detail-s1-safe-copy-path");
-      const openBtn = view.getByTestId("detail-s1-safe-reveal-folder");
+      // Exactly ONE Copy Path + ONE Open button pair in the entire TaskDetailView.
+      assert.equal(view.queryByTestId("detail-s1-safe-copy-path"), null);
+      assert.equal(view.queryByTestId("detail-s1-safe-reveal-folder"), null);
       const outputDirCopyBtn = view.getByTestId("detail-output-dir-copy-path");
       const outputDirOpenBtn = view.getByTestId("detail-output-dir-open-folder");
-
-      assert.equal((copyBtn.textContent ?? "").trim(), expectedCopyLabel);
       assert.equal((outputDirCopyBtn.textContent ?? "").trim(), expectedCopyLabel);
-      assert.equal((openBtn.textContent ?? "").trim(), expectedOpenLabel);
       assert.equal((outputDirOpenBtn.textContent ?? "").trim(), expectedOpenLabel);
-      assert.equal(copyBtn.className, outputDirCopyBtn.className);
-      assert.equal(openBtn.className, outputDirOpenBtn.className);
-      assert.equal(copyBtn.className, openBtn.className);
+      assert.equal(outputDirCopyBtn.className, outputDirOpenBtn.className);
+      assert.equal(view.getAllByRole("button", { name: expectedCopyLabel }).length, 1);
+      assert.equal(view.getAllByRole("button", { name: expectedOpenLabel }).length, 1);
 
       // Delivered imagery header must omit duplicate Copy Path while keeping Export CSV.
       assert.equal(view.queryByTestId("imagery-copy-all-paths-btn"), null);
@@ -633,14 +811,14 @@ test("Bug A + Bug B: TaskDetailView renders .SAFE reconstruction label (never L1
       assert.equal(rowLocateBtn.className.includes("border"), false);
 
       await act(async () => {
-        fireEvent.click(copyBtn);
+        fireEvent.click(outputDirCopyBtn);
       });
       await waitFor(() => {
         assert.ok(copiedTexts.includes(safePath), `Copy Path must copy ${safePath} in ${lang}`);
       });
 
       await act(async () => {
-        fireEvent.click(openBtn);
+        fireEvent.click(outputDirOpenBtn);
       });
       await waitFor(() => {
         assert.ok(openedRefs.length >= 1, `Open Folder must invoke handler in ${lang}`);

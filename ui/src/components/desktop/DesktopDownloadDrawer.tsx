@@ -3012,84 +3012,6 @@ export function TaskDetailView({
           </div>
         )}
 
-        {s1SafeDeliverables.length > 0 && (
-          <div
-            data-testid="detail-s1-safe-deliverables"
-            className="pt-2 border-t border-sp-divider space-y-2"
-          >
-            <div className="text-xs font-semibold text-sp-text">
-              {t("downloads.detail.s1SafeSectionTitle", { count: s1SafeDeliverables.length })}
-            </div>
-            <div className="space-y-2">
-              {s1SafeDeliverables.map((deliverable) => {
-                const dirName = extractPathBasename(deliverable.path) ?? deliverable.path;
-                const isCopied = copiedSafePath === deliverable.path;
-                return (
-                  <div
-                    key={deliverable.path}
-                    data-testid="detail-s1-safe-deliverable-row"
-                    className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="font-mono text-sp-text truncate" title={deliverable.path}>
-                        {dirName}
-                      </div>
-                      <div className="text-xs text-sp-text-muted truncate">
-                        {t("downloads.detail.s1SafeBurstSummary", {
-                          bursts: deliverable.burst_count,
-                          subswaths: deliverable.subswaths.join("/") || "IW",
-                          polarizations: deliverable.polarizations.join("/") || "VV",
-                        })}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        data-testid="detail-s1-safe-copy-path"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(deliverable.path).then(() => {
-                            setCopiedSafePath(deliverable.path);
-                            window.setTimeout(() => {
-                              setCopiedSafePath((cur) => (cur === deliverable.path ? null : cur));
-                            }, 2000);
-                          }).catch(() => {});
-                        }}
-                        aria-label={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
-                        title={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
-                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
-                      >
-                        {isCopied ? <Check className="h-3.5 w-3.5 text-sp-success-text" /> : <Copy className="h-3.5 w-3.5" />}
-                        <span>{isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}</span>
-                      </button>
-                      {onOpenFolder && (
-                        <button
-                          type="button"
-                          data-testid="detail-s1-safe-reveal-folder"
-                          onClick={() => {
-                            void (async () => {
-                              if (isTauriDesktopHost()) {
-                                const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
-                                if (res.ok) return;
-                              }
-                              await handleOpenFolderClick();
-                            })();
-                          }}
-                          aria-label={t("downloads.task.open")}
-                          title={deliverable.path}
-                          className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
-                        >
-                          <FolderOpen className="h-3.5 w-3.5" />
-                          <span>{t("downloads.task.open")}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
         {/* 本地输出目录（仅本地文件任务展示） vs GACOS 邮件异步交付 */}
         {isGacos ? (
           <div
@@ -3115,45 +3037,159 @@ export function TaskDetailView({
             )}
           </div>
         ) : (
-          outputDir !== null && (
-            <div className="pt-2 border-t border-sp-divider">
-              <div className="text-xs text-sp-text-muted">{t("downloads.detail.outputDir")}</div>
-              <div className="flex items-center justify-between gap-2 mt-1">
-                <span
-                  className="text-xs font-mono text-sp-text-secondary truncate"
-                  title={outputDir}
-                >
-                  {outputDir}
-                </span>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="detail-output-dir-copy-path"
-                    onClick={() => void copyText(outputDir, setPathCopyState)}
-                    aria-label={t(pathCopyState === "copied" ? "downloads.detail.copied" : pathCopyState === "failed" ? "downloads.detail.copyFailed" : "downloads.detail.copyPath")}
-                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
-                    title={t("downloads.detail.copyPath")}
-                  >
-                    {pathCopyState === "copied" ? <Check className="h-3.5 w-3.5 text-sp-success-text" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>{t(pathCopyState === "copied" ? "downloads.detail.copied" : pathCopyState === "failed" ? "downloads.detail.copyFailed" : "downloads.detail.copyPath")}</span>
-                  </button>
-                  {onOpenFolder && (
-                    <button
-                      type="button"
-                      data-testid="detail-output-dir-open-folder"
-                      onClick={() => void handleOpenFolderClick()}
-                      aria-label={t("downloads.task.open")}
-                      className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
-                      title={isFixtureBackend() ? t("downloads.task.fixtureFolderHint") : t("downloads.task.openFolder")}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>{t("downloads.task.open")}</span>
-                    </button>
-                  )}
+          (outputDir !== null || s1SafeDeliverables.length > 0) && (() => {
+            const singleSafe = s1SafeDeliverables.length === 1 ? s1SafeDeliverables[0] : null;
+            const displayDirPath = singleSafe ? singleSafe.path : (outputDir ?? s1SafeDeliverables[0]!.path);
+            return (
+              <div
+                data-testid="detail-output-dir-section"
+                className="pt-2 border-t border-sp-divider space-y-2"
+              >
+                <div>
+                  <div className="text-xs text-sp-text-muted">{t("downloads.detail.outputDir")}</div>
+                  <div className="flex items-center justify-between gap-2 mt-1">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <span
+                        data-testid="detail-output-dir-path"
+                        className="block text-xs font-mono text-sp-text-secondary truncate"
+                        title={displayDirPath}
+                      >
+                        {displayDirPath}
+                      </span>
+                      {singleSafe && (
+                        <div
+                          data-testid="detail-s1-safe-subtitle"
+                          className="text-xs text-sp-text-muted truncate"
+                        >
+                          ESA .SAFE ·{" "}
+                          {t("downloads.detail.s1SafeBurstSummary", {
+                            bursts: singleSafe.burst_count,
+                            subswaths: singleSafe.subswaths.join("/") || "IW",
+                            polarizations: singleSafe.polarizations.join("/") || "VV",
+                          })}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="detail-output-dir-copy-path"
+                        onClick={() => void copyText(displayDirPath, setPathCopyState)}
+                        aria-label={t(pathCopyState === "copied" ? "downloads.detail.copied" : pathCopyState === "failed" ? "downloads.detail.copyFailed" : "downloads.detail.copyPath")}
+                        className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
+                        title={t("downloads.detail.copyPath")}
+                      >
+                        {pathCopyState === "copied" ? <Check className="h-3.5 w-3.5 text-sp-success-text" /> : <Copy className="h-3.5 w-3.5" />}
+                        <span>{t(pathCopyState === "copied" ? "downloads.detail.copied" : pathCopyState === "failed" ? "downloads.detail.copyFailed" : "downloads.detail.copyPath")}</span>
+                      </button>
+                      {onOpenFolder && (
+                        <button
+                          type="button"
+                          data-testid="detail-output-dir-open-folder"
+                          onClick={() => {
+                            if (singleSafe) {
+                              void (async () => {
+                                if (isTauriDesktopHost()) {
+                                  const res = await revealLocalFile(singleSafe.path).catch(() => ({ ok: false }));
+                                  if (res.ok) return;
+                                }
+                                await handleOpenFolderClick();
+                              })();
+                            } else {
+                              void handleOpenFolderClick();
+                            }
+                          }}
+                          aria-label={t("downloads.task.open")}
+                          className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text-secondary hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
+                          title={
+                            singleSafe
+                              ? singleSafe.path
+                              : isFixtureBackend()
+                                ? t("downloads.task.fixtureFolderHint")
+                                : t("downloads.task.openFolder")
+                          }
+                        >
+                          <FolderOpen className="h-3.5 w-3.5" />
+                          <span>{t("downloads.task.open")}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
+                {s1SafeDeliverables.length > 1 && (
+                  <div
+                    data-testid="detail-s1-safe-multi-list"
+                    className="space-y-2 pt-1"
+                  >
+                    {s1SafeDeliverables.map((deliverable) => {
+                      const dirName = extractPathBasename(deliverable.path) ?? deliverable.path;
+                      const isCopied = copiedSafePath === deliverable.path;
+                      return (
+                        <div
+                          key={deliverable.path}
+                          data-testid="detail-s1-safe-deliverable-row"
+                          className="flex items-center justify-between gap-2 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="font-mono text-sp-text truncate" title={deliverable.path}>
+                              {dirName}
+                            </div>
+                            <div className="text-xs text-sp-text-muted truncate">
+                              ESA .SAFE ·{" "}
+                              {t("downloads.detail.s1SafeBurstSummary", {
+                                bursts: deliverable.burst_count,
+                                subswaths: deliverable.subswaths.join("/") || "IW",
+                                polarizations: deliverable.polarizations.join("/") || "VV",
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              data-testid="detail-s1-safe-copy-path"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(deliverable.path).then(() => {
+                                  setCopiedSafePath(deliverable.path);
+                                  window.setTimeout(() => {
+                                    setCopiedSafePath((cur) => (cur === deliverable.path ? null : cur));
+                                  }, 2000);
+                                }).catch(() => {});
+                              }}
+                              aria-label={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
+                              title={isCopied ? t("downloads.detail.s1SafeCopied") : t("downloads.detail.s1SafeCopyPath")}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
+                            >
+                              {isCopied ? <Check className="h-3.5 w-3.5 text-sp-success-text" /> : <Copy className="h-3.5 w-3.5" />}
+                            </button>
+                            {onOpenFolder && (
+                              <button
+                                type="button"
+                                data-testid="detail-s1-safe-reveal-folder"
+                                onClick={() => {
+                                  void (async () => {
+                                    if (isTauriDesktopHost()) {
+                                      const res = await revealLocalFile(deliverable.path).catch(() => ({ ok: false }));
+                                      if (res.ok) return;
+                                    }
+                                    await handleOpenFolderClick();
+                                  })();
+                                }}
+                                aria-label={t("downloads.task.open")}
+                                title={deliverable.path}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-muted hover:bg-sp-hover hover:text-sp-text transition-colors duration-fast ease-sp cursor-pointer"
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-            </div>
-          )
+            );
+          })()
         )}
 
         {/* 技术信息：任务标识只在排查问题时需要，默认收起 */}
