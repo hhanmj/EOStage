@@ -337,3 +337,116 @@ test("append reuses an actionable task destination while every successor is a co
     kind: "confirm_new_task",
   });
 });
+
+test("allMatchPreviewLoading blocks confirmation until preview resolves and hydrates count", () => {
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "burst-batch-414",
+    sourceBatchRevision: 3,
+    selectionScope: "all_matching",
+    selectedProductIds: [],
+    selectedProductCount: 414,
+    excludedProductIds: [],
+    allMatchPreview: null,
+    allMatchPreviewLoading: true,
+    acquisition: { kind: "sentinel1", frozenParameters: {} },
+    destinationPrefill: "D:/EOStage/burst-414",
+    layout: "sentinel1_slc",
+    taskPolicy: "manual",
+    concurrency: 4,
+  });
+
+  const reviewing = beginDownloadDestinationConfirmation(draft);
+  assert.equal(reviewing.status, "reviewing");
+  if (reviewing.status !== "reviewing") return;
+  assert.equal(reviewing.draft.allMatchPreviewLoading, true);
+
+  const blocked = downloadDestinationConfirmationReducer(reviewing, { type: "confirm" });
+  assert.strictEqual(blocked, reviewing);
+  assert.equal(blocked.confirmedDraft, null);
+
+  const resolvedPreview = {
+    batch_id: "burst-batch-414",
+    revision: 3,
+    batch_total_count: 414,
+    matched_count: 414,
+    excluded_count: 0,
+    skipped_active_count: 2,
+    rejected_count: 0,
+    admissible_count: 412,
+    known_bytes: 412 * 151_000_000,
+    unknown_size_count: 0,
+    selection_digest: "digest-burst-412",
+  };
+  const hydrated = downloadDestinationConfirmationReducer(blocked, {
+    type: "all_match_preview_resolved",
+    preview: resolvedPreview,
+  });
+  assert.equal(hydrated.status, "reviewing");
+  if (hydrated.status !== "reviewing") return;
+  assert.equal(hydrated.draft.allMatchPreviewLoading, false);
+  assert.equal(hydrated.draft.selectedProductCount, 412);
+  assert.deepEqual(hydrated.draft.allMatchPreview, resolvedPreview);
+  assert.equal(hydrated.error, null);
+
+  const submitting = downloadDestinationConfirmationReducer(hydrated, { type: "confirm" });
+  assert.equal(submitting.status, "submitting");
+  assert.equal(submitting.confirmedDraft?.selectedProductCount, 412);
+  assert.equal(submitting.confirmedDraft?.allMatchPreview?.selection_digest, "digest-burst-412");
+});
+
+test("freezing 450 scenes with GeoJSON polygons completes without recursive clone bottleneck", () => {
+  const scenes = Array.from({ length: 450 }, (_, idx) => ({
+    scene_id: `S1_BURST_${String(idx + 1).padStart(4, "0")}`,
+    product_key: `PK_BURST_${String(idx + 1).padStart(4, "0")}`,
+    dataset: "SENTINEL-1" as const,
+    title: `Sentinel-1 Burst ${idx + 1}`,
+    acquisition_time: "2026-10-15T06:00:00Z",
+    platform: "Sentinel-1A",
+    product_type: "BURST",
+    beam_mode: "IW",
+    polarization: "VV",
+    flight_direction: "ASCENDING" as const,
+    bbox: [120, 30, 121, 31] as [number, number, number, number],
+    geometry: {
+      type: "Polygon" as const,
+      coordinates: [[[120, 30], [121, 30], [121, 31], [120, 31], [120, 30]]],
+    },
+    native_metadata: {
+      burst_id: `073_154892_IW1_${idx}`,
+      subswath: "IW1",
+      byte_length: 151_253_812,
+      nested_attributes: { orbit: 56112, slice: idx % 25, flags: ["a", "b", "c", "d"] },
+    },
+  }));
+
+  const t0 = performance.now();
+  const draft = createDownloadAcquisitionDraft({
+    sourceBatchId: "burst-batch-450",
+    sourceBatchRevision: 1,
+    selectionScope: "checked",
+    selectedProductIds: scenes.map((s) => s.scene_id),
+    selectedProductCount: scenes.length,
+    frozenSelectedScenes: scenes,
+    acquisition: {
+      kind: "sentinel1",
+      frozenParameters: {
+        scenesSnapshot: scenes,
+        itemIdsSnapshot: scenes.map((s) => s.scene_id),
+      },
+    },
+    destinationPrefill: "D:/EOStage/burst-450",
+    layout: "sentinel1_slc",
+    taskPolicy: "manual",
+    concurrency: 4,
+  });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(Object.isFrozen(draft), true);
+  assert.equal(Object.isFrozen(draft.frozenSelectedScenes), true);
+  assert.equal(Object.isFrozen(draft.frozenSelectedScenes[0]), true);
+  assert.equal(draft.selectedProductCount, 450);
+  assert.ok(
+    elapsedMs < 150,
+    `expected 450-scene draft creation under 150ms, got ${elapsedMs.toFixed(2)}ms`,
+  );
+});

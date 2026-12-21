@@ -927,6 +927,16 @@ fn apply_resolved_asset_access(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstPrewarmOutcome {
+    ExtractionTriggered { retry_after: Option<Duration> },
+    AlreadyWarm,
+    AuthRequired,
+    RateLimited { cooldown: Duration },
+    Cancelled,
+    Skipped(u16),
+}
+
 const PART_BUF_WRITER_CAPACITY: usize = 8 * 1024 * 1024;
 const DEFAULT_SEGMENT_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_STALL_MIN_BPS: u64 = 32 * 1024;
@@ -3382,15 +3392,15 @@ impl HttpTransfer {
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
     ) -> Result<ResolvedTransferResult, AttemptError> {
-        let expected_size = if resolved_size_is_remote_authoritative(
-            auth_refresh_policy,
-            asset,
-            validation.burst,
-        ) {
+        let remote_size_authoritative =
+            resolved_size_is_remote_authoritative(auth_refresh_policy, asset, validation.burst);
+        let advisory_size_hint = request.expected_size.or(asset.expected_size());
+        let expected_size = if remote_size_authoritative {
             None
         } else {
-            request.expected_size.or(asset.expected_size())
+            advisory_size_hint
         };
+        let segmented_size_hint = expected_size.or(advisory_size_hint);
         let initial_url = asset.effective_url().clone();
         let classify_rejection = |resp: &Response| {
             let response_host_class = if asset
@@ -3484,19 +3494,23 @@ impl HttpTransfer {
             let mut prefetched_response: Option<Response> = None;
             if !is_stall_retry
                 && session.recovered_checkpoint.is_none()
-                && self.should_attempt_segmented(
+                && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
                     expected_size,
+                    segmented_size_hint,
+                    remote_size_authoritative,
                     resume_from,
                     allow_resume_existing_meta,
                 )
             {
                 let expected_remote_validator = asset.remote_validator().clone();
-                match self.try_segmented_download(
+                match self.try_segmented_download_with_authority(
                     request,
                     final_destination,
                     expected_size,
+                    segmented_size_hint,
+                    remote_size_authoritative,
                     checksum,
                     validation,
                     attempt,
@@ -3801,10 +3815,15 @@ impl HttpTransfer {
                 }
                 Err(err) if err.stall_resume_offset.is_some() => {
                     let offset = err.stall_resume_offset.unwrap_or(0);
+                    let advanced_bytes = offset.saturating_sub(last_stall_bytes);
                     if offset > last_stall_bytes || !is_stall_retry {
                         zero_progress_stalls = 0;
                         last_stall_bytes = offset;
-                        stall_reconnects += 1;
+                        if is_stall_retry && advanced_bytes >= 256 * 1024 {
+                            stall_reconnects = 1;
+                        } else {
+                            stall_reconnects += 1;
+                        }
                     } else {
                         zero_progress_stalls += 1;
                     }
@@ -3816,7 +3835,9 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
-                    self.rebuild_after_transport_error();
+                    if zero_progress_stalls > 0 {
+                        self.rebuild_after_transport_error();
+                    }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
@@ -3835,6 +3856,55 @@ impl HttpTransfer {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Sends a lightweight non-following `Range: bytes=0-0` probe against an
+    /// ASF Burst endpoint so cold assets enter asynchronous `202 Accepted` S3
+    /// extraction ahead of time without fetching S3 body bytes or touching disk.
+    pub fn prewarm_burst_extraction_once(
+        &self,
+        asset: &ResolvedAsset,
+        auth: Option<&TransferAuth>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<BurstPrewarmOutcome, String> {
+        if cancelled() {
+            return Ok(BurstPrewarmOutcome::Cancelled);
+        }
+        let target_url = asset.effective_url();
+        let client = self.range_client();
+        let builder = match auth {
+            Some(TransferAuth::Bearer(secret)) => asset
+                .apply_request_access_with_bearer(client.get(target_url.clone()), secret.expose()),
+            _ => asset.apply_request_access(client.get(target_url.clone())),
+        }
+        .header(RANGE, "bytes=0-0")
+        .header(ACCEPT_ENCODING, "identity");
+        let response = builder.send().map_err(|err| err.to_string())?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::transient_retry::parse_retry_after_header);
+        if status == StatusCode::ACCEPTED {
+            return Ok(BurstPrewarmOutcome::ExtractionTriggered { retry_after });
+        }
+        if status.is_redirection()
+            || status == StatusCode::PARTIAL_CONTENT
+            || status == StatusCode::OK
+        {
+            return Ok(BurstPrewarmOutcome::AlreadyWarm);
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Ok(BurstPrewarmOutcome::AuthRequired);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            let cooldown = retry_after
+                .unwrap_or(Duration::from_secs(30))
+                .max(Duration::from_secs(15));
+            return Ok(BurstPrewarmOutcome::RateLimited { cooldown });
+        }
+        Ok(BurstPrewarmOutcome::Skipped(status.as_u16()))
     }
 
     pub fn establish_burst_session(
@@ -4244,10 +4314,15 @@ impl HttpTransfer {
                 Ok(result) => return Ok(result),
                 Err(err) if err.stall_resume_offset.is_some() => {
                     let offset = err.stall_resume_offset.unwrap_or(0);
+                    let advanced_bytes = offset.saturating_sub(last_stall_bytes);
                     if offset > last_stall_bytes || !is_stall_retry {
                         zero_progress_stalls = 0;
                         last_stall_bytes = offset;
-                        stall_reconnects += 1;
+                        if is_stall_retry && advanced_bytes >= 256 * 1024 {
+                            stall_reconnects = 1;
+                        } else {
+                            stall_reconnects += 1;
+                        }
                     } else {
                         zero_progress_stalls += 1;
                     }
@@ -4259,7 +4334,9 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
-                    self.rebuild_after_transport_error();
+                    if zero_progress_stalls > 0 {
+                        self.rebuild_after_transport_error();
+                    }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
@@ -5179,19 +5256,52 @@ impl HttpTransfer {
         resume_from: u64,
         allow_resume_existing_meta: bool,
     ) -> bool {
-        let Some(len) = expected_size else {
-            return false;
-        };
+        self.should_attempt_segmented_with_authority(
+            destination,
+            url,
+            expected_size,
+            expected_size,
+            false,
+            resume_from,
+            allow_resume_existing_meta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_attempt_segmented_with_authority(
+        &self,
+        destination: &Path,
+        url: &Url,
+        expected_size: Option<u64>,
+        size_hint: Option<u64>,
+        remote_size_authoritative: bool,
+        resume_from: u64,
+        allow_resume_existing_meta: bool,
+    ) -> bool {
         if allow_resume_existing_meta {
             let url_digest = part_url_sha256(url.as_str());
             return PartMetaCheckpoint::load(destination).is_some_and(|meta| {
                 meta.url_sha256 == url_digest
-                    && meta
-                        .segmented
-                        .as_ref()
-                        .is_some_and(|seg| seg.total_length == len && seg.is_valid_partition())
+                    && meta.segmented.as_ref().is_some_and(|seg| {
+                        seg.is_valid_partition()
+                            && match expected_size {
+                                Some(len) => seg.total_length == len,
+                                None => {
+                                    remote_size_authoritative
+                                        && seg.total_length
+                                            >= self.engine_config.segment_threshold_bytes
+                                }
+                            }
+                    })
             });
         }
+        let Some(len) = expected_size.or(if remote_size_authoritative {
+            size_hint
+        } else {
+            None
+        }) else {
+            return false;
+        };
         if resume_from > 0 {
             return false;
         }
@@ -5215,6 +5325,48 @@ impl HttpTransfer {
         allow_resume_existing_meta: bool,
         auth_refresh_policy: Option<AuthRefreshPolicyId>,
         expected_remote_validator: Option<&RemoteValidator>,
+        session: Option<&mut ResolvedTransferSession>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        paused: &(dyn Fn() -> bool + Sync),
+        progress: &mut dyn FnMut(TransferUpdate),
+        apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
+        redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
+    ) -> Result<SegmentedAttemptOutcome, AttemptError> {
+        self.try_segmented_download_with_authority(
+            request,
+            final_destination,
+            expected_size,
+            expected_size,
+            false,
+            checksum,
+            validation,
+            attempt,
+            allow_resume_existing_meta,
+            auth_refresh_policy,
+            expected_remote_validator,
+            session,
+            cancelled,
+            paused,
+            progress,
+            apply_access,
+            redirect_allowed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_segmented_download_with_authority(
+        &self,
+        request: &TransferRequest,
+        final_destination: &Path,
+        expected_size: Option<u64>,
+        size_hint: Option<u64>,
+        remote_size_authoritative: bool,
+        checksum: Option<&ExpectedChecksum>,
+        validation: CompletedArtifactValidationInvocation<'_>,
+        attempt: u32,
+        allow_resume_existing_meta: bool,
+        auth_refresh_policy: Option<AuthRefreshPolicyId>,
+        expected_remote_validator: Option<&RemoteValidator>,
         mut session: Option<&mut ResolvedTransferSession>,
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
@@ -5222,7 +5374,29 @@ impl HttpTransfer {
         apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<SegmentedAttemptOutcome, AttemptError> {
-        let Some(total_length) = expected_size else {
+        let probe_url_digest = part_url_sha256(request.url.as_str());
+        let resumed_total_from_meta =
+            if allow_resume_existing_meta && expected_size.is_none() && remote_size_authoritative {
+                PartMetaCheckpoint::load(&request.destination)
+                    .filter(|meta| meta.url_sha256 == probe_url_digest)
+                    .and_then(|meta| meta.segmented)
+                    .filter(|seg| {
+                        seg.is_valid_partition()
+                            && seg.total_length >= self.engine_config.segment_threshold_bytes
+                    })
+                    .map(|seg| seg.total_length)
+            } else {
+                None
+            };
+        let Some(mut total_length) =
+            expected_size
+                .or(resumed_total_from_meta)
+                .or(if remote_size_authoritative {
+                    size_hint
+                } else {
+                    None
+                })
+        else {
             return Ok(SegmentedAttemptOutcome::NotApplicable);
         };
         let prior_validator: Option<RemoteValidator> = session
@@ -5273,6 +5447,8 @@ impl HttpTransfer {
         });
         let minimum_segment_bytes = (self.engine_config.segment_threshold_bytes / 8).max(1);
 
+        let mut direct_range_url: Option<Url> = None;
+        let is_resume_from_existing_meta = existing_meta.is_some();
         let (
             plan,
             initial_segments,
@@ -5391,10 +5567,16 @@ impl HttpTransfer {
             });
             (plan, segs, None, meta.etag, meta.last_modified)
         } else {
-            let provisional = partition_half_open_ranges(total_length, requested_level)
-                .map_err(|_| AttemptError::fatal())?;
-            let first_range = provisional[0];
-            let range_header = format!("bytes={}-{}", first_range.start, first_range.end - 1);
+            let probe_single_byte_for_authoritative_total =
+                remote_size_authoritative && expected_size.is_none();
+            let range_header = if probe_single_byte_for_authoritative_total {
+                "bytes=0-0".to_owned()
+            } else {
+                let provisional = partition_half_open_ranges(total_length, requested_level)
+                    .map_err(|_| AttemptError::fatal())?;
+                let first_range = provisional[0];
+                format!("bytes={}-{}", first_range.start, first_range.end - 1)
+            };
             let if_range = prior_validator.as_ref().and_then(if_range_value);
             let Some(probe_resp) = self.send_with_range_header(
                 &self.active_streaming_client(),
@@ -5477,20 +5659,35 @@ impl HttpTransfer {
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range);
-            let remote_total = parsed_content_range
-                .and_then(|cr| cr.total)
-                .or(Some(total_length));
-            if remote_total != Some(total_length) {
-                return Err(AttemptError::integrity(
-                    false,
-                    IntegrityDiagnostic::for_response(
-                        IntegritySubtype::ExpectedRemoteTotalMismatch,
-                        status,
-                        0,
-                        Some(remote_total),
-                        IntegritySizeRelation::Mismatch,
-                    ),
-                ));
+            if probe_single_byte_for_authoritative_total {
+                let Some(authoritative_total) = parsed_content_range.and_then(|cr| cr.total) else {
+                    return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+                };
+                if authoritative_total < self.engine_config.segment_threshold_bytes {
+                    return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+                }
+                total_length = authoritative_total;
+                if probe_resp.url() != &request.url
+                    && redirect_allowed(&request.url, probe_resp.url())
+                {
+                    direct_range_url = Some(probe_resp.url().clone());
+                }
+            } else {
+                let remote_total = parsed_content_range
+                    .and_then(|cr| cr.total)
+                    .or(Some(total_length));
+                if remote_total != Some(total_length) {
+                    return Err(AttemptError::integrity(
+                        false,
+                        IntegrityDiagnostic::for_response(
+                            IntegritySubtype::ExpectedRemoteTotalMismatch,
+                            status,
+                            0,
+                            Some(remote_total),
+                            IntegritySizeRelation::Mismatch,
+                        ),
+                    ));
+                }
             }
 
             let etag = parse_entity_tag(etag_raw.as_deref());
@@ -5518,7 +5715,12 @@ impl HttpTransfer {
                 etag,
                 last_modified,
             };
-            match validate_segment_response(&plan, &plan.ranges()[0], &evidence) {
+            let expected_probe_range = if probe_single_byte_for_authoritative_total {
+                crate::segment_planner::SegmentRange { start: 0, end: 1 }
+            } else {
+                plan.ranges()[0]
+            };
+            match validate_segment_response(&plan, &expected_probe_range, &evidence) {
                 SegmentResponseDecision::AcceptSegment => {}
                 SegmentResponseDecision::RetrySameSegment => {
                     return Err(AttemptError::segment_range_retry());
@@ -5581,10 +5783,21 @@ impl HttpTransfer {
                     written: 0,
                 })
                 .collect();
-            (plan, segs, Some(probe_resp), etag_raw, lm_raw)
+            let reusable_zero_resp = if probe_single_byte_for_authoritative_total {
+                drop(probe_resp);
+                None
+            } else {
+                if probe_resp.url() != &request.url
+                    && redirect_allowed(&request.url, probe_resp.url())
+                {
+                    direct_range_url = Some(probe_resp.url().clone());
+                }
+                Some(probe_resp)
+            };
+            (plan, segs, reusable_zero_resp, etag_raw, lm_raw)
         };
 
-        let is_resume = probe_response_for_zero.is_none();
+        let is_resume = is_resume_from_existing_meta;
         let initial_bytes_completed: u64 = initial_segments
             .iter()
             .map(|s| s.written.min(s.end.saturating_sub(s.start)))
@@ -5653,6 +5866,13 @@ impl HttpTransfer {
             attempt,
             bytes_completed: initial_bytes_completed,
         });
+        if remote_size_authoritative {
+            progress(TransferUpdate::Progress(TransferProgress {
+                bytes_completed: initial_bytes_completed,
+                total_bytes: Some(total_length),
+                attempt,
+            }));
+        }
 
         thread::scope(|scope| {
             let mut probe_zero = probe_response_for_zero.take();
@@ -5676,6 +5896,7 @@ impl HttpTransfer {
                 let plan_ref = &plan;
                 let dest_ref = &request.destination;
                 let url_ref = &request.url;
+                let direct_url_ref = direct_range_url.as_ref();
                 let etag_ref = response_etag.as_deref();
                 let lm_ref = response_last_modified.as_deref();
                 let url_digest_ref = &url_digest;
@@ -5692,6 +5913,7 @@ impl HttpTransfer {
                         plan_ref,
                         dest_ref,
                         url_ref,
+                        direct_url_ref,
                         etag_ref,
                         lm_ref,
                         expected_remote_validator,
@@ -5888,6 +6110,7 @@ impl HttpTransfer {
         plan: &SegmentPlan,
         destination: &Path,
         initial_url: &Url,
+        direct_range_url: Option<&Url>,
         expected_etag: Option<&str>,
         expected_lm: Option<&str>,
         expected_remote_validator: Option<&RemoteValidator>,
@@ -5981,15 +6204,38 @@ impl HttpTransfer {
                     resp
                 } else {
                     let range_header = format!("bytes={req_start}-{}", req_end - 1);
-                    let resp = match self.send_with_range_header(
+                    let target_url = direct_range_url.unwrap_or(initial_url);
+                    let first_attempt = self.send_with_range_header(
                         &self.active_streaming_client(),
-                        initial_url,
+                        target_url,
                         Some(&range_header),
                         if_range,
                         cancelled,
                         |b, u| apply_access(b, u),
                         |a, b| redirect_allowed(a, b),
-                    ) {
+                    );
+                    let final_attempt = match first_attempt {
+                        Ok(Some(r))
+                            if direct_range_url.is_some()
+                                && matches!(
+                                    r.status(),
+                                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                                ) =>
+                        {
+                            drop(r);
+                            self.send_with_range_header(
+                                &self.active_streaming_client(),
+                                initial_url,
+                                Some(&range_header),
+                                if_range,
+                                cancelled,
+                                |b, u| apply_access(b, u),
+                                |a, b| redirect_allowed(a, b),
+                            )
+                        }
+                        other => other,
+                    };
+                    let resp = match final_attempt {
                         Ok(Some(resp)) => resp,
                         Ok(None) => {
                             pool.release_segment(seg_id, worker_id, false);

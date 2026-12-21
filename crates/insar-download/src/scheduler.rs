@@ -1461,6 +1461,13 @@ pub trait DownloadWorker: Send + Sync + 'static {
         self.execute(work, control, progress)
     }
 
+    /// Bounded lookahead notification for queued items waiting behind active
+    /// workers (such as cold ASF Burst 202 S3 extraction pre-warming).
+    fn notify_queued_lookahead(&self, _task_id: &str, _queued_work: &[DownloadWork]) {}
+
+    /// Cancels any background lookahead activity for `task_id` on pause/cancel/shutdown.
+    fn cancel_task_lookahead(&self, _task_id: &str) {}
+
     fn execute(
         &self,
         work: DownloadWork,
@@ -2520,6 +2527,7 @@ fn coordinate(
         control.disk_probe_timeout,
     );
     let mut last_remaining: HashMap<(String, String), Option<u64>> = HashMap::new();
+    let mut live_item_rates: HashMap<(String, String), f64> = HashMap::new();
     let mut last_network_check = Instant::now();
     let mut observed_network_generation = control
         .network_policy
@@ -2556,6 +2564,9 @@ fn coordinate(
             Ok(Message::Shutdown) => {
                 control.stopping.store(true, Ordering::SeqCst);
                 scans.shutdown();
+                for (tid, _) in running.keys() {
+                    worker.cancel_task_lookahead(tid);
+                }
                 running.values().for_each(|worker| worker.control.cancel());
                 for (_, worker) in running.drain() {
                     let _ = worker.handle.join();
@@ -2582,6 +2593,17 @@ fn coordinate(
                             .total_bytes
                             .map(|total| total.saturating_sub(progress.bytes_completed)),
                     );
+                    if progress.bytes_per_second > 0.0 {
+                        live_item_rates.insert(
+                            (progress.task_id.clone(), progress.item_id.clone()),
+                            progress.bytes_per_second,
+                        );
+                    } else {
+                        live_item_rates
+                            .remove(&(progress.task_id.clone(), progress.item_id.clone()));
+                    }
+                } else {
+                    live_item_rates.remove(&(progress.task_id.clone(), progress.item_id.clone()));
                 }
                 let low = disk_reason_while_writing(&mut disk, &running, &progress);
                 if let Ok(mut store) = store.lock() {
@@ -2815,6 +2837,7 @@ fn coordinate(
             }
             Ok(Message::Finished(result)) => {
                 last_remaining.remove(&(result.task_id.clone(), result.item_id.clone()));
+                live_item_rates.remove(&(result.task_id.clone(), result.item_id.clone()));
                 let finished_worker = running
                     .remove(&(result.task_id.clone(), result.item_id.clone()))
                     .map(|worker| {
@@ -2915,8 +2938,21 @@ fn coordinate(
                             // batch tail — healthy siblings keep flowing and
                             // the item's .part checkpoint survives — instead
                             // of pausing the whole task mid-batch.
-                            let tail_deferred =
-                                defer_tail_retry_for_hiccup(&mut store, &result, &mut tail_retries);
+                            let has_live_sibling_throughput = running.keys().any(|(tid, iid)| {
+                                tid == &result.task_id
+                                    && iid != &result.item_id
+                                    && live_item_rates
+                                        .get(&(tid.clone(), iid.clone()))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        > 0.0
+                            });
+                            let tail_deferred = defer_tail_retry_for_hiccup_with_siblings(
+                                &mut store,
+                                &result,
+                                &mut tail_retries,
+                                has_live_sibling_throughput,
+                            );
                             let key = (result.task_id.clone(), result.item_id.clone());
                             if let Some(requeued) = tail_deferred {
                                 // The item is re-enqueued (pending) or kept
@@ -2996,6 +3032,7 @@ fn coordinate(
                                                         TAIL_RETRY_EXHAUSTED_MARKER,
                                                     );
                                                 }
+                                                worker.cancel_task_lookahead(&result.task_id);
                                                 let _ =
                                                     reconcile_live_controls(&store, &mut running);
                                             }
@@ -3069,6 +3106,7 @@ fn coordinate(
                                     &mut tail_retries,
                                     other_bhoonidhi_active,
                                 );
+                                sync_burst_lookahead_for_tasks(&store, worker.as_ref());
                                 true
                             } else {
                                 false
@@ -3257,6 +3295,7 @@ fn coordinate(
                     orbit_clock.now_utc_seconds(),
                     &mut tail_retries,
                 );
+                sync_burst_lookahead_for_tasks(&store, worker.as_ref());
             }
         }
         if disk.has_wanted() {
@@ -3673,10 +3712,84 @@ fn latest_user_retry_sequence(store: &TaskStore, task_id: &str) -> Option<u64> {
 /// (a fresh hiccup), or kept queued for terminal settlement (a spent retry);
 /// None otherwise, and the caller keeps the existing PR #45 network-pause /
 /// failed path.
+const BURST_LOOKAHEAD_WINDOW: usize = 6;
+
+fn is_burst_primary_snapshot_item(item: &insar_core::SnapshotItem) -> bool {
+    let is_burst = item
+        .execution_policy
+        .as_ref()
+        .is_some_and(|p| p.policy_id == "asf.sentinel-1.burst.asset.v1")
+        || item
+            .payload
+            .get("burst_asset")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    let is_primary = item
+        .asset_access
+        .as_ref()
+        .is_some_and(|a| a.role == insar_core::AssetRole::Primary)
+        || item
+            .payload
+            .get("asset_role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|r| r == "primary");
+    is_burst && is_primary
+}
+
+fn sync_burst_lookahead_for_tasks(store: &TaskStore, worker: &dyn DownloadWorker) {
+    let Ok(tasks) = store.load_scheduler_tasks() else {
+        return;
+    };
+    for stored in tasks {
+        if stored.runtime.task_paused
+            || stored.runtime.status != insar_core::TaskLifecycleStatus::Running
+        {
+            worker.cancel_task_lookahead(&stored.snapshot.task_id);
+            continue;
+        }
+        if stored.runtime.active_item_ids.is_empty() || stored.runtime.queued_item_ids.is_empty() {
+            continue;
+        }
+        let by_id: HashMap<&str, &insar_core::SnapshotItem> = stored
+            .snapshot
+            .candidates
+            .iter()
+            .map(|c| (c.item_id.as_str(), c))
+            .collect();
+        let mut lookahead = Vec::with_capacity(BURST_LOOKAHEAD_WINDOW);
+        for item_id in &stored.runtime.queued_item_ids {
+            if let Some(item) = by_id.get(item_id.as_str()) {
+                if is_burst_primary_snapshot_item(item) {
+                    lookahead.push(DownloadWork {
+                        task: stored.snapshot.clone(),
+                        item: (*item).clone(),
+                    });
+                    if lookahead.len() >= BURST_LOOKAHEAD_WINDOW {
+                        break;
+                    }
+                }
+            }
+        }
+        if !lookahead.is_empty() {
+            worker.notify_queued_lookahead(&stored.snapshot.task_id, &lookahead);
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn defer_tail_retry_for_hiccup(
     store: &mut TaskStore,
     result: &DownloadItemResult,
     tail_retries: &mut TailRetryBookkeeping,
+) -> Option<TaskRuntimeSnapshot> {
+    defer_tail_retry_for_hiccup_with_siblings(store, result, tail_retries, false)
+}
+
+fn defer_tail_retry_for_hiccup_with_siblings(
+    store: &mut TaskStore,
+    result: &DownloadItemResult,
+    tail_retries: &mut TailRetryBookkeeping,
+    has_live_sibling_throughput: bool,
 ) -> Option<TaskRuntimeSnapshot> {
     let key = (result.task_id.clone(), result.item_id.clone());
     match tail_retries.state_of(&key) {
@@ -3706,7 +3819,13 @@ fn defer_tail_retry_for_hiccup(
         _ => {
             // A fresh hiccup: defer only when no user pause/cancel/terminal
             // transition is in force.
-            isolated_remote_hiccup_cause(result)?;
+            if isolated_remote_hiccup_cause(result).is_none() {
+                let isolated_connect_with_live_siblings = has_live_sibling_throughput
+                    && transient_network_pause_cause(result) == Some("connect");
+                if !isolated_connect_with_live_siblings {
+                    return None;
+                }
+            }
             let Ok(Some(runtime)) = store.load_scheduler_control_runtime(&result.task_id) else {
                 return None;
             };

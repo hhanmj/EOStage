@@ -44,6 +44,7 @@ import {
 } from "@/lib/geeCloudSuiteClient";
 import { useDelayedFlag, useFullTurnSpin } from "@/hooks/useLoadingPrimitives";
 import { emitTopToast } from "@/components/ui/TopCenterToast";
+import { setAccountVerificationFailed } from "@/lib/dataSourceCatalogLogic";
 
 function formatQuotaHours(hours: number): string {
   if (!Number.isFinite(hours)) return "0";
@@ -245,9 +246,547 @@ export const OPEN_DIRECT_EXTRA_SOURCES: Array<{
   },
 ];
 
+export type AccountMonitoringPlatformId = AccountId | "gee" | "tianditu";
+export type AccountMonitoringTier =
+  | "static_local"
+  | "session_oauth"
+  | "strict_rate_limited";
+
+export const ACCOUNT_AUTH_INVALIDATED_EVENT = "eostage:account-auth-invalidated";
+export const DEFAULT_SESSION_ACCOUNT_MONITORING_TTL_MS = 5 * 60 * 1000;
+
+export function getAccountMonitoringTier(
+  accountId: AccountMonitoringPlatformId,
+): AccountMonitoringTier {
+  switch (accountId) {
+    case "bhoonidhi":
+      return "strict_rate_limited";
+    case "earthdata":
+    case "cdse":
+    case "usgs_m2m":
+    case "gee":
+      return "session_oauth";
+    case "tianditu":
+    case "opentopography":
+    case "gacos":
+    case "mpc":
+    default:
+      return "static_local";
+  }
+}
+
+let sessionAccountMonitoringTtlMs = DEFAULT_SESSION_ACCOUNT_MONITORING_TTL_MS;
+
+export function setAccountsMonitoringTtlForTests(ttlMs: number): void {
+  sessionAccountMonitoringTtlMs =
+    Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : DEFAULT_SESSION_ACCOUNT_MONITORING_TTL_MS;
+}
+
+export function getAccountsMonitoringTtlMs(): number {
+  return sessionAccountMonitoringTtlMs;
+}
+
+export interface AccountsSettingsSnapshotCache {
+  statuses: Record<string, AccountStatus>;
+  passiveAuthFailed: Record<string, boolean>;
+  wired: boolean;
+  gacosEmail: string;
+  savedTiandituToken: string;
+  geeConfigured: boolean;
+  geeProjectId: string;
+  geeAuthMode: "service_account" | "oauth_token";
+  geeClientEmail: string | null;
+  geeSecretMasked: boolean;
+  geeQuota: GeeQuotaStatusResponse | null;
+}
+
+interface AccountsMonitoringRuntimeMeta {
+  tiandituStaticHydrated: boolean;
+  pendingTiandituSaves: number;
+  gacosStaticHydrated: boolean;
+  statusesFetchedAtMs: number;
+  statusesInvalidated: boolean;
+  statusesInFlight: Promise<void> | null;
+  geeFetchedAtMs: number;
+  geeInvalidated: boolean;
+  geeInFlight: Promise<void> | null;
+  startupPrewarmed: boolean;
+  startupPrewarmPromise: Promise<void> | null;
+}
+
+const NO_BRIDGE_CACHE_SCOPE: unique symbol = Symbol("no-desktop-shell-bridge");
+
+function createEmptyAccountsSettingsCache(): AccountsSettingsSnapshotCache {
+  return {
+    statuses: {},
+    passiveAuthFailed: {},
+    wired: true,
+    gacosEmail: "",
+    savedTiandituToken: "",
+    geeConfigured: false,
+    geeProjectId: "",
+    geeAuthMode: "service_account",
+    geeClientEmail: null,
+    geeSecretMasked: false,
+    geeQuota: null,
+  };
+}
+
+function createEmptyAccountsMonitoringMeta(): AccountsMonitoringRuntimeMeta {
+  return {
+    tiandituStaticHydrated: false,
+    pendingTiandituSaves: 0,
+    gacosStaticHydrated: false,
+    statusesFetchedAtMs: 0,
+    statusesInvalidated: false,
+    statusesInFlight: null,
+    geeFetchedAtMs: 0,
+    geeInvalidated: false,
+    geeInFlight: null,
+    startupPrewarmed: false,
+    startupPrewarmPromise: null,
+  };
+}
+
+function resolveAccountsCacheScope(): unknown {
+  try {
+    return getDesktopShellBridge();
+  } catch {
+    if (typeof window !== "undefined") {
+      const tauriInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (tauriInvoke) return tauriInvoke;
+    }
+    return NO_BRIDGE_CACHE_SCOPE;
+  }
+}
+
+let accountsCacheScope: unknown = NO_BRIDGE_CACHE_SCOPE;
+let accountsCacheHydrated = false;
+let accountsCacheState: AccountsSettingsSnapshotCache = createEmptyAccountsSettingsCache();
+let accountsMonitoringMeta: AccountsMonitoringRuntimeMeta = createEmptyAccountsMonitoringMeta();
+let globalCredentialsListenersBound = false;
+
+function ensureScopedAccountsCache(): AccountsSettingsSnapshotCache {
+  const currentScope = resolveAccountsCacheScope();
+  if (accountsCacheScope !== currentScope) {
+    accountsCacheScope = currentScope;
+    accountsCacheHydrated = false;
+    accountsCacheState = createEmptyAccountsSettingsCache();
+    accountsMonitoringMeta = createEmptyAccountsMonitoringMeta();
+  }
+  return accountsCacheState;
+}
+
+function ensureScopedMonitoringMeta(): AccountsMonitoringRuntimeMeta {
+  ensureScopedAccountsCache();
+  return accountsMonitoringMeta;
+}
+
+function isSessionStatusesFresh(meta: AccountsMonitoringRuntimeMeta): boolean {
+  return (
+    meta.statusesFetchedAtMs > 0 &&
+    !meta.statusesInvalidated &&
+    Date.now() - meta.statusesFetchedAtMs < sessionAccountMonitoringTtlMs
+  );
+}
+
+function isGeeStatusFresh(meta: AccountsMonitoringRuntimeMeta): boolean {
+  return (
+    meta.geeFetchedAtMs > 0 &&
+    !meta.geeInvalidated &&
+    Date.now() - meta.geeFetchedAtMs < sessionAccountMonitoringTtlMs
+  );
+}
+
+function updateAccountsSettingsCache(
+  patch: Partial<AccountsSettingsSnapshotCache>,
+  expectedScope: unknown = resolveAccountsCacheScope(),
+): void {
+  const currentScope = resolveAccountsCacheScope();
+  if (currentScope !== expectedScope) return;
+  const target = ensureScopedAccountsCache();
+  accountsCacheState = {
+    ...target,
+    ...patch,
+    ...(patch.statuses ? { statuses: { ...patch.statuses } } : {}),
+    ...(patch.passiveAuthFailed
+      ? { passiveAuthFailed: { ...patch.passiveAuthFailed } }
+      : {}),
+  };
+  accountsCacheHydrated = true;
+}
+
+export function resetAccountsSettingsTabCache(): void {
+  accountsCacheScope = resolveAccountsCacheScope();
+  accountsCacheHydrated = false;
+  accountsCacheState = createEmptyAccountsSettingsCache();
+  accountsMonitoringMeta = createEmptyAccountsMonitoringMeta();
+  sessionAccountMonitoringTtlMs = DEFAULT_SESSION_ACCOUNT_MONITORING_TTL_MS;
+  for (const id of ["bhoonidhi", "earthdata", "cdse", "usgs_m2m", "gee", "opentopography", "gacos"]) {
+    setAccountVerificationFailed(id, false);
+  }
+}
+
+export function getAccountsSettingsTabCacheSnapshot(): AccountsSettingsSnapshotCache {
+  const current = ensureScopedAccountsCache();
+  return {
+    ...current,
+    statuses: { ...current.statuses },
+    passiveAuthFailed: { ...current.passiveAuthFailed },
+  };
+}
+
+export interface SyncAccountsCacheOptions {
+  force?: boolean;
+  includeStaticLocal?: boolean;
+  onlySessionStatuses?: boolean;
+  onlyGeeStatus?: boolean;
+}
+
+async function fetchScopedAccountStatuses(scopeAtStart: unknown, force: boolean): Promise<void> {
+  if (resolveAccountsCacheScope() !== scopeAtStart) return;
+  const meta = ensureScopedMonitoringMeta();
+  if (!force && isSessionStatusesFresh(meta)) return;
+  if (meta.statusesInFlight) {
+    await meta.statusesInFlight;
+    return;
+  }
+  const isWired = isAccountStatusesWired();
+  updateAccountsSettingsCache({ wired: isWired }, scopeAtStart);
+  if (!isWired) {
+    meta.statusesFetchedAtMs = Date.now();
+    meta.statusesInvalidated = false;
+    return;
+  }
+  const run = getAccountStatuses()
+    .then((list) => {
+      if (resolveAccountsCacheScope() !== scopeAtStart) return;
+      const map: Record<string, AccountStatus> = {};
+      for (const item of list) map[item.account_id] = item;
+      const current = ensureScopedAccountsCache();
+      const cleanedPassive = { ...current.passiveAuthFailed };
+      for (const [accId, status] of Object.entries(map)) {
+        if (status.state === "credentials_missing") {
+          delete cleanedPassive[accId];
+        }
+      }
+      const nextPatch: Partial<AccountsSettingsSnapshotCache> = {
+        wired: true,
+        statuses: map,
+        passiveAuthFailed: cleanedPassive,
+      };
+      if (!map.gacos || map.gacos.state === "credentials_missing") {
+        nextPatch.gacosEmail = "";
+        ensureScopedMonitoringMeta().gacosStaticHydrated = true;
+      }
+      const scopedMeta = ensureScopedMonitoringMeta();
+      scopedMeta.statusesFetchedAtMs = Date.now();
+      scopedMeta.statusesInvalidated = false;
+      updateAccountsSettingsCache(nextPatch, scopeAtStart);
+    })
+    .catch(() => {
+      if (resolveAccountsCacheScope() !== scopeAtStart) return;
+      updateAccountsSettingsCache({ wired: false }, scopeAtStart);
+    })
+    .finally(() => {
+      if (resolveAccountsCacheScope() === scopeAtStart) {
+        ensureScopedMonitoringMeta().statusesInFlight = null;
+      }
+    });
+  meta.statusesInFlight = run;
+  await run;
+}
+
+async function fetchScopedGeeStatus(scopeAtStart: unknown, force: boolean): Promise<void> {
+  if (resolveAccountsCacheScope() !== scopeAtStart) return;
+  const meta = ensureScopedMonitoringMeta();
+  if (!force && isGeeStatusFresh(meta)) return;
+  if (meta.geeInFlight) {
+    await meta.geeInFlight;
+    return;
+  }
+  const run = queryOpenGeodata({ dataset: "gee_account_status" })
+    .then(async (res: any) => {
+      if (resolveAccountsCacheScope() !== scopeAtStart) return;
+      if (!res || !res.ok) return;
+      const isCfg = Boolean(res.configured ?? res.gee_ready);
+      const current = ensureScopedAccountsCache();
+      const nextPassive = { ...current.passiveAuthFailed };
+      if (!isCfg) {
+        delete nextPassive.gee;
+      }
+      const scopedMeta = ensureScopedMonitoringMeta();
+      scopedMeta.geeFetchedAtMs = Date.now();
+      scopedMeta.geeInvalidated = false;
+      updateAccountsSettingsCache(
+        {
+          geeConfigured: isCfg,
+          geeSecretMasked: isCfg ? true : current.geeSecretMasked,
+          geeProjectId:
+            res.project_id !== undefined && res.project_id !== null && String(res.project_id).length > 0
+              ? String(res.project_id)
+              : isCfg
+                ? current.geeProjectId
+                : "",
+          geeAuthMode:
+            res.auth_mode === "oauth_token" || res.auth_mode === "service_account"
+              ? res.auth_mode
+              : current.geeAuthMode,
+          geeClientEmail: isCfg && res.client_email ? String(res.client_email) : null,
+          passiveAuthFailed: nextPassive,
+          ...(!isCfg ? { geeQuota: null } : {}),
+        },
+        scopeAtStart,
+      );
+      if (isCfg) {
+        try {
+          const qs = await geeQuotaStatus(false);
+          if (resolveAccountsCacheScope() === scopeAtStart && isValidGeeQuotaSnapshot(qs)) {
+            updateAccountsSettingsCache({ geeQuota: qs }, scopeAtStart);
+          }
+        } catch {
+          // ignore quota fetch errors during background sync
+        }
+      }
+    })
+    .catch(() => {
+      // ignore in browser fixture mode
+    })
+    .finally(() => {
+      if (resolveAccountsCacheScope() === scopeAtStart) {
+        ensureScopedMonitoringMeta().geeInFlight = null;
+      }
+    });
+  meta.geeInFlight = run;
+  await run;
+}
+
+async function fetchScopedStaticTiandituAndGacos(scopeAtStart: unknown, force: boolean): Promise<void> {
+  if (resolveAccountsCacheScope() !== scopeAtStart) return;
+  const meta = ensureScopedMonitoringMeta();
+  const tasks: Promise<void>[] = [];
+  if (force || !meta.tiandituStaticHydrated) {
+    tasks.push(
+      enqueueNetworkSettingsMutation(async () => {
+        if (resolveAccountsCacheScope() !== scopeAtStart) return;
+        try {
+          const net = await getNetworkSettings();
+          if (resolveAccountsCacheScope() !== scopeAtStart) return;
+          if (net && net.ok) {
+            const persistedToken =
+              typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
+            const scopedMeta = ensureScopedMonitoringMeta();
+            if (scopedMeta.pendingTiandituSaves === 0) {
+              scopedMeta.tiandituStaticHydrated = true;
+            }
+            updateAccountsSettingsCache({ savedTiandituToken: persistedToken }, scopeAtStart);
+          }
+        } catch {
+          // ignore in browser fixture mode
+        }
+      }),
+    );
+  }
+  const snap = ensureScopedAccountsCache();
+  if (
+    (force || !meta.gacosStaticHydrated) &&
+    snap.statuses.gacos &&
+    snap.statuses.gacos.state !== "credentials_missing"
+  ) {
+    tasks.push(
+      Promise.resolve(getDesktopShellBridge().credentials?.readForEdit("gacos_email"))
+        .then((res) => {
+          if (resolveAccountsCacheScope() !== scopeAtStart) return;
+          ensureScopedMonitoringMeta().gacosStaticHydrated = true;
+          if (res?.ok && typeof res.value === "string") {
+            updateAccountsSettingsCache({ gacosEmail: res.value }, scopeAtStart);
+          }
+        })
+        .catch(() => {}),
+    );
+  }
+  await Promise.all(tasks);
+}
+
+export async function syncAccountsSettingsTabCache(
+  options: SyncAccountsCacheOptions = {},
+): Promise<void> {
+  const scopeAtStart = resolveAccountsCacheScope();
+  ensureGlobalAccountsCacheListeners();
+  const force = options.force ?? true;
+  const tasks: Promise<void>[] = [];
+  if (!options.onlyGeeStatus) {
+    tasks.push(fetchScopedAccountStatuses(scopeAtStart, force));
+  }
+  if (!options.onlySessionStatuses) {
+    tasks.push(fetchScopedGeeStatus(scopeAtStart, force));
+  }
+  await Promise.all(tasks);
+  if (options.includeStaticLocal) {
+    await fetchScopedStaticTiandituAndGacos(scopeAtStart, false);
+  }
+}
+
+export async function prewarmAccountsMonitoringOnStartup(): Promise<void> {
+  const scopeAtStart = resolveAccountsCacheScope();
+  ensureGlobalAccountsCacheListeners();
+  const meta = ensureScopedMonitoringMeta();
+  if (meta.startupPrewarmed) {
+    if (meta.startupPrewarmPromise) {
+      await meta.startupPrewarmPromise;
+    }
+    return;
+  }
+  meta.startupPrewarmed = true;
+  const promise = syncAccountsSettingsTabCache({
+    force: false,
+    includeStaticLocal: true,
+  }).finally(() => {
+    if (resolveAccountsCacheScope() === scopeAtStart) {
+      ensureScopedMonitoringMeta().startupPrewarmPromise = null;
+    }
+  });
+  meta.startupPrewarmPromise = promise;
+  await promise;
+}
+
+function dispatchPassiveAuthEvent(
+  accountId: AccountMonitoringPlatformId | undefined,
+  outcome: "auth_failed" | "auth_ok",
+): void {
+  if (typeof window === "undefined") return;
+  const EventCtor =
+    typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
+  const tier = accountId ? getAccountMonitoringTier(accountId) : "session_oauth";
+  window.dispatchEvent(
+    new EventCtor(ACCOUNT_AUTH_INVALIDATED_EVENT, {
+      detail: { accountId: accountId ?? null, tier, outcome },
+    }),
+  );
+}
+
+export function notifyAccountPassiveAuthOutcome(
+  accountId: AccountMonitoringPlatformId,
+  outcome: "auth_failed" | "auth_ok",
+): void {
+  const scopeAtCall = resolveAccountsCacheScope();
+  const tier = getAccountMonitoringTier(accountId);
+  const current = ensureScopedAccountsCache();
+  if (outcome === "auth_ok") {
+    setAccountVerificationFailed(accountId, false);
+    if (current.passiveAuthFailed[accountId]) {
+      const nextPassive = { ...current.passiveAuthFailed };
+      delete nextPassive[accountId];
+      updateAccountsSettingsCache({ passiveAuthFailed: nextPassive }, scopeAtCall);
+    }
+    dispatchPassiveAuthEvent(accountId, "auth_ok");
+    return;
+  }
+
+  setAccountVerificationFailed(accountId, true);
+  const wasConfigured =
+    accountId === "gee"
+      ? current.geeConfigured
+      : accountId === "tianditu"
+        ? current.savedTiandituToken.length > 0
+        : Boolean(
+            current.statuses[accountId] &&
+              current.statuses[accountId]!.state !== "credentials_missing",
+          );
+  if (wasConfigured) {
+    updateAccountsSettingsCache(
+      {
+        passiveAuthFailed: {
+          ...current.passiveAuthFailed,
+          [accountId]: true,
+        },
+      },
+      scopeAtCall,
+    );
+  }
+
+  // Strictly rate-limited platforms (ISRO Bhoonidhi): NEVER trigger active probes or status polling.
+  if (tier === "strict_rate_limited" || tier === "static_local") {
+    dispatchPassiveAuthEvent(accountId, "auth_failed");
+    return;
+  }
+
+  // Session / OAuth platforms: mark stale and trigger silent background status refresh.
+  const meta = ensureScopedMonitoringMeta();
+  if (accountId === "gee") {
+    meta.geeInvalidated = true;
+  } else {
+    meta.statusesInvalidated = true;
+  }
+  dispatchPassiveAuthEvent(accountId, "auth_failed");
+  if (activeMountedAccountsTabsCount === 0) {
+    void syncAccountsSettingsTabCache({
+      force: true,
+      onlyGeeStatus: accountId === "gee",
+      onlySessionStatuses: accountId !== "gee",
+    });
+  }
+}
+
+export function notifyAccountAuthInvalidated(
+  accountId?: AccountMonitoringPlatformId,
+): void {
+  if (accountId) {
+    notifyAccountPassiveAuthOutcome(accountId, "auth_failed");
+    return;
+  }
+  const meta = ensureScopedMonitoringMeta();
+  meta.statusesInvalidated = true;
+  meta.geeInvalidated = true;
+  dispatchPassiveAuthEvent(undefined, "auth_failed");
+  if (activeMountedAccountsTabsCount === 0) {
+    void syncAccountsSettingsTabCache({ force: true });
+  }
+}
+
+function ensureGlobalAccountsCacheListeners(): void {
+  if (globalCredentialsListenersBound || typeof window === "undefined") return;
+  globalCredentialsListenersBound = true;
+  window.addEventListener(TIANDITU_TOKEN_UPDATED_EVENT, (event: Event) => {
+    if (!accountsCacheHydrated || resolveAccountsCacheScope() !== accountsCacheScope) return;
+    const custom = event as CustomEvent<{ token?: unknown }>;
+    const nextToken = typeof custom?.detail?.token === "string" ? custom.detail.token.trim() : "";
+    ensureScopedMonitoringMeta().tiandituStaticHydrated = true;
+    updateAccountsSettingsCache({ savedTiandituToken: nextToken }, accountsCacheScope);
+  });
+  window.addEventListener("eostage:credentials-changed", () => {
+    if (!accountsCacheHydrated || resolveAccountsCacheScope() !== accountsCacheScope) return;
+    const meta = ensureScopedMonitoringMeta();
+    meta.statusesInvalidated = true;
+    meta.geeInvalidated = true;
+    meta.gacosStaticHydrated = false;
+    for (const id of ["bhoonidhi", "earthdata", "cdse", "usgs_m2m", "gee", "opentopography", "gacos"]) {
+      setAccountVerificationFailed(id, false);
+    }
+    updateAccountsSettingsCache({ passiveAuthFailed: {} }, accountsCacheScope);
+    // When AccountsSettingsTab is currently unmounted, refresh the cache silently
+    // so remounting renders the latest credential state on frame 0 without flash.
+    if (activeMountedAccountsTabsCount === 0) {
+      void syncAccountsSettingsTabCache({ force: true });
+    }
+  });
+}
+
+let activeMountedAccountsTabsCount = 0;
+
 export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel, usgsPanel, companionSetupNotice = false }: AccountsSettingsTabProps) {
   const { locale, t } = useI18n();
-  const [statuses, setStatuses] = useState<Record<string, AccountStatus>>({});
+  const initialCacheRef = useRef<AccountsSettingsSnapshotCache | null>(null);
+  if (initialCacheRef.current === null) {
+    initialCacheRef.current = getAccountsSettingsTabCacheSnapshot();
+  }
+  const initialCache = initialCacheRef.current;
+
+  const [statuses, setStatuses] = useState<Record<string, AccountStatus>>(() => initialCache.statuses);
+  const [passiveAuthFailed, setPassiveAuthFailed] = useState<Record<string, boolean>>(
+    () => initialCache.passiveAuthFailed,
+  );
   const [companionNoticeVisible, setCompanionNoticeVisible] = useState<boolean>(() => {
     if (companionSetupNotice) return true;
     if (typeof window === "undefined") return false;
@@ -270,7 +809,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     }
     return initial;
   });
-  const [wired, setWired] = useState(true);
+  const [wired, setWired] = useState<boolean>(() => initialCache.wired);
   const [otgKey, setOtgKey] = useState("");
   const [otgDraftVisible, setOtgDraftVisible] = useState(false);
   const [otgBusy, setOtgBusy] = useState(false);
@@ -278,7 +817,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const [otgRevealed, setOtgRevealed] = useState<string | null>(null);
   const [otgRevealing, setOtgRevealing] = useState(false);
 
-  const [gacosEmail, setGacosEmail] = useState("");
+  const [gacosEmail, setGacosEmail] = useState<string>(() => initialCache.gacosEmail);
   const [gacosBusy, setGacosBusy] = useState(false);
   const [gacosError, setGacosError] = useState<string | null>(null);
 
@@ -286,17 +825,17 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     if (typeof window === "undefined") return false;
     return window.location.hash.includes("expand=gee") || window.location.hash.includes("scroll=gee");
   });
-  const [geeConfigured, setGeeConfigured] = useState(false);
-  const [geeProjectId, setGeeProjectId] = useState("");
-  const [geeAuthMode, setGeeAuthMode] = useState<"service_account" | "oauth_token">("service_account");
-  const [geeClientEmail, setGeeClientEmail] = useState<string | null>(null);
+  const [geeConfigured, setGeeConfigured] = useState<boolean>(() => initialCache.geeConfigured);
+  const [geeProjectId, setGeeProjectId] = useState<string>(() => initialCache.geeProjectId);
+  const [geeAuthMode, setGeeAuthMode] = useState<"service_account" | "oauth_token">(() => initialCache.geeAuthMode);
+  const [geeClientEmail, setGeeClientEmail] = useState<string | null>(() => initialCache.geeClientEmail);
   const [geeSecret, setGeeSecret] = useState("");
-  const [geeSecretMasked, setGeeSecretMasked] = useState(false);
+  const [geeSecretMasked, setGeeSecretMasked] = useState<boolean>(() => initialCache.geeSecretMasked);
   const [geeSecretRevealing, setGeeSecretRevealing] = useState(false);
   const [geeAction, setGeeAction] = useState<"save" | "verify" | "clear" | null>(null);
   const geeBusy = geeAction !== null;
   const [geeFeedback, setGeeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
-  const [geeQuota, setGeeQuota] = useState<GeeQuotaStatusResponse | null>(null);
+  const [geeQuota, setGeeQuota] = useState<GeeQuotaStatusResponse | null>(() => initialCache.geeQuota);
   const [geeRefreshingQuota, setGeeRefreshingQuota] = useState(false);
 
   const [tiandituExpanded, setTiandituExpanded] = useState(() => {
@@ -307,8 +846,8 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       window.location.hash.includes("tianditu-panel")
     );
   });
-  const [tiandituTokenDraft, setTiandituTokenDraft] = useState("");
-  const [savedTiandituToken, setSavedTiandituToken] = useState("");
+  const [tiandituTokenDraft, setTiandituTokenDraft] = useState<string>(() => initialCache.savedTiandituToken);
+  const [savedTiandituToken, setSavedTiandituToken] = useState<string>(() => initialCache.savedTiandituToken);
   const [showTiandituToken, setShowTiandituToken] = useState(false);
   const [savingTiandituToken, setSavingTiandituToken] = useState(false);
   const [tiandituTokenFeedback, setTiandituTokenFeedback] = useState<{
@@ -331,21 +870,46 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const showTiandituSaveSpinner = useDelayedFlag(savingTiandituToken);
 
   useEffect(() => {
+    ensureGlobalAccountsCacheListeners();
     accountsMountedRef.current = true;
+    activeMountedAccountsTabsCount += 1;
     return () => {
       accountsMountedRef.current = false;
+      activeMountedAccountsTabsCount = Math.max(0, activeMountedAccountsTabsCount - 1);
     };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const scopeAtMount = resolveAccountsCacheScope();
+    const meta = ensureScopedMonitoringMeta();
+    // Static local Tianditu token: hydrate once per scope (or if a cross-mount save is still queued),
+    // never polling or re-fetching on ordinary page switches.
+    if (meta.tiandituStaticHydrated && meta.pendingTiandituSaves === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
     void enqueueNetworkSettingsMutation(async () => {
-      if (cancelled || !accountsMountedRef.current) return;
+      if (cancelled || !accountsMountedRef.current || resolveAccountsCacheScope() !== scopeAtMount) return;
+      const latestMeta = ensureScopedMonitoringMeta();
+      if (latestMeta.tiandituStaticHydrated && latestMeta.pendingTiandituSaves === 0) {
+        const cachedToken = ensureScopedAccountsCache().savedTiandituToken;
+        setSavedTiandituToken(cachedToken);
+        if (!tiandituDraftDirtyRef.current) {
+          setTiandituTokenDraft(cachedToken);
+        }
+        return;
+      }
       try {
         const net = await getNetworkSettings();
-        if (cancelled || !accountsMountedRef.current) return;
+        if (cancelled || !accountsMountedRef.current || resolveAccountsCacheScope() !== scopeAtMount) return;
         if (net && net.ok) {
           const persistedToken = typeof net.tianditu_token === "string" ? net.tianditu_token.trim() : "";
+          if (ensureScopedMonitoringMeta().pendingTiandituSaves === 0) {
+            ensureScopedMonitoringMeta().tiandituStaticHydrated = true;
+          }
+          updateAccountsSettingsCache({ savedTiandituToken: persistedToken }, scopeAtMount);
           setSavedTiandituToken(persistedToken);
           if (!tiandituDraftDirtyRef.current) {
             setTiandituTokenDraft(persistedToken);
@@ -362,10 +926,15 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const scopeAtMount = resolveAccountsCacheScope();
     const onTokenUpdated = (event: Event) => {
       if (!accountsMountedRef.current) return;
       const custom = event as CustomEvent<{ token?: unknown }>;
       const nextToken = typeof custom?.detail?.token === "string" ? custom.detail.token.trim() : "";
+      if (resolveAccountsCacheScope() === scopeAtMount) {
+        ensureScopedMonitoringMeta().tiandituStaticHydrated = true;
+      }
+      updateAccountsSettingsCache({ savedTiandituToken: nextToken }, scopeAtMount);
       setSavedTiandituToken(nextToken);
       if (!tiandituDraftDirtyRef.current) {
         setTiandituTokenDraft(nextToken);
@@ -390,8 +959,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         return;
       }
 
+      const scopeAtSubmit = resolveAccountsCacheScope();
       const submitRevision = tiandituDraftRevisionRef.current;
       pendingTiandituSavesRef.current += 1;
+      ensureScopedMonitoringMeta().pendingTiandituSaves += 1;
       if (accountsMountedRef.current) {
         setSavingTiandituToken(true);
         setTiandituTokenFeedback(null);
@@ -440,6 +1011,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
           if (draftUnchangedDuringSave) {
             tiandituDraftDirtyRef.current = false;
           }
+          if (resolveAccountsCacheScope() === scopeAtSubmit) {
+            ensureScopedMonitoringMeta().tiandituStaticHydrated = true;
+          }
+          updateAccountsSettingsCache({ savedTiandituToken: nextToken }, scopeAtSubmit);
           if (typeof window !== "undefined") {
             const EventCtor =
               typeof window.CustomEvent === "function" ? window.CustomEvent : CustomEvent;
@@ -467,6 +1042,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
           }
         } finally {
           pendingTiandituSavesRef.current = Math.max(0, pendingTiandituSavesRef.current - 1);
+          if (resolveAccountsCacheScope() === scopeAtSubmit) {
+            const scopedMeta = ensureScopedMonitoringMeta();
+            scopedMeta.pendingTiandituSaves = Math.max(0, scopedMeta.pendingTiandituSaves - 1);
+          }
           if (accountsMountedRef.current && pendingTiandituSavesRef.current === 0) {
             setSavingTiandituToken(false);
           }
@@ -477,13 +1056,17 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   );
 
   const loadGeeQuota = useCallback(async (forceRefresh = false, manualToast = false) => {
+    const scopeAtStart = resolveAccountsCacheScope();
     if (forceRefresh) {
       setGeeRefreshingQuota(true);
     }
     try {
       const qs = await geeQuotaStatus(forceRefresh);
       if (isValidGeeQuotaSnapshot(qs)) {
-        setGeeQuota(qs);
+        updateAccountsSettingsCache({ geeQuota: qs }, scopeAtStart);
+        if (accountsMountedRef.current) {
+          setGeeQuota(qs);
+        }
         if (manualToast) {
           emitTopToast({ text: t("accounts.gee.quotaRefreshedToast"), tone: "success" });
         }
@@ -494,48 +1077,39 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         emitTopToast({ text: t("accounts.gee.quotaRefreshFailedToast"), tone: "danger" });
       }
     } finally {
-      if (forceRefresh) {
+      if (forceRefresh && accountsMountedRef.current) {
         setGeeRefreshingQuota(false);
       }
     }
   }, [t]);
 
-  const loadGeeStatus = useCallback(async () => {
-    try {
-      const res: any = await queryOpenGeodata({ dataset: "gee_account_status" });
-      if (res && res.ok) {
-        const isCfg = Boolean(res.configured ?? res.gee_ready);
-        setGeeConfigured(isCfg);
-        setGeeSecretMasked((prev) => (isCfg ? true : prev));
-        if (res.project_id) setGeeProjectId(String(res.project_id));
-        if (res.auth_mode === "oauth_token" || res.auth_mode === "service_account") {
-          setGeeAuthMode(res.auth_mode);
-        }
-        setGeeClientEmail(res.client_email ? String(res.client_email) : null);
-        if (isCfg) {
-          void loadGeeQuota(false);
-        } else {
-          setGeeQuota(null);
-        }
-      }
-    } catch {
-      // ignore in browser fixture mode
+  const syncMountedFromScopedCache = useCallback((expectedScope: unknown) => {
+    if (!accountsMountedRef.current || resolveAccountsCacheScope() !== expectedScope) return;
+    const snap = getAccountsSettingsTabCacheSnapshot();
+    setWired(snap.wired);
+    setStatuses(snap.statuses);
+    setPassiveAuthFailed(snap.passiveAuthFailed);
+    setGeeConfigured(snap.geeConfigured);
+    setGeeSecretMasked((prev) => (snap.geeConfigured ? true : prev));
+    if (snap.geeProjectId || !snap.geeConfigured) {
+      setGeeProjectId(snap.geeProjectId);
     }
-  }, [loadGeeQuota]);
-
-  const loadStatuses = useCallback(async () => {
-    const isWired = isAccountStatusesWired();
-    setWired(isWired);
-    if (!isWired) return;
-    try {
-      const list = await getAccountStatuses();
-      const map: Record<string, AccountStatus> = {};
-      for (const item of list) map[item.account_id] = item;
-      setStatuses(map);
-    } catch {
-      setWired(false);
-    }
+    setGeeAuthMode(snap.geeAuthMode);
+    setGeeClientEmail(snap.geeClientEmail);
+    setGeeQuota(snap.geeConfigured ? snap.geeQuota : null);
   }, []);
+
+  const loadGeeStatus = useCallback(async (force = true) => {
+    const scopeAtStart = resolveAccountsCacheScope();
+    await fetchScopedGeeStatus(scopeAtStart, force);
+    syncMountedFromScopedCache(scopeAtStart);
+  }, [syncMountedFromScopedCache]);
+
+  const loadStatuses = useCallback(async (force = true) => {
+    const scopeAtStart = resolveAccountsCacheScope();
+    await fetchScopedAccountStatuses(scopeAtStart, force);
+    syncMountedFromScopedCache(scopeAtStart);
+  }, [syncMountedFromScopedCache]);
 
   const otgAutoSave = useAutoSaveDraft({
     draftKey: otgKey,
@@ -546,7 +1120,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     },
     onSaved: async () => {
       setOtgDraftVisible(false);
-      await loadStatuses();
+      await loadStatuses(true);
       window.dispatchEvent(new window.Event("eostage:credentials-changed"));
     },
   });
@@ -558,20 +1132,50 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
       return credentials ? credentials.saveGacosEmail(gacosEmail.trim()) : { ok: false, error: t("settings.accounts.credentialUnsupported") };
     },
     onSaved: async () => {
-      await loadStatuses();
+      ensureScopedMonitoringMeta().gacosStaticHydrated = true;
+      updateAccountsSettingsCache({ gacosEmail: gacosEmail.trim() });
+      await loadStatuses(true);
       window.dispatchEvent(new window.Event("eostage:credentials-changed"));
     },
   });
 
   useEffect(() => {
-    void loadStatuses();
-    void loadGeeStatus();
+    const scopeAtMount = resolveAccountsCacheScope();
+    // Session / OAuth accounts refresh silently only when uncached, TTL-expired, or 401-invalidated.
+    // Tab switches within TTL execute zero RPCs and never probe Bhoonidhi.
+    void loadStatuses(false);
+    void loadGeeStatus(false);
     const onChanged = () => {
-      void loadStatuses();
-      void loadGeeStatus();
+      setPassiveAuthFailed({});
+      void loadStatuses(true);
+      void loadGeeStatus(true);
+    };
+    const onPassiveAuth = (event: Event) => {
+      if (!accountsMountedRef.current || resolveAccountsCacheScope() !== scopeAtMount) return;
+      const detail = (event as CustomEvent<{
+        accountId?: AccountMonitoringPlatformId | null;
+        tier?: AccountMonitoringTier;
+        outcome?: "auth_failed" | "auth_ok";
+      }>).detail;
+      setPassiveAuthFailed(getAccountsSettingsTabCacheSnapshot().passiveAuthFailed);
+      if (detail?.outcome === "auth_ok") return;
+      // Strict rate-limited (Bhoonidhi) & static local never trigger active refresh on passive events.
+      if (detail?.tier === "strict_rate_limited" || detail?.tier === "static_local") {
+        return;
+      }
+      if (!detail?.accountId || detail.accountId !== "gee") {
+        void loadStatuses(true);
+      }
+      if (!detail?.accountId || detail.accountId === "gee") {
+        void loadGeeStatus(true);
+      }
     };
     window.addEventListener("eostage:credentials-changed", onChanged);
-    return () => window.removeEventListener("eostage:credentials-changed", onChanged);
+    window.addEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    return () => {
+      window.removeEventListener("eostage:credentials-changed", onChanged);
+      window.removeEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    };
   }, [loadStatuses, loadGeeStatus]);
 
   useEffect(() => {
@@ -638,18 +1242,23 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const gacosStatus = statuses.gacos;
   const gacosState: AccountState = gacosStatus?.state || "credentials_missing";
 
-  // 回显已保存的 GACOS 通知邮箱
+  // 回显已保存的 GACOS 通知邮箱（静态本地凭据：同生命周期内仅首次预热/变更时读取，切页不重复请求）
   useEffect(() => {
     let cancelled = false;
-    if (gacosState !== "credentials_missing" && !gacosEmail) {
+    const scopeAtMount = resolveAccountsCacheScope();
+    const meta = ensureScopedMonitoringMeta();
+    if (gacosState !== "credentials_missing" && !gacosEmail && !meta.gacosStaticHydrated) {
       void getDesktopShellBridge().credentials?.readForEdit("gacos_email").then((res) => {
-        if (!cancelled && res?.ok && res.value) {
+        if (cancelled || resolveAccountsCacheScope() !== scopeAtMount) return;
+        ensureScopedMonitoringMeta().gacosStaticHydrated = true;
+        if (res?.ok && res.value) {
+          updateAccountsSettingsCache({ gacosEmail: res.value }, scopeAtMount);
           setGacosEmail(res.value);
         }
       });
     }
     return () => { cancelled = true; };
-  }, [gacosState]);
+  }, [gacosState, gacosEmail]);
 
   async function clearOtg() {
     setOtgBusy(true);
@@ -743,8 +1352,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
         setGacosError(formatBridgeErrorValue(result));
         return;
       }
+      ensureScopedMonitoringMeta().gacosStaticHydrated = true;
+      updateAccountsSettingsCache({ gacosEmail: "" });
       setGacosEmail("");
-      await loadStatuses();
+      await loadStatuses(true);
       window.dispatchEvent(new window.Event("eostage:credentials-changed"));
     } catch (error) {
       setGacosError(formatBridgeErrorValue(error));
@@ -829,6 +1440,15 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                 onError={meta.id === "opentopography" ? setOtgError : undefined}
               />
               {renderStateBadge(state)}
+              {Boolean(passiveAuthFailed[meta.id]) && state !== "credentials_missing" && (
+                <span
+                  data-testid={`account-passive-auth-warning-${meta.id}`}
+                  className="inline-flex items-center gap-1 rounded-full bg-sp-warning-bg px-2 py-1 text-xs text-sp-warning-text"
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  {t("settings.accounts.invalid")}
+                </span>
+              )}
             </div>
             {coverage && (
               <p className="text-xs text-sp-text-secondary [text-wrap:pretty] leading-relaxed">
@@ -1424,6 +2044,12 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                             sql: secretToSave,
                           });
                           if (res && res.ok) {
+                            updateAccountsSettingsCache({
+                              geeConfigured: true,
+                              geeSecretMasked: true,
+                              geeProjectId: geeProjectId.trim(),
+                              geeAuthMode,
+                            });
                             setGeeConfigured(true);
                             setGeeSecretMasked(true);
                             setGeeFeedback({
@@ -1507,6 +2133,13 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         try {
                           const res: any = await queryOpenGeodata({ dataset: "gee_account_clear" });
                           if (res && res.ok) {
+                            updateAccountsSettingsCache({
+                              geeConfigured: false,
+                              geeQuota: null,
+                              geeProjectId: "",
+                              geeSecretMasked: false,
+                              geeClientEmail: null,
+                            });
                             setGeeConfigured(false);
                             setGeeQuota(null);
                             setGeeProjectId("");

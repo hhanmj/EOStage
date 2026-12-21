@@ -878,6 +878,7 @@ pub struct ProductionDownloadWorker {
     #[cfg(feature = "nisar-subset-production")]
     nisar_writer_output_slots: Arc<crate::nisar_writer_admission_v2::NisarWriterOutputSlotsV2>,
     transfer_activity: Arc<TaskTransferActivityRegistry>,
+    burst_prewarm: Arc<BurstPrewarmCoordinator>,
     #[cfg(test)]
     nisar_subset_v2_planning_fixture: Option<NisarSubsetV2PlanningFixtureRuntime>,
     #[cfg(test)]
@@ -1112,6 +1113,7 @@ impl ProductionDownloadWorker {
             nisar_writer_output_slots:
                 crate::nisar_writer_admission_v2::nisar_writer_output_slots_from_environment(),
             transfer_activity: Arc::new(TaskTransferActivityRegistry::default()),
+            burst_prewarm: Arc::new(BurstPrewarmCoordinator::new()),
             #[cfg(test)]
             nisar_subset_v2_planning_fixture: None,
             #[cfg(test)]
@@ -2530,6 +2532,14 @@ impl DownloadWorker for ProductionDownloadWorker {
         self.transfer_activity
             .recent_stall_count(task_id, Instant::now())
             .unwrap_or(0)
+    }
+
+    fn notify_queued_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        self.dispatch_burst_lookahead(task_id, queued_work);
+    }
+
+    fn cancel_task_lookahead(&self, task_id: &str) {
+        self.burst_prewarm.cancel_task(task_id);
     }
 
     fn execute_with_authority(
@@ -5183,6 +5193,289 @@ fn is_burst_asset(work: &DownloadWork) -> bool {
             .get("burst_asset")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+}
+
+const BURST_PREWARM_MAX_LOOKAHEAD: usize = 6;
+const BURST_PREWARM_MAX_INFLIGHT: usize = 2;
+const BURST_PREWARM_DEFAULT_PACING: Duration = Duration::from_millis(400);
+const BURST_PREWARM_SEEN_CAP: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BurstPrewarmStats {
+    pub triggered_count: u64,
+    pub already_warm_count: u64,
+    pub rate_limited_count: u64,
+}
+
+struct BurstPrewarmState {
+    seen_urls: std::collections::HashSet<String>,
+    inflight_urls: std::collections::HashSet<String>,
+    inflight_workers: usize,
+    cooldown_until: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    pacing: Duration,
+    allow_loopback_for_test: bool,
+    task_tokens: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    stats: BurstPrewarmStats,
+}
+
+struct BurstPrewarmCoordinator {
+    state: Mutex<BurstPrewarmState>,
+}
+
+impl BurstPrewarmCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BurstPrewarmState {
+                seen_urls: std::collections::HashSet::new(),
+                inflight_urls: std::collections::HashSet::new(),
+                inflight_workers: 0,
+                cooldown_until: None,
+                last_probe_at: None,
+                pacing: BURST_PREWARM_DEFAULT_PACING,
+                allow_loopback_for_test: false,
+                task_tokens: std::collections::HashMap::new(),
+                stats: BurstPrewarmStats::default(),
+            }),
+        }
+    }
+
+    fn cancel_task(&self, task_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = guard.task_tokens.remove(task_id) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl ProductionDownloadWorker {
+    #[doc(hidden)]
+    pub fn configure_burst_prewarm_for_testing(&self, pacing: Duration, allow_loopback: bool) {
+        let mut guard = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.pacing = pacing;
+        guard.allow_loopback_for_test = allow_loopback;
+    }
+
+    #[doc(hidden)]
+    pub fn burst_prewarm_stats(&self) -> BurstPrewarmStats {
+        self.burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    pub(crate) fn dispatch_burst_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if queued_work.is_empty() {
+            return;
+        }
+        let allow_loopback = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_loopback_for_test;
+        let mut candidates: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        for work in queued_work.iter().take(BURST_PREWARM_MAX_LOOKAHEAD) {
+            let is_burst = work
+                .item
+                .execution_policy
+                .as_ref()
+                .is_some_and(|p| p.policy_id == "asf.sentinel-1.burst.asset.v1")
+                || work
+                    .item
+                    .payload
+                    .get("burst_asset")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            let is_primary = work
+                .item
+                .asset_access
+                .as_ref()
+                .is_some_and(|a| a.role == insar_core::AssetRole::Primary)
+                || work
+                    .item
+                    .payload
+                    .get("asset_role")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| r == "primary");
+            if !is_burst || !is_primary {
+                continue;
+            }
+            let href_opt = work
+                .item
+                .asset_access
+                .as_ref()
+                .and_then(|a| a.descriptor.stable_href.as_deref())
+                .or_else(|| {
+                    work.item
+                        .metadata
+                        .get("official_href")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    work.item
+                        .payload
+                        .get("download_url")
+                        .and_then(serde_json::Value::as_str)
+                });
+            let Some(href) = href_opt else {
+                continue;
+            };
+            let Ok(mut asset) = crate::asset_resolver::ResolvedAsset::new(
+                href,
+                crate::asset_resolver::ResolvedMethod::Get,
+            ) else {
+                continue;
+            };
+            if !allow_loopback {
+                asset = asset
+                    .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1);
+            }
+            candidates.push(asset);
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut to_spawn: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        let cancel_token = {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.cooldown_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if guard.inflight_workers >= BURST_PREWARM_MAX_INFLIGHT {
+                return;
+            }
+            let token = guard
+                .task_tokens
+                .entry(task_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
+            if token.load(Ordering::Acquire) {
+                let fresh = Arc::new(AtomicBool::new(false));
+                guard.task_tokens.insert(task_id.to_owned(), fresh.clone());
+                fresh
+            } else {
+                token
+            }
+        };
+
+        {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slots = BURST_PREWARM_MAX_INFLIGHT.saturating_sub(guard.inflight_workers);
+            if slots == 0 {
+                return;
+            }
+            if guard.seen_urls.len() >= BURST_PREWARM_SEEN_CAP {
+                guard.seen_urls.clear();
+            }
+            for asset in candidates {
+                let url_key = asset.effective_url().as_str().to_owned();
+                if guard.seen_urls.contains(&url_key) || guard.inflight_urls.contains(&url_key) {
+                    continue;
+                }
+                guard.inflight_urls.insert(url_key);
+                to_spawn.push(asset);
+                if to_spawn.len() >= BURST_PREWARM_MAX_LOOKAHEAD {
+                    break;
+                }
+            }
+            if to_spawn.is_empty() {
+                return;
+            }
+            guard.inflight_workers += 1;
+        }
+
+        let runtime_auth: Option<TransferAuth> =
+            resolve_earthdata_credential(EarthdataCredentialSource::Auto, None).ok();
+        let transfer = Arc::clone(&self.transfer);
+        let coordinator = Arc::clone(&self.burst_prewarm);
+        std::thread::spawn(move || {
+            for asset in to_spawn {
+                let url_key = asset.effective_url().as_str().to_owned();
+                if cancel_token.load(Ordering::Acquire) {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    continue;
+                }
+                let wait_delay = {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    if guard.cooldown_until.is_some_and(|until| now < until) {
+                        guard.inflight_urls.remove(&url_key);
+                        continue;
+                    }
+                    let delay = guard
+                        .last_probe_at
+                        .map(|last| {
+                            guard
+                                .pacing
+                                .saturating_sub(now.saturating_duration_since(last))
+                        })
+                        .unwrap_or(Duration::ZERO);
+                    guard.last_probe_at = Some(now + delay);
+                    delay
+                };
+                if !wait_delay.is_zero()
+                    && crate::transient_retry::wait_unless_stopped(wait_delay, &|| {
+                        cancel_token.load(Ordering::Acquire)
+                    })
+                {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    continue;
+                }
+                let outcome =
+                    transfer.prewarm_burst_extraction_once(&asset, runtime_auth.as_ref(), &|| {
+                        cancel_token.load(Ordering::Acquire)
+                    });
+                let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.inflight_urls.remove(&url_key);
+                match outcome {
+                    Ok(crate::http_transfer::BurstPrewarmOutcome::ExtractionTriggered {
+                        retry_after,
+                    }) => {
+                        guard.seen_urls.insert(url_key);
+                        guard.stats.triggered_count += 1;
+                        if let Some(hint) = retry_after {
+                            let gentle = hint.min(Duration::from_secs(2));
+                            guard.last_probe_at = Some(Instant::now() + gentle);
+                        }
+                    }
+                    Ok(crate::http_transfer::BurstPrewarmOutcome::AlreadyWarm) => {
+                        guard.seen_urls.insert(url_key);
+                        guard.stats.already_warm_count += 1;
+                    }
+                    Ok(crate::http_transfer::BurstPrewarmOutcome::RateLimited { cooldown }) => {
+                        guard.stats.rate_limited_count += 1;
+                        guard.cooldown_until = Some(Instant::now() + cooldown);
+                        break;
+                    }
+                    Ok(crate::http_transfer::BurstPrewarmOutcome::AuthRequired)
+                    | Ok(crate::http_transfer::BurstPrewarmOutcome::Cancelled)
+                    | Ok(crate::http_transfer::BurstPrewarmOutcome::Skipped(_))
+                    | Err(_) => {}
+                }
+            }
+            let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

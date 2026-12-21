@@ -26,23 +26,174 @@ import { useAutoSaveDraft } from "./useAutoSaveDraft";
 import { useDelayedFlag } from "@/hooks/useLoadingPrimitives";
 import { getDesktopShellBridge, type DesktopCredentialField } from "@/lib/desktopShellBridge";
 import { setAccountVerificationFailed } from "@/lib/dataSourceCatalogLogic";
+import {
+  ACCOUNT_AUTH_INVALIDATED_EVENT,
+  getAccountMonitoringTier,
+  getAccountsMonitoringTtlMs,
+  notifyAccountPassiveAuthOutcome,
+  type AccountMonitoringPlatformId,
+} from "@/shell/components/settings/AccountsSettingsTab";
 
 export const CREDENTIALS_CHANGED_EVENT = "eostage:credentials-changed";
 
 type Verification = { ok: boolean; message: string } | null;
 type PanelProps = { onChanged?: () => void };
 
-function useCredentialStatus(onChanged?: () => void) {
-  const [status, setStatus] = useState<CredentialStatus | null>(null);
+interface ScopedCredentialPanelCache {
+  status: CredentialStatus | null;
+  fetchedAtMs: number;
+  invalidated: boolean;
+  inFlight: Promise<CredentialStatus> | null;
+  usernames: Partial<Record<DesktopCredentialField, string>>;
+}
+
+const NO_PANEL_BRIDGE_SCOPE: unique symbol = Symbol("no-panel-bridge-scope");
+let panelCacheByBridge = new WeakMap<object, ScopedCredentialPanelCache>();
+let fallbackPanelCache: ScopedCredentialPanelCache = {
+  status: null,
+  fetchedAtMs: 0,
+  invalidated: false,
+  inFlight: null,
+  usernames: {},
+};
+
+function resolvePanelBridgeScope(): unknown {
+  try {
+    return getDesktopShellBridge();
+  } catch {
+    if (typeof window !== "undefined") {
+      const tauriInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (tauriInvoke) return tauriInvoke;
+    }
+    return NO_PANEL_BRIDGE_SCOPE;
+  }
+}
+
+function getScopedPanelCache(scope: unknown = resolvePanelBridgeScope()): ScopedCredentialPanelCache {
+  if ((typeof scope === "object" && scope !== null) || typeof scope === "function") {
+    const key = scope as object;
+    let bucket = panelCacheByBridge.get(key);
+    if (!bucket) {
+      bucket = {
+        status: null,
+        fetchedAtMs: 0,
+        invalidated: false,
+        inFlight: null,
+        usernames: {},
+      };
+      panelCacheByBridge.set(key, bucket);
+    }
+    return bucket;
+  }
+  return fallbackPanelCache;
+}
+
+async function fetchScopedPanelCredentialStatus(
+  scopeAtStart: unknown,
+  force: boolean,
+  accountId: AccountMonitoringPlatformId,
+): Promise<CredentialStatus | null> {
+  if (resolvePanelBridgeScope() !== scopeAtStart) return null;
+  const bucket = getScopedPanelCache(scopeAtStart);
+  const tier = getAccountMonitoringTier(accountId);
+  if (!force && bucket.status && bucket.fetchedAtMs > 0) {
+    if (tier === "strict_rate_limited" || tier === "static_local") {
+      return bucket.status;
+    }
+    if (!bucket.invalidated && Date.now() - bucket.fetchedAtMs < getAccountsMonitoringTtlMs()) {
+      return bucket.status;
+    }
+  }
+  if (bucket.inFlight) {
+    const shared = await bucket.inFlight;
+    return shared.ok ? shared : bucket.status;
+  }
+  const run = getCredentialStatus()
+    .then((next) => {
+      if (resolvePanelBridgeScope() === scopeAtStart && next.ok) {
+        const target = getScopedPanelCache(scopeAtStart);
+        target.status = next;
+        target.fetchedAtMs = Date.now();
+        target.invalidated = false;
+      }
+      return next;
+    })
+    .finally(() => {
+      if (resolvePanelBridgeScope() === scopeAtStart) {
+        getScopedPanelCache(scopeAtStart).inFlight = null;
+      }
+    });
+  bucket.inFlight = run;
+  const res = await run;
+  return res.ok ? res : bucket.status;
+}
+
+function getCachedSavedUsername(field: DesktopCredentialField): string {
+  return getScopedPanelCache().usernames[field] ?? "";
+}
+
+function setCachedSavedUsername(
+  field: DesktopCredentialField,
+  value: string,
+  scope: unknown = resolvePanelBridgeScope(),
+): void {
+  if (resolvePanelBridgeScope() !== scope) return;
+  if (value) {
+    getScopedPanelCache(scope).usernames[field] = value;
+  } else {
+    delete getScopedPanelCache(scope).usernames[field];
+  }
+}
+
+function useCredentialStatus(
+  onChanged?: () => void,
+  accountId: AccountMonitoringPlatformId = "earthdata",
+) {
+  const [status, setStatus] = useState<CredentialStatus | null>(
+    () => getScopedPanelCache().status,
+  );
   const refresh = useCallback(async () => {
-    const next = await getCredentialStatus();
-    if (next.ok) setStatus(next);
+    const scopeAtStart = resolvePanelBridgeScope();
+    const bucket = getScopedPanelCache(scopeAtStart);
+    bucket.invalidated = true;
+    bucket.usernames = {};
+    const next = await fetchScopedPanelCredentialStatus(scopeAtStart, true, accountId);
+    if (next) setStatus(next);
     onChanged?.();
     window.dispatchEvent(new window.Event(CREDENTIALS_CHANGED_EVENT));
-  }, [onChanged]);
+  }, [accountId, onChanged]);
   useEffect(() => {
-    void getCredentialStatus().then((next) => { if (next.ok) setStatus(next); });
-  }, []);
+    let cancelled = false;
+    const scopeAtMount = resolvePanelBridgeScope();
+    void fetchScopedPanelCredentialStatus(scopeAtMount, false, accountId).then((next) => {
+      if (!cancelled && next) setStatus(next);
+    });
+    if (typeof window === "undefined") {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const onPassiveAuth = (event: Event) => {
+      if (cancelled || resolvePanelBridgeScope() !== scopeAtMount) return;
+      if (getAccountMonitoringTier(accountId) === "strict_rate_limited") return;
+      const detail = (event as CustomEvent<{
+        accountId?: AccountMonitoringPlatformId | null;
+        outcome?: "auth_failed" | "auth_ok";
+      }>).detail;
+      if (detail?.outcome === "auth_ok") return;
+      if (detail?.accountId && detail.accountId !== accountId) return;
+      getScopedPanelCache(scopeAtMount).invalidated = true;
+      void fetchScopedPanelCredentialStatus(scopeAtMount, true, accountId).then((next) => {
+        if (!cancelled && next) setStatus(next);
+      });
+    };
+    window.addEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(ACCOUNT_AUTH_INVALIDATED_EVENT, onPassiveAuth);
+    };
+  }, [accountId]);
   return { status, refresh };
 }
 
@@ -287,8 +438,8 @@ function PanelFeedback({
 
 export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "cdse");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("cdse_username"));
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
@@ -299,9 +450,11 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("cdse_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("cdse_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("cdse_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -378,8 +531,8 @@ export function DesktopCdseAccountPanel({ onChanged }: PanelProps) {
 
 export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "usgs_m2m");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("usgs_username"));
   const [token, setToken] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -389,9 +542,11 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("usgs_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("usgs_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("usgs_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -465,20 +620,22 @@ export function DesktopUsgsAccountPanel({ onChanged }: PanelProps) {
 
 export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
-  const [username, setUsername] = useState("");
+  const { status, refresh } = useCredentialStatus(onChanged, "bhoonidhi");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("bhoonidhi_username"));
   const [password, setPassword] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"verify" | "clear" | null>(null);
   const configured = hasSavedProviderLogin(status?.bhoonidhi);
 
-  // 回显已保存的用户名（非密文字段）
+  // 回显已保存的用户名（非密文字段；强限频平台严禁自动探测远端会话）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username) {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && !getCachedSavedUsername("bhoonidhi_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("bhoonidhi_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("bhoonidhi_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });
@@ -491,7 +648,11 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
     draftKey: `${username}\0${password}`,
     complete,
     save: () => saveBhoonidhiLogin(username.trim(), password),
-    onSaved: async () => { setVerification(null); setAccountVerificationFailed("bhoonidhi", false); await refresh(); },
+    onSaved: async () => {
+      setVerification(null);
+      setAccountVerificationFailed("bhoonidhi", false);
+      await refresh();
+    },
   });
   const editing = Boolean(password);
   const locked = busy !== null;
@@ -505,8 +666,10 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
       setAccountVerificationFailed("bhoonidhi", !result.ok);
       setVerification({ ok: result.ok, message: result.ok ? t("accounts.valid") : formatBridgeErrorValue(result) });
       await refresh();
+      notifyAccountPassiveAuthOutcome("bhoonidhi", result.ok ? "auth_ok" : "auth_failed");
     } catch (error) {
       setVerification({ ok: false, message: formatBridgeErrorValue(error) });
+      notifyAccountPassiveAuthOutcome("bhoonidhi", "auth_failed");
     } finally {
       setBusy(null);
     }
@@ -549,10 +712,10 @@ export function DesktopBhoonidhiAccountPanel({ onChanged }: PanelProps) {
 
 export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   const { t } = useI18n();
-  const { status, refresh } = useCredentialStatus(onChanged);
+  const { status, refresh } = useCredentialStatus(onChanged, "earthdata");
   const [mode, setMode] = useState<"token" | "login">("token");
   const [token, setToken] = useState("");
-  const [username, setUsername] = useState("");
+  const [username, setUsername] = useState(() => getCachedSavedUsername("earthdata_username"));
   const [password, setPassword] = useState("");
   const [verification, setVerification] = useState<Verification>(null);
   const [netrcValidity, setNetrcValidity] = useState<"valid" | "invalid" | null>(null);
@@ -563,9 +726,11 @@ export function DesktopEarthdataAccountPanel({ onChanged }: PanelProps) {
   // 回显已保存的用户名（非密文字段）
   useEffect(() => {
     let cancelled = false;
-    if (configured && !username && mode === "login") {
+    const scopeAtMount = resolvePanelBridgeScope();
+    if (configured && !username && mode === "login" && !getCachedSavedUsername("earthdata_username")) {
       void getDesktopShellBridge().credentials?.readForEdit("earthdata_username").then((res) => {
         if (!cancelled && res?.ok && res.value) {
+          setCachedSavedUsername("earthdata_username", res.value, scopeAtMount);
           setUsername(res.value);
         }
       });

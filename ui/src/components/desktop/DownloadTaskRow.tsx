@@ -14,7 +14,9 @@ import {
   Combine,
   ArrowUpToLine,
   Trash2,
+  Loader2,
 } from "lucide-react";
+import { getDesktopShellBridge } from "../../lib/desktopShellBridge.ts";
 import { useI18n, type MessageKey } from "../../i18n/index.ts";
 import { cn } from "../../lib/utils.ts";
 import { MiddleTruncateText } from "../ui/MiddleTruncateText.tsx";
@@ -115,9 +117,156 @@ interface OrbitTaskPage {
   failed: boolean;
 }
 
+export interface CachedTaskScenePageSnapshot {
+  taskId: string;
+  revision: number;
+  items: TaskSceneItem[];
+  hiddenCount: number;
+  updatedAtMs: number;
+}
+
+interface CachedNisarMetaSnapshot {
+  taskId: string;
+  revision: number;
+  status: TaskLifecycleStatus;
+  items: NisarHierarchyItemInput[];
+  totalCount: number | null;
+  envelope: unknown;
+}
+
+interface ScopedTaskSceneCaches {
+  scenePages: Map<string, CachedTaskScenePageSnapshot>;
+  nisarMetas: Map<string, CachedNisarMetaSnapshot>;
+  orbitPages: Map<string, OrbitTaskPage>;
+}
+
+const MAX_CACHED_TASK_SCENE_PAGES = 256;
+const NO_TASK_SCENE_BRIDGE_SCOPE: unique symbol = Symbol("no-task-scene-bridge");
+
+function createEmptyScopedTaskSceneCaches(): ScopedTaskSceneCaches {
+  return {
+    scenePages: new Map(),
+    nisarMetas: new Map(),
+    orbitPages: new Map(),
+  };
+}
+
+let scopedTaskSceneCacheByBridge = new WeakMap<object, ScopedTaskSceneCaches>();
+let fallbackTaskSceneCaches = createEmptyScopedTaskSceneCaches();
+
+function resolveTaskSceneCacheScope(): unknown {
+  try {
+    return getDesktopShellBridge();
+  } catch {
+    if (typeof window !== "undefined") {
+      const tauriInvoke = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } })
+        .__TAURI_INTERNALS__?.invoke;
+      if (tauriInvoke) return tauriInvoke;
+    }
+    return NO_TASK_SCENE_BRIDGE_SCOPE;
+  }
+}
+
+function getScopedTaskSceneCaches(scope: unknown = resolveTaskSceneCacheScope()): ScopedTaskSceneCaches {
+  if ((typeof scope === "object" && scope !== null) || typeof scope === "function") {
+    const key = scope as object;
+    let bucket = scopedTaskSceneCacheByBridge.get(key);
+    if (!bucket) {
+      bucket = createEmptyScopedTaskSceneCaches();
+      scopedTaskSceneCacheByBridge.set(key, bucket);
+    }
+    return bucket;
+  }
+  return fallbackTaskSceneCaches;
+}
+
+function setBoundedCacheEntry<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, value);
+  while (map.size > MAX_CACHED_TASK_SCENE_PAGES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function getCachedTaskScenePage(taskId: string): CachedTaskScenePageSnapshot | null {
+  const hit = getScopedTaskSceneCaches().scenePages.get(taskId);
+  return hit ? { ...hit, items: [...hit.items] } : null;
+}
+
+function putCachedTaskScenePage(
+  entry: Omit<CachedTaskScenePageSnapshot, "updatedAtMs">,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): CachedTaskScenePageSnapshot {
+  const snapshot: CachedTaskScenePageSnapshot = {
+    ...entry,
+    items: [...entry.items],
+    updatedAtMs: Date.now(),
+  };
+  if (resolveTaskSceneCacheScope() === scope) {
+    setBoundedCacheEntry(getScopedTaskSceneCaches(scope).scenePages, entry.taskId, snapshot);
+  }
+  return snapshot;
+}
+
+function evictStaleCachedTaskScenePage(
+  taskId: string,
+  failedRevision: number,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): void {
+  if (resolveTaskSceneCacheScope() !== scope) return;
+  const map = getScopedTaskSceneCaches(scope).scenePages;
+  const existing = map.get(taskId);
+  if (existing && existing.revision < failedRevision) {
+    map.delete(taskId);
+  }
+}
+
+function getCachedNisarMeta(taskId: string): CachedNisarMetaSnapshot | null {
+  const hit = getScopedTaskSceneCaches().nisarMetas.get(taskId);
+  return hit ? { ...hit, items: [...hit.items] } : null;
+}
+
+function putCachedNisarMeta(
+  entry: CachedNisarMetaSnapshot,
+  scope: unknown = resolveTaskSceneCacheScope(),
+): void {
+  if (resolveTaskSceneCacheScope() !== scope) return;
+  setBoundedCacheEntry(getScopedTaskSceneCaches(scope).nisarMetas, entry.taskId, {
+    ...entry,
+    items: [...entry.items],
+  });
+}
+
+function getCachedOrbitTaskPages(tasks: ApplicationTask[]): Record<string, OrbitTaskPage> {
+  const map = getScopedTaskSceneCaches().orbitPages;
+  const hydrated: Record<string, OrbitTaskPage> = {};
+  for (const entry of tasks) {
+    const cached = map.get(entry.task_id);
+    if (cached && !cached.failed && cached.revision <= entry.revision) {
+      hydrated[entry.task_id] = { ...cached, items: [...cached.items] };
+    }
+  }
+  return hydrated;
+}
+
+export function resetDownloadTaskRowSceneCache(): void {
+  scopedTaskSceneCacheByBridge = new WeakMap<object, ScopedTaskSceneCaches>();
+  fallbackTaskSceneCaches = createEmptyScopedTaskSceneCaches();
+}
+
+export function getDownloadTaskRowSceneCacheSnapshot(
+  taskId: string,
+): CachedTaskScenePageSnapshot | null {
+  return getCachedTaskScenePage(taskId);
+}
+
 function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   const taskSignature = tasks.map((task) => `${task.task_id}:${task.revision}`).join("|");
-  const [pages, setPages] = useState<Record<string, OrbitTaskPage>>({});
+  const [pages, setPages] = useState<Record<string, OrbitTaskPage>>(() => getCachedOrbitTaskPages(tasks));
   const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
   const latestTasks = useRef(tasks);
   latestTasks.current = tasks;
@@ -125,6 +274,7 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   useEffect(() => {
     if (!expanded) return;
     let cancelled = false;
+    const scopeAtStart = resolveTaskSceneCacheScope();
     setPages((current) => {
       const validIds = new Set(tasks.map((entry) => entry.task_id));
       let changed = false;
@@ -133,11 +283,23 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
         if (validIds.has(id)) next[id] = page;
         else changed = true;
       }
+      for (const entry of tasks) {
+        if (!next[entry.task_id]) {
+          const cached = getScopedTaskSceneCaches(scopeAtStart).orbitPages.get(entry.task_id);
+          if (cached && !cached.failed && cached.revision <= entry.revision) {
+            next[entry.task_id] = { ...cached, items: [...cached.items] };
+            changed = true;
+          }
+        }
+      }
       return changed ? next : current;
     });
     const requests = tasks.map(async (task) => {
       const failed = async () => {
         if (!cancelled) {
+          if (resolveTaskSceneCacheScope() === scopeAtStart) {
+            getScopedTaskSceneCaches(scopeAtStart).orbitPages.delete(task.task_id);
+          }
           setPages((current) => ({
             ...current,
             [task.task_id]: { taskId: task.task_id, revision: task.revision, items: [], failed: true },
@@ -163,14 +325,18 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
           await failed();
           return;
         }
+        const nextPage: OrbitTaskPage = {
+          taskId: task.task_id,
+          revision: task.revision,
+          items: taskPageToSceneItems(result.page),
+          failed: false,
+        };
+        if (resolveTaskSceneCacheScope() === scopeAtStart) {
+          setBoundedCacheEntry(getScopedTaskSceneCaches(scopeAtStart).orbitPages, task.task_id, nextPage);
+        }
         setPages((currentPages) => ({
           ...currentPages,
-          [task.task_id]: {
-            taskId: task.task_id,
-            revision: task.revision,
-            items: taskPageToSceneItems(result.page),
-            failed: false,
-          },
+          [task.task_id]: nextPage,
         }));
       } catch {
         const current = latestTasks.current.find((entry) => entry.task_id === task.task_id);
@@ -184,6 +350,7 @@ function useOrbitTaskPages(expanded: boolean, tasks: ApplicationTask[]) {
   }, [expanded, taskSignature, retryVersions]);
 
   const retry = (taskId: string) => {
+    getScopedTaskSceneCaches().orbitPages.delete(taskId);
     setPages((current) => {
       const next = { ...current };
       delete next[taskId];
@@ -278,13 +445,19 @@ export function DownloadTaskRow({
     revision: number;
     items: TaskSceneItem[];
     hiddenCount: number;
-  } | null>(null);
+  } | null>(() => getCachedTaskScenePage(task.task_id));
   const [scenePageError, setScenePageError] = useState<{
     taskId: string;
     revision: number;
     message: string;
   } | null>(null);
   const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
+  const [expandRevalidateSeq, setExpandRevalidateSeq] = useState(0);
+  const handledExpandRevalidateSeqRef = useRef(0);
+  const [settledExpandedPageKey, setSettledExpandedPageKey] = useState<string | null>(() => {
+    const cached = getCachedTaskScenePage(task.task_id);
+    return cached ? `${cached.taskId}:${cached.revision}` : null;
+  });
   const [nisarMetaState, setNisarMetaState] = useState<{
     taskId: string;
     revision: number;
@@ -292,7 +465,7 @@ export function DownloadTaskRow({
     items: NisarHierarchyItemInput[];
     totalCount: number | null;
     envelope: unknown;
-  } | null>(null);
+  } | null>(() => getCachedNisarMeta(task.task_id));
   const latestTaskRef = useRef(task);
   latestTaskRef.current = task;
   const isOrbitTask = isOrbitTaskRecord(task);
@@ -302,6 +475,12 @@ export function DownloadTaskRow({
   const [orbitAction, setOrbitAction] = useState<{ key: string; kind: OrbitRowAction } | null>(null);
   const [orbitActionErrors, setOrbitActionErrors] = useState<Record<string, string>>({});
   const activeTaskSnapshot = task.status === "running" || task.status === "queued" ? task : null;
+
+  useEffect(() => {
+    setScenePage((prev) => (prev?.taskId === task.task_id ? prev : getCachedTaskScenePage(task.task_id)));
+    setNisarMetaState((prev) => (prev?.taskId === task.task_id ? prev : getCachedNisarMeta(task.task_id)));
+    setScenePageError((prev) => (prev?.taskId === task.task_id ? prev : null));
+  }, [task.task_id]);
 
   useEffect(() => {
     setActionError(null);
@@ -415,19 +594,32 @@ export function DownloadTaskRow({
   const prevLiveProgressKeyRef = useRef(liveProgressKey);
 
   useEffect(() => {
+    const needSilentExpandRevalidate =
+      expanded &&
+      !isIndependentOrbit &&
+      expandRevalidateSeq > handledExpandRevalidateSeqRef.current;
     if (
-      (!needExpandedLoad && !needSingleSceneAutoLoad && !needDemDeliverablesAutoLoad && !needNisarMetaAutoLoad) ||
+      (!needExpandedLoad &&
+        !needSilentExpandRevalidate &&
+        !needSingleSceneAutoLoad &&
+        !needDemDeliverablesAutoLoad &&
+        !needNisarMetaAutoLoad) ||
       isCurrentScenePageError ||
       (task.category !== "scene_download" && task.category !== "dem_convert")
     ) {
       return;
     }
+    if (needSilentExpandRevalidate) {
+      handledExpandRevalidateSeqRef.current = expandRevalidateSeq;
+    }
     let cancelled = false;
+    const scopeAtStart = resolveTaskSceneCacheScope();
     const taskId = task.task_id;
     const revision = task.revision;
     const taskStatus = task.status;
     const fetchFullPage =
       needExpandedLoad ||
+      needSilentExpandRevalidate ||
       needSingleSceneAutoLoad ||
       needDemDeliverablesAutoLoad ||
       (needNisarMetaAutoLoad && (task.items_count ?? 1) > 1);
@@ -449,6 +641,7 @@ export function DownloadTaskRow({
       };
       const recordSceneError = (message: string) => {
         if (expanded && fetchFullPage) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtStart);
           setScenePageError({ taskId, revision, message });
         }
       };
@@ -490,27 +683,33 @@ export function DownloadTaskRow({
             : null)
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-        setNisarMetaState({
+        const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
           revision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
-        });
+        };
+        putCachedNisarMeta(nextNisarMeta, scopeAtStart);
+        setNisarMetaState(nextNisarMeta);
         if (fetchFullPage) {
           const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
             const rawItemId = result.page.items[index]?.item?.item_id;
             return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
           });
           lastLiveRefreshAtRef.current = Date.now();
+          const nextScenePage = putCachedTaskScenePage(
+            {
+              taskId,
+              revision,
+              items: mappedItems,
+              hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+            },
+            scopeAtStart,
+          );
           setScenePageError(null);
-          setScenePage({
-            taskId,
-            revision,
-            items: mappedItems,
-            hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
-          });
+          setScenePage(nextScenePage);
         }
       } catch {
         const current = latestTaskRef.current;
@@ -521,6 +720,9 @@ export function DownloadTaskRow({
       } finally {
         if (!cancelled) {
           setSettledSingleSceneTaskKey(`${taskId}:${revision}`);
+          if (fetchFullPage) {
+            setSettledExpandedPageKey(`${taskId}:${revision}`);
+          }
         }
       }
     };
@@ -529,7 +731,7 @@ export function DownloadTaskRow({
     return () => {
       cancelled = true;
     };
-  }, [needExpandedLoad, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, isCurrentScenePageError, scenePageRetryVersion, expanded, task.task_id, task.revision, task.status, task.category, t]);
+  }, [needExpandedLoad, expandRevalidateSeq, needSingleSceneAutoLoad, needDemDeliverablesAutoLoad, needNisarMetaAutoLoad, isCurrentScenePageError, scenePageRetryVersion, expanded, isIndependentOrbit, task.task_id, task.revision, task.status, task.category, t]);
 
   // Live child-row progress refresh: byte/planning telemetry advances
   // download_engine_state.revision without bumping task_runtime.revision.
@@ -580,6 +782,7 @@ export function DownloadTaskRow({
         return;
       }
       clearScheduledTimer();
+      const scopeAtRefresh = resolveTaskSceneCacheScope();
       const gen = ++liveRefreshGenRef.current;
       liveRefreshInFlightRef.current = true;
       livePendingFollowupRef.current = false;
@@ -606,6 +809,7 @@ export function DownloadTaskRow({
           result.page.task_id !== taskId ||
           result.page.revision !== revision
         ) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
           setScenePageError({
             taskId,
             revision,
@@ -629,25 +833,31 @@ export function DownloadTaskRow({
             : null)
           .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         const firstEnvelope = loadedHierarchyItems[0]?.metadata?.nisar_subset_prepared_intent_v2_envelope;
-        setNisarMetaState({
+        const nextNisarMeta: CachedNisarMetaSnapshot = {
           taskId,
           revision,
           status: taskStatus,
           items: loadedHierarchyItems,
           totalCount: result.page.total_count ?? null,
           envelope: firstEnvelope && typeof firstEnvelope === "object" ? firstEnvelope : null,
-        });
+        };
+        putCachedNisarMeta(nextNisarMeta, scopeAtRefresh);
+        setNisarMetaState(nextNisarMeta);
         const mappedItems = taskPageToSceneItems(result.page).map((mapped, index) => {
           const rawItemId = result.page.items[index]?.item?.item_id;
           return rawItemId && !mapped.item_id ? { ...mapped, item_id: rawItemId } : mapped;
         });
+        const nextScenePage = putCachedTaskScenePage(
+          {
+            taskId,
+            revision,
+            items: mappedItems,
+            hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
+          },
+          scopeAtRefresh,
+        );
         setScenePageError(null);
-        setScenePage({
-          taskId,
-          revision,
-          items: mappedItems,
-          hiddenCount: Math.max(0, result.page.total_count - result.page.items.length),
-        });
+        setScenePage(nextScenePage);
       } catch {
         const current = latestTaskRef.current;
         if (
@@ -657,6 +867,7 @@ export function DownloadTaskRow({
           current.task_id === taskId &&
           current.revision === revision
         ) {
+          evictStaleCachedTaskScenePage(taskId, revision, scopeAtRefresh);
           setScenePageError({
             taskId,
             revision,
@@ -1493,8 +1704,26 @@ export function DownloadTaskRow({
               onClick={() => {
                 if (hasMultiScene) {
                   if (expanded) {
-                    setScenePage(null);
                     setScenePageError(null);
+                  } else {
+                    const cached = getCachedTaskScenePage(task.task_id);
+                    if (
+                      cached &&
+                      (!scenePage ||
+                        scenePage.taskId !== task.task_id ||
+                        cached.revision >= scenePage.revision)
+                    ) {
+                      setScenePage(cached);
+                    }
+                    const effectiveCached =
+                      cached ?? (scenePage?.taskId === task.task_id ? scenePage : null);
+                    if (
+                      effectiveCached &&
+                      effectiveCached.items.length > 0 &&
+                      effectiveCached.revision === task.revision
+                    ) {
+                      setExpandRevalidateSeq((current) => current + 1);
+                    }
                   }
                   setExpanded((prev) => !prev);
                 } else {
@@ -2257,6 +2486,22 @@ export function DownloadTaskRow({
               })}
               {orbitPageMessages()}
             </>
+          ) : detailExpanded &&
+            !isIndependentOrbit &&
+            !isGacosWebform &&
+            !isCurrentScenePageError &&
+            (task.category === "scene_download" || task.category === "dem_convert") &&
+            (task.items_count ?? 0) > 0 &&
+            needExpandedLoad &&
+            settledExpandedPageKey !== `${task.task_id}:${task.revision}` ? (
+            <div
+              role="status"
+              data-testid="scene-page-initial-loading"
+              className="flex items-center gap-2 py-2 px-2 text-xs text-sp-text-muted"
+            >
+              <Loader2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin" />
+              <span>{t("downloads.detail.loadingDetails")}</span>
+            </div>
           ) : detailExpanded ? (
             <div className="py-2 px-2 text-xs text-sp-text-muted">{t("downloads.row.emptyScenes")}</div>
           ) : orbitTasks.length > 0 ? (

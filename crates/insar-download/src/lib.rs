@@ -283,10 +283,10 @@ pub use hdf5_range_transfer::{
 };
 pub use http_transfer::{
     AcceptedPollBudget, AcceptedPollBudgetError, AuthRejection, BurstAuthEndpoints,
-    BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer, RedirectBudget,
-    ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass, TransferAttemptLedger,
-    TransferAuth, TransferOptions, TransferProgress, TransferRequest, TransferRequestError,
-    TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
+    BurstPrewarmOutcome, BurstSessionError, EarthdataAuthProbeOutcome, HttpTransfer,
+    RedirectBudget, ResolvedTransferResult, ResolvedTransferSession, ResponseHostClass,
+    TransferAttemptLedger, TransferAuth, TransferOptions, TransferProgress, TransferRequest,
+    TransferRequestError, TransferResult, TransferUpdate, MAX_REDIRECT_HOPS,
 };
 #[cfg(feature = "nisar-subset-live-acceptance")]
 #[doc(hidden)]
@@ -349,8 +349,8 @@ pub use nisar_subset_writer::{
 #[doc(hidden)]
 pub use production_worker::NisarSubsetV2BodyInterruptionHook;
 pub use production_worker::{
-    nisar_subset_v2_recovery_workspace_root_for, EarthdataSessionOwner, ProductionDownloadWorker,
-    ProductionWorkerError,
+    nisar_subset_v2_recovery_workspace_root_for, BurstPrewarmStats, EarthdataSessionOwner,
+    ProductionDownloadWorker, ProductionWorkerError,
 };
 pub use resolver_execution::{
     classify_frozen_execution, route_frozen_execution, FrozenExecution, ResolverExecutionError,
