@@ -437,7 +437,7 @@ test("sourceLedgerFilter — non-ASCII Unicode URL paths and queryless citations
     "query-bearing /dataset?id=123 must never be marked cited=true when answer cites /dataset"
   );
 
-  // Exact query match (and benign utm_* stripping) still marks `?id=123` as cited
+  // Exact query match (and benign utm_source stripping) still marks `?id=123` as cited
   const exactQueryMatch = selectDisplayWebSources(
     [queryAndAnchor[0]!],
     `参见 ${queryDatasetWithUtmUrl}。`
@@ -447,4 +447,133 @@ test("sourceLedgerFilter — non-ASCII Unicode URL paths and queryless citations
     ["S1"]
   );
   assert.equal(exactQueryMatch[0]?.cited, true);
+});
+
+test("sourceLedgerFilter — geospatial comma bbox, balanced parens, and utm_zone never falsely cite truncated or sibling sources", () => {
+  const stacHost = buildHost("stac", "example");
+  const geoHost = buildHost("geo", "example");
+
+  const bboxTruncatedUrl = buildUrl(stacHost, "/search?bbox=10");
+  const bboxFullUrl = buildUrl(stacHost, "/search?bbox=10,20,30,40");
+  const wktTruncatedUrl = buildUrl(stacHost, "/wfs?cql=INTERSECTS(geom");
+  const wktFullUrl = buildUrl(
+    stacHost,
+    "/wfs?cql=INTERSECTS(geom,POLYGON((10%2020,30%2040,50%2060,10%2020)))"
+  );
+
+  const stacPool: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: bboxTruncatedUrl,
+      domain: stacHost,
+      title: "Truncated BBox",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S2",
+      url: bboxFullUrl,
+      domain: stacHost,
+      title: "Full STAC BBox",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S3",
+      url: wktTruncatedUrl,
+      domain: stacHost,
+      title: "Truncated WKT",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S4",
+      url: wktFullUrl,
+      domain: stacHost,
+      title: "Full WKT Filter",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+  ];
+
+  for (const answer of [
+    `See [STAC](${bboxFullUrl}) for the catalog query.`,
+    `Query ${bboxFullUrl}, or inspect (${bboxFullUrl}); details follow.`,
+  ]) {
+    const selected = selectDisplayWebSources(stacPool, answer);
+    assert.deepEqual(
+      selected.map((s) => s.source_id),
+      ["S2"],
+      `comma-separated bbox URL must match ONLY ?bbox=10,20,30,40 and NEVER ?bbox=10: ${answer}`
+    );
+    assert.equal(selected[0]?.cited, true);
+  }
+
+  for (const wktAnswer of [
+    `Filter via [WKT](${wktFullUrl}).`,
+    `Filter via (${wktFullUrl}), then clip.`,
+  ]) {
+    const selected = selectDisplayWebSources(stacPool, wktAnswer);
+    assert.deepEqual(
+      selected.map((s) => s.source_id),
+      ["S4"],
+      `balanced parentheses URL must match ONLY full WKT filter: ${wktAnswer}`
+    );
+    assert.equal(selected[0]?.cited, true);
+  }
+
+  // Geospatial `utm_zone` MUST NEVER be stripped as an ad-tracking parameter
+  const utmZone33Url = buildUrl(geoHost, "/tile?utm_zone=33");
+  const utmZone32Url = buildUrl(geoHost, "/tile?utm_zone=32");
+  const utmZone32TrackedUrl = buildUrl(
+    geoHost,
+    "/tile?utm_zone=32&utm_source=newsletter&utm_medium=email&mc_cid=c1&fbclid=f1"
+  );
+
+  const geoPool: AgentVerifiedWebSource[] = [
+    {
+      source_id: "S1",
+      url: utmZone33Url,
+      domain: geoHost,
+      title: "UTM Zone 33 Tile",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+    {
+      source_id: "S2",
+      url: utmZone32Url,
+      domain: geoHost,
+      title: "UTM Zone 32 Tile",
+      provider: "tavily",
+      fetched: false,
+      cited: false,
+    },
+  ];
+
+  for (const utmAnswer of [
+    `Tile endpoint: ${utmZone32Url}.`,
+    `Tile endpoint: [UTM 32](${utmZone32Url}).`,
+    `Tile endpoint with campaign tag: ${utmZone32TrackedUrl}.`,
+  ]) {
+    const selected = selectDisplayWebSources(geoPool, utmAnswer);
+    assert.deepEqual(
+      selected.map((s) => s.source_id),
+      ["S2"],
+      `utm_zone=32 must match ONLY S2 (?utm_zone=32) and NEVER cite S1 (?utm_zone=33): ${utmAnswer}`
+    );
+    assert.equal(selected[0]?.cited, true);
+  }
+
+  // Even when ONLY ?utm_zone=33 exists in the pool, citing ?utm_zone=32 must NEVER mark ?utm_zone=33 cited
+  const soleZone33 = selectDisplayWebSources([geoPool[0]!], `See ${utmZone32Url}.`);
+  assert.equal(
+    soleZone33.every((s) => !s.cited),
+    true,
+    "?utm_zone=33 must never be marked cited=true when answer cites ?utm_zone=32"
+  );
 });

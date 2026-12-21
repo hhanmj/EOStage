@@ -253,14 +253,27 @@ function decodePercentBytesLossy(input: string): string {
   return UTF8_DECODER.decode(new Uint8Array(out));
 }
 
+const BENIGN_TRACKING_QUERY_PARAMS = new Set<string>([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "utm_id",
+  "utm_cid",
+  "utm_name",
+  "utm_reader",
+  "utm_referrer",
+  "fbclid",
+  "gclid",
+  "msclkid",
+  "mc_cid",
+  "mc_eid",
+]);
+
 function isBenignTrackingQueryParam(rawKey: string): boolean {
   const lower = decodePercentBytesLossy(rawKey).trim().toLowerCase();
-  return (
-    lower.startsWith("utm_") ||
-    lower === "fbclid" ||
-    lower === "gclid" ||
-    lower === "msclkid"
-  );
+  return BENIGN_TRACKING_QUERY_PARAMS.has(lower);
 }
 
 function normalizeQueryString(query: string): string {
@@ -318,8 +331,6 @@ function normalizeUrlCitationKey(raw: string): string {
 }
 
 const URL_STOP_CODE_POINTS = new Set<number>([
-  0x28, // (
-  0x29, // )
   0x5b, // [
   0x5d, // ]
   0x3c, // <
@@ -329,8 +340,6 @@ const URL_STOP_CODE_POINTS = new Set<number>([
   0x22, // "
   0x27, // '
   0x60, // `
-  0x2c, // ,
-  0x3b, // ;
   0x5c, // \
   0x7c, // |
   0x5e, // ^
@@ -370,8 +379,12 @@ const URL_STOP_CODE_POINTS = new Set<number>([
   0xff64, // ､
 ]);
 
-function isUrlStopCodePoint(cp: number): boolean {
+function isControlOrWhitespaceCodePoint(cp: number): boolean {
   if (cp <= 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;
+  return /\s/u.test(String.fromCodePoint(cp));
+}
+
+function isUrlStopCodePoint(cp: number): boolean {
   if (URL_STOP_CODE_POINTS.has(cp)) return true;
   if (
     (cp >= 0x3008 && cp <= 0x3011) ||
@@ -380,7 +393,7 @@ function isUrlStopCodePoint(cp: number): boolean {
   ) {
     return true;
   }
-  return /\s/u.test(String.fromCodePoint(cp));
+  return isControlOrWhitespaceCodePoint(cp);
 }
 
 function httpSchemePrefixLength(slice: string): number {
@@ -399,17 +412,146 @@ function scanHttpUrlAt(text: string, start: number): { end: number; url: string 
     return null;
   }
   let rawEnd = text.length;
+  const openParenPositions: number[] = [];
   for (let i = start; i < text.length; ) {
     const cp = text.codePointAt(i)!;
+    if (cp === 0x28) {
+      openParenPositions.push(i);
+      i += 1;
+      continue;
+    }
+    if (cp === 0x29) {
+      if (openParenPositions.length === 0) {
+        rawEnd = i;
+        break;
+      }
+      openParenPositions.pop();
+      i += 1;
+      continue;
+    }
     if (isUrlStopCodePoint(cp)) {
       rawEnd = i;
       break;
     }
     i += cp > 0xffff ? 2 : 1;
   }
+  if (openParenPositions.length > 0) {
+    rawEnd = openParenPositions[0]!;
+  }
   const candidate = text.slice(start, rawEnd).replace(/[.,;:!?]+$/, "");
   if (candidate.length <= schemeLen) return null;
   return { end: start + candidate.length, url: candidate };
+}
+
+function scanMarkdownHttpLinkDestination(
+  text: string,
+  openParenPos: number
+): { closeParen: number; url: string } | null {
+  if (openParenPos >= text.length || text[openParenPos] !== "(") {
+    return null;
+  }
+  let pos = openParenPos + 1;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos += 1;
+  }
+
+  let targetUrl = "";
+  let afterDest = pos;
+  if (text[pos] === "<") {
+    const urlStart = pos + 1;
+    const schemeLen = httpSchemePrefixLength(text.slice(urlStart));
+    if (schemeLen === 0) return null;
+    let closeAngle = -1;
+    for (let i = urlStart; i < text.length; ) {
+      const cp = text.codePointAt(i)!;
+      if (cp === 0x3e) {
+        closeAngle = i;
+        break;
+      }
+      if (cp === 0x3c || isControlOrWhitespaceCodePoint(cp)) {
+        return null;
+      }
+      i += cp > 0xffff ? 2 : 1;
+    }
+    if (closeAngle < 0) return null;
+    targetUrl = text.slice(urlStart, closeAngle);
+    if (targetUrl.length <= schemeLen) return null;
+    afterDest = closeAngle + 1;
+  } else {
+    const urlStart = pos;
+    const schemeLen = httpSchemePrefixLength(text.slice(urlStart));
+    if (schemeLen === 0) return null;
+    let urlEnd = -1;
+    let parenDepth = 0;
+    for (let i = urlStart; i < text.length; ) {
+      const cp = text.codePointAt(i)!;
+      if (cp === 0x28) {
+        parenDepth += 1;
+        i += 1;
+        continue;
+      }
+      if (cp === 0x29) {
+        if (parenDepth === 0) {
+          urlEnd = i;
+          break;
+        }
+        parenDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (cp === 0x3c || cp === 0x3e || isControlOrWhitespaceCodePoint(cp)) {
+        urlEnd = i;
+        break;
+      }
+      i += cp > 0xffff ? 2 : 1;
+    }
+    if (urlEnd < 0 || parenDepth !== 0) return null;
+    targetUrl = text.slice(urlStart, urlEnd);
+    if (targetUrl.length <= schemeLen) return null;
+    afterDest = urlEnd;
+  }
+
+  let p = afterDest;
+  while (p < text.length && (text[p] === " " || text[p] === "\t")) {
+    p += 1;
+  }
+  if (p < text.length && text[p] === ")") {
+    return { closeParen: p, url: targetUrl };
+  }
+  if (p > afterDest && p < text.length) {
+    const openTitle = text[p];
+    if (openTitle === '"' || openTitle === "'" || openTitle === "(") {
+      const closeTitle = openTitle === "(" ? ")" : openTitle;
+      let afterTitle = -1;
+      let escaped = false;
+      for (let t = p + 1; t < text.length; t++) {
+        const ch = text[t]!;
+        if (ch === "\r" || ch === "\n") return null;
+        if (escaped) {
+          escaped = false;
+          continue;
+        }
+        if (ch === "\\") {
+          escaped = true;
+          continue;
+        }
+        if (openTitle === "(" && ch === "(") return null;
+        if (ch === closeTitle) {
+          afterTitle = t + 1;
+          break;
+        }
+      }
+      if (afterTitle < 0) return null;
+      let q = afterTitle;
+      while (q < text.length && (text[q] === " " || text[q] === "\t")) {
+        q += 1;
+      }
+      if (q < text.length && text[q] === ")") {
+        return { closeParen: q, url: targetUrl };
+      }
+    }
+  }
+  return null;
 }
 
 function stripUrlsFromSegment(segment: string, citedUrlKeys: Set<string>): string {
@@ -446,54 +588,23 @@ function extractCitedUrlsAndStripText(answerText: string): {
   while (i < answerText.length) {
     if (answerText[i] === "[") {
       const closeBracket = answerText.indexOf("]", i + 1);
-      if (
-        closeBracket > i &&
-        closeBracket + 1 < answerText.length &&
-        answerText[closeBracket + 1] === "(" &&
-        !answerText.slice(i + 1, closeBracket).includes("[")
-      ) {
-        const label = answerText.slice(i + 1, closeBracket);
-        let urlPos = closeBracket + 2;
-        while (urlPos < answerText.length && /\s/.test(answerText[urlPos] ?? "")) {
-          urlPos += 1;
-        }
-        const angleWrapped = answerText[urlPos] === "<";
-        if (angleWrapped) urlPos += 1;
-        const scanned = scanHttpUrlAt(answerText, urlPos);
-        if (scanned) {
-          let afterUrl = scanned.end;
-          if (angleWrapped && answerText[afterUrl] === ">") {
-            afterUrl += 1;
+      if (closeBracket > i && !answerText.slice(i + 1, closeBracket).includes("[")) {
+        const mdDest = scanMarkdownHttpLinkDestination(answerText, closeBracket + 1);
+        if (mdDest) {
+          const label = answerText.slice(i + 1, closeBracket);
+          const key = normalizeUrlCitationKey(mdDest.url);
+          if (key) {
+            citedUrlKeys.add(key);
           }
-          let closeParen = -1;
-          let quote: string | null = null;
-          for (let p = afterUrl; p < answerText.length; p++) {
-            const ch = answerText[p]!;
-            if (ch === "\r" || ch === "\n") break;
-            if (quote) {
-              if (ch === quote) quote = null;
-            } else if (ch === '"' || ch === "'") {
-              quote = ch;
-            } else if (ch === ")") {
-              closeParen = p;
-              break;
-            }
+          const cleanedLabel = stripUrlsFromSegment(label, citedUrlKeys);
+          const targetHost = extractCleanHost(mdDest.url);
+          if (targetHost && isDomainReferencedInText(cleanedLabel, targetHost)) {
+            stage += " ";
+          } else {
+            stage += ` ${cleanedLabel} `;
           }
-          if (closeParen >= 0) {
-            const key = normalizeUrlCitationKey(scanned.url);
-            if (key) {
-              citedUrlKeys.add(key);
-            }
-            const cleanedLabel = stripUrlsFromSegment(label, citedUrlKeys);
-            const targetHost = extractCleanHost(scanned.url);
-            if (targetHost && isDomainReferencedInText(cleanedLabel, targetHost)) {
-              stage += " ";
-            } else {
-              stage += ` ${cleanedLabel} `;
-            }
-            i = closeParen + 1;
-            continue;
-          }
+          i = mdDest.closeParen + 1;
+          continue;
         }
       }
     }

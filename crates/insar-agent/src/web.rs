@@ -1697,9 +1697,7 @@ fn is_url_stop_char(ch: char) -> bool {
         || ch.is_control()
         || matches!(
             ch,
-            '(' | ')'
-                | '['
-                | ']'
+            '[' | ']'
                 | '<'
                 | '>'
                 | '{'
@@ -1707,8 +1705,6 @@ fn is_url_stop_char(ch: char) -> bool {
                 | '"'
                 | '\''
                 | '`'
-                | ','
-                | ';'
                 | '\\'
                 | '|'
                 | '^'
@@ -1770,11 +1766,26 @@ fn scan_http_url_at(text: &str, start: usize) -> Option<(usize, &str)> {
         return None;
     }
     let mut raw_end = text.len();
+    let mut open_paren_offsets: Vec<usize> = Vec::new();
     for (rel, ch) in tail.char_indices() {
+        if ch == '(' {
+            open_paren_offsets.push(rel);
+            continue;
+        }
+        if ch == ')' {
+            if open_paren_offsets.pop().is_none() {
+                raw_end = start + rel;
+                break;
+            }
+            continue;
+        }
         if is_url_stop_char(ch) {
             raw_end = start + rel;
             break;
         }
+    }
+    if let Some(&first_unclosed_rel) = open_paren_offsets.first() {
+        raw_end = start + first_unclosed_rel;
     }
     let mut candidate = text.get(start..raw_end)?;
     while let Some(last) = candidate.chars().next_back() {
@@ -1789,6 +1800,114 @@ fn scan_http_url_at(text: &str, start: usize) -> Option<(usize, &str)> {
         return None;
     }
     Some((trimmed_end, candidate))
+}
+
+/// Scans `(destination [optional_title])` starting at `open_paren_pos` (the `(` of `[label](...)`).
+/// Preserves commas, semicolons, and balanced `(...)` inside `destination`.
+fn scan_markdown_http_link_destination(text: &str, open_paren_pos: usize) -> Option<(usize, &str)> {
+    let bytes = text.as_bytes();
+    if bytes.get(open_paren_pos).copied() != Some(b'(') {
+        return None;
+    }
+    let mut pos = open_paren_pos + 1;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    let (target_url, after_dest) = if bytes.get(pos).copied() == Some(b'<') {
+        let url_start = pos + 1;
+        let tail = text.get(url_start..)?;
+        let scheme_len = has_http_scheme_prefix(tail)?;
+        let mut close_angle = None;
+        for (rel, ch) in tail.char_indices() {
+            if ch == '>' {
+                close_angle = Some(url_start + rel);
+                break;
+            }
+            if ch == '<' || ch.is_whitespace() || ch.is_control() {
+                return None;
+            }
+        }
+        let url_end = close_angle?;
+        let url_slice = text.get(url_start..url_end)?;
+        if url_slice.len() <= scheme_len {
+            return None;
+        }
+        (url_slice, url_end + 1)
+    } else {
+        let url_start = pos;
+        let tail = text.get(url_start..)?;
+        let scheme_len = has_http_scheme_prefix(tail)?;
+        let mut url_end = None;
+        let mut paren_depth = 0usize;
+        for (rel, ch) in tail.char_indices() {
+            if ch == '(' {
+                paren_depth += 1;
+                continue;
+            }
+            if ch == ')' {
+                if paren_depth == 0 {
+                    url_end = Some(url_start + rel);
+                    break;
+                }
+                paren_depth -= 1;
+                continue;
+            }
+            if ch.is_whitespace() || ch.is_control() || matches!(ch, '<' | '>') {
+                url_end = Some(url_start + rel);
+                break;
+            }
+        }
+        let end_idx = url_end?;
+        if paren_depth != 0 {
+            return None;
+        }
+        let url_slice = text.get(url_start..end_idx)?;
+        if url_slice.len() <= scheme_len {
+            return None;
+        }
+        (url_slice, end_idx)
+    };
+
+    let mut p = after_dest;
+    while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+        p += 1;
+    }
+    if bytes.get(p).copied() == Some(b')') {
+        return Some((p, target_url));
+    }
+    let open_title = (p > after_dest)
+        .then(|| bytes.get(p).copied())
+        .flatten()
+        .filter(|b| matches!(b, b'"' | b'\'' | b'('))?;
+    let close_title = if open_title == b'(' { b')' } else { open_title };
+    let title_tail = text.get(p + 1..)?;
+    let mut after_title = None;
+    let mut escaped = false;
+    for (rel, ch) in title_tail.char_indices() {
+        if matches!(ch, '\r' | '\n') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if open_title == b'(' && ch == '(' {
+            return None;
+        }
+        if ch == close_title as char {
+            after_title = Some(p + 1 + rel + 1);
+            break;
+        }
+    }
+    let mut q = after_title?;
+    while q < bytes.len() && matches!(bytes[q], b' ' | b'\t') {
+        q += 1;
+    }
+    (bytes.get(q).copied() == Some(b')')).then_some((q, target_url))
 }
 
 fn extract_clean_host_for_match(domain_or_url: &str) -> String {
@@ -1848,7 +1967,6 @@ fn strip_urls_from_segment(
 fn extract_cited_urls_and_strip_text(answer_text: &str) -> ExtractedUrlCitations {
     let mut cited_url_keys = std::collections::BTreeSet::new();
     let mut stage = String::with_capacity(answer_text.len());
-    let bytes = answer_text.as_bytes();
     let mut i = 0usize;
 
     while let Some(rem) = answer_text.get(i..) {
@@ -1859,63 +1977,27 @@ fn extract_cited_urls_and_strip_text(answer_text: &str) -> ExtractedUrlCitations
             if let Some(after_open_bracket) = answer_text.get(i + 1..) {
                 if let Some(close_bracket_rel) = after_open_bracket.find(']') {
                     let close_bracket = i + 1 + close_bracket_rel;
-                    let label_opt = answer_text.get(i + 1..close_bracket);
-                    if close_bracket + 1 < bytes.len()
-                        && bytes[close_bracket + 1] == b'('
-                        && label_opt.is_some_and(|lbl| !lbl.contains('['))
+                    if let Some(label) = answer_text
+                        .get(i + 1..close_bracket)
+                        .filter(|lbl| !lbl.contains('['))
                     {
-                        let label = label_opt.unwrap_or("");
-                        let mut url_pos = close_bracket + 2;
-                        while url_pos < bytes.len() && bytes[url_pos].is_ascii_whitespace() {
-                            url_pos += 1;
-                        }
-                        let angle_wrapped = url_pos < bytes.len() && bytes[url_pos] == b'<';
-                        if angle_wrapped {
-                            url_pos += 1;
-                        }
-                        if let Some((url_end, target_url)) = scan_http_url_at(answer_text, url_pos)
+                        if let Some((cp, target_url)) =
+                            scan_markdown_http_link_destination(answer_text, close_bracket + 1)
                         {
-                            let mut after_url = url_end;
-                            if angle_wrapped && after_url < bytes.len() && bytes[after_url] == b'>'
+                            record_extracted_url(target_url, &mut cited_url_keys);
+                            let cleaned_label = strip_urls_from_segment(label, &mut cited_url_keys);
+                            let target_host = extract_clean_host_for_match(target_url);
+                            if !target_host.is_empty()
+                                && domain_explicitly_referenced(&cleaned_label, &target_host)
                             {
-                                after_url += 1;
+                                stage.push(' ');
+                            } else {
+                                stage.push(' ');
+                                stage.push_str(&cleaned_label);
+                                stage.push(' ');
                             }
-                            let mut close_paren = None;
-                            let mut in_quote: Option<char> = None;
-                            if let Some(after_slice) = answer_text.get(after_url..) {
-                                for (rel_p, ch) in after_slice.char_indices() {
-                                    if matches!(ch, '\r' | '\n') {
-                                        break;
-                                    }
-                                    match in_quote {
-                                        Some(q) if ch == q => in_quote = None,
-                                        Some(_) => {}
-                                        None if matches!(ch, '"' | '\'') => in_quote = Some(ch),
-                                        None if ch == ')' => {
-                                            close_paren = Some(after_url + rel_p);
-                                            break;
-                                        }
-                                        None => {}
-                                    }
-                                }
-                            }
-                            if let Some(cp) = close_paren {
-                                record_extracted_url(target_url, &mut cited_url_keys);
-                                let cleaned_label =
-                                    strip_urls_from_segment(label, &mut cited_url_keys);
-                                let target_host = extract_clean_host_for_match(target_url);
-                                if !target_host.is_empty()
-                                    && domain_explicitly_referenced(&cleaned_label, &target_host)
-                                {
-                                    stage.push(' ');
-                                } else {
-                                    stage.push(' ');
-                                    stage.push_str(&cleaned_label);
-                                    stage.push(' ');
-                                }
-                                i = cp + 1;
-                                continue;
-                            }
+                            i = cp + 1;
+                            continue;
                         }
                     }
                 }
@@ -2093,7 +2175,24 @@ fn normalize_percent_encoding(input: &str) -> String {
 fn is_benign_tracking_query_param(raw_key: &str) -> bool {
     let decoded = percent_decode_bytes(raw_key);
     let lower = decoded.trim().to_ascii_lowercase();
-    lower.starts_with("utm_") || matches!(lower.as_str(), "fbclid" | "gclid" | "msclkid")
+    matches!(
+        lower.as_str(),
+        "utm_source"
+            | "utm_medium"
+            | "utm_campaign"
+            | "utm_term"
+            | "utm_content"
+            | "utm_id"
+            | "utm_cid"
+            | "utm_name"
+            | "utm_reader"
+            | "utm_referrer"
+            | "fbclid"
+            | "gclid"
+            | "msclkid"
+            | "mc_cid"
+            | "mc_eid"
+    )
 }
 
 fn normalize_query_string(query: &str, strip_tracking_params: bool) -> String {
@@ -3100,10 +3199,136 @@ mod tests {
             "query-bearing /dataset?id=123 must never be marked cited=true when answer cites /dataset"
         );
 
-        // Exact query match (and benign utm_* stripping) still marks `?id=123` as cited
+        // Exact query match (and benign utm_source stripping) still marks `?id=123` as cited
         let exact_query_proj =
             sole_query.project_for_answer(&format!("参见 {query_dataset_with_utm}。"));
         assert_eq!(exact_query_proj.len(), 1);
         assert!(exact_query_proj[0].cited);
+    }
+
+    #[test]
+    fn geospatial_comma_bbox_balanced_parens_and_utm_zone_never_falsely_cite_siblings() {
+        let mk_url = |labels: &[&str], slug: &str| {
+            let proto = "https";
+            let host = labels.join(".");
+            format!("{proto}:/{}/{host}/{slug}", "")
+        };
+
+        // 1. Comma-bearing STAC bbox & balanced WKT parentheses inside Markdown links and bare prose
+        let bbox_truncated = mk_url(&["stac", "example"], "search?bbox=10");
+        let bbox_full = mk_url(&["stac", "example"], "search?bbox=10,20,30,40");
+        let wkt_truncated = mk_url(&["stac", "example"], "wfs?cql=INTERSECTS(geom");
+        let wkt_full = mk_url(
+            &["stac", "example"],
+            "wfs?cql=INTERSECTS(geom,POLYGON((10%2020,30%2040,50%2060,10%2020)))",
+        );
+
+        let mut stac_ledger = SourceLedger::new();
+        stac_ledger
+            .record_source(
+                &bbox_truncated,
+                "Truncated BBox",
+                "Partial",
+                "tavily",
+                false,
+            )
+            .unwrap();
+        stac_ledger
+            .record_source(&bbox_full, "Full STAC BBox", "AOI bbox", "tavily", false)
+            .unwrap();
+        stac_ledger
+            .record_source(&wkt_truncated, "Truncated WKT", "Partial", "tavily", false)
+            .unwrap();
+        stac_ledger
+            .record_source(&wkt_full, "Full WKT Filter", "Polygon AOI", "tavily", false)
+            .unwrap();
+
+        for md_or_prose in [
+            format!("See [STAC]({bbox_full}) for the catalog query."),
+            format!("Query {bbox_full}, or inspect ({bbox_full}); details follow."),
+        ] {
+            let projected = stac_ledger.project_for_answer(&md_or_prose);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|s| s.source_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["S2"],
+                "comma-separated bbox URL must match ONLY ?bbox=10,20,30,40 and NEVER ?bbox=10 in: {md_or_prose}"
+            );
+            assert!(projected[0].cited);
+        }
+
+        for wkt_case in [
+            format!("Filter via [WKT]({wkt_full})."),
+            format!("Filter via ({wkt_full}), then clip."),
+        ] {
+            let projected = stac_ledger.project_for_answer(&wkt_case);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|s| s.source_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["S4"],
+                "balanced parentheses URL must match ONLY full WKT filter in: {wkt_case}"
+            );
+            assert!(projected[0].cited);
+        }
+
+        // 2. Geospatial `utm_zone` MUST NEVER be stripped as an ad-tracking parameter
+        let utm_zone_33 = mk_url(&["geo", "example"], "tile?utm_zone=33");
+        let utm_zone_32 = mk_url(&["geo", "example"], "tile?utm_zone=32");
+        let utm_zone_32_tracked = mk_url(
+            &["geo", "example"],
+            "tile?utm_zone=32&utm_source=newsletter&utm_medium=email&mc_cid=c1&fbclid=f1",
+        );
+
+        let mut geo_ledger = SourceLedger::new();
+        geo_ledger
+            .record_source(
+                &utm_zone_33,
+                "UTM Zone 33 Tile",
+                "Zone 33N",
+                "tavily",
+                false,
+            )
+            .unwrap();
+        geo_ledger
+            .record_source(
+                &utm_zone_32,
+                "UTM Zone 32 Tile",
+                "Zone 32N",
+                "tavily",
+                false,
+            )
+            .unwrap();
+
+        for utm_case in [
+            format!("Tile endpoint: {utm_zone_32}."),
+            format!("Tile endpoint: [UTM 32]({utm_zone_32})."),
+            format!("Tile endpoint with campaign tag: {utm_zone_32_tracked}."),
+        ] {
+            let projected = geo_ledger.project_for_answer(&utm_case);
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|s| s.source_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["S2"],
+                "utm_zone=32 must match ONLY S2 (?utm_zone=32) and NEVER cite S1 (?utm_zone=33) in: {utm_case}"
+            );
+            assert!(projected[0].cited);
+        }
+
+        // Even if ONLY `?utm_zone=33` is in the ledger, citing `?utm_zone=32` must NEVER mark `?utm_zone=33` cited
+        let mut sole_zone_33 = SourceLedger::new();
+        sole_zone_33
+            .record_source(&utm_zone_33, "UTM Zone 33 Tile", "Tile", "tavily", false)
+            .unwrap();
+        let sole_proj = sole_zone_33.project_for_answer(&format!("See {utm_zone_32}."));
+        assert!(
+            sole_proj.iter().all(|s| !s.cited),
+            "?utm_zone=33 must never be marked cited=true when answer cites ?utm_zone=32"
+        );
     }
 }
