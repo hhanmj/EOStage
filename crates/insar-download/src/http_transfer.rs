@@ -41,10 +41,10 @@ use crate::file_core::{
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,
-    partition_half_open_ranges, plan_segments, validate_segment_response, EntityTag,
-    FrozenChecksumAlgorithm, FrozenChecksumEvidence, LastModified, MaximumSegmentPolicy,
+    partition_half_open_ranges, plan_segments, validate_probe_response, validate_segment_response,
+    EntityTag, FrozenChecksumAlgorithm, FrozenChecksumEvidence, LastModified, MaximumSegmentPolicy,
     RangeCapability, RemoteLength, SegmentLevel, SegmentPlan, SegmentPlanContext,
-    SegmentPlanningDecision, SegmentPlanningInput, SegmentResponseDecision,
+    SegmentPlanningDecision, SegmentPlanningInput, SegmentRange, SegmentResponseDecision,
     SegmentResponseEvidence, SegmentResponseStatus, StableObjectIdentity,
 };
 use crate::transfer_engine_prefs::{active_transfer_engine_prefs, normalize_per_file_segments};
@@ -5890,12 +5890,12 @@ impl HttpTransfer {
                 etag,
                 last_modified,
             };
-            let expected_probe_range = if probe_single_byte_for_authoritative_total {
-                crate::segment_planner::SegmentRange { start: 0, end: 1 }
+            let probe_decision = if probe_single_byte_for_authoritative_total {
+                validate_probe_response(&plan, &SegmentRange { start: 0, end: 1 }, &evidence)
             } else {
-                plan.ranges()[0]
+                validate_segment_response(&plan, &plan.ranges()[0], &evidence)
             };
-            match validate_segment_response(&plan, &expected_probe_range, &evidence) {
+            match probe_decision {
                 SegmentResponseDecision::AcceptSegment => {}
                 SegmentResponseDecision::RetrySameSegment => {
                     return Err(AttemptError::segment_range_retry());
