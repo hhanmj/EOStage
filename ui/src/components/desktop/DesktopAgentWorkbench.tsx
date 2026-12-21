@@ -637,6 +637,84 @@ function terminalReplyText(item: StreamItem): string | null {
     : null;
 }
 
+export interface ParkedClockEntry {
+  pausedAccumMs: number;
+  pauseStartedAtMs: number | null;
+}
+
+/**
+ * 统一对账所有 run 的挂起暂停区间：
+ * 1. 凡是已离开 activeRunId（如取消变为 null、被新消息替换），或已在 runs 中落终态、
+ *    或已被点击停止冻结的 run，若仍有未闭合的 pauseStartedAtMs，必须按终态/冻结/切换时刻结算到
+ *    pausedAccumMs 并清零 pauseStartedAtMs，防止等待确认/问答的发呆时长在终止后被误算为工作时长。
+ * 2. 仅对当前仍处于活跃且未终态/未冻结的 activeRunId 打开或闭合挂起区间。
+ */
+export function reconcileParkedClockLedger(
+  prev: Record<string, ParkedClockEntry>,
+  params: {
+    activeRunId: string | null;
+    activeRunParked: boolean;
+    nowMs: number;
+    terminalEndMsByRun?: ReadonlyMap<string, number>;
+    frozenAtMsByRun?: Readonly<Record<string, number>>;
+  }
+): Record<string, ParkedClockEntry> {
+  const { activeRunId, activeRunParked, nowMs, terminalEndMsByRun, frozenAtMsByRun } = params;
+  let next: Record<string, ParkedClockEntry> | null = null;
+  const ensureNext = () => {
+    if (!next) next = { ...prev };
+    return next;
+  };
+
+  for (const rid of Object.keys(prev)) {
+    const entry = prev[rid];
+    if (!entry || entry.pauseStartedAtMs === null) continue;
+    const terminalEndMs = terminalEndMsByRun?.get(rid);
+    const hasTerminalEnd =
+      typeof terminalEndMs === "number" && Number.isFinite(terminalEndMs) && terminalEndMs > 0;
+    const frozenMs = frozenAtMsByRun?.[rid];
+    const hasFrozen =
+      typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
+    if (rid === activeRunId && !hasTerminalEnd && !hasFrozen) continue;
+
+    const closeAtMs = hasTerminalEnd ? terminalEndMs : hasFrozen ? frozenMs : nowMs;
+    const delta = Math.max(0, closeAtMs - entry.pauseStartedAtMs);
+    ensureNext()[rid] = {
+      pausedAccumMs: entry.pausedAccumMs + delta,
+      pauseStartedAtMs: null,
+    };
+  }
+
+  if (activeRunId) {
+    const terminalEndMs = terminalEndMsByRun?.get(activeRunId);
+    const hasTerminalEnd =
+      typeof terminalEndMs === "number" && Number.isFinite(terminalEndMs) && terminalEndMs > 0;
+    const frozenMs = frozenAtMsByRun?.[activeRunId];
+    const hasFrozen =
+      typeof frozenMs === "number" && Number.isFinite(frozenMs) && frozenMs > 0;
+    if (!hasTerminalEnd && !hasFrozen) {
+      const base = next ?? prev;
+      const cur = base[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
+      if (activeRunParked) {
+        if (cur.pauseStartedAtMs === null) {
+          ensureNext()[activeRunId] = {
+            pausedAccumMs: cur.pausedAccumMs,
+            pauseStartedAtMs: nowMs,
+          };
+        }
+      } else if (cur.pauseStartedAtMs !== null) {
+        const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
+        ensureNext()[activeRunId] = {
+          pausedAccumMs: cur.pausedAccumMs + delta,
+          pauseStartedAtMs: null,
+        };
+      }
+    }
+  }
+
+  return next ?? prev;
+}
+
 export function DesktopAgentWorkbench({
   defaultDownloadDir = "",
   sourceNames,
@@ -1954,7 +2032,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
   const [cancellingRunFrozenAt, setCancellingRunFrozenAt] = useState<Record<string, number>>({});
   // 挂起等待确认/问答的累计暂停时长账本（暂停外层读秒并从工作总时长中扣除发呆等待）
   const [parkedClockByRun, setParkedClockByRun] = useState<
-    Record<string, { pausedAccumMs: number; pauseStartedAtMs: number | null }>
+    Record<string, ParkedClockEntry>
   >({});
   const [submittingQuestionId, setSubmittingQuestionId] = useState<string | null>(null);
   const [revertTarget, setRevertTarget] = useState<{
@@ -3651,27 +3729,29 @@ function saveStoredSessionDraft(key: string, value: string): void {
     activeRunId && cancellingRunFrozenAt[activeRunId] !== undefined
   );
 
-  // 记录每个运行在确认/问答挂起期间的暂停区间，确保外层计时器在挂起时立刻暂停且不计入发呆时间
+  // 记录每个运行在确认/问答挂起期间的暂停区间，确保外层计时器在挂起时立刻暂停且不计入发呆时间；
+  // 并在 run 终止、取消或被新消息替换时立即结算旧 run 的未闭合暂停区间
   useEffect(() => {
-    if (!activeRunId) return;
     const nowMs = Date.now();
-    setParkedClockByRun((prev) => {
-      const cur = prev[activeRunId] ?? { pausedAccumMs: 0, pauseStartedAtMs: null };
-      if (activeRunParked) {
-        if (cur.pauseStartedAtMs !== null) return prev;
-        return {
-          ...prev,
-          [activeRunId]: { pausedAccumMs: cur.pausedAccumMs, pauseStartedAtMs: nowMs },
-        };
-      }
-      if (cur.pauseStartedAtMs === null) return prev;
-      const delta = Math.max(0, nowMs - cur.pauseStartedAtMs);
-      return {
-        ...prev,
-        [activeRunId]: { pausedAccumMs: cur.pausedAccumMs + delta, pauseStartedAtMs: null },
-      };
-    });
-  }, [activeRunId, activeRunParked]);
+    const terminalEndMsByRun = new Map<string, number>();
+    for (const r of runs) {
+      if (r.status === "running" && !r.ended_at) continue;
+      const parsedEnd = r.ended_at ? Date.parse(r.ended_at) : NaN;
+      terminalEndMsByRun.set(
+        r.run_id,
+        Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : nowMs
+      );
+    }
+    setParkedClockByRun((prev) =>
+      reconcileParkedClockLedger(prev, {
+        activeRunId,
+        activeRunParked,
+        nowMs,
+        terminalEndMsByRun,
+        frozenAtMsByRun: cancellingRunFrozenAt,
+      })
+    );
+  }, [activeRunId, activeRunParked, cancellingRunFrozenAt, runs]);
 
   // 当后端 runs 确认某 run 已离开 running 后清理取消冻结标记
   useEffect(() => {
@@ -3713,10 +3793,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
     const map = new Map<string, number>();
     for (const run of runs) {
       if (!run.started_at || !run.ended_at) continue;
-      const elapsed = Date.parse(run.ended_at) - Date.parse(run.started_at);
+      const endMs = Date.parse(run.ended_at);
+      const elapsed = endMs - Date.parse(run.started_at);
       if (!Number.isFinite(elapsed) || elapsed <= 0) continue;
       const toolMs = toolMsByRun.get(run.run_id) ?? 0;
-      const pausedMs = parkedClockByRun[run.run_id]?.pausedAccumMs ?? 0;
+      const p = parkedClockByRun[run.run_id];
+      const openPauseMs =
+        p && p.pauseStartedAtMs !== null && Number.isFinite(endMs)
+          ? Math.max(0, endMs - p.pauseStartedAtMs)
+          : 0;
+      const pausedMs = (p?.pausedAccumMs ?? 0) + openPauseMs;
       map.set(run.run_id, Math.max(100, elapsed - toolMs - pausedMs));
     }
     return map;
@@ -4076,10 +4162,26 @@ function saveStoredSessionDraft(key: string, value: string): void {
         if (p) {
           pausedAccumMs += p.pausedAccumMs;
           if (p.pauseStartedAtMs !== null) {
-            pauseStartedAtMs =
-              pauseStartedAtMs === null
-                ? p.pauseStartedAtMs
-                : Math.min(pauseStartedAtMs, p.pauseStartedAtMs);
+            const runRow = runs.find((r) => r.run_id === rid);
+            const runEndMs = runRow?.ended_at ? Date.parse(runRow.ended_at) : NaN;
+            const isRunTerminal =
+              !isTurnActive ||
+              (runRow !== undefined && (runRow.status !== "running" || Boolean(runRow.ended_at))) ||
+              rid !== activeRunId;
+            if (isRunTerminal) {
+              const closeAtMs =
+                Number.isFinite(runEndMs) && runEndMs > 0
+                  ? runEndMs
+                  : runMaxEndMs !== null
+                    ? runMaxEndMs
+                    : cancellingRunFrozenAt[rid] ?? Date.now();
+              pausedAccumMs += Math.max(0, closeAtMs - p.pauseStartedAtMs);
+            } else {
+              pauseStartedAtMs =
+                pauseStartedAtMs === null
+                  ? p.pauseStartedAtMs
+                  : Math.min(pauseStartedAtMs, p.pauseStartedAtMs);
+            }
           }
         }
         const f = cancellingRunFrozenAt[rid];

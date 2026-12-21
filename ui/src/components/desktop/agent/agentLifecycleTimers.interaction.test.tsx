@@ -63,7 +63,9 @@ const hooks = registerHooks({
   },
 });
 
-const { DesktopAgentWorkbench } = await import("../DesktopAgentWorkbench");
+const { DesktopAgentWorkbench, reconcileParkedClockLedger } = await import(
+  "../DesktopAgentWorkbench"
+);
 hooks.deregister();
 
 const defaultChannel: AgentChannelView = {
@@ -509,4 +511,298 @@ test("工作台回归：时间线内嵌思考卡受外层上界钳制且终态�
     .getAllByTestId("agent-thinking-card")
     .map((card) => Number(card.getAttribute("data-thinking-ms")));
   assert.deepEqual(innerMs1, innerMs0);
+});
+
+test("纯函数回归：挂起运行被取消或被新消息替换时必须结算旧 run 的暂停区间", () => {
+  const t0 = 1_000_000;
+  // 工作 5s 后进入挂起
+  const parked = reconcileParkedClockLedger(
+    {},
+    {
+      activeRunId: "run-old",
+      activeRunParked: true,
+      nowMs: t0 + 5_000,
+    }
+  );
+  assert.deepEqual(parked["run-old"], {
+    pausedAccumMs: 0,
+    pauseStartedAtMs: t0 + 5_000,
+  });
+
+  // 场景 1：挂起 120s 后被取消，activeRunId 变为 null
+  const afterCancel = reconcileParkedClockLedger(parked, {
+    activeRunId: null,
+    activeRunParked: false,
+    nowMs: t0 + 125_000,
+    terminalEndMsByRun: new Map([["run-old", t0 + 125_000]]),
+  });
+  assert.deepEqual(afterCancel["run-old"], {
+    pausedAccumMs: 120_000,
+    pauseStartedAtMs: null,
+  });
+  const workMsAfterCancel = 125_000 - afterCancel["run-old"].pausedAccumMs;
+  assert.equal(workMsAfterCancel, 5_000);
+
+  // 场景 2：挂起 120s 后被新消息替换，activeRunId 切换为 run-new（即使旧 run 尚未返回 ended_at）
+  const afterSupersede = reconcileParkedClockLedger(parked, {
+    activeRunId: "run-new",
+    activeRunParked: false,
+    nowMs: t0 + 125_000,
+  });
+  assert.deepEqual(afterSupersede["run-old"], {
+    pausedAccumMs: 120_000,
+    pauseStartedAtMs: null,
+  });
+  const workMsAfterSupersede = 125_000 - afterSupersede["run-old"].pausedAccumMs;
+  assert.equal(workMsAfterSupersede, 5_000);
+});
+
+test("工作台回归：工作 5s 后挂起 120s 再被取消，完成态工作时长保持约 5s 而非 125s", async () => {
+  const t0 = Date.parse("2026-12-21T00:00:00.000Z");
+  const startedIso = new Date(t0).toISOString();
+  const endedIso = new Date(t0 + 125_000).toISOString();
+  const realDateNow = Date.now;
+  let virtualNow = t0 + 5_000;
+  Date.now = () => virtualNow;
+
+  try {
+    let cancelled = false;
+    const baseEvents: AgentStreamEvent[] = [
+      {
+        seq: 1,
+        ts: startedIso,
+        kind: "message",
+        payload: { run_id: "run-park-cancel", role: "user", text: "下载这批影像", context: null },
+      },
+      {
+        seq: 2,
+        ts: startedIso,
+        kind: "thinking",
+        payload: {
+          run_id: "run-park-cancel",
+          step_index: 0,
+          status: "done",
+          text: "已整理下载计划。",
+          started_at_ms: t0,
+          thinking_ms: 1_500,
+        },
+      },
+      {
+        seq: 3,
+        ts: new Date(t0 + 5_000).toISOString(),
+        kind: "confirm_card",
+        payload: {
+          run_id: "run-park-cancel",
+          plan_id: "plan-cancel-1",
+          plan_hash: "hash-cancel-1",
+          approval: { decision: "manual", mode: "confirm_changes", reasons: ["download"] },
+          auto_executed: false,
+          snapshot: {
+            source: "asf",
+            source_display_name_zh: "ASF",
+            scene_count: 2,
+            estimated_bytes: 1024,
+          },
+        },
+      },
+    ];
+    const cancelEvent: AgentStreamEvent = {
+      seq: 4,
+      ts: endedIso,
+      kind: "error",
+      payload: {
+        run_id: "run-park-cancel",
+        code: "cancelled",
+        status: "cancelled",
+        message_zh: "已取消当前运行",
+      },
+    };
+
+    installBridge({
+      streamPoll: async (_sid, cursor) => {
+        const all = cancelled ? [...baseEvents, cancelEvent] : baseEvents;
+        const fresh = all.filter((e) => e.seq > cursor);
+        return { events: fresh, cursor: all[all.length - 1].seq };
+      },
+      runsList: async () => [
+        {
+          run_id: "run-park-cancel",
+          session_id: "sess-timer",
+          status: cancelled ? "cancelled" : "running",
+          started_at: startedIso,
+          ended_at: cancelled ? endedIso : null,
+        },
+      ],
+    });
+
+    const view = render(<DesktopAgentWorkbench openSessionId="sess-timer" />);
+    const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+    await waitFor(() => {
+      assert.equal(toggle.getAttribute("data-turn-paused"), "true");
+      assert.equal(toggle.getAttribute("data-turn-active"), "false");
+    });
+
+    // 挂起等待 120s 后取消该运行
+    virtualNow = t0 + 125_000;
+    cancelled = true;
+
+    await waitFor(
+      () => {
+        assert.equal(toggle.getAttribute("data-turn-paused"), "false");
+        assert.equal(toggle.getAttribute("data-turn-active"), "false");
+        const finalWorkMs = Number(toggle.getAttribute("data-work-ms"));
+        assert.ok(
+          finalWorkMs >= 4_500 && finalWorkMs <= 6_000,
+          `挂起 120s 后取消的完成态工作时长应约为 5000ms（不得包含 120s 发呆），实际 ${finalWorkMs}ms`
+        );
+      },
+      { timeout: 4_000 }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("工作台回归：工作 5s 后挂起 120s 再被新消息替换，旧轮次工作时长保持约 5s 而非 125s", async () => {
+  const t0 = Date.parse("2026-12-21T00:00:00.000Z");
+  const startedIso = new Date(t0).toISOString();
+  const supersededIso = new Date(t0 + 125_000).toISOString();
+  const realDateNow = Date.now;
+  let virtualNow = t0 + 5_000;
+  Date.now = () => virtualNow;
+
+  try {
+    let superseded = false;
+    const oldEvents: AgentStreamEvent[] = [
+      {
+        seq: 1,
+        ts: startedIso,
+        kind: "message",
+        payload: { run_id: "run-park-old", role: "user", text: "下载第一批影像", context: null },
+      },
+      {
+        seq: 2,
+        ts: startedIso,
+        kind: "thinking",
+        payload: {
+          run_id: "run-park-old",
+          step_index: 0,
+          status: "done",
+          text: "整理第一批下载方案。",
+          started_at_ms: t0,
+          thinking_ms: 1_500,
+        },
+      },
+      {
+        seq: 3,
+        ts: new Date(t0 + 5_000).toISOString(),
+        kind: "confirm_card",
+        payload: {
+          run_id: "run-park-old",
+          plan_id: "plan-old-1",
+          plan_hash: "hash-old-1",
+          approval: { decision: "manual", mode: "confirm_changes", reasons: ["download"] },
+          auto_executed: false,
+          snapshot: {
+            source: "asf",
+            source_display_name_zh: "ASF",
+            scene_count: 2,
+            estimated_bytes: 1024,
+          },
+        },
+      },
+    ];
+    const newEvents: AgentStreamEvent[] = [
+      {
+        seq: 4,
+        ts: supersededIso,
+        kind: "error",
+        payload: {
+          run_id: "run-park-old",
+          code: "cancelled",
+          status: "cancelled",
+          message_zh: "已被新消息替换",
+        },
+      },
+      {
+        seq: 5,
+        ts: supersededIso,
+        kind: "message",
+        payload: { run_id: "run-supersede-new", role: "user", text: "改查另一个区域", context: null },
+      },
+      {
+        seq: 6,
+        ts: supersededIso,
+        kind: "thinking",
+        payload: {
+          run_id: "run-supersede-new",
+          step_index: 0,
+          status: "thinking",
+          text: "正在处理新消息...",
+          started_at_ms: t0 + 125_000,
+        },
+      },
+    ];
+
+    installBridge({
+      streamPoll: async (_sid, cursor) => {
+        const all = superseded ? [...oldEvents, ...newEvents] : oldEvents;
+        const fresh = all.filter((e) => e.seq > cursor);
+        return { events: fresh, cursor: all[all.length - 1].seq };
+      },
+      runsList: async () =>
+        superseded
+          ? [
+              {
+                run_id: "run-park-old",
+                session_id: "sess-timer",
+                status: "cancelled",
+                started_at: startedIso,
+                ended_at: supersededIso,
+              },
+              {
+                run_id: "run-supersede-new",
+                session_id: "sess-timer",
+                status: "running",
+                started_at: supersededIso,
+                ended_at: null,
+              },
+            ]
+          : [
+              {
+                run_id: "run-park-old",
+                session_id: "sess-timer",
+                status: "running",
+                started_at: startedIso,
+                ended_at: null,
+              },
+            ],
+    });
+
+    const view = render(<DesktopAgentWorkbench openSessionId="sess-timer" />);
+    const firstToggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+    await waitFor(() => {
+      assert.equal(firstToggle.getAttribute("data-turn-paused"), "true");
+      assert.equal(firstToggle.getAttribute("data-turn-active"), "false");
+    });
+
+    // 挂起 120s 后新消息到达，activeRunId 切换为 run-supersede-new
+    virtualNow = t0 + 125_000;
+    superseded = true;
+
+    await waitFor(
+      () => {
+        const toggles = view.getAllByTestId("agent-turn-process-toggle");
+        assert.equal(toggles.length, 2, "应同时渲染旧轮次与新轮次");
+        const oldWorkMs = Number(toggles[0].getAttribute("data-work-ms"));
+        assert.ok(
+          oldWorkMs >= 4_500 && oldWorkMs <= 6_000,
+          `挂起 120s 后被新消息替换的旧轮次工作时长应约为 5000ms（不得包含 120s 发呆），实际 ${oldWorkMs}ms`
+        );
+      },
+      { timeout: 4_000 }
+    );
+  } finally {
+    Date.now = realDateNow;
+  }
 });

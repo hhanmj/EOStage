@@ -202,6 +202,24 @@ impl<P: ToolPort> Executor<P> {
         trace: &mut RunWriter,
         context: &ReadContext,
     ) -> Result<ReadOutcome, ExecutionError> {
+        self.call_read_outcome_with_context_and_tracer(tool_id, input, context, |kind, payload| {
+            trace.append(kind, payload).map(|_| ())
+        })
+    }
+
+    /// Same read dispatch as `call_read_outcome_with_context`, but routes
+    /// trace writes through a short-lived callback so callers never hold a
+    /// shared `RunWriter` lock across blocking service calls.
+    pub fn call_read_outcome_with_context_and_tracer<F>(
+        &mut self,
+        tool_id: &str,
+        input: &Value,
+        context: &ReadContext,
+        mut host_trace: F,
+    ) -> Result<ReadOutcome, ExecutionError>
+    where
+        F: FnMut(&'static str, &Value) -> Result<(), RunError>,
+    {
         let tool = catalog::resolve(tool_id).map_err(|_| ExecutionError::ToolDenied)?;
         // Disclosing an external request requires a separate session approval;
         // this API is restricted to tier 0 until that approval is available.
@@ -217,7 +235,10 @@ impl<P: ToolPort> Executor<P> {
             // their semantics for the service, but never let the run-record
             // privacy fence turn a valid call into AGENT_RECORD_FAILED.
             let trace_input = crate::host::sanitize(input);
-            trace.append("tool_call",&json!({"tool_id":tool_id,"version":tool.version,"tier":tool.confirmation,"input":trace_input}))?;
+            host_trace(
+                "tool_call",
+                &json!({"tool_id":tool_id,"version":tool.version,"tier":tool.confirmation,"input":trace_input}),
+            )?;
         }
         let response = self
             .port
@@ -229,17 +250,17 @@ impl<P: ToolPort> Executor<P> {
             response.summary
         };
         if tool_id == "credential_readiness" {
-            trace.append(
+            host_trace(
                 "tool_call",
                 &json!({"tool_id":tool_id,"version":tool.version,"tier":"none"}),
             )?;
         }
-        let summary = self.record(
+        let summary = self.record_with_tracer(
             tool_id,
             &summary,
-            trace,
             &response.observed_at,
             &response.source,
+            &mut host_trace,
         )?;
         Ok(ReadOutcome {
             summary,

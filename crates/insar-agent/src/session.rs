@@ -8335,13 +8335,12 @@ where
                 }
             };
         }
-        let mut writer_guard = lock(&self.writer);
-        if self.force_sealed.load(Ordering::Acquire) {
+        if self.force_sealed.load(Ordering::Acquire)
+            || tool_cancel.load(Ordering::Acquire)
+            || self.cancel_flag.load(Ordering::Acquire)
+        {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
-        let Some(writer) = writer_guard.as_mut() else {
-            return Err(ModelError::new(ErrorKind::Cancelled, None));
-        };
         if matches!(
             call.name.as_str(),
             "export_local_table" | "write_local_document" | "export_spatial_vector"
@@ -8356,8 +8355,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8369,13 +8370,13 @@ where
                         "{:x}",
                         Sha256::digest(serde_json::to_vec(&safe).unwrap_or_default())
                     );
-                    self.host.trace(
-                        writer,
-                        "tool_call",
-                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
-                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
-                    self.host
-                        .trace(
+                    let traced = self.with_writer(|writer| {
+                        self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                        )?;
+                        self.host.trace(
                             writer,
                             "tool_result",
                             &json!({
@@ -8386,20 +8387,25 @@ where
                                 "source": "local_store_batch",
                             }),
                         )
-                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    });
+                    match traced {
+                        None => return Err(ModelError::new(ErrorKind::Cancelled, None)),
+                        Some(Err(_)) => return Err(ModelError::new(ErrorKind::Capability, None)),
+                        Some(Ok(())) => {}
+                    }
                     self.reset_failures();
                     round("done", true, Some(&summary));
                     return Ok(summary);
                 }
                 Err(denied) => {
                     self.note_failure();
-                    self.host.trace(
-                        writer,
-                        "tool_call",
-                        &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
-                    ).map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
-                    self.host
-                        .trace(
+                    let traced = self.with_writer(|writer| {
+                        self.host.trace(
+                            writer,
+                            "tool_call",
+                            &json!({"tool_id": call.name, "version": 1, "tier": "none", "input": host::sanitize(&call.arguments)}),
+                        )?;
+                        self.host.trace(
                             writer,
                             "tool_result",
                             &json!({
@@ -8409,7 +8415,12 @@ where
                                 "source": "local_store_batch",
                             }),
                         )
-                        .map_err(|_| ModelError::new(ErrorKind::Capability, None))?;
+                    });
+                    match traced {
+                        None => return Err(ModelError::new(ErrorKind::Cancelled, None)),
+                        Some(Err(_)) => return Err(ModelError::new(ErrorKind::Capability, None)),
+                        Some(Ok(())) => {}
+                    }
                     round("failed", true, Some(&denied));
                     return Ok(denied);
                 }
@@ -8419,8 +8430,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8437,22 +8450,29 @@ where
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
             );
-            let _ = self.host.trace(
-                writer,
-                "tool_call",
-                &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
-            );
-            let _ = self.host.trace(
-                writer,
-                "tool_result",
-                &json!({
-                    "tool_id": "working_aoi_get",
-                    "summary": summary,
-                    "sha256": fp,
-                    "observed_at": observed,
-                    "source": "session_workspace",
-                }),
-            );
+            if self
+                .with_writer(|writer| {
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_call",
+                        &json!({"tool_id": "working_aoi_get", "version": 1, "tier": "read", "input": call.arguments}),
+                    );
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_result",
+                        &json!({
+                            "tool_id": "working_aoi_get",
+                            "summary": summary,
+                            "sha256": fp,
+                            "observed_at": observed,
+                            "source": "session_workspace",
+                        }),
+                    );
+                })
+                .is_none()
+            {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             round("done", true, Some(&summary));
             return Ok(summary);
         }
@@ -8460,8 +8480,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8475,11 +8497,18 @@ where
                 .get("page_size")
                 .and_then(Value::as_u64)
                 .unwrap_or(20);
-            let _ = self.host.trace(
-                writer,
-                "tool_call",
-                &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
-            );
+            if self
+                .with_writer(|writer| {
+                    let _ = self.host.trace(
+                        writer,
+                        "tool_call",
+                        &json!({"tool_id": "workbench_page", "version": 1, "tier": "read", "input": call.arguments}),
+                    );
+                })
+                .is_none()
+            {
+                return Err(ModelError::new(ErrorKind::Cancelled, None));
+            }
             let session_batch = self.host.latest_session_batch(
                 &self.session_id,
                 Some(&self.run_id),
@@ -8532,25 +8561,34 @@ where
                         "{:x}",
                         Sha256::digest(serde_json::to_vec(&summary).unwrap_or_default())
                     );
-                    let _ = self.host.trace(
-                        writer,
-                        "tool_result",
-                        &json!({
-                            "tool_id": "workbench_page",
-                            "summary": summary,
-                            "sha256": fp,
-                            "observed_at": observed,
-                            "source": "session_workspace",
-                        }),
-                    );
+                    if self
+                        .with_writer(|writer| {
+                            let _ = self.host.trace(
+                                writer,
+                                "tool_result",
+                                &json!({
+                                    "tool_id": "workbench_page",
+                                    "summary": summary,
+                                    "sha256": fp,
+                                    "observed_at": observed,
+                                    "source": "session_workspace",
+                                }),
+                            );
+                        })
+                        .is_none()
+                    {
+                        return Err(ModelError::new(ErrorKind::Cancelled, None));
+                    }
                     round("done", true, Some(&summary));
                     Ok(summary)
                 }
                 Err(denial) => {
                     self.note_failure();
                     let result = denial.result(&call.arguments);
-                    self.host
-                        .record_denial(writer, &denial.event(&result, None));
+                    let _ = self.with_writer(|writer| {
+                        self.host
+                            .record_denial(writer, &denial.event(&result, None));
+                    });
                     round("failed", true, Some(&result));
                     Ok(result)
                 }
@@ -8560,8 +8598,10 @@ where
             if let Some(denial) = ToolDenial::before_read(&call.name, &call.arguments) {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8582,8 +8622,10 @@ where
                     "该批次不属于当前对话会话（地图工作台或其他会话的结果不会自动带入当前对话）；如需使用请在本会话重新检索。".to_owned(),
                 );
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 return Ok(result);
             }
@@ -8603,11 +8645,21 @@ where
                 let Some(exec) = exec_guard.as_mut() else {
                     return Err(ModelError::new(ErrorKind::Cancelled, None));
                 };
-                match exec.call_read_outcome_with_context(
+                // Keep blocking built-in read calls outside the SharedRunWriter mutex
+                // so run_cancel timeout takeover stays strictly bounded.
+                match exec.call_read_outcome_with_context_and_tracer(
                     &call.name,
                     read_args,
-                    writer,
                     &read_context,
+                    |kind, payload| {
+                        self.with_writer(|writer| self.host.trace(writer, kind, payload))
+                            .unwrap_or_else(|| {
+                                Err(run::RunError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "run writer already sealed",
+                                )))
+                            })
+                    },
                 ) {
                     Ok(outcome) => Ok(outcome),
                     Err(ExecutionError::Stalled) => {
@@ -8620,11 +8672,20 @@ where
                         *lock(&self.failure) = Some("tool_repeated_result");
                         return Err(ModelError::new(ErrorKind::Capability, None));
                     }
-                    Err(error) => Err(ToolDenial::of_execution(
-                        &error,
-                        &call.name,
-                        &call.arguments,
-                    )),
+                    Err(error) => {
+                        if self.truncated.load(Ordering::Acquire)
+                            || tool_cancel.load(Ordering::Acquire)
+                            || self.cancel_flag.load(Ordering::Acquire)
+                            || self.force_sealed.load(Ordering::Acquire)
+                        {
+                            return Err(ModelError::new(ErrorKind::Cancelled, None));
+                        }
+                        Err(ToolDenial::of_execution(
+                            &error,
+                            &call.name,
+                            &call.arguments,
+                        ))
+                    }
                 }
             }
         };
@@ -8649,7 +8710,8 @@ where
                         &self.run_id,
                         (self.run_epoch, &self.truncated, self.workspace_generation),
                         summary,
-                        writer,
+                        &self.writer,
+                        &self.force_sealed,
                     );
                     let observed_req_id = summary
                         .get("request_id")
@@ -8667,8 +8729,10 @@ where
             Err(denial) => {
                 self.note_failure();
                 let result = denial.result(&call.arguments);
-                self.host
-                    .record_denial(writer, &denial.event(&result, None));
+                let _ = self.with_writer(|writer| {
+                    self.host
+                        .record_denial(writer, &denial.event(&result, None));
+                });
                 round("failed", true, Some(&result));
                 Ok(result)
             }
@@ -14267,9 +14331,12 @@ where
         run_id: &str,
         (run_epoch, truncated, expected_generation): (u64, &AtomicBool, u64),
         summary: &Value,
-        writer: &mut RunWriter,
+        writer: &SharedRunWriter,
+        force_sealed: &AtomicBool,
     ) {
-        if self.is_run_stale(session_id, run_epoch, truncated) {
+        if self.is_run_stale(session_id, run_epoch, truncated)
+            || force_sealed.load(Ordering::Acquire)
+        {
             return;
         }
         let finished = summary.get("stage").and_then(Value::as_str) == Some("done");
@@ -14290,7 +14357,9 @@ where
             return;
         }
         if let Ok(Some(batch)) = self.service.application_search_batch(request) {
-            if self.is_run_stale(session_id, run_epoch, truncated) {
+            if self.is_run_stale(session_id, run_epoch, truncated)
+                || force_sealed.load(Ordering::Acquire)
+            {
                 return;
             }
             let header = self
@@ -14335,11 +14404,17 @@ where
                 ) else {
                     return;
                 };
-                let _ = self.trace(
-                    writer,
-                    "search_batch",
-                    &json!({"request_id": request, "batch_id": batch}),
-                );
+                if Self::with_shared_writer(writer, force_sealed, |w| {
+                    let _ = self.trace(
+                        w,
+                        "search_batch",
+                        &json!({"request_id": request, "batch_id": batch}),
+                    );
+                })
+                .is_none()
+                {
+                    return;
+                }
                 let _ = self.append_event_for_run(
                     session_id,
                     run_epoch,
@@ -15536,18 +15611,13 @@ where
                     } else if tool_id == "search_start"
                         && summary.get("stage").and_then(Value::as_str) == Some("done")
                     {
-                        let _ = Self::with_shared_writer(
+                        self.record_search_batch(
+                            &session_id,
+                            &run_id,
+                            (session_epoch, &truncated, workspace_generation),
+                            &summary,
                             &parked.state.writer,
                             &parked.state.force_sealed,
-                            |writer| {
-                                self.record_search_batch(
-                                    &session_id,
-                                    &run_id,
-                                    (session_epoch, &truncated, workspace_generation),
-                                    &summary,
-                                    writer,
-                                );
-                            },
                         );
                         if let Some(req_id) = summary
                             .get("request_id")

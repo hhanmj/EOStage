@@ -547,6 +547,11 @@ impl UnifiedApplication for Fake {
     fn application_admin_boundary_search(&self, input: &Value) -> Result<Value, ErrorClass> {
         self.boundary_searches.fetch_add(1, Ordering::SeqCst);
         let query = input.get("query").and_then(Value::as_str).unwrap_or("");
+        if let Some((started_tx, release_rx)) = extension_wait_gates().lock().unwrap().remove(query)
+        {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }
         if query == "__nested_runtime_probe__" {
             let value = insar_agent_model::block_on(async { 42_u64 });
             assert_eq!(value, 42);
@@ -18102,4 +18107,95 @@ fn run_cancel_timeout_takeover_preserves_trace_integrity_and_emits_single_cancel
             cancelled_errors.len()
         );
     }
+}
+
+#[test]
+fn run_cancel_during_blocking_builtin_read_takes_over_within_bounded_time_and_preserves_trace_integrity(
+) {
+    let f = fixture("cancel-blocking-builtin-read", vec![]);
+    let gate_query = format!(
+        "__blocking_builtin_cancel_{}__",
+        f.root.file_name().unwrap().to_string_lossy()
+    );
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    extension_wait_gates()
+        .lock()
+        .unwrap()
+        .insert(gate_query.clone(), (started_tx, release_rx));
+
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "blocking-builtin-read",
+            "admin_boundary_search",
+            json!({"query": gate_query}),
+        ),
+        raw_turn("不应到达这里"),
+    ]);
+
+    let run_id = f
+        .host
+        .send(&f.session, "查询行政区边界", SendContext::default())
+        .unwrap();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("admin_boundary_search did not enter blocking wait gate");
+
+    // Keep the blocking built-in read sleeping for 2 seconds in the background
+    // while run_cancel executes, proving run_cancel never waits on the tool.
+    let slow_releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = release_tx.send(());
+    });
+
+    let cancel_started = Instant::now();
+    assert!(f.host.run_cancel(&run_id).unwrap());
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(500),
+        "run_cancel must take over within bounded time instead of waiting on blocking built-in read (took {cancel_elapsed:?})"
+    );
+    assert_eq!(f.run_status(&run_id), "cancelled");
+
+    // Terminal cancelled event must already be published so the UI is unblocked immediately.
+    let events_immediately = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let cancelled_immediately: Vec<_> = events_immediately
+        .iter()
+        .filter(|e| {
+            e.kind == "error"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["code"] == json!("cancelled")
+        })
+        .collect();
+    assert_eq!(
+        cancelled_immediately.len(),
+        1,
+        "expected terminal cancelled event immediately after run_cancel, got {events_immediately:?}"
+    );
+
+    // Wait for the 2-second detached built-in read thread to finish and attempt post-call paths.
+    slow_releaser.join().unwrap();
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Trace hash chain on disk must remain strictly intact and no duplicate terminal event emitted.
+    let detail = f.host.run_open(&run_id).expect(
+        "run_open must succeed with intact trace_sha256 after detached built-in read exits",
+    );
+    assert_eq!(detail.run.status, "cancelled");
+
+    let events_after = f.host.stream_poll(&f.session, 0).unwrap().events;
+    let cancelled_after: Vec<_> = events_after
+        .iter()
+        .filter(|e| {
+            e.kind == "error"
+                && e.payload["run_id"] == json!(run_id)
+                && e.payload["code"] == json!("cancelled")
+        })
+        .collect();
+    assert_eq!(
+        cancelled_after.len(),
+        1,
+        "expected strictly one cancelled error event after detached built-in read exits, got {}: {events_after:?}",
+        cancelled_after.len()
+    );
 }
