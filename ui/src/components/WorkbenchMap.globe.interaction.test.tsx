@@ -37,7 +37,12 @@ import { WorkbenchGlobeMap, GLOBE_DRAG_PAN_OPTIONS, loadGlobeImage } from "./Wor
 import { GLOBE_MAP_BEARING_SNAP_DEG, GLOBE_ZOOM_CONFIG } from "../lib/spatial/globeCamera";
 import { MAP_RESIZE_SETTLE_EVENT } from "../lib/deferredMapResize";
 import type { SceneRow } from "../lib/bridge";
-import { sceneProductKey } from "../lib/sarProduct";
+import type { SarProduct } from "../lib/generated/v3-contracts";
+import { projectSarProductToScene, sceneProductKey } from "../lib/sarProduct";
+import { useWorkbenchMapPreview } from "../hooks/useWorkbenchMapPreview";
+import { clearTestDesktopShellBridge, registerTestDesktopShellBridge } from "../lib/desktopShellBridge";
+import { createWorkbenchTestDesktopShellBridge } from "../test-utils/workbenchDesktopBridge";
+import { TopCenterToastHost, clearAllTopToastsForTest } from "./ui/TopCenterToast";
 
 const aoi = { type: "Polygon", coordinates: [[[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]]] };
 const bbox = { west: 110, south: 30, east: 111, north: 31 };
@@ -3015,4 +3020,184 @@ test("onImageOverlayError notifies only for current rejecting overlays and Workb
     mapRejects[0]!(new Error("non-CORS host"));
   });
   await waitFor(() => assert.deepEqual(pinnedErrors, ["N21E099"]));
+});
+
+test("consecutive image overlay rejections across hover resync while getPreviewAsset fallback is pending keep preview pinned and render fallback data URL", async () => {
+  resetMapLayerStoreForTest();
+  clearAllTopToastsForTest();
+  const remoteThumbUrl = "https://bhoonidhi.nrsc.gov.in/stac/PRODUCTJPGS/NISAR/SSAR/test.jpg";
+  const fallbackDataUrl = "data:image/jpeg;base64,FALLBACK_OK";
+  const previewBbox: Bbox = { west: 80, south: 31, east: 83, north: 34, crs: "EPSG:4326" };
+  const raceScene = projectSarProductToScene({
+    product_key: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_RACE_TEST",
+    provider_product_key: "PROVIDER::isro.nrsc.bhoonidhi::COLLECTION::NISAR_SSAR_RSLC::ITEM::NISAR_RACE_TEST",
+    provider_product_id: "NISAR_RACE_TEST",
+    product_id: "NISAR_RACE_TEST",
+    scene_id: "NISAR_RACE_SCENE_1",
+    provider: "isro.nrsc.bhoonidhi",
+    dataset: "sar.nisar.s.ssar.rslc.v1",
+    footprint_bbox: previewBbox,
+    footprint_geojson: {
+      type: "Polygon",
+      coordinates: [[[80, 31], [83, 31], [83, 34], [80, 34], [80, 31]]],
+    },
+    assets: [{
+      role: "thumbnail",
+      url: remoteThumbUrl,
+      file_name: "test.jpg",
+      media_type: "image/jpeg",
+      size_bytes: null,
+    }],
+    native_metadata: { logical_dataset: "sar.nisar.s.ssar.rslc.v1" },
+  } as SarProduct);
+
+  let previewAssetCalls = 0;
+  let resolvePreviewAsset!: (value: unknown) => void;
+  const baseBridge = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...baseBridge,
+    application: {
+      ...baseBridge.application,
+      previewAsset: async () => {
+        previewAssetCalls += 1;
+        return new Promise((resolve) => {
+          resolvePreviewAsset = resolve;
+        }) as any;
+      },
+    },
+  });
+
+  const globe = fakeRuntime();
+  globe.state.unprojectOverride = () => ({ lng: 81.5, lat: 32.5 });
+  const remoteRejects: Array<(err: Error) => void> = [];
+  const loadedFallbackUrls: string[] = [];
+  const fallbackImg = { width: 128, height: 128, src: fallbackDataUrl } as unknown as HTMLImageElement;
+
+  const raceImageLoader = (url: string) => {
+    if (url === remoteThumbUrl) {
+      return new Promise<HTMLImageElement>((_resolve, reject) => {
+        remoteRejects.push(reject);
+      });
+    }
+    loadedFallbackUrls.push(url);
+    return Promise.resolve(fallbackImg);
+  };
+
+  function FallbackRaceHarness() {
+    const preview = useWorkbenchMapPreview({
+      scenes: [raceScene],
+      batchId: "batch-fallback-race-1",
+      explicitToggleMode: true,
+    });
+    return (
+      <div style={{ width: 900, height: 600 }}>
+        <TopCenterToastHost />
+        <button
+          type="button"
+          data-testid="pin-race-scene"
+          onClick={() => preview.togglePinPreviewScene(raceScene)}
+        >
+          pin
+        </button>
+        <output data-testid="race-pinned-size">{preview.pinnedPreviewIds.size}</output>
+        <output data-testid="race-pinned-url">{preview.pinnedPreviews[0]?.url ?? ""}</output>
+        <WorkbenchMap
+          bbox={previewBbox}
+          aoiBbox={previewBbox}
+          aoiGeometry={raceScene.footprint_geojson as any}
+          scenes={[raceScene]}
+          hoveredSceneId={preview.mappedHoveredSceneId}
+          onSceneHover={(id) => preview.setHoveredSceneId(id)}
+          pinnedPreviews={preview.pinnedPreviews}
+          onPinnedPreviewError={preview.handlePinnedPreviewError}
+          layerKey="cartoLight"
+          tiandituToken=""
+          drawMode="rect"
+          drawActive={false}
+          onLayerChange={() => {}}
+          onDrawModeChange={() => {}}
+          onDrawActiveChange={() => {}}
+          onClearLayers={() => {}}
+          onRectDraw={() => {}}
+          onPolygonDraw={() => {}}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={raceImageLoader}
+        />
+      </div>
+    );
+  }
+
+  try {
+    const view = render(<FallbackRaceHarness />);
+    await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+
+    // Pin the scene so WorkbenchGlobeMap starts loading the direct HTTPS URL.
+    fireEvent.click(view.getByTestId("pin-race-scene"));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.getByTestId("race-pinned-url").textContent, remoteThumbUrl);
+    await waitFor(() => assert.equal(remoteRejects.length, 1, "initial overlay load must start"));
+
+    // 1) First rejection clears failed overlay request in WorkbenchGlobeMap and kicks off deferred getPreviewAsset.
+    await act(async () => {
+      remoteRejects[0]!(new Error("CORS blocked attempt 1"));
+    });
+    await waitFor(() => assert.equal(previewAssetCalls, 1, "first rejection must start getPreviewAsset fallback"));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.queryByTestId("top-center-toast"), null);
+
+    // 2) Hovering the scene triggers a layer resync in WorkbenchGlobeMap while getPreviewAsset is still pending,
+    //    retrying the same failed remote URL.
+    globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+      if (opts?.layers?.includes("globe-scene-fill")) {
+        return [{ properties: { sceneId: sceneProductKey(raceScene) } }];
+      }
+      return [];
+    };
+    act(() => {
+      globe.emit("mousemove", { point: { x: 200, y: 180 }, lngLat: { lng: 81.5, lat: 32.5 } });
+    });
+    await waitFor(() => assert.equal(remoteRejects.length, 2, "hover resync must retry the failed overlay URL"));
+
+    // 3) Second consecutive rejection while getPreviewAsset is still pending must NOT unpin or toast.
+    await act(async () => {
+      remoteRejects[1]!(new Error("CORS blocked attempt 2"));
+    });
+    assert.equal(previewAssetCalls, 1, "duplicate rejection while fallback is in flight must not start a second fallback");
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1", "scene must stay pinned while fallback is pending");
+    assert.equal(view.queryByTestId("top-center-toast"), null, "no failure toast while fallback is pending");
+
+    // 4) Once deferred getPreviewAsset resolves with a data: URL, the preview stays pinned and renders with it.
+    await act(async () => {
+      resolvePreviewAsset({
+        ok: true,
+        preview: {
+          product_key: raceScene.product_key,
+          descriptor: {
+            render_profile_id: "test",
+            credential_requirement: "none",
+            resolution_tier: "browse",
+          },
+          source_asset_role: "thumbnail",
+          source_asset_key: "thumbnail",
+          media_type: "image/jpeg",
+          data_url: fallbackDataUrl,
+          byte_length: 11,
+        },
+      });
+    });
+    await waitFor(() => assert.equal(view.getByTestId("race-pinned-url").textContent, fallbackDataUrl));
+    assert.equal(view.getByTestId("race-pinned-size").textContent, "1");
+    assert.equal(view.queryByTestId("top-center-toast"), null);
+    await waitFor(() => {
+      assert.ok(loadedFallbackUrls.includes(fallbackDataUrl), "WorkbenchGlobeMap must load the fallback data: URL");
+      const mountedSource = [...globe.sources.entries()].find(([id]) => id.startsWith("globe-image-preview:"))?.[1];
+      assert.ok(mountedSource, "fallback preview image source must mount");
+      assert.equal((mountedSource as any).image, fallbackImg);
+    });
+  } finally {
+    cleanup();
+    clearAllTopToastsForTest();
+    clearTestDesktopShellBridge();
+  }
 });
