@@ -28,7 +28,32 @@ export const GLOBE_SKY: SkySpecification = {
   "atmosphere-blend": ["interpolate", ["linear"], ["zoom"], 0, 1, 7, 0],
 };
 
-/** Scientific overlays are WGS84. Never put a shifted GCJ-02 raster under them. */
+export type MapLibreProjectionType = "mercator" | "globe";
+
+export const GCJ02_PROTOCOL_PROVIDER_KEYS = ["gaodeMap", "gaodeSatellite"] as const;
+export type Gcj02ProtocolProviderKey = (typeof GCJ02_PROTOCOL_PROVIDER_KEYS)[number];
+
+export function isGcj02ProtocolProvider(key: string): key is Gcj02ProtocolProviderKey {
+  return key === "gaodeMap" || key === "gaodeSatellite";
+}
+
+/**
+ * Returns the custom Tauri URI scheme template for a GCJ-02 provider.
+ * WebView2 on Windows maps custom schemes to `http://<scheme>.localhost`;
+ * WKWebView on macOS and WebKitGTK on Linux use `<scheme>://localhost`.
+ */
+export function gcj02TileUrlTemplate(
+  sourceKey: Gcj02ProtocolProviderKey,
+  options?: { platform?: "windows" | "posix" },
+): string {
+  const isWindows = options?.platform
+    ? options.platform === "windows"
+    : typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent ?? "");
+  const origin = isWindows ? "http://gcj02.localhost" : "gcj02://localhost";
+  return `${origin}/${sourceKey}/{z}/{x}/{y}`;
+}
+
+/** Scientific overlays are WGS84. Never put a shifted GCJ-02 raster under them directly. */
 export function isGlobeSafeBasemap(key: string): key is MapProviderKey {
   return mapProvider(key as MapProviderKey).key === (key as MapProviderKey)
     && mapProvider(key as MapProviderKey).crs === "EPSG:3857";
@@ -43,14 +68,22 @@ export function buildGlobeMapStyle(opts: {
   tiandituToken?: string | null;
   placeLabelsEnabled?: boolean;
   placeLabelMode?: PlaceLabelMode;
+  projection?: MapLibreProjectionType;
+  allowGcj02Protocol?: boolean;
+  gcj02Platform?: "windows" | "posix";
 }): StyleSpecification {
-  const key = resolveGlobeBasemap(opts.basemapKey);
+  const useGcj02Bridge = Boolean(opts.allowGcj02Protocol && isGcj02ProtocolProvider(opts.basemapKey));
+  const key: MapProviderKey = useGcj02Bridge
+    ? (opts.basemapKey as Gcj02ProtocolProviderKey)
+    : resolveGlobeBasemap(opts.basemapKey);
   const provider = mapProvider(key);
   const layer = mapTileLayer(key, opts.tiandituToken);
   const template = layer.url.replaceAll("{r}", "{ratio}");
-  const tiles = layer.subdomains.length
-    ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
-    : [template];
+  const tiles = useGcj02Bridge
+    ? [gcj02TileUrlTemplate(opts.basemapKey as Gcj02ProtocolProviderKey, { platform: opts.gcj02Platform })]
+    : layer.subdomains.length
+      ? layer.subdomains.map((subdomain) => template.replaceAll("{s}", subdomain))
+      : [template];
   const activeLabelMode: PlaceLabelMode =
     opts.placeLabelMode ?? (opts.placeLabelsEnabled === false ? "off" : "image");
   const labelsAllowed = placeNameLabelsEnabled(key);
@@ -59,7 +92,7 @@ export function buildGlobeMapStyle(opts: {
   const terrainLabels = placeNameLabelProvider("terrain");
   return {
     version: 8,
-    projection: { type: "globe" },
+    projection: { type: opts.projection ?? "globe" },
     sources: {
       basemap: {
         type: "raster",

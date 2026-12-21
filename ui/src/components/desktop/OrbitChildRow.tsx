@@ -94,6 +94,7 @@ export function OrbitChildRow({
   const presentation = orbitRowStatus(item);
   const checkTime = formatOrbitCheckTime(item);
   const late = isOrbitPublicationLate(item.orbit_recheck);
+  const primaryLabel = !indented ? orbitFileInfoLines(item)[0] : null;
   const actions = getAvailableOrbitRowActions(item, {
     sourcePaused,
     companionPaused: task.status === "paused",
@@ -118,7 +119,13 @@ export function OrbitChildRow({
         )}
       >
         <OrbitFileInfo item={item} />
-        <span className="min-w-0 flex-1 truncate text-sp-text-muted" title={checkTime ?? undefined}>
+        <span
+          className="min-w-0 flex-1 truncate text-sp-text-muted"
+          title={primaryLabel ? (checkTime ? `${primaryLabel} · ${checkTime}` : primaryLabel) : (checkTime ?? undefined)}
+        >
+          {primaryLabel && (
+            <span className="font-mono text-sp-text-secondary mr-2">{primaryLabel}</span>
+          )}
           {checkTime && <span className="whitespace-nowrap tabular-nums text-sp-text-secondary">{checkTime}</span>}
           {late && <span className="ml-2 text-sp-warning-text">{t("downloads.orbit.publicationLate")}</span>}
         </span>

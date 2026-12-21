@@ -102,10 +102,11 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
-    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 2);
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.1");
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.0-beta.1");
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.2、0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
+    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 3);
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.2");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.1");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[2].version, "0.1.0-beta.1");
     assert.deepEqual(RELEASE_CHANGELOG_CATEGORY_ORDER, ["fixes", "features", "improvements"]);
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
@@ -114,14 +115,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       false
     );
 
-    const v011SectionsZh = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "zh-CN");
-    const v011SectionsEn = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "en");
+    const latestSectionsZh = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "zh-CN");
+    const latestSectionsEn = resolveReleaseEntrySections(RELEASE_CHANGELOG_ENTRIES[0], "en");
     assert.deepEqual(
-      v011SectionsZh.map((s) => s.category),
+      latestSectionsZh.map((s) => s.category),
       ["fixes", "features", "improvements"],
     );
     assert.deepEqual(
-      v011SectionsEn.map((s) => s.category),
+      latestSectionsEn.map((s) => s.category),
       ["fixes", "features", "improvements"],
     );
 
@@ -135,14 +136,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       );
       const zhList = zhView.getByTestId("notification-changelog-list");
       const zhSections = Array.from(
-        zhView.getByTestId("changelog-sections-0.1.1").children,
+        zhView.getByTestId("changelog-sections-0.1.2").children,
       ) as HTMLElement[];
       assert.deepEqual(
         zhSections.map((el) => el.getAttribute("data-testid")),
         [
-          "changelog-section-0.1.1-fixes",
-          "changelog-section-0.1.1-features",
-          "changelog-section-0.1.1-improvements",
+          "changelog-section-0.1.2-fixes",
+          "changelog-section-0.1.2-features",
+          "changelog-section-0.1.2-improvements",
         ],
       );
       const zhText = zhList.textContent || "";
@@ -152,17 +153,18 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.ok(fixIdxZh >= 0 && featIdxZh > fixIdxZh && impIdxZh > featIdxZh, zhText);
       zhSections.forEach((s, idx) => {
         const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
-        assert.ok(items.length >= 2, `zh-CN section ${idx} must have >=2 bullets`);
+        assert.ok(items.length >= 1, `zh-CN section ${idx} must have >=1 bullet`);
         for (const item of items) {
           assert.ok(item.length > 0, `zh-CN section ${idx} must have non-empty bullet text`);
         }
-        assert.deepEqual(items, [...v011SectionsZh[idx].items]);
+        assert.deepEqual(items, [...latestSectionsZh[idx].items]);
       });
       // Unreleased/removed entries must remain absent
       assert.equal(zhText.includes("0.1.1-beta.1"), false);
       assert.equal(zhText.includes("免费模型"), false);
       assert.equal(zhText.includes("HyP3"), false);
-      // Legacy 0.1.0-beta.1 flat highlights still render cleanly
+      // Previous 0.1.1 entry and legacy 0.1.0-beta.1 flat highlights still render cleanly
+      assert.ok(zhView.getByTestId("changelog-sections-0.1.1"));
       const legacyCardZh = zhView.getByTestId("changelog-entry-0.1.0-beta.1");
       assert.ok(legacyCardZh.textContent?.includes("EOStage Beta 功能概览"));
       const legacyItemsZh = Array.from(legacyCardZh.querySelectorAll("li")).map(
@@ -181,14 +183,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       );
       const enList = enView.getByTestId("notification-changelog-list");
       const enSections = Array.from(
-        enView.getByTestId("changelog-sections-0.1.1").children,
+        enView.getByTestId("changelog-sections-0.1.2").children,
       ) as HTMLElement[];
       assert.deepEqual(
         enSections.map((el) => el.getAttribute("data-testid")),
         [
-          "changelog-section-0.1.1-fixes",
-          "changelog-section-0.1.1-features",
-          "changelog-section-0.1.1-improvements",
+          "changelog-section-0.1.2-fixes",
+          "changelog-section-0.1.2-features",
+          "changelog-section-0.1.2-improvements",
         ],
       );
       const enText = enList.textContent || "";
@@ -198,15 +200,16 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.ok(fixIdxEn >= 0 && featIdxEn > fixIdxEn && impIdxEn > featIdxEn, enText);
       enSections.forEach((s, idx) => {
         const items = Array.from(s.querySelectorAll("li")).map((li) => li.textContent?.trim() ?? "");
-        assert.ok(items.length >= 2, `en section ${idx} must have >=2 bullets`);
+        assert.ok(items.length >= 1, `en section ${idx} must have >=1 bullet`);
         for (const item of items) {
           assert.ok(item.length > 0, `en section ${idx} must have non-empty bullet text`);
         }
-        assert.deepEqual(items, [...v011SectionsEn[idx].items]);
+        assert.deepEqual(items, [...latestSectionsEn[idx].items]);
       });
       assert.equal(enText.includes("0.1.1-beta.1"), false);
       assert.equal(enText.includes("free model"), false);
       assert.equal(enText.includes("HyP3"), false);
+      assert.ok(enView.getByTestId("changelog-sections-0.1.1"));
       const legacyCardEn = enView.getByTestId("changelog-entry-0.1.0-beta.1");
       assert.ok(legacyCardEn.textContent?.includes("v0.1.0-beta.1"));
       assert.equal(legacyCardEn.querySelectorAll("li").length, 4);

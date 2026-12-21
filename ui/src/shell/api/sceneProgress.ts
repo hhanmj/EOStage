@@ -6,6 +6,7 @@ type SceneProgressPageItem = Pick<
   "status" | "bytes_completed" | "total_bytes" | "source_total_bytes" | "orbit_recheck" | "failure" | "destination"
 > & {
   item: Pick<StoreTaskPageItem["item"], "item_id" | "display_name"> & {
+    provider_id?: string;
     metadata?: Record<string, unknown> | null;
   };
 };
@@ -151,9 +152,11 @@ export function formatReadableSceneId(
   itemId?: string | null,
   destination?: string | null,
 ): string {
+  // Legacy orbit summaries may contain the parent TIFF/XML asset key.
+  if (rawId?.includes("::ASSET::")) rawId = rawId.split("::ASSET::")[0];
   if (isBurstPageEntry(rawId, metadata, destination)) {
     const canonical = resolveCanonicalBurstSceneId(rawId, metadata, itemId, destination);
-    if (canonical) return canonical;
+    if (canonical) return canonical.split("::ASSET::")[0];
   }
   const productFromMeta =
     metadata && typeof metadata.provider_product_id === "string"
@@ -197,7 +200,9 @@ export function taskPageToSceneItems(
   return page.items.map((entry) => {
     const demDeliverables = extractDemDeliverablesFromMetadata(entry.item.metadata);
     const isNisarSubset = entry.item.metadata?.delivery_kind === "remote_derived_subset_v2";
-    const isBurst = isBurstPageEntry(
+    const isOrbit = Boolean(entry.orbit_recheck) || entry.item.provider_id === "sentinel1.orbit" ||
+      entry.destination?.toUpperCase().endsWith(".EOF");
+    const isBurst = !isOrbit && isBurstPageEntry(
       entry.item.display_name,
       entry.item.metadata,
       entry.destination,
@@ -225,7 +230,7 @@ export function taskPageToSceneItems(
       status,
       done_bytes: doneBytes,
       total_bytes: totalBytes,
-      ...(isBurst || entry.orbit_recheck || entry.failure || entry.destination || demDeliverables.length > 0
+      ...(isBurst || isOrbit || entry.failure || entry.destination || demDeliverables.length > 0
         ? { item_id: entry.item.item_id }
         : {}),
       ...(entry.orbit_recheck ? { orbit_recheck: entry.orbit_recheck } : {}),

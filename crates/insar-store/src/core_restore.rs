@@ -525,6 +525,16 @@ pub(crate) struct CachedTaskSnapshotHeader {
     pub(crate) card_summary_attempted: bool,
 }
 
+fn needs_card_backfill(cs: &insar_core::TaskCardSummaryV1, provider: &str) -> bool {
+    (cs.is_burst_task && cs.burst_logical_count.is_none())
+        || (crate::card_summary::is_orbit_task(None, None, provider)
+            && (cs.is_burst_task
+                || cs
+                    .single_scene_name
+                    .as_deref()
+                    .is_some_and(|name| name.contains("::ASSET::"))))
+}
+
 #[derive(Debug)]
 struct TaskRow {
     task_id: String,
@@ -1251,7 +1261,13 @@ impl TaskStore {
         items.truncate(request.page_size as usize);
         keys.truncate(request.page_size as usize);
         for item in &mut items {
-            if item.task.card_summary.is_none() {
+            let needs_backfill = item.task.selected_count > 0
+                && item
+                    .task
+                    .card_summary
+                    .as_ref()
+                    .is_some_and(|cs| needs_card_backfill(cs, &item.task.provider_id));
+            if item.task.card_summary.is_none() || needs_backfill {
                 self.backfill_history_card_summary_row(&mut item.task)?;
             }
         }
@@ -3366,38 +3382,51 @@ impl TaskStore {
                     .as_ref()
                     .is_some_and(|a| a.len() == cached.membership_additions_len)
             {
-                let mut resolved_summary: Option<Option<insar_core::TaskCardSummaryV1>> =
-                    if cached.card_summary_raw == row.card_summary_json {
-                        if !self.read_only
-                            && row.card_summary_json.is_none()
-                            && pending_backfills.len() < MAX_COLD_BACKFILL_PERSIST_BATCH
-                        {
-                            if let Some(summary_val) = cached.card_summary.as_ref() {
-                                if let Ok(json) = crate::serialize_card_summary_json(summary_val) {
-                                    pending_backfills.push((row.task_id.clone(), json));
-                                }
+                let mut resolved_summary: Option<Option<insar_core::TaskCardSummaryV1>> = if cached
+                    .card_summary_raw
+                    == row.card_summary_json
+                {
+                    if !self.read_only
+                        && row.card_summary_json.is_none()
+                        && pending_backfills.len() < MAX_COLD_BACKFILL_PERSIST_BATCH
+                    {
+                        if let Some(summary_val) = cached.card_summary.as_ref() {
+                            if let Ok(json) = crate::serialize_card_summary_json(summary_val) {
+                                pending_backfills.push((row.task_id.clone(), json));
                             }
                         }
-                        if cached.card_summary.is_some()
-                            || (self.read_only && cached.card_summary_attempted)
-                        {
-                            Some(cached.card_summary.clone())
-                        } else {
+                    }
+                    if cached
+                        .card_summary
+                        .as_ref()
+                        .is_some_and(|cs| needs_card_backfill(cs, &row.provider_id))
+                    {
+                        None
+                    } else if cached.card_summary.is_some()
+                        || (self.read_only && cached.card_summary_attempted)
+                    {
+                        Some(cached.card_summary.clone())
+                    } else {
+                        None
+                    }
+                } else if let Some(raw) = row.card_summary_json.as_deref() {
+                    if let Ok(parsed) = crate::parse_card_summary_json(raw) {
+                        let needs_backfill = needs_card_backfill(&parsed, &row.provider_id);
+                        if needs_backfill {
                             None
-                        }
-                    } else if let Some(raw) = row.card_summary_json.as_deref() {
-                        if let Ok(parsed) = crate::parse_card_summary_json(raw) {
+                        } else {
                             cached.card_summary_raw = row.card_summary_json.clone();
                             cached.card_summary = Some(parsed.clone());
                             cached.card_summary_attempted = true;
                             self.insert_snapshot_header_cache(row.task_id.clone(), cached.clone());
                             Some(Some(parsed))
-                        } else {
-                            None
                         }
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(card_summary) = resolved_summary.take() {
                     let stored_status = row
@@ -3507,7 +3536,8 @@ impl TaskStore {
         let existing_card_summary = row
             .card_summary_json
             .as_deref()
-            .and_then(|raw| crate::parse_card_summary_json(raw).ok());
+            .and_then(|raw| crate::parse_card_summary_json(raw).ok())
+            .filter(|cs| !needs_card_backfill(cs, &row.provider_id));
 
         let (projection, maybe_cached) = match decoded {
             StoredTaskSnapshot::CompactV2(snapshot) => {
@@ -3593,6 +3623,8 @@ impl TaskStore {
                                     task_type: task_type.as_deref(),
                                     status: Some(&runtime.status),
                                     selected_item_ids: &runtime.selected_item_ids,
+                                    completed_item_ids: Some(&runtime.completed_item_ids),
+                                    skipped_item_ids: &runtime.skipped_item_ids,
                                     selected_products: &h.candidates,
                                     query: &h.query,
                                     operation: h.operation.as_ref(),
@@ -3736,6 +3768,8 @@ impl TaskStore {
                                     task_type: task_type.as_deref(),
                                     status: Some(&runtime.status),
                                     selected_item_ids: &runtime.selected_item_ids,
+                                    completed_item_ids: Some(&runtime.completed_item_ids),
+                                    skipped_item_ids: &runtime.skipped_item_ids,
                                     selected_products: &h.candidates,
                                     query: &h.query,
                                     operation: h.operation.as_ref(),
@@ -3933,6 +3967,13 @@ impl TaskStore {
                         &self.connection,
                         &summary.task_id,
                     )?;
+                    let legacy_completed = if summary.status == TaskLifecycleStatus::Completed
+                        && summary.completed_count == summary.selected_count
+                    {
+                        Some(selected_ids.as_slice())
+                    } else {
+                        None
+                    };
                     Some(crate::compute_task_card_summary(
                         &crate::TaskCardSummaryContext {
                             task_id: &summary.task_id,
@@ -3942,6 +3983,8 @@ impl TaskStore {
                             task_type: summary.task_type.as_deref(),
                             status: Some(&summary.status),
                             selected_item_ids: &selected_ids,
+                            completed_item_ids: legacy_completed,
+                            skipped_item_ids: &[],
                             selected_products: &snap.candidates,
                             query: &snap.query,
                             operation: snap.operation.as_ref(),

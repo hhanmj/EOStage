@@ -34,6 +34,57 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.2",
+    date: "2026-12-20",
+    title: "EOStage v0.1.2 正式版",
+    titleEn: "EOStage v0.1.2",
+    titleJa: "EOStage v0.1.2",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复 NISAR 与 Bhoonidhi 在外置盘裁剪、会话中断和续传进度方面的异常，以及切换数据源后检索结果丢失或提交误报失败的问题。",
+          "修复更新弹窗卡顿、大批量及网络盘下载卡住、关闭窗口偏慢，以及 Sentinel-1 Burst 轨道与 GACOS 缺失、子项顺序跳动、取消反馈延迟和重复顶点矢量导入失败的问题。",
+        ],
+        itemsEn: [
+          "Fixed NISAR and Bhoonidhi cropping, session, and resume progress issues, along with lost search results across source switches and false submission errors.",
+          "Fixed update dialog stalls, large-batch and network-drive download hangs, slow window exit, missing Sentinel-1 Burst orbit and GACOS support, jumping download rows, delayed cancel feedback, and duplicate-vertex vector imports.",
+        ],
+        itemsJa: [
+          "NISAR・Bhoonidhi の切り出しやセッション中断、再開時の進捗不具合、およびデータソース切替後の検索結果消失や送信時の誤エラーを修正しました。",
+          "更新ダイアログの停止、大量・ネットワークドライブ保存時の停止、終了遅延、Sentinel-1 Burst の精密軌道・GACOS 未対応、ダウンロード行の並び替え、キャンセル反応の遅れ、重複頂点ベクターの読み込み失敗を修正しました。",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "新增本地栅格与矢量文件拖拽加载，可直接添加到地图图层、设为研究区，或作为对话中的参考卡片。",
+          "新增 NISAR 同轨多景拼接与无缝镶嵌，支持自动后台检查更新，下载中心同步展示拼接标识与更清晰的任务详情。",
+        ],
+        itemsEn: [
+          "Added local raster and vector drag-and-drop to load map layers, bind study areas, or attach reference cards in chat.",
+          "Added NISAR cross-frame concatenation and seamless mosaic with automatic background update checks, plus stitch icons and clearer task details in the Download Center.",
+        ],
+        itemsJa: [
+          "ローカルのラスター・ベクターファイルのドラッグ＆ドロップに対応し、地図レイヤー追加、解析領域設定、チャット参照カードへの添付ができるようになりました。",
+          "NISAR の複数フレーム連結・シームレスモザイクと自動更新チェックに対応し、ダウンロードセンターに連結アイコンと分かりやすいタスク詳細を追加しました。",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "支持中国行政区本地秒级地名检索，提升复杂研究区检索稳定性；下载中心打开与切换更迅速，并可记忆上次下载文件夹及一键恢复默认。",
+        ],
+        itemsEn: [
+          "Added instant place-name search for Chinese administrative regions and improved search reliability and accuracy for complex study areas, made the Download Center load instantly, and remembered your last download folder with one-click reset to default.",
+        ],
+        itemsJa: [
+          "中国行政区のローカル即時地名検索と複雑な解析領域での検索安定性・精度を向上し、ダウンロードセンターの表示と切替を高速化するとともに、前回のダウンロード先を記憶してワンクリックで既定に戻せるようにしました。",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.1",
     date: "2026-12-17",
     title: "EOStage v0.1.1 正式版",

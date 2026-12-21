@@ -141,12 +141,12 @@ function makeDemTask(overrides: Partial<ApplicationTask> = {}): ApplicationTask 
   };
 }
 
-test("Titlebar & Download Center unify grouped task count (3 instead of 4) and GACOS submitted status", () => {
+test("Titlebar & Download Center keep companion precise orbit as an independent task card (4 total) and preserve GACOS submitted status", () => {
   const sar = makeParentSarTask();
   const orbit = makeCompanionOrbitTask();
   const gacos = makeGacosTask({ completed_items_count: 2 });
   const dem = makeDemTask();
-  const rawTasks = [sar, orbit, gacos, dem]; // 4 raw rows -> 3 grouped tasks (orbit grouped under sar)
+  const rawTasks = [sar, orbit, gacos, dem]; // 4 independent top-level tasks (companion orbit is NOT folded)
 
   const titlebarView = render(
     <I18nProvider>
@@ -159,15 +159,15 @@ test("Titlebar & Download Center unify grouped task count (3 instead of 4) and G
   );
 
   const trigger = titlebarView.getByTestId("titlebar-download-trigger");
-  assert.ok(trigger.textContent?.includes("3"));
+  assert.ok(trigger.textContent?.includes("4"));
   fireEvent.click(trigger);
 
   const popover = titlebarView.getByTestId("titlebar-download-popover");
-  assert.ok(popover.textContent?.includes("共 3 项"));
+  assert.ok(popover.textContent?.includes("共 4 项"));
   assert.ok(popover.textContent?.includes("已提交申请"));
   assert.ok(popover.textContent?.includes("100%"));
   assert.ok(!popover.textContent?.includes("已暂停"));
-  assert.equal(titlebarView.getAllByTestId("titlebar-download-popover-item").length, 3);
+  assert.equal(titlebarView.getAllByTestId("titlebar-download-popover-item").length, 4);
   cleanup();
 
   const drawerView = render(
@@ -180,7 +180,7 @@ test("Titlebar & Download Center unify grouped task count (3 instead of 4) and G
     </I18nProvider>,
   );
 
-  assert.ok(drawerView.getByText("3 项"));
+  assert.ok(drawerView.getByText("4 项"));
   assert.ok(drawerView.queryByTestId("download-subview-artifacts") === null);
 });
 
@@ -437,7 +437,7 @@ test("Major-1: Sentinel-1 sentinel1_slc/grd tasks are supported in TaskSourceBat
   assert.ok(!view.container.textContent?.includes("任务类型未知或不可靠"));
 });
 
-test("Major-2: Completed parent SAR + queued companion POEORB stays grouped in queue (3 rows, no filter blackhole)", () => {
+test("Major-2: Completed parent SAR sits in history while queued companion POEORB stays independently in queue (4 independent rows)", () => {
   const sarCompleted = makeParentSarTask({ status: "completed", task_type: "sentinel1_slc" });
   const orbitQueued = makeCompanionOrbitTask({ status: "queued", source_task_id: "sar-parent-1" });
   const gacos = makeGacosTask();
@@ -453,16 +453,16 @@ test("Major-2: Completed parent SAR + queued companion POEORB stays grouped in q
     </I18nProvider>,
   );
 
-  // Header shows 3 grouped tasks, queue has 1 (the SAR+POEORB group), history has 2 (GACOS + DEM)
-  assert.ok(drawer.getByText("3 项") !== null);
+  // Header shows 4 independent tasks: queue has 1 (POEORB), history has 3 (SAR + GACOS + DEM)
+  assert.ok(drawer.getByText("4 项") !== null);
   assert.ok(drawer.getByText("执行队列") !== null);
-  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 3);
+  assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 4);
 
-  // Clicking "进行中" + "Sentinel-1 SLC" still shows the grouped row (no 0-row blackhole)
+  // Clicking "进行中" + "精密轨道" shows the independent companion orbit card
   fireEvent.click(drawer.getByTestId("download-status-filter-active"));
-  fireEvent.click(drawer.getByRole("button", { name: /Sentinel-1 SLC/ }));
+  fireEvent.click(drawer.getByRole("button", { name: /精密轨道/ }));
   assert.equal(drawer.container.querySelectorAll('[data-task-id]').length, 1);
-  assert.ok(drawer.container.querySelector('[data-task-id="sar-parent-1"]') !== null);
+  assert.ok(drawer.container.querySelector('[data-task-id="orbit-comp-1"]') !== null);
 });
 
 test("Major-3: gacos.local-result and gacos.manual-result classify as local tasks, and sentinel1.orbit classifies as orbit", async () => {

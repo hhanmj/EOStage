@@ -469,7 +469,7 @@ test("Browser Fixture is deterministic, cancellable, and shell-only", async () =
   assert.equal(await bridge.ready(), true);
   assert.deepEqual(await bridge.app.getInfo(), {
     name: "EOStage",
-    version: "0.1.1",
+    version: "0.1.2",
     offline: true,
   });
   assert.deepEqual(await bridge.dialog.pickOpenFile("Open", ["Any (*.*)"]), {
