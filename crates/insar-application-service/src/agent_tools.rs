@@ -24,11 +24,19 @@ use crate::{
 fn code_class(code: &str) -> ErrorClass {
     if code.contains("CREDENTIAL")
         || code.contains("UNAUTHORIZED")
+        || code.contains("FORBIDDEN")
         || code.contains("AUTH")
         || code.contains("SESSION")
     {
         ErrorClass::Authentication
-    } else if code.contains("NETWORK") || code.contains("TRANSPORT") || code.contains("TIMEOUT") {
+    } else if code.contains("NETWORK")
+        || code.contains("TRANSPORT")
+        || code.contains("TIMEOUT")
+        || code.contains("RATE_LIMITED")
+        || code.contains("HTTP_SERVER")
+        || code.contains("SERVER_ERROR")
+        || code == "USGS_M2M_REMOTE_ERROR"
+    {
         ErrorClass::Transient
     } else if code.contains("INVALID") || code.contains("NOT_FOUND") {
         ErrorClass::InvalidParameters
@@ -2227,5 +2235,31 @@ mod tests {
             "rows must be stripped: {capped2}"
         );
         assert_eq!(capped2["rows_omitted_for_budget"], true, "{capped2}");
+    }
+
+    #[test]
+    fn code_class_routes_cdse_and_usgs_transient_and_forbidden_codes() {
+        for transient_code in [
+            "CDSE_ODATA_HTTP_RATE_LIMITED",
+            "CDSE_ODATA_HTTP_SERVER",
+            "USGS_M2M_RATE_LIMITED",
+            "USGS_M2M_REMOTE_ERROR",
+        ] {
+            assert_eq!(
+                code_class(transient_code),
+                ErrorClass::Transient,
+                "{transient_code} must classify as Transient"
+            );
+        }
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_FORBIDDEN"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_FORBIDDEN must classify as Authentication"
+        );
+        assert_eq!(
+            code_class("CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED"),
+            ErrorClass::Authentication,
+            "CDSE_ODATA_HTTP_PROXY_AUTH_REQUIRED must classify as Authentication"
+        );
     }
 }

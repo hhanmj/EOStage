@@ -654,16 +654,19 @@ fn validate_loopback_endpoint(url: &Url, endpoint: UsgsM2mEndpoint) -> Result<()
 }
 
 fn retry_after_seconds(response: &Response) -> Option<u64> {
-    (response.status() == StatusCode::TOO_MANY_REQUESTS)
-        .then(|| {
-            response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .filter(|seconds| *seconds <= MAX_RETRY_AFTER_SECONDS)
-        })
-        .flatten()
+    matches!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    )
+    .then(|| {
+        response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|seconds| *seconds <= MAX_RETRY_AFTER_SECONDS)
+    })
+    .flatten()
 }
 
 fn status_error(
@@ -671,19 +674,36 @@ fn status_error(
     status: StatusCode,
     retry_after: Option<u64>,
 ) -> UsgsM2mError {
-    let code = match status {
+    let (code, detail) = match status {
         StatusCode::UNAUTHORIZED if endpoint == UsgsM2mEndpoint::LoginToken => {
-            UsgsM2mErrorCode::AuthInvalid
+            (UsgsM2mErrorCode::AuthInvalid, None)
         }
-        StatusCode::UNAUTHORIZED => UsgsM2mErrorCode::AuthUnauthorized,
-        StatusCode::FORBIDDEN => UsgsM2mErrorCode::AuthUnauthorized,
-        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => UsgsM2mErrorCode::Timeout,
-        StatusCode::TOO_MANY_REQUESTS => UsgsM2mErrorCode::RateLimited,
-        _ => UsgsM2mErrorCode::RemoteError,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            (UsgsM2mErrorCode::AuthUnauthorized, None)
+        }
+        StatusCode::REQUEST_TIMEOUT => (UsgsM2mErrorCode::Timeout, None),
+        StatusCode::GATEWAY_TIMEOUT => {
+            (UsgsM2mErrorCode::Timeout, Some("upstream_gateway_timeout"))
+        }
+        StatusCode::TOO_MANY_REQUESTS => (UsgsM2mErrorCode::RateLimited, None),
+        StatusCode::SERVICE_UNAVAILABLE => (
+            UsgsM2mErrorCode::RemoteError,
+            Some("upstream_service_unavailable"),
+        ),
+        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY => {
+            (UsgsM2mErrorCode::RemoteError, Some("upstream_server_error"))
+        }
+        StatusCode::BAD_REQUEST => (UsgsM2mErrorCode::RemoteError, Some("client_bad_request")),
+        StatusCode::NOT_FOUND => (UsgsM2mErrorCode::RemoteError, Some("client_not_found")),
+        _ => (UsgsM2mErrorCode::RemoteError, None),
     };
-    UsgsM2mError::new(code, endpoint.class())
+    let error = UsgsM2mError::new(code, endpoint.class())
         .with_http_status(status.as_u16())
-        .with_retry_after(retry_after)
+        .with_retry_after(retry_after);
+    match detail {
+        Some(detail) => error.with_detail(detail),
+        None => error,
+    }
 }
 
 fn parse_http_error_envelope(
@@ -1596,5 +1616,142 @@ mod tests {
                 .code(),
             UsgsM2mErrorCode::Cancelled
         );
+    }
+
+    #[test]
+    fn loopback_distinguishes_5xx_maintenance_from_4xx_client_and_parses_503_retry_after() {
+        let api_key = UsgsM2mApiKey::from_wire("fixture-runtime-api-key".to_owned()).unwrap();
+        let response_with_retry_after = |status: &str, retry_after: Option<&str>, body: &[u8]| {
+            let mut raw = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(value) = retry_after {
+                raw.push_str(&format!("Retry-After: {value}\r\n"));
+            }
+            raw.push_str("\r\n");
+            let mut bytes = raw.into_bytes();
+            bytes.extend_from_slice(body);
+            bytes
+        };
+
+        // 503 on login-token with Retry-After must be classified as transient maintenance, never AuthInvalid.
+        let login_503 = serve_once(response_with_retry_after(
+            "503 Service Unavailable",
+            Some("12"),
+            b"maintenance",
+        ));
+        let client = ReqwestUsgsM2mEndpoint::new_for_loopback(
+            login_503.origin.clone(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let err = client
+            .login_token(&login_material(), &|| false)
+            .expect_err("503 maintenance");
+        assert_eq!(err.code(), UsgsM2mErrorCode::RemoteError);
+        assert_eq!(err.http_status(), Some(503));
+        assert_eq!(err.retry_after_seconds(), Some(12));
+        assert_eq!(err.detail(), Some("upstream_service_unavailable"));
+        assert!(err.is_transient_upstream());
+        assert!(!err.is_non_retryable_client_error());
+        login_503.server.join().unwrap();
+
+        // 500, 502, 504 are transient upstream errors; 400 and 404 are non-retryable client errors.
+        for (status, expected_code, expected_detail, transient, client_err) in [
+            (
+                "500 Internal Server Error",
+                UsgsM2mErrorCode::RemoteError,
+                Some("upstream_server_error"),
+                true,
+                false,
+            ),
+            (
+                "502 Bad Gateway",
+                UsgsM2mErrorCode::RemoteError,
+                Some("upstream_server_error"),
+                true,
+                false,
+            ),
+            (
+                "504 Gateway Timeout",
+                UsgsM2mErrorCode::Timeout,
+                Some("upstream_gateway_timeout"),
+                true,
+                false,
+            ),
+            (
+                "400 Bad Request",
+                UsgsM2mErrorCode::RemoteError,
+                Some("client_bad_request"),
+                false,
+                true,
+            ),
+            (
+                "404 Not Found",
+                UsgsM2mErrorCode::RemoteError,
+                Some("client_not_found"),
+                false,
+                true,
+            ),
+        ] {
+            let exchange = serve_once(response_with_retry_after(status, None, b"error"));
+            let client = ReqwestUsgsM2mEndpoint::new_for_loopback(
+                exchange.origin.clone(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let err = client
+                .scene_search(&api_key, &json!({}), &|| false)
+                .err()
+                .expect("non-200 status");
+            assert_eq!(err.code(), expected_code, "status={status}");
+            assert_eq!(err.detail(), expected_detail, "status={status}");
+            assert_eq!(err.is_transient_upstream(), transient, "status={status}");
+            assert_eq!(
+                err.is_non_retryable_client_error(),
+                client_err,
+                "status={status}"
+            );
+            exchange.server.join().unwrap();
+        }
+
+        // 429 with bounded Retry-After and oversized Retry-After.
+        let rate_429 = serve_once(response_with_retry_after(
+            "429 Too Many Requests",
+            Some("9"),
+            b"slow down",
+        ));
+        let client = ReqwestUsgsM2mEndpoint::new_for_loopback(
+            rate_429.origin.clone(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let err = client
+            .scene_search(&api_key, &json!({}), &|| false)
+            .err()
+            .expect("429");
+        assert_eq!(err.code(), UsgsM2mErrorCode::RateLimited);
+        assert_eq!(err.retry_after_seconds(), Some(9));
+        assert!(err.is_transient_upstream());
+        rate_429.server.join().unwrap();
+
+        let rate_429_oversized = serve_once(response_with_retry_after(
+            "429 Too Many Requests",
+            Some("9999"),
+            b"slow down",
+        ));
+        let client = ReqwestUsgsM2mEndpoint::new_for_loopback(
+            rate_429_oversized.origin.clone(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let err = client
+            .scene_search(&api_key, &json!({}), &|| false)
+            .err()
+            .expect("429 oversized");
+        assert_eq!(err.code(), UsgsM2mErrorCode::RateLimited);
+        assert_eq!(err.retry_after_seconds(), None);
+        rate_429_oversized.server.join().unwrap();
     }
 }
