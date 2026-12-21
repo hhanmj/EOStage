@@ -186,7 +186,7 @@ test("same-frame header stays compact at the default results width and row sizes
     has_url: true,
   })) as ManualWorkbenchProps["scenes"];
   const view = render(<Harness scenes={scenes} resultTotalCount={2} checkedSceneIds={new Set(scenes.map((scene) => scene.scene_id))} />);
-  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+  fireEvent.click(view.getByTestId("grouping-mode-frame"));
   const group = view.container.querySelector('[data-testid^="sar-stack-group-"]') as HTMLElement;
   assert.ok(group);
   assert.ok(group.textContent?.includes("ASC · P40 · F102"));
@@ -799,7 +799,7 @@ test("GEE scientific mode hides stale NISAR subset and SAR stack grouping contro
     />
   );
   assert.equal(view.queryByTestId("btn-nisar-subset-download"), null);
-  assert.equal(view.queryByTestId("toggle-sar-stack-grouping"), null);
+  assert.equal(view.queryByTestId("result-grouping-dock"), null);
   view.unmount();
 });
 
@@ -888,7 +888,7 @@ test("Issue #42: DEM planning mode empty state shows DEM planning copy instead o
     />
   );
   assert.ok(view.getByText(/确认左侧 DEM 数据源与高程基准设置后/));
-  assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null);
+  assert.ok(view.queryByTestId("result-grouping-dock") === null);
   const resultsPane = view.container.querySelector('[data-column="results"]') as HTMLElement;
   assert.ok(within(resultsPane).getByRole("button", { name: "规划 DEM" }));
   const demPreviewBtn = view.getByTestId("dem-preview-plan-btn");
@@ -1056,7 +1056,7 @@ test("adaptive results toolbar hides Path/Frame/Same-Frame on KeyHole & supports
     />
   );
 
-  assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null, "KeyHole must hide 同幅归组");
+  assert.ok(view.queryByTestId("result-grouping-dock") === null, "KeyHole must hide grouping dock");
   assert.ok(view.queryByRole("button", { name: "Path" }) === null, "KeyHole must hide Path");
   assert.ok(view.queryByRole("button", { name: "Frame" }) === null, "KeyHole must hide Frame");
   assert.ok(view.queryByRole("button", { name: "云量" }) === null, "KeyHole without cloud must hide 云量");
@@ -1133,7 +1133,7 @@ test("adaptive results toolbar exposes magnitude sort & M>=5.0 filter for USGS E
     />
   );
 
-  assert.ok(view.queryByTestId("toggle-sar-stack-grouping") === null, "Earthquake must hide 同幅归组");
+  assert.ok(view.queryByTestId("result-grouping-dock") === null, "Earthquake must hide grouping dock");
   assert.ok(view.queryByRole("button", { name: "Path" }) === null, "Earthquake must hide Path");
   assert.ok(view.queryByRole("button", { name: "Frame" }) === null, "Earthquake must hide Frame");
   assert.ok(view.queryByRole("button", { name: "大小" }) === null, "Unsized earthquake rows hide 大小");
@@ -1195,7 +1195,7 @@ test("adaptive results toolbar keeps Same-Frame, Path/Frame and Ascending/Descen
     />
   );
 
-  assert.ok(view.getByTestId("toggle-sar-stack-grouping"));
+  assert.ok(view.getByTestId("result-grouping-dock"));
   assert.ok(view.getByRole("button", { name: "Path" }));
   assert.ok(view.getByRole("button", { name: "Frame" }));
   const ascPill = view.getByTestId("result-quick-filter-orbit:asc");
@@ -1558,11 +1558,12 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   ];
 
   const multiView = render(<Harness scenes={twoGroupScenes} resultTotalCount={3} />);
-  // Enable 同幅归组
-  fireEvent.click(multiView.getByTestId("toggle-sar-stack-grouping"));
+  // Enable 同幅归组 via Row 2 fixed dock
+  fireEvent.click(multiView.getByTestId("grouping-mode-frame"));
 
   const quickBar = multiView.getByTestId("result-quick-filter-bar");
-  const toggleBtn = within(quickBar).getByTestId("toggle-all-stack-groups-btn");
+  const toggleBtn = within(quickBar).getByTestId("toggle-all-stack-groups-btn") as HTMLButtonElement;
+  assert.equal(toggleBtn.disabled, false);
   assert.ok(toggleBtn.querySelector("svg") !== null, "button must render an SVG icon");
   assert.equal((toggleBtn.textContent ?? "").trim(), "", "button must be icon-only with no text label");
 
@@ -1579,10 +1580,11 @@ test("Issue #2 stack grouping renders icon-only expand/collapse-all button in qu
   assert.ok(multiView.container.querySelector('[data-scene-id="s1-g2-a"]') !== null);
   multiView.unmount();
 
-  // Single group must hide the expand/collapse-all button
+  // Single group keeps the fixed-width collapse button in place as disabled (zero layout shift)
   const singleGroupView = render(<Harness scenes={[twoGroupScenes[0], twoGroupScenes[1]]} resultTotalCount={2} />);
-  fireEvent.click(singleGroupView.getByTestId("toggle-sar-stack-grouping"));
-  assert.ok(singleGroupView.queryByTestId("toggle-all-stack-groups-btn") === null);
+  fireEvent.click(singleGroupView.getByTestId("grouping-mode-frame"));
+  const singleToggleBtn = singleGroupView.getByTestId("toggle-all-stack-groups-btn") as HTMLButtonElement;
+  assert.equal(singleToggleBtn.disabled, true);
   singleGroupView.unmount();
 });
 
@@ -1623,7 +1625,7 @@ test("unconfirmed same-frame groups render the unconfirmed indicator exactly onc
   ];
 
   const view = render(<Harness scenes={unconfirmedScenes} resultTotalCount={2} />);
-  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+  fireEvent.click(view.getByTestId("grouping-mode-frame"));
 
   const headers = view.container.querySelectorAll('[data-testid^="sar-stack-group-"]');
   assert.equal(headers.length, 2, "each unconfirmed scene stays in its own group");
@@ -1750,7 +1752,7 @@ test("m1: group titles refresh immediately when the UI language switches", async
   ];
 
   const view = render(<LocaleHarness scenes={mixedScenes} />);
-  fireEvent.click(view.getByTestId("toggle-sar-stack-grouping"));
+  fireEvent.click(view.getByTestId("grouping-mode-frame"));
 
   const unconfirmedHeader = view.container.querySelector('[data-testid="sar-stack-group-unconfirmed:s1-unconfirmed-locale"]');
   assert.ok(unconfirmedHeader, "unconfirmed group header must render");
@@ -1869,4 +1871,234 @@ test("Major-2: workbench sumbar uses semantic sp-surface token and maintains ide
   assert.equal(sumbarSelected.children.length, 2);
   assert.equal(sumbarSelected.className, sumbarZero.className);
   view.unmount();
+});
+
+test("Item 125: fixed Row 2 grouping dock, same-track grouping, Eye/Solo map footprint filter, and zh-CN/en/ja i18n", () => {
+  const makePoly = (lon: number, lat: number) => ({
+    type: "Polygon",
+    coordinates: [
+      [
+        [lon, lat],
+        [lon + 0.5, lat],
+        [lon + 0.5, lat + 0.5],
+        [lon, lat + 0.5],
+        [lon, lat],
+      ],
+    ],
+  });
+  const trackScenes: ManualWorkbenchProps["scenes"] = [
+    {
+      scene_id: "s1-t113-f19",
+      file_name: "S1A_IW_SLC__1SDV_20261101_F19.zip",
+      platform: "Sentinel-1A",
+      dataset: "science.sentinel-1.standard.v1",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2026-11-01T10:00:00Z",
+      absolute_orbit: null,
+      relative_orbit: 113,
+      path: 113,
+      frame: 19,
+      orbit_direction: "ASCENDING",
+      file_size_remote: 1024 ** 3,
+      has_url: true,
+      footprint_geojson: makePoly(100, 30),
+    },
+    {
+      scene_id: "s1-t113-f20",
+      file_name: "S1A_IW_SLC__1SDV_20261101_F20.zip",
+      platform: "Sentinel-1A",
+      dataset: "science.sentinel-1.standard.v1",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2026-11-01T10:00:25Z",
+      absolute_orbit: null,
+      relative_orbit: 113,
+      path: 113,
+      frame: 20,
+      orbit_direction: "ASCENDING",
+      file_size_remote: 1024 ** 3,
+      has_url: true,
+      footprint_geojson: makePoly(100, 30.6),
+    },
+    {
+      scene_id: "s1-t40-f405",
+      file_name: "S1B_IW_SLC__1SDV_20261030_F405.zip",
+      platform: "Sentinel-1B",
+      dataset: "science.sentinel-1.standard.v1",
+      product_type: "SLC",
+      beam_mode: "IW",
+      polarization: "VV+VH",
+      acquisition_datetime: "2026-10-30T22:00:00Z",
+      absolute_orbit: null,
+      relative_orbit: 40,
+      path: 40,
+      frame: 405,
+      orbit_direction: "DESCENDING",
+      file_size_remote: 2 * 1024 ** 3,
+      has_url: true,
+      footprint_geojson: makePoly(101, 30),
+    },
+  ];
+
+  function Item125LocaleSwitch({ target }: { target: "zh-CN" | "en" | "ja" }) {
+    const { setLocale } = useI18n();
+    return (
+      <button type="button" data-testid={`switch-locale-${target}`} onClick={() => setLocale(target)}>
+        switch-{target}
+      </button>
+    );
+  }
+
+  const checkedHistory: string[][] = [];
+  const view = render(
+    <I18nProvider>
+      <Item125LocaleSwitch target="en" />
+      <Item125LocaleSwitch target="ja" />
+      <Item125LocaleSwitch target="zh-CN" />
+      <Harness
+        scenes={trackScenes}
+        resultTotalCount={3}
+        onToggleSelectCurrentPage={(ids) => checkedHistory.push(ids)}
+      />
+    </I18nProvider>
+  );
+
+  // 1. Row 1 no longer has legacy toggle-sar-stack-grouping; Row 2 has permanently pinned dock
+  assert.equal(view.queryByTestId("toggle-sar-stack-grouping"), null);
+  const row2 = view.getByTestId("result-quick-filter-bar");
+  const dock = within(row2).getByTestId("result-grouping-dock");
+  const flatBtn = within(dock).getByTestId("grouping-mode-flat");
+  const frameBtn = within(dock).getByTestId("grouping-mode-frame");
+  const trackBtn = within(dock).getByTestId("grouping-mode-track");
+  const collapseAllBtn = within(dock).getByTestId("toggle-all-stack-groups-btn") as HTMLButtonElement;
+
+  assert.equal(flatBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(collapseAllBtn.disabled, true, "collapse-all button stays pinned and disabled in flat mode");
+  assert.ok(collapseAllBtn.querySelector("svg") !== null, "uses lucide-react SVG icon");
+
+  const mapSceneCount = () => {
+    const el = view.container.querySelector("[data-scene-count]");
+    return el ? Number(el.getAttribute("data-scene-count")) : -1;
+  };
+  assert.equal(mapSceneCount(), 3);
+
+  // 2. Switch to 同轨 (track) mode -> Track 113 F19 + F20 merge into 1 group, Track 40 stays separate
+  fireEvent.click(trackBtn);
+  assert.equal(trackBtn.getAttribute("aria-pressed"), "true");
+  assert.equal(collapseAllBtn.disabled, false);
+
+  const groups = Array.from(view.container.querySelectorAll('[data-testid^="sar-stack-group-"]')) as HTMLElement[];
+  assert.equal(groups.length, 2);
+  const t113Group = groups.find((g) => (g.textContent ?? "").includes("Track 113"))!;
+  const t40Group = groups.find((g) => (g.textContent ?? "").includes("Track 40"))!;
+  assert.ok(t113Group);
+  assert.ok(t40Group);
+  assert.ok((t113Group.textContent ?? "").includes("Track 113 · 升轨 · F19/F20"));
+  assert.ok((t113Group.textContent ?? "").includes("2 景"));
+  assert.ok(view.container.textContent?.includes("Frame 19"));
+  assert.ok(view.container.textContent?.includes("Frame 20"));
+
+  // Group-level checkbox selects the entire Track 113 in one click
+  const t113Key = t113Group.getAttribute("data-testid")!.replace("sar-stack-group-", "");
+  const t40Key = t40Group.getAttribute("data-testid")!.replace("sar-stack-group-", "");
+  fireEvent.click(view.getByTestId(`group-select-checkbox-${t113Key}`));
+  assert.deepEqual(checkedHistory.at(-1), ["s1-t113-f20", "s1-t113-f19"]);
+
+  // 3. Eye toggle hides Track 113 footprints on map while keeping list rows intact + shows banner
+  const eyeBtn = view.getByTestId(`group-map-eye-${t113Key}`);
+  assert.ok(eyeBtn.querySelector("svg") !== null);
+  fireEvent.click(eyeBtn);
+  assert.equal(mapSceneCount(), 1, "only Track 40 footprint remains visible on map");
+  assert.equal(t113Group.getAttribute("data-map-hidden"), "true");
+  assert.ok(view.container.querySelector('[data-scene-id="s1-t113-f19"]') !== null, "scene row stays in list");
+  const banner = view.getByTestId("map-hidden-groups-banner");
+  assert.ok((banner.textContent ?? "").includes("地图已隐藏 1 组脚印"));
+
+  // Restore all restores map footprints and hides banner
+  fireEvent.click(view.getByTestId("btn-restore-all-map-groups"));
+  assert.equal(mapSceneCount(), 3);
+  assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
+
+  // 4. Solo toggle isolates Track 113 on map (2 footprints) and hides Track 40
+  const soloBtn = view.getByTestId(`group-map-solo-${t113Key}`);
+  assert.ok(soloBtn.querySelector("svg") !== null);
+  fireEvent.click(soloBtn);
+  assert.equal(mapSceneCount(), 2);
+  assert.equal(t113Group.getAttribute("data-map-solo"), "true");
+  assert.equal(t40Group.getAttribute("data-map-hidden"), "true");
+  assert.ok(view.getByTestId("map-hidden-groups-banner").textContent?.includes("地图仅显示 1 组脚印（已隐藏 1 组）"));
+
+  // 5. Locale switching to EN and JA updates dock, track header, tooltips, and banner with zero Chinese
+  fireEvent.click(view.getByTestId("switch-locale-en"));
+  assert.equal(flatBtn.textContent, "Flat");
+  assert.equal(frameBtn.textContent, "Frame");
+  assert.equal(trackBtn.textContent, "Track");
+  assert.ok((t113Group.textContent ?? "").includes("Track 113 · Ascending · F19/F20"));
+  assert.ok(view.getByTestId("map-hidden-groups-banner").textContent?.includes("Soloing 1 group on map (1 hidden)"));
+  assert.equal(/[\u4e00-\u9fff]/.test(view.getByTestId("map-hidden-groups-banner").textContent ?? ""), false);
+  assert.equal(/[\u4e00-\u9fff]/.test(soloBtn.getAttribute("aria-label") ?? ""), false);
+
+  fireEvent.click(view.getByTestId("switch-locale-ja"));
+  assert.equal(flatBtn.textContent, "フラット");
+  assert.equal(frameBtn.textContent, "同フレーム");
+  assert.equal(trackBtn.textContent, "同軌道");
+  assert.ok((t113Group.textContent ?? "").includes("Track 113 · 上昇軌道 · F19/F20"));
+  assert.ok(view.getByTestId("map-hidden-groups-banner").textContent?.includes("地図で 1 グループのみ表示中（1 グループ非表示）"));
+
+  // Clicking Solo again restores all footprints
+  fireEvent.click(soloBtn);
+  assert.equal(mapSceneCount(), 3);
+  assert.equal(view.queryByTestId("map-hidden-groups-banner"), null);
+  fireEvent.click(view.getByTestId("switch-locale-zh-CN"));
+  view.unmount();
+
+  // 6. Optical tiled source shows Flat | Frame only (no Track segment)
+  const opticalView = render(
+    <Harness
+      scientificMode="optical"
+      activeResourceId="science.sentinel-2.l2a.v1"
+      availableSources={[
+        {
+          resource_id: "science.sentinel-2.l2a.v1",
+          group_id: "sentinel-2",
+          display_name_zh: "Sentinel-2 L2A",
+          family: "optical",
+          search_mode: "catalogue_intent",
+          filter_schema_id: null,
+          filter_schema_revision: null,
+          result_cap: 100,
+          accounts: [],
+          network_default: "direct",
+          availability: "available",
+          availability_reason_zh: null,
+        },
+      ]}
+      scenes={[
+        {
+          scene_id: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102",
+          file_name: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102.SAFE",
+          platform: "Sentinel-2A",
+          product_type: "L2A",
+          beam_mode: "",
+          polarization: "",
+          acquisition_datetime: "2026-11-02T03:00:00Z",
+          absolute_orbit: null,
+          relative_orbit: 32,
+          path: 32,
+          frame: null,
+          orbit_direction: "descending",
+          has_url: true,
+        },
+      ]}
+      resultTotalCount={1}
+    />
+  );
+  const optDock = opticalView.getByTestId("result-grouping-dock");
+  assert.ok(within(optDock).getByTestId("grouping-mode-flat"));
+  assert.ok(within(optDock).getByTestId("grouping-mode-frame"));
+  assert.equal(within(optDock).queryByTestId("grouping-mode-track"), null);
+  opticalView.unmount();
 });

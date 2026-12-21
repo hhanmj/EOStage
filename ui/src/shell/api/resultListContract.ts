@@ -44,6 +44,7 @@ export interface ResultQuickFilterOption {
 export interface ResultListCapabilities {
   domain: ResultListDomain;
   supportsStackGrouping: boolean;
+  supportsTrackGrouping: boolean;
   defaultSort: SortState;
   sortKeys: Array<{ key: SortKey; label: string }>;
   quickFilters: ResultQuickFilterOption[];
@@ -403,6 +404,7 @@ export function resolveResultListCapabilities({
   const supportsStackGrouping =
     (domain === "sar_orbital" || domain === "optical_tiled") &&
     (scenesHaveSpatialKey || !noSpatialKeyDataset);
+  const supportsTrackGrouping = domain === "sar_orbital" && supportsStackGrouping;
   const hasScenes = scenes.length > 0;
 
   const hasDate = hasScenes ? scenes.some(hasAcquisitionDate) : false;
@@ -593,6 +595,7 @@ export function resolveResultListCapabilities({
   return {
     domain,
     supportsStackGrouping,
+    supportsTrackGrouping,
     defaultSort: defaultSortForDomain(domain),
     sortKeys,
     quickFilters,

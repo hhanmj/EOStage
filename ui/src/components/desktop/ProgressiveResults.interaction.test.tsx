@@ -475,9 +475,12 @@ test("3-scope selection (current page / loaded / all matching) previews and admi
   assert.equal(selectPageBtn.textContent, "全选本页");
   assert.equal(view.queryByTestId("select-all-matching"), null, "<250 scenes does not render 全选全部");
 
-  // Owner 2026-11-16: 「列表」分类切换位于排序栏首位
-  const stackToggleBtn = view.getByTestId("toggle-sar-stack-grouping");
-  assert.equal(stackToggleBtn.parentElement?.firstElementChild, stackToggleBtn);
+  // Item 125: grouping segmented control lives in Row 2's fixed right-aligned dock (removed from Row 1 sort bar)
+  assert.equal(view.queryByTestId("toggle-sar-stack-grouping"), null);
+  const groupingDock = view.getByTestId("result-grouping-dock");
+  assert.ok(within(groupingDock).getByTestId("grouping-mode-flat"));
+  assert.ok(within(groupingDock).getByTestId("grouping-mode-frame"));
+  assert.ok(within(groupingDock).getByTestId("grouping-mode-track"));
 
   fireEvent.click(selectPageBtn);
   assert.ok(view.getByText(/^已勾选 2/));

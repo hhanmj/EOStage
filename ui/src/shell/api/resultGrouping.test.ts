@@ -139,3 +139,208 @@ test("resultListLogic supports mixed multi-source sorting with missing values an
   const ascSource = sortScenes(scenes, "source", "asc");
   assert.deepEqual(ascSource.map((s) => s.scene_id), ["b", "a", "c"]);
 });
+
+test("groupScenesByTrack merges adjacent frames along the same orbital track and isolates direction/mission", async () => {
+  const { setCurrentLocale } = await import("../../i18n/index.ts");
+  const {
+    groupScenesByMode,
+    groupScenesByTrack,
+    sceneTrackGroupKey,
+  } = await import("./resultGrouping.ts");
+
+  const scenes: SceneRow[] = [
+    makeScene({
+      scene_id: "S1A_IW_SLC__1SDV_20261101_F019",
+      file_name: "S1A_IW_SLC__1SDV_20261101.zip",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 19,
+    }),
+    makeScene({
+      scene_id: "S1A_IW_SLC__1SDV_20261101_F020",
+      file_name: "S1A_IW_SLC__1SDV_20261101_2.zip",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 20,
+    }),
+    makeScene({
+      scene_id: "S1B_IW_SLC__1SDV_20261020_F019",
+      file_name: "S1B_IW_SLC__1SDV_20261020.zip",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 19,
+    }),
+    makeScene({
+      scene_id: "S1A_IW_SLC__1SDV_20261102_DESC",
+      file_name: "S1A_IW_SLC__1SDV_20261102.zip",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "DESCENDING",
+      relative_orbit: 113,
+      frame: 405,
+    }),
+    makeScene({
+      scene_id: "NISAR_L1_PR_RSLC_20261101_T113",
+      file_name: "NISAR_L1_PR_RSLC_20261101.h5",
+      dataset: "science.nisar.l.rslc.provisional.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 19,
+    }),
+    makeScene({
+      scene_id: "S1_NO_TRACK",
+      file_name: "S1_NO_TRACK.zip",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: null,
+      frame: null,
+    }),
+  ];
+
+  assert.equal(groupScenesByMode(scenes, "flat"), null);
+
+  const frameGroups = groupScenesByMode(scenes, "frame", { sortByStackSize: true })!;
+  assert.equal(frameGroups.length, 5);
+
+  setCurrentLocale("zh-CN");
+  const trackGroupsZh = groupScenesByTrack(scenes, { sortByStackSize: true });
+  assert.equal(trackGroupsZh.length, 4);
+  assert.equal(trackGroupsZh[0].items.length, 3);
+  assert.equal(trackGroupsZh[0].confirmed, true);
+  assert.equal(trackGroupsZh[0].key, sceneTrackGroupKey(scenes[0]));
+  assert.equal(trackGroupsZh[0].key, sceneTrackGroupKey(scenes[1]));
+  assert.equal(trackGroupsZh[0].label, "Track 113 · 升轨 · F19/F20");
+  const unconfirmedTrack = trackGroupsZh.find((g) => !g.confirmed);
+  assert.ok(unconfirmedTrack);
+  assert.equal(unconfirmedTrack.key, "unconfirmed-track:S1_NO_TRACK");
+
+  setCurrentLocale("en");
+  const trackGroupsEn = groupScenesByMode(scenes, "track", { sortByStackSize: true })!;
+  assert.equal(trackGroupsEn[0].label, "Track 113 · Ascending · F19/F20");
+  assert.equal(/[\u4e00-\u9fff]/.test(trackGroupsEn[0].label), false);
+
+  setCurrentLocale("ja");
+  const trackGroupsJa = groupScenesByMode(scenes, "track", { sortByStackSize: true })!;
+  assert.equal(trackGroupsJa[0].label, "Track 113 · 上昇軌道 · F19/F20");
+
+  setCurrentLocale("zh-CN");
+});
+
+test("group map visibility filter supports Eye toggle, Solo isolate/restore, and flat mode passthrough", async () => {
+  const {
+    EMPTY_GROUP_MAP_VISIBILITY,
+    countHiddenGroupsOnMap,
+    filterVisibleScenesForMap,
+    groupScenesByMode,
+    isGroupHiddenOnMap,
+    toggleGroupMapSolo,
+    toggleGroupMapVisibility,
+  } = await import("./resultGrouping.ts");
+
+  const scenes: SceneRow[] = [
+    makeScene({
+      scene_id: "s-t113-f19",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 19,
+    }),
+    makeScene({
+      scene_id: "s-t113-f20",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "ASCENDING",
+      relative_orbit: 113,
+      frame: 20,
+    }),
+    makeScene({
+      scene_id: "s-t40-f405",
+      dataset: "science.sentinel-1.standard.v1",
+      orbit_direction: "DESCENDING",
+      relative_orbit: 40,
+      frame: 405,
+    }),
+  ];
+
+  const trackGroups = groupScenesByMode(scenes, "track", { sortByStackSize: true })!;
+  const allKeys = trackGroups.map((g) => g.key);
+  assert.equal(allKeys.length, 2);
+  const [t113Key, t40Key] = allKeys;
+
+  assert.equal(countHiddenGroupsOnMap(EMPTY_GROUP_MAP_VISIBILITY, allKeys), 0);
+  assert.equal(filterVisibleScenesForMap(scenes, "track", EMPTY_GROUP_MAP_VISIBILITY).length, 3);
+
+  const afterHideT113 = toggleGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY, t113Key, allKeys);
+  assert.equal(isGroupHiddenOnMap(afterHideT113, t113Key), true);
+  assert.equal(isGroupHiddenOnMap(afterHideT113, t40Key), false);
+  assert.equal(countHiddenGroupsOnMap(afterHideT113, allKeys), 1);
+  assert.deepEqual(
+    filterVisibleScenesForMap(scenes, "track", afterHideT113).map((s) => s.scene_id),
+    ["s-t40-f405"],
+  );
+
+  assert.equal(filterVisibleScenesForMap(scenes, "flat", afterHideT113).length, 3);
+
+  const afterShowT113 = toggleGroupMapVisibility(afterHideT113, t113Key, allKeys);
+  assert.equal(countHiddenGroupsOnMap(afterShowT113, allKeys), 0);
+  assert.equal(filterVisibleScenesForMap(scenes, "track", afterShowT113).length, 3);
+
+  const afterSoloT113 = toggleGroupMapSolo(EMPTY_GROUP_MAP_VISIBILITY, t113Key);
+  assert.equal(afterSoloT113.soloGroupKey, t113Key);
+  assert.equal(isGroupHiddenOnMap(afterSoloT113, t113Key), false);
+  assert.equal(isGroupHiddenOnMap(afterSoloT113, t40Key), true);
+  assert.equal(countHiddenGroupsOnMap(afterSoloT113, allKeys), 1);
+  assert.deepEqual(
+    filterVisibleScenesForMap(scenes, "track", afterSoloT113).map((s) => s.scene_id),
+    ["s-t113-f19", "s-t113-f20"],
+  );
+
+  const afterEyeDuringSolo = toggleGroupMapVisibility(afterSoloT113, t40Key, allKeys);
+  assert.equal(afterEyeDuringSolo.soloGroupKey, null);
+  assert.equal(countHiddenGroupsOnMap(afterEyeDuringSolo, allKeys), 0);
+
+  const afterExitSolo = toggleGroupMapSolo(afterSoloT113, t113Key);
+  assert.equal(afterExitSolo.soloGroupKey, null);
+  assert.equal(countHiddenGroupsOnMap(afterExitSolo, allKeys), 0);
+});
+
+test("resolveResultListCapabilities enables track grouping for SAR only and keeps optical tiled at flat/frame", async () => {
+  const { resolveResultListCapabilities } = await import("./resultListContract.ts");
+
+  const sarCaps = resolveResultListCapabilities({
+    resourceId: "science.sentinel-1.standard.v1",
+    sourceFamily: "sar",
+    scenes: [
+      makeScene({
+        scene_id: "s1",
+        orbit_direction: "ASCENDING",
+        relative_orbit: 113,
+        frame: 19,
+      }),
+    ],
+  });
+  assert.equal(sarCaps.supportsStackGrouping, true);
+  assert.equal(sarCaps.supportsTrackGrouping, true);
+
+  const opticalCaps = resolveResultListCapabilities({
+    resourceId: "science.sentinel-2.l2a.v1",
+    sourceFamily: "optical",
+    scenes: [
+      makeScene({
+        scene_id: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102",
+        file_name: "S2A_MSIL2A_20261102T030000_N0511_R032_T50SNA_20261102.SAFE",
+      }),
+    ],
+  });
+  assert.equal(opticalCaps.supportsStackGrouping, true);
+  assert.equal(opticalCaps.supportsTrackGrouping, false);
+
+  const demCaps = resolveResultListCapabilities({
+    resourceId: "dem.copernicus.glo30.v1",
+    sourceFamily: "dem",
+    scenes: [],
+  });
+  assert.equal(demCaps.supportsStackGrouping, false);
+  assert.equal(demCaps.supportsTrackGrouping, false);
+});

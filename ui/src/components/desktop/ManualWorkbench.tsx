@@ -18,6 +18,7 @@ import {
   PanelLeftOpen,
   Eye,
   EyeOff,
+  Focus,
   Scissors,
   Layers,
   Clock,
@@ -40,8 +41,23 @@ import {
 } from "@/lib/mapTimelineLogic";
 import type { WaybackSyncedResultsPayload, WaybackTimelineContext } from "./WaybackPanel";
 import { MapTimelineBar } from "./MapTimelineBar";
-import { buildIdentityIndex, isUnconfirmedStackLabel } from "@/shell/api/mapLinkLogic";
-import { groupScenesByStack, sceneStackGroupKey } from "@/shell/api/resultGrouping";
+import {
+  buildIdentityIndex,
+  isUnconfirmedStackLabel,
+  isUnconfirmedTrackLabel,
+} from "@/shell/api/mapLinkLogic";
+import {
+  EMPTY_GROUP_MAP_VISIBILITY,
+  countHiddenGroupsOnMap,
+  filterVisibleScenesForMap,
+  groupScenesByMode,
+  isGroupHiddenOnMap,
+  sceneGroupKeyForMode,
+  toggleGroupMapSolo,
+  toggleGroupMapVisibility,
+  type GroupMapVisibilityState,
+  type ResultGroupingMode,
+} from "@/shell/api/resultGrouping";
 import {
   GacosBatchPreviewPanel,
   type GacosSentinel1ImportInfo,
@@ -1104,7 +1120,13 @@ export function ManualWorkbench({
       }),
     [activeResourceId, activeSourceFamily, scientificMode, scenes, locale]
   );
-  const { supportsStackGrouping, defaultSort, sortKeys: availableSortKeys, quickFilters } = resultListCapabilities;
+  const {
+    supportsStackGrouping,
+    supportsTrackGrouping,
+    defaultSort,
+    sortKeys: availableSortKeys,
+    quickFilters,
+  } = resultListCapabilities;
   const [resultQuickFilter, setResultQuickFilter] = useState<ResultQuickFilterId>("all");
   const prevSortDomainRef = React.useRef(resultListCapabilities.domain);
 
@@ -1188,9 +1210,12 @@ export function ManualWorkbench({
 
   // W5-3e: 悬停高亮、同轨同幅分堆、快视图与点选定位（统一复用 useWorkbenchMapPreview）
   const [adminPreviewGeometry, setAdminPreviewGeometry] = useState<Record<string, unknown> | null>(null);
-  // #22C: 同幅同框时序栈聚合视图开关（支持可折叠与整组全选）
-  const [groupByStack, setGroupByStack] = useState<boolean>(false);
+  // Item 125: 固定三态分组坞（平铺 / 同幅 / 同轨）+ 组级地图脚印显隐（Eye / Solo）
+  const [groupingMode, setGroupingMode] = useState<ResultGroupingMode>("flat");
   const [collapsedStackKeys, setCollapsedStackKeys] = useState<Set<string>>(new Set());
+  const [groupMapVisibility, setGroupMapVisibility] = useState<GroupMapVisibilityState>(
+    EMPTY_GROUP_MAP_VISIBILITY
+  );
   const toggleStackCollapse = useCallback((key: string) => {
     setCollapsedStackKeys((prev) => {
       const next = new Set(prev);
@@ -1198,6 +1223,49 @@ export function ManualWorkbench({
       else next.add(key);
       return next;
     });
+  }, []);
+
+  const effectiveGroupingMode: ResultGroupingMode = !supportsStackGrouping
+    ? "flat"
+    : groupingMode === "track" && !supportsTrackGrouping
+      ? "frame"
+      : groupingMode;
+
+  const groupedSarStacks = useMemo(() => {
+    return groupScenesByMode(sortedScenes, effectiveGroupingMode, { sortByStackSize: true });
+  }, [effectiveGroupingMode, sortedScenes, locale]);
+
+  const activeGroupKeys = useMemo(
+    () => (groupedSarStacks ? groupedSarStacks.map((g) => g.key) : []),
+    [groupedSarStacks]
+  );
+  const hiddenMapGroupCount = useMemo(
+    () => (groupedSarStacks ? countHiddenGroupsOnMap(groupMapVisibility, activeGroupKeys) : 0),
+    [groupedSarStacks, groupMapVisibility, activeGroupKeys]
+  );
+  const soloGroupObj = useMemo(
+    () =>
+      groupMapVisibility.soloGroupKey && groupedSarStacks
+        ? groupedSarStacks.find((g) => g.key === groupMapVisibility.soloGroupKey) ?? null
+        : null,
+    [groupMapVisibility.soloGroupKey, groupedSarStacks]
+  );
+  const mapVisibleScenes = useMemo(
+    () => filterVisibleScenesForMap(filteredScenes, effectiveGroupingMode, groupMapVisibility),
+    [filteredScenes, effectiveGroupingMode, groupMapVisibility]
+  );
+
+  const handleToggleGroupMapVisibility = useCallback(
+    (groupKey: string) => {
+      setGroupMapVisibility((prev) => toggleGroupMapVisibility(prev, groupKey, activeGroupKeys));
+    },
+    [activeGroupKeys]
+  );
+  const handleToggleGroupMapSolo = useCallback((groupKey: string) => {
+    setGroupMapVisibility((prev) => toggleGroupMapSolo(prev, groupKey));
+  }, []);
+  const handleRestoreAllMapGroups = useCallback(() => {
+    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
   }, []);
 
   const {
@@ -1232,12 +1300,7 @@ export function ManualWorkbench({
     autoPinReady: !isSearching && !deliveryLoading && activeQuickFilter === "all" && counts.headline <= 4,
   });
 
-  const groupedSarStacks = useMemo(() => {
-    if (!groupByStack || !supportsStackGrouping) return null;
-    return groupScenesByStack(sortedScenes, { sortByStackSize: true });
-  }, [groupByStack, supportsStackGrouping, sortedScenes, locale]);
-
-  const showToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
+  const canToggleAllStacks = Boolean(groupedSarStacks && groupedSarStacks.length > 1);
   const allSarStacksCollapsed = Boolean(
     groupedSarStacks &&
       groupedSarStacks.length > 1 &&
@@ -1251,36 +1314,45 @@ export function ManualWorkbench({
       return new Set(groupedSarStacks.map((g) => g.key));
     });
   }, [groupedSarStacks]);
-  const toggleAllStacksTitle = allSarStacksCollapsed
-    ? locale === "en"
-      ? "Expand all groups"
-      : locale === "ja"
-        ? "すべてのグループを展開"
-        : "全部展开"
-    : locale === "en"
-      ? "Collapse all groups"
-      : locale === "ja"
-        ? "すべてのグループを折りたたむ"
-        : "全部收起";
+  const toggleAllStacksTitle = !canToggleAllStacks
+    ? t("mapWorkbench.results.collapseAllDisabledTitle")
+    : allSarStacksCollapsed
+      ? t("mapWorkbench.results.expandAllGroups")
+      : t("mapWorkbench.results.collapseAllGroups");
 
   React.useEffect(() => {
-    if (!supportsStackGrouping && groupByStack) {
-      setGroupByStack(false);
+    if (!supportsStackGrouping && groupingMode !== "flat") {
+      setGroupingMode("flat");
+    } else if (!supportsTrackGrouping && groupingMode === "track") {
+      setGroupingMode("frame");
     }
-  }, [supportsStackGrouping, groupByStack]);
+  }, [supportsStackGrouping, supportsTrackGrouping, groupingMode]);
 
   React.useEffect(() => {
-    if (!selectedSceneId || !groupByStack) return;
+    setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+  }, [activeResourceId, shownBatchId, effectiveGroupingMode, activeQuickFilter]);
+
+  const prevSearchStartForMapVisRef = React.useRef(searching || isSearching);
+  React.useEffect(() => {
+    const nowSearching = Boolean(searching || isSearching);
+    if (!prevSearchStartForMapVisRef.current && nowSearching) {
+      setGroupMapVisibility(EMPTY_GROUP_MAP_VISIBILITY);
+    }
+    prevSearchStartForMapVisRef.current = nowSearching;
+  }, [searching, isSearching]);
+
+  React.useEffect(() => {
+    if (!selectedSceneId || effectiveGroupingMode === "flat") return;
     const match = sortedScenes.find((s) => s.scene_id === selectedSceneId);
     if (!match) return;
-    const targetKey = sceneStackGroupKey(match);
+    const targetKey = sceneGroupKeyForMode(match, effectiveGroupingMode);
     setCollapsedStackKeys((prev) => {
       if (!prev.has(targetKey)) return prev;
       const next = new Set(prev);
       next.delete(targetKey);
       return next;
     });
-  }, [selectedSceneId, groupByStack, sortedScenes]);
+  }, [selectedSceneId, effectiveGroupingMode, sortedScenes]);
 
   const resultsScrollRef = React.useRef<HTMLDivElement | null>(null);
   const firstSceneId = scenes[0]?.scene_id ?? null;
@@ -1411,7 +1483,7 @@ export function ManualWorkbench({
       onLocalPmTilesChange={onLocalPmTilesChange}
       strictWorkspaceAoi={true}
       orbitLabels={{ ...ORBIT_LEGEND_LABELS_EN, heading: "Orbit direction" }}
-      scenes={filteredScenes}
+      scenes={mapVisibleScenes}
       selectedSceneId={
         selectedSceneId ? (identityIndex.toIdentity.get(selectedSceneId) ?? selectedSceneId) : null
       }
@@ -2150,50 +2222,11 @@ export function ManualWorkbench({
             </button>
           )}
 
-          {(supportsStackGrouping || availableSortKeys.length > 0) && (
+          {availableSortKeys.length > 0 && (
             <>
               <span className="text-xs text-sp-text-secondary shrink-0">{t("mapWorkbench.results.sort")}</span>
 
               <div className="flex flex-wrap items-center gap-0.5 min-w-0">
-                {supportsStackGrouping && (
-                  <button
-                    type="button"
-                    data-testid="toggle-sar-stack-grouping"
-                    aria-pressed={groupByStack}
-                    onClick={() => setGroupByStack((prev) => !prev)}
-                    title={t("mapWorkbench.results.groupByFrameTitle")}
-                    className={cn(
-                      "h-6 px-1.5 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer shrink-0 mr-0.5",
-                      groupByStack
-                        ? "bg-sp-selected text-sp-text font-semibold ring-1 ring-sp-text/40"
-                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-surface"
-                    )}
-                  >
-                    <Layers className="w-3 h-3 shrink-0" />
-                    <span
-                      className="eo-bold-reserve"
-                      data-label={t("mapWorkbench.results.groupByFrame")}
-                    >
-                      <span>{t("mapWorkbench.results.groupByFrame")}</span>
-                    </span>
-                  </button>
-                )}
-                {showToggleAllStacks && quickFilters.length === 0 && (
-                  <button
-                    type="button"
-                    data-testid="toggle-all-stack-groups-btn"
-                    onClick={handleToggleAllStacks}
-                    title={toggleAllStacksTitle}
-                    aria-label={toggleAllStacksTitle}
-                    className="h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer transition-colors duration-fast ease-sp shrink-0 mr-0.5"
-                  >
-                    {allSarStacksCollapsed ? (
-                      <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                  </button>
-                )}
                 {availableSortKeys.map((item) => {
                   const isActive = effectiveSort.key === item.key;
                   return (
@@ -2238,74 +2271,175 @@ export function ManualWorkbench({
         </div>
         )}
 
-        {/* 数据源自适应快速筛选条 */}
+        {/* Row 2: 左侧数据源自适应快速筛选 + 右侧常驻固定分组坞（平铺 / 同幅 / 同轨 + 折叠按钮，零位移） */}
         {activeResourceId !== "atmospheric.gacos.ztd.v1" &&
-          quickFilters.length > 0 && (
+          !((scientificMode === "dem" || activeSourceFamily === "dem") && scenes.length === 0) &&
+          (quickFilters.length > 0 || supportsStackGrouping) && (
           <div
             data-testid="result-quick-filter-bar"
             role="group"
             aria-label={t("mapWorkbench.results.quickFilterAria")}
-            className="shrink-0 flex flex-wrap items-center gap-1 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs select-none"
+            className="shrink-0 flex flex-wrap items-center gap-1 px-2.5 xl:px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs select-none"
           >
-            <button
-              type="button"
-              data-testid="result-quick-filter-all"
-              aria-pressed={activeQuickFilter === "all"}
-              onClick={() => setResultQuickFilter("all")}
-              className={cn(
-                "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
-                activeQuickFilter === "all"
-                  ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
-                  : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
-              )}
-            >
-              <span
-                className="eo-bold-reserve"
-                data-label={t("mapWorkbench.results.quickFilterAll")}
-              >
-                <span>{t("mapWorkbench.results.quickFilterAll")}</span>
-              </span>
-              <span className="font-mono text-xs tabular-nums text-sp-text-muted">{scenes.length}</span>
-            </button>
-            {quickFilters.map((f) => {
-              const selected = activeQuickFilter === f.id;
-              return (
+            {quickFilters.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 min-w-0">
                 <button
-                  key={f.id}
                   type="button"
-                  data-testid={`result-quick-filter-${f.id}`}
-                  aria-pressed={selected}
-                  onClick={() => setResultQuickFilter((prev) => (prev === f.id ? "all" : f.id))}
+                  data-testid="result-quick-filter-all"
+                  aria-pressed={activeQuickFilter === "all"}
+                  onClick={() => setResultQuickFilter("all")}
                   className={cn(
                     "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
-                    selected
+                    activeQuickFilter === "all"
                       ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
                       : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
                   )}
                 >
-                  <span className="eo-bold-reserve" data-label={f.label}>
-                    <span>{f.label}</span>
+                  <span
+                    className="eo-bold-reserve"
+                    data-label={t("mapWorkbench.results.quickFilterAll")}
+                  >
+                    <span>{t("mapWorkbench.results.quickFilterAll")}</span>
                   </span>
-                  <span className="font-mono text-xs tabular-nums text-sp-text-muted">{f.count}</span>
+                  <span className="font-mono text-xs tabular-nums text-sp-text-muted">{scenes.length}</span>
                 </button>
-              );
-            })}
-            {showToggleAllStacks && (
-              <button
-                type="button"
-                data-testid="toggle-all-stack-groups-btn"
-                onClick={handleToggleAllStacks}
-                title={toggleAllStacksTitle}
-                aria-label={toggleAllStacksTitle}
-                className="ml-auto h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card cursor-pointer transition-colors duration-fast ease-sp shrink-0"
-              >
-                {allSarStacksCollapsed ? (
-                  <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
-                )}
-              </button>
+                {quickFilters.map((f) => {
+                  const selected = activeQuickFilter === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      data-testid={`result-quick-filter-${f.id}`}
+                      aria-pressed={selected}
+                      onClick={() => setResultQuickFilter((prev) => (prev === f.id ? "all" : f.id))}
+                      className={cn(
+                        "h-6 px-2 inline-flex items-center gap-1 rounded-sp-sm text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer border",
+                        selected
+                          ? "bg-sp-selected text-sp-text font-semibold border-sp-text/40"
+                          : "border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card"
+                      )}
+                    >
+                      <span className="eo-bold-reserve" data-label={f.label}>
+                        <span>{f.label}</span>
+                      </span>
+                      <span className="font-mono text-xs tabular-nums text-sp-text-muted">{f.count}</span>
+                    </button>
+                  );
+                })}
+              </div>
             )}
+            {supportsStackGrouping && (
+              <div
+                data-testid="result-grouping-dock"
+                className="ml-auto shrink-0 inline-flex items-center gap-1"
+              >
+                <div
+                  role="group"
+                  data-testid="result-grouping-segmented"
+                  aria-label={t("mapWorkbench.results.groupingModeAria")}
+                  className="inline-flex items-center rounded-sp-sm border border-sp-line bg-sp-surface p-0.5"
+                >
+                  <button
+                    type="button"
+                    data-testid="grouping-mode-flat"
+                    aria-pressed={effectiveGroupingMode === "flat"}
+                    title={t("mapWorkbench.results.groupModeFlatTitle")}
+                    onClick={() => setGroupingMode("flat")}
+                    className={cn(
+                      "h-5 px-2 rounded-[3px] text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer",
+                      effectiveGroupingMode === "flat"
+                        ? "bg-sp-selected text-sp-text font-semibold shadow-2xs"
+                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                    )}
+                  >
+                    <span className="eo-bold-reserve" data-label={t("mapWorkbench.results.groupModeFlat")}>
+                      <span>{t("mapWorkbench.results.groupModeFlat")}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="grouping-mode-frame"
+                    aria-pressed={effectiveGroupingMode === "frame"}
+                    title={t("mapWorkbench.results.groupModeFrameTitle")}
+                    onClick={() => setGroupingMode("frame")}
+                    className={cn(
+                      "h-5 px-2 rounded-[3px] text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer",
+                      effectiveGroupingMode === "frame"
+                        ? "bg-sp-selected text-sp-text font-semibold shadow-2xs"
+                        : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                    )}
+                  >
+                    <span className="eo-bold-reserve" data-label={t("mapWorkbench.results.groupModeFrame")}>
+                      <span>{t("mapWorkbench.results.groupModeFrame")}</span>
+                    </span>
+                  </button>
+                  {supportsTrackGrouping && (
+                    <button
+                      type="button"
+                      data-testid="grouping-mode-track"
+                      aria-pressed={effectiveGroupingMode === "track"}
+                      title={t("mapWorkbench.results.groupModeTrackTitle")}
+                      onClick={() => setGroupingMode("track")}
+                      className={cn(
+                        "h-5 px-2 rounded-[3px] text-xs whitespace-nowrap transition-colors duration-fast ease-sp cursor-pointer",
+                        effectiveGroupingMode === "track"
+                          ? "bg-sp-selected text-sp-text font-semibold shadow-2xs"
+                          : "text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                      )}
+                    >
+                      <span className="eo-bold-reserve" data-label={t("mapWorkbench.results.groupModeTrack")}>
+                        <span>{t("mapWorkbench.results.groupModeTrack")}</span>
+                      </span>
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="toggle-all-stack-groups-btn"
+                  disabled={!canToggleAllStacks}
+                  onClick={handleToggleAllStacks}
+                  title={toggleAllStacksTitle}
+                  aria-label={toggleAllStacksTitle}
+                  className="h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border border-sp-line bg-sp-surface text-sp-text-secondary hover:text-sp-text hover:bg-sp-card disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-sp-surface disabled:hover:text-sp-text-secondary cursor-pointer transition-colors duration-fast ease-sp shrink-0"
+                >
+                  {!canToggleAllStacks || allSarStacksCollapsed ? (
+                    <ChevronsUpDown className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <ChevronsDownUp className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 组级地图脚印隐藏/Solo 提醒横幅 */}
+        {activeResourceId !== "atmospheric.gacos.ztd.v1" && hiddenMapGroupCount > 0 && (
+          <div
+            data-testid="map-hidden-groups-banner"
+            role="status"
+            className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-sp-surface-muted border-b border-sp-line text-xs text-sp-text-secondary"
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              {soloGroupObj ? (
+                <Focus className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+              ) : (
+                <EyeOff className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+              )}
+              <span className="truncate">
+                {soloGroupObj
+                  ? t("mapWorkbench.results.mapSoloGroupBanner", { count: hiddenMapGroupCount })
+                  : t("mapWorkbench.results.mapHiddenGroupsBanner", { count: hiddenMapGroupCount })}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="btn-restore-all-map-groups"
+              onClick={handleRestoreAllMapGroups}
+              className="shrink-0 h-5 px-2 rounded-sp-sm border border-sp-line bg-sp-surface text-xs font-medium text-sp-text hover:bg-sp-hover cursor-pointer transition-colors"
+            >
+              {t("mapWorkbench.results.restoreAllMapGroups")}
+            </button>
           </div>
         )}
 
@@ -2605,40 +2739,68 @@ export function ManualWorkbench({
                 groupedSarStacks.map((stack) => {
                   const stackIds = stack.items.map((s) => s.scene_id);
                   const groupCollapsed = collapsedStackKeys.has(stack.key);
-                  const allStackChecked =
-                    stackIds.length > 0 &&
-                    stackIds.every((id) =>
-                      isRowCheckedInScope(id, rowStates?.get(id), checkedSceneIds, allMatchState)
-                    );
+                  const groupHiddenOnMap = isGroupHiddenOnMap(groupMapVisibility, stack.key);
+                  const groupIsSolo = groupMapVisibility.soloGroupKey === stack.key;
+                  const stackCheckState = checkStateInScope(
+                    stackIds,
+                    checkedSceneIds,
+                    allMatchState
+                  );
+                  const allStackChecked = stackCheckState === "all";
+                  const countBadgeText = stack.confirmed
+                    ? effectiveGroupingMode === "track"
+                      ? t("mapWorkbench.results.trackGroupCount", { count: stack.items.length })
+                      : t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
+                    : effectiveGroupingMode === "track"
+                      ? isUnconfirmedTrackLabel(stack.label)
+                        ? ""
+                        : t("mapWorkbench.results.unconfirmedTrack")
+                      : isUnconfirmedStackLabel(stack.label)
+                        ? ""
+                        : t("mapWorkbench.results.unconfirmedStack");
                   return (
-                    <div key={stack.key} className="border-b border-sp-line/60">
+                    <div
+                      key={stack.key}
+                      data-map-hidden={groupHiddenOnMap ? "true" : "false"}
+                      className={cn(
+                        "border-b transition-opacity duration-fast",
+                        groupHiddenOnMap
+                          ? "border-dashed border-sp-line opacity-65"
+                          : "border-sp-line/60"
+                      )}
+                    >
                       <div
                         data-testid={`sar-stack-group-${stack.key}`}
-                        className="sticky top-0 z-10 flex items-center justify-between gap-2 bg-sp-surface-muted/95 backdrop-blur-xs px-3 py-1.5 border-b border-sp-line text-xs"
+                        data-map-hidden={groupHiddenOnMap ? "true" : "false"}
+                        data-map-solo={groupIsSolo ? "true" : "false"}
+                        className={cn(
+                          "sticky top-0 z-10 flex items-center justify-between gap-1.5 backdrop-blur-xs px-2.5 xl:px-3 py-1.5 border-b text-xs",
+                          groupHiddenOnMap
+                            ? "bg-sp-surface-muted/80 border-dashed border-sp-line"
+                            : "bg-sp-surface-muted/95 border-sp-line"
+                        )}
                       >
                         <button
                           type="button"
-                          onClick={() => toggleStackCollapse(stack.key)}
-                          aria-expanded={!groupCollapsed}
-                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer select-none hover:opacity-85"
-                        >
-                          {groupCollapsed ? (
-                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                          ) : (
-                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
-                          )}
-                          <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
-                          <span className="whitespace-nowrap font-semibold text-sp-text" title={stack.label}>{stack.label}</span>
-                          <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
-                            {stack.confirmed
-                              ? t("mapWorkbench.results.frameGroupCount", { count: stack.items.length })
-                              : isUnconfirmedStackLabel(stack.label)
-                                ? ""
-                                : t("mapWorkbench.results.unconfirmedStack")}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
+                          role="checkbox"
+                          data-testid={`group-select-checkbox-${stack.key}`}
+                          aria-checked={
+                            stackCheckState === "some"
+                              ? "mixed"
+                              : stackCheckState === "all"
+                                ? "true"
+                                : "false"
+                          }
+                          aria-label={
+                            allStackChecked
+                              ? t("mapWorkbench.results.unselectGroup")
+                              : t("mapWorkbench.results.selectGroup")
+                          }
+                          title={
+                            allStackChecked
+                              ? t("mapWorkbench.results.unselectGroup")
+                              : t("mapWorkbench.results.selectGroup")
+                          }
                           onClick={(e) => {
                             e.stopPropagation();
                             if (onToggleSelectCurrentPage) {
@@ -2657,12 +2819,103 @@ export function ManualWorkbench({
                               }
                             }
                           }}
-                          className="shrink-0 rounded-sp-sm border border-sp-line bg-sp-surface px-2 py-0.5 text-xs font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover cursor-pointer"
+                          className={cn(
+                            "w-4 h-4 rounded-[3px] flex items-center justify-center transition-colors duration-fast ease-sp shrink-0 cursor-pointer",
+                            stackCheckState !== "none"
+                              ? "bg-sp-accent-strong text-sp-accent-ink"
+                              : "bg-sp-surface text-transparent ring-1 ring-sp-line hover:ring-sp-accent"
+                          )}
                         >
-                          {allStackChecked
-                            ? t("mapWorkbench.results.unselectGroup")
-                            : t("mapWorkbench.results.selectGroup")}
+                          {stackCheckState === "all" && <Check className="w-3 h-3 stroke-[2.5]" />}
+                          {stackCheckState === "some" && <Minus className="w-3 h-3 stroke-[2.5]" />}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => toggleStackCollapse(stack.key)}
+                          aria-expanded={!groupCollapsed}
+                          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer select-none hover:opacity-85"
+                        >
+                          {groupCollapsed ? (
+                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                          ) : (
+                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-sp-text-muted" />
+                          )}
+                          <Layers className="h-3.5 w-3.5 shrink-0 text-sp-accent" />
+                          <span
+                            className={cn(
+                              "truncate font-semibold",
+                              groupHiddenOnMap ? "text-sp-text-muted line-through" : "text-sp-text"
+                            )}
+                            title={stack.label}
+                          >
+                            {stack.label}
+                          </span>
+                          {countBadgeText && (
+                            <span className="shrink-0 rounded-sp-sm bg-sp-surface px-1.5 py-0.5 font-mono text-xs text-sp-text-secondary border border-sp-line tabular-nums">
+                              {countBadgeText}
+                            </span>
+                          )}
+                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`group-map-eye-${stack.key}`}
+                            aria-pressed={groupHiddenOnMap}
+                            aria-label={
+                              groupHiddenOnMap
+                                ? t("mapWorkbench.results.showGroupOnMap")
+                                : t("mapWorkbench.results.hideGroupOnMap")
+                            }
+                            title={
+                              groupHiddenOnMap
+                                ? t("mapWorkbench.results.showGroupOnMap")
+                                : t("mapWorkbench.results.hideGroupOnMap")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleGroupMapVisibility(stack.key);
+                            }}
+                            className={cn(
+                              "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
+                              groupHiddenOnMap
+                                ? "border-sp-line bg-sp-surface text-sp-text-muted hover:text-sp-text hover:bg-sp-hover"
+                                : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                            )}
+                          >
+                            {groupHiddenOnMap ? (
+                              <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5 shrink-0" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`group-map-solo-${stack.key}`}
+                            aria-pressed={groupIsSolo}
+                            aria-label={
+                              groupIsSolo
+                                ? t("mapWorkbench.results.exitSoloGroupOnMap")
+                                : t("mapWorkbench.results.soloGroupOnMap")
+                            }
+                            title={
+                              groupIsSolo
+                                ? t("mapWorkbench.results.exitSoloGroupOnMap")
+                                : t("mapWorkbench.results.soloGroupOnMap")
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleGroupMapSolo(stack.key);
+                            }}
+                            className={cn(
+                              "h-6 w-6 inline-flex items-center justify-center rounded-sp-sm border transition-colors duration-fast ease-sp cursor-pointer",
+                              groupIsSolo
+                                ? "border-sp-accent/60 bg-sp-selected text-sp-accent"
+                                : "border-transparent text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover"
+                            )}
+                          >
+                            <Focus className="h-3.5 w-3.5 shrink-0" />
+                          </button>
+                        </div>
                       </div>
                       {!groupCollapsed && stack.items.map((scene, sIdx) => (
                         <CatalogResultRow

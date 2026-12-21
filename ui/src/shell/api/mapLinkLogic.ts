@@ -478,6 +478,133 @@ export function isUnconfirmedStackLabel(label: string | null | undefined): boole
   );
 }
 
+/** 同轨未确认标记文案（zh-CN / en / ja 单一真源）。 */
+export function unconfirmedTrackLabel(): string {
+  return t("mapWorkbench.results.unconfirmedTrack");
+}
+
+/** 分组标题是否已自带「未确认同轨」标记。 */
+export function isUnconfirmedTrackLabel(label: string | null | undefined): boolean {
+  if (!label) return false;
+  return (
+    label === unconfirmedTrackLabel() ||
+    label.endsWith(` · ${unconfirmedTrackLabel()}`)
+  );
+}
+
+function parseFiniteOrbit(val: unknown): number | null {
+  if (typeof val === "number" && Number.isFinite(val)) return Math.trunc(val);
+  if (typeof val === "string" && /^\d{1,4}$/.test(val.trim())) {
+    const parsed = Number.parseInt(val.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function extractSarOrbitNumber(
+  row: StackableRowInput,
+  meta: Record<string, unknown> | null,
+  props: Record<string, unknown> | null,
+): number | null {
+  const candidates: unknown[] = [
+    row.relative_orbit,
+    row.path,
+    row.track,
+    meta?.relative_orbit,
+    meta?.path,
+    meta?.track,
+    meta?.trackNumber,
+    props?.relative_orbit,
+    props?.path,
+    props?.track,
+    props?.trackNumber,
+  ];
+  for (const candidate of candidates) {
+    const num = parseFiniteOrbit(candidate);
+    if (num !== null) return num;
+  }
+  const unit = extractSarSpatialUnit(row, meta, props);
+  if (unit?.kind === "B") {
+    return embeddedTrackFromBurst(unit.value);
+  }
+  return null;
+}
+
+/** 提取单景影像的紧凑图幅/Burst 展示标签（供同轨分组标题汇总相邻图幅）。 */
+export function extractSceneFrameTag(row?: StackableRowInput | null): string | null {
+  if (!row) return null;
+  const meta = recordObject(row.native_metadata);
+  const props = recordObject(meta?.properties);
+  const unit = extractSarSpatialUnit(row, meta, props);
+  if (!unit) return null;
+  return unit.kind === "F" ? `F${unit.value}` : unit.value;
+}
+
+/**
+ * 计算同轨（Same-Track）归组键：
+ * 仅按任务族 + 轨道方向 + 相对轨道号（Path/Track）聚合，沿轨相邻图幅（Frames）合并入同一组。
+ * 缺失轨道号时返回 null（不错误合并）。
+ */
+export function trackKey(row?: StackableRowInput | null): string | null {
+  if (!row) return null;
+  const meta = recordObject(row.native_metadata);
+  const props = recordObject(meta?.properties);
+  const orbitPart = extractSarOrbitNumber(row, meta, props);
+  if (orbitPart === null) return null;
+  const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
+  const dir = dirRaw.startsWith("A") ? "ASC" : dirRaw.startsWith("D") ? "DESC" : "ORBIT";
+  const mission = normalizeSarMissionFamily(row, meta, props) ?? "SAR";
+  return `SAR-TRACK:${mission}:${dir}:${orbitPart}`;
+}
+
+function summarizeTrackFrames(frameTags: readonly string[]): string {
+  const unique = Array.from(new Set(frameTags.map((tag) => tag.trim()).filter(Boolean)));
+  if (unique.length === 0) return "";
+  unique.sort((a, b) => {
+    const ma = /^F(\d+)$/i.exec(a);
+    const mb = /^F(\d+)$/i.exec(b);
+    if (ma && mb) {
+      return Number.parseInt(ma[1], 10) - Number.parseInt(mb[1], 10);
+    }
+    return a.localeCompare(b, undefined, { numeric: true });
+  });
+  if (unique.length <= 3) return unique.join("/");
+  return `${unique[0]}/${unique[1]} +${unique.length - 2}`;
+}
+
+/**
+ * 生成同轨分组的本地化标题（例如 `Track 113 · 升轨 · F19/F20` / `Track 113 · Ascending · F19/F20`）。
+ */
+export function describeSceneTrack(
+  row: StackableRowInput,
+  frameTags: readonly string[] = [],
+): {
+  groupLabel: string;
+  shortTag: string;
+} {
+  const meta = recordObject(row.native_metadata);
+  const props = recordObject(meta?.properties);
+  const orbitPart = extractSarOrbitNumber(row, meta, props);
+  if (orbitPart === null) {
+    return { groupLabel: unconfirmedTrackLabel(), shortTag: "" };
+  }
+  const dirRaw = typeof row.orbit_direction === "string" ? row.orbit_direction.trim().toUpperCase() : "";
+  const localizedDir = dirRaw.startsWith("A")
+    ? t("mapWorkbench.results.quickFilterAsc")
+    : dirRaw.startsWith("D")
+      ? t("mapWorkbench.results.quickFilterDesc")
+      : "";
+  const fallbackTag = extractSceneFrameTag(row);
+  const frameSummary = summarizeTrackFrames(
+    frameTags.length > 0 ? frameTags : fallbackTag ? [fallbackTag] : [],
+  );
+  const parts = [`Track ${orbitPart}`, localizedDir, frameSummary].filter(Boolean);
+  return {
+    groupLabel: parts.join(" · "),
+    shortTag: `T${orbitPart}`,
+  };
+}
+
 function describeOpticalStack(
   row: StackableRowInput,
   meta: Record<string, unknown> | null,
