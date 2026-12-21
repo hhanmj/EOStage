@@ -627,6 +627,8 @@ pub struct RunDetail {
     pub events: Vec<TraceEvent>,
 }
 
+type SharedRunWriter = Arc<Mutex<Option<RunWriter>>>;
+
 /// Model, executor, trace writer and conversation of one run. Parked in memory
 /// while its plan waits for the desktop card; a restart interrupts it.
 struct RunState<S> {
@@ -635,7 +637,7 @@ struct RunState<S> {
     route: String,
     model: Box<dyn Model + Send>,
     executor: Executor<HostPort<S>>,
-    writer: RunWriter,
+    writer: SharedRunWriter,
     checkpoint: Checkpoint,
     turn_start_msg_index: usize,
     initial_user_msg: Option<Message>,
@@ -1030,6 +1032,7 @@ struct Live<S> {
     cancel: CancellationToken,
     cancel_flag: Arc<AtomicBool>,
     force_sealed: Arc<AtomicBool>,
+    writer: SharedRunWriter,
     truncated: Arc<AtomicBool>,
     cancel_tasks_on_truncate: Arc<AtomicBool>,
     worker_done: Arc<(Mutex<usize>, Condvar)>,
@@ -6692,7 +6695,7 @@ struct TurnDispatcherInner<S, M> {
     force_sealed: Arc<AtomicBool>,
     route: String,
     executor: Mutex<Option<Executor<HostPort<S>>>>,
-    writer: Mutex<Option<RunWriter>>,
+    writer: SharedRunWriter,
     proposed: Mutex<Option<Proposal>>,
     pending_question: Mutex<Option<PendingQuestion>>,
     local: LocalContext,
@@ -6840,10 +6843,10 @@ where
     M: ModelSource + 'static,
 {
     fn with_writer<R>(&self, f: impl FnOnce(&mut RunWriter) -> R) -> Option<R> {
+        let mut guard = lock(&self.writer);
         if self.force_sealed.load(Ordering::Acquire) {
             return None;
         }
-        let mut guard = lock(&self.writer);
         guard.as_mut().map(f)
     }
 
@@ -8332,10 +8335,10 @@ where
                 }
             };
         }
+        let mut writer_guard = lock(&self.writer);
         if self.force_sealed.load(Ordering::Acquire) {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         }
-        let mut writer_guard = lock(&self.writer);
         let Some(writer) = writer_guard.as_mut() else {
             return Err(ModelError::new(ErrorKind::Cancelled, None));
         };
@@ -11335,6 +11338,7 @@ where
         let cancel = CancellationToken::new();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let force_sealed = Arc::new(AtomicBool::new(false));
+        let shared_writer: SharedRunWriter = Arc::new(Mutex::new(None));
         let truncated = Arc::new(AtomicBool::new(false));
         let cancel_tasks_on_truncate = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -11362,6 +11366,7 @@ where
                     cancel: cancel.clone(),
                     cancel_flag: Arc::clone(&cancel_flag),
                     force_sealed: Arc::clone(&force_sealed),
+                    writer: Arc::clone(&shared_writer),
                     truncated: Arc::clone(&truncated),
                     cancel_tasks_on_truncate: Arc::clone(&cancel_tasks_on_truncate),
                     worker_done: Arc::clone(&worker_done),
@@ -11384,6 +11389,7 @@ where
             cancel_tasks_on_truncate,
             cancel_flag,
             force_sealed,
+            shared_writer,
             &cancel,
             worker_done,
         ) {
@@ -12090,6 +12096,7 @@ where
         cancel_tasks_on_truncate: Arc<AtomicBool>,
         cancel_flag: Arc<AtomicBool>,
         force_sealed: Arc<AtomicBool>,
+        shared_writer: SharedRunWriter,
         cancel: &CancellationToken,
         worker_done: Arc<(Mutex<usize>, Condvar)>,
     ) -> Result<RunState<S>, HostError> {
@@ -12222,7 +12229,7 @@ where
             }
             ctx_aoi.clone()
         });
-        let mut writer = self.service.with_store(|store| {
+        let run_writer = self.service.with_store(|store| {
             if self.session_gone(&session_id)
                 || self.is_run_stale(&session_id, run_epoch, &truncated)
             {
@@ -12230,6 +12237,13 @@ where
             }
             Ok(RunWriter::start(&self.root, store, &row)?)
         })??;
+        {
+            let mut guard = lock(&shared_writer);
+            if force_sealed.load(Ordering::Acquire) {
+                return Err(HostError::NotFound);
+            }
+            *guard = Some(run_writer);
+        }
         let prepared = (|| -> Result<(Checkpoint, usize, Option<Message>), HostError> {
             // The trace keeps sizes, not user prose that may embed local paths;
             // a directory taken from the message is named by its salted hash.
@@ -12255,7 +12269,10 @@ where
                 request["fast_path"] = json!("casual_greeting");
                 request["tool_count"] = json!(0);
             }
-            writer.append("request", &request)?;
+            Self::with_shared_writer(&shared_writer, &force_sealed, |w| {
+                w.append("request", &request)
+            })
+            .ok_or(HostError::NotFound)??;
             // Re-read under the files lock: a mode set while the model opened
             // must not be overwritten by the summary loaded before.
             {
@@ -12571,9 +12588,15 @@ where
                         .service
                         .with_store(|store| store.delete_agent_run(run_id));
                 } else {
-                    let _ = self
-                        .service
-                        .with_store(|store| writer.finish(store, run_id, "failed", &now_run(), 0));
+                    let mut guard = lock(&shared_writer);
+                    if !force_sealed.load(Ordering::Acquire) {
+                        if let Some(writer) = guard.take() {
+                            force_sealed.store(true, Ordering::Release);
+                            let _ = self.service.with_store(|store| {
+                                writer.finish(store, run_id, "failed", &now_run(), 0)
+                            });
+                        }
+                    }
                 }
                 return Err(error);
             }
@@ -12587,7 +12610,7 @@ where
             route: opened.route,
             model: opened.model,
             executor: Executor::new(HostPort::new_isolated(self.service.clone())),
-            writer,
+            writer: shared_writer,
             checkpoint,
             turn_start_msg_index,
             initial_user_msg,
@@ -12788,7 +12811,7 @@ where
                 force_sealed: Arc::clone(&force_sealed),
                 route: route.clone(),
                 executor: Mutex::new(Some(executor)),
-                writer: Mutex::new(Some(writer)),
+                writer: Arc::clone(&writer),
                 proposed: Mutex::new(None),
                 pending_question: Mutex::new(None),
                 local,
@@ -13067,7 +13090,6 @@ where
         ));
         let inner = &dispatcher.inner;
         let executor = lock(&inner.executor).take();
-        let writer = lock(&inner.writer).take();
         let proposed = lock(&inner.proposed).take();
         let pending_question = lock(&inner.pending_question).take();
         let local = inner.local.clone();
@@ -13089,7 +13111,7 @@ where
             finalize_finalized.store(true, Ordering::Release);
             return;
         }
-        let (Some(executor), Some(writer)) = (executor, writer) else {
+        let Some(executor) = executor else {
             return;
         };
         let rebuild = |checkpoint: Checkpoint, executor, writer| RunState {
@@ -13219,14 +13241,6 @@ where
                         } else {
                             "工具执行已中断"
                         };
-                        self.seal_open_stream_events_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            &run_id,
-                            tool_status,
-                            tool_summary,
-                        );
                         finalize_finalized.store(true, Ordering::Release);
                         let completed_steps_list = checkpoint
                             .as_ref()
@@ -13322,8 +13336,21 @@ where
                         } else {
                             format!("[上一轮未完成] 错误 {code}")
                         };
-                        let _ =
-                            self.seal(state, status, Some(&closing), code != "outbound_blocked");
+                        let sealed_by_us = matches!(
+                            self.seal(state, status, Some(&closing), code != "outbound_blocked"),
+                            Ok(true)
+                        );
+                        if !sealed_by_us {
+                            return;
+                        }
+                        self.seal_open_stream_events_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            &run_id,
+                            tool_status,
+                            tool_summary,
+                        );
                         let mut payload =
                             json!({"run_id":run_id,"code":code,"status":status,"plan_id":null});
                         let message = if let Some(host_msg) = host_error_zh(&code) {
@@ -13362,15 +13389,27 @@ where
         }
     }
 
+    fn with_shared_writer<R>(
+        writer: &SharedRunWriter,
+        force_sealed: &AtomicBool,
+        f: impl FnOnce(&mut RunWriter) -> R,
+    ) -> Option<R> {
+        let mut guard = lock(writer);
+        if force_sealed.load(Ordering::Acquire) {
+            return None;
+        }
+        guard.as_mut().map(f)
+    }
+
     fn seal(
         &self,
         state: RunState<S>,
         status: &str,
         closing_assistant: Option<&str>,
         persist_transcript: bool,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         if self.is_run_stale(&state.session_id, state.session_epoch, &state.truncated) {
-            return Ok(());
+            return Ok(false);
         }
         self.seal_untruncated(state, status, closing_assistant, persist_transcript)
     }
@@ -13381,12 +13420,18 @@ where
         status: &str,
         closing_assistant: Option<&str>,
         persist_transcript: bool,
-    ) -> Result<(), HostError> {
-        if state.force_sealed.load(Ordering::Acquire) {
-            return Ok(());
-        }
+    ) -> Result<bool, HostError> {
         let run_id = state.run_id.clone();
         let session_id = state.session_id.clone();
+        let mut writer_guard = lock(&state.writer);
+        if state.force_sealed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(run_writer) = writer_guard.take() else {
+            return Ok(false);
+        };
+        state.force_sealed.store(true, Ordering::Release);
+        lock(&self.live).remove(&run_id);
         if persist_transcript {
             self.persist_turn_messages(
                 &run_id,
@@ -13396,13 +13441,13 @@ where
                 closing_assistant,
             );
         }
-        lock(&self.live).remove(&run_id);
         let sealed = self
             .service
-            .with_store(|store| state.writer.finish(store, &run_id, status, &now_run(), 0));
+            .with_store(|store| run_writer.finish(store, &run_id, status, &now_run(), 0));
+        drop(writer_guard);
         self.announce_activity(&[session_id.as_str()]);
         sealed??;
-        Ok(())
+        Ok(true)
     }
 
     fn spawn_guarded_worker<F>(
@@ -13436,13 +13481,19 @@ where
         session_epoch: u64,
         truncated: &Arc<AtomicBool>,
     ) {
-        let force_sealed = lock(&self.live)
-            .remove(run_id)
-            .map(|entry| entry.force_sealed);
-        if force_sealed
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-        {
+        let live_handles = lock(&self.live)
+            .get(run_id)
+            .map(|entry| (Arc::clone(&entry.force_sealed), Arc::clone(&entry.writer)));
+        if let Some((force_sealed, writer)) = live_handles {
+            let mut writer_guard = lock(&writer);
+            if force_sealed.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = writer_guard.take();
+            force_sealed.store(true, Ordering::Release);
+            lock(&self.live).remove(run_id);
+            drop(writer_guard);
+        } else if lock(&self.live).remove(run_id).is_none() {
             return;
         }
         let zero_sha = "0".repeat(64);
@@ -14365,7 +14416,7 @@ where
     /// moment decides whether the plan waits for the desktop card or is
     /// approved by the mode. Tier 0 never reaches here; the forbidden tier is
     /// refused when the plan is proposed.
-    fn gate(self: &Arc<Self>, mut state: RunState<S>, proposal: Proposal) {
+    fn gate(self: &Arc<Self>, state: RunState<S>, proposal: Proposal) {
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let session_epoch = state.session_epoch;
@@ -14391,14 +14442,15 @@ where
         let auto = verdict == Verdict::Auto && state.origin == "in_app";
         // An approval by mode the run record cannot show is not given: the
         // plan waits for the card instead.
-        let recorded = self
-            .trace(
-                &mut state.writer,
+        let recorded = Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+            self.trace(
+                writer,
                 "permission",
                 &json!({"plan_id": proposal.plan_id, "mode": mode,
                     "verdict": if auto { "auto_by_mode" } else { "card" }, "card_reasons": reasons}),
             )
-            .is_ok();
+        })
+        .is_some_and(|res| res.is_ok());
         let auto = auto && recorded;
         let parked = Parked {
             state,
@@ -14444,9 +14496,10 @@ where
                         .service
                         .with_store(|store| store.expire_agent_plan(pid));
                 }
-                if !unparked.state.force_sealed.load(Ordering::Acquire)
-                    && !self.is_run_stale(&session_id, session_epoch, &truncated)
-                {
+                if matches!(
+                    self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true),
+                    Ok(true)
+                ) {
                     self.seal_open_stream_events_for_run(
                         &session_id,
                         session_epoch,
@@ -14455,7 +14508,6 @@ where
                         "cancelled",
                         "工具执行已取消",
                     );
-                    let _ = self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true);
                     let _ = self.append_event_for_run(
                         &session_id,
                         session_epoch,
@@ -14512,9 +14564,10 @@ where
                 _ => false,
             };
             if let Some(unparked) = parked_slot {
-                if !unparked.state.force_sealed.load(Ordering::Acquire)
-                    && !self.is_run_stale(&session_id, session_epoch, &truncated)
-                {
+                if matches!(
+                    self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true),
+                    Ok(true)
+                ) {
                     self.seal_open_stream_events_for_run(
                         &session_id,
                         session_epoch,
@@ -14523,7 +14576,6 @@ where
                         "cancelled",
                         "工具执行已取消",
                     );
-                    let _ = self.seal(unparked.state, "cancelled", Some("[上一轮已取消]"), true);
                     let _ = self.append_event_for_run(
                         &session_id,
                         session_epoch,
@@ -14676,9 +14728,7 @@ where
     /// settled `question_card`, never a red `error` card) when a parked card
     /// is superseded by a newer user message or working-AOI change.
     fn finalize_superseded_parked(&self, parked: Parked<S>, code: &'static str) {
-        let Parked {
-            mut state, kind, ..
-        } = parked;
+        let Parked { state, kind, .. } = parked;
         let (run_id, session_id) = (state.run_id.clone(), state.session_id.clone());
         let session_epoch = state.session_epoch;
         let truncated = Arc::clone(&state.truncated);
@@ -14720,16 +14770,18 @@ where
                 question_id,
                 mut payload,
             } => {
-                let _ = self.trace(
-                    &mut state.writer,
-                    "tool_result",
-                    &json!({
-                        "tool_id": "ask_user_question",
-                        "question_id": question_id,
-                        "status": "superseded",
-                        "code": code,
-                    }),
-                );
+                let _ = Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+                    self.trace(
+                        writer,
+                        "tool_result",
+                        &json!({
+                            "tool_id": "ask_user_question",
+                            "question_id": question_id,
+                            "status": "superseded",
+                            "code": code,
+                        }),
+                    )
+                });
                 payload["status"] = json!("superseded");
                 let _ = self.append_event_for_run(
                     &session_id,
@@ -14841,7 +14893,7 @@ where
     /// run waits for the desktop card instead.
     fn decide_parked(
         self: &Arc<Self>,
-        mut parked: Parked<S>,
+        parked: Parked<S>,
         decision: Decision,
         mode: PermissionMode,
         approver: Approver,
@@ -14991,27 +15043,38 @@ where
             _ => None,
         };
         let run_id = parked.state.run_id.clone();
-        let recorded = self
-            .trace(
-                &mut parked.state.writer,
-                "approval",
-                &json!({"plan_id": plan_id, "decision": status, "via": via, "mode": mode,
-                    "rewritten_from_plan_hash": rewritten_to.as_ref().and(rewrite.as_ref()).map(|r| &r.from_plan_hash)}),
-            )
-            .and_then(|()| match (&rewrite, &rewritten_to, &decision.output_dir) {
-                // Run records never hold local paths: the directories are
-                // named by their SHA-256.
-                (Some(from), Some(to_hash), Some(dir)) => self.trace(
-                    &mut parked.state.writer,
-                    "plan_rewritten",
-                    &json!({"plan_id": plan_id, "field": "output_dir",
-                        "from": {"source": from.from_source,
-                            "sha256": from.from_dir.as_deref().map(|dir| path_digest(&run_id, dir))},
-                        "to": {"source": "chosen_on_card", "sha256": path_digest(&run_id, dir)},
-                        "from_plan_hash": from.from_plan_hash, "to_plan_hash": to_hash}),
-                ),
-                _ => Ok(()),
-            });
+        let recorded = Self::with_shared_writer(
+            &parked.state.writer,
+            &parked.state.force_sealed,
+            |writer| {
+                self.trace(
+                    writer,
+                    "approval",
+                    &json!({"plan_id": plan_id, "decision": status, "via": via, "mode": mode,
+                        "rewritten_from_plan_hash": rewritten_to.as_ref().and(rewrite.as_ref()).map(|r| &r.from_plan_hash)}),
+                )
+                .and_then(|()| match (&rewrite, &rewritten_to, &decision.output_dir) {
+                    // Run records never hold local paths: the directories are
+                    // named by their SHA-256.
+                    (Some(from), Some(to_hash), Some(dir)) => self.trace(
+                        writer,
+                        "plan_rewritten",
+                        &json!({"plan_id": plan_id, "field": "output_dir",
+                            "from": {"source": from.from_source,
+                                "sha256": from.from_dir.as_deref().map(|dir| path_digest(&run_id, dir))},
+                            "to": {"source": "chosen_on_card", "sha256": path_digest(&run_id, dir)},
+                            "from_plan_hash": from.from_plan_hash, "to_plan_hash": to_hash}),
+                    ),
+                    _ => Ok(()),
+                })
+            },
+        )
+        .unwrap_or_else(|| {
+            Err(run::RunError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "run writer already sealed",
+            )))
+        });
         if let Err(error) = recorded {
             // The decision is in the Store but the run record cannot follow
             // it: the run stops, and the session says so.
@@ -15220,13 +15283,21 @@ where
                                 }
                                 let vision_msg =
                                     take_validated_tool_vision_message(&mut val, tool_id);
-                                let rec = parked.state.executor.record_extension_execution(
-                                    tool_id,
-                                    &event_id,
-                                    &val,
-                                    &mut parked.state.writer,
-                                    &at,
-                                );
+                                let rec = match Self::with_shared_writer(
+                                    &parked.state.writer,
+                                    &parked.state.force_sealed,
+                                    |writer| {
+                                        parked.state.executor.record_extension_execution(
+                                            tool_id, &event_id, &val, writer, &at,
+                                        )
+                                    },
+                                ) {
+                                    Some(res) => res,
+                                    None => {
+                                        status = "cancelled";
+                                        break;
+                                    }
+                                };
                                 match rec {
                                     Ok(_)
                                         if val.get("ok").and_then(Value::as_bool)
@@ -15306,6 +15377,7 @@ where
                                 let RunState {
                                     executor: executor_state,
                                     writer,
+                                    force_sealed: state_force_sealed,
                                     ..
                                 } = state;
                                 executor_state.dispatch_authorized_with_context_and_tracer(
@@ -15315,7 +15387,19 @@ where
                                     &executor::SubmitContext {
                                         batch_items: batch_items.as_deref(),
                                     },
-                                    |kind, payload| self.trace(writer, kind, payload),
+                                    |kind, payload| {
+                                        Self::with_shared_writer(writer, state_force_sealed, |w| {
+                                            self.trace(w, kind, payload)
+                                        })
+                                        .unwrap_or_else(
+                                            || {
+                                                Err(run::RunError::Io(std::io::Error::new(
+                                                    std::io::ErrorKind::BrokenPipe,
+                                                    "run writer already sealed",
+                                                )))
+                                            },
+                                        )
+                                    },
                                 )
                             }
                             Err(error) => Err(error),
@@ -15452,12 +15536,18 @@ where
                     } else if tool_id == "search_start"
                         && summary.get("stage").and_then(Value::as_str) == Some("done")
                     {
-                        self.record_search_batch(
-                            &session_id,
-                            &run_id,
-                            (session_epoch, &truncated, workspace_generation),
-                            &summary,
-                            &mut parked.state.writer,
+                        let _ = Self::with_shared_writer(
+                            &parked.state.writer,
+                            &parked.state.force_sealed,
+                            |writer| {
+                                self.record_search_batch(
+                                    &session_id,
+                                    &run_id,
+                                    (session_epoch, &truncated, workspace_generation),
+                                    &summary,
+                                    writer,
+                                );
+                            },
                         );
                         if let Some(req_id) = summary
                             .get("request_id")
@@ -15508,9 +15598,15 @@ where
                     // result now says why, and the run record keeps it.
                     let denial = ToolDenial::of_execution(&error, tool_id, &input);
                     let mut result = denial.result(&input);
-                    self.record_denial(
-                        &mut parked.state.writer,
-                        &denial.event(&result, Some((&plan_id, index))),
+                    let _ = Self::with_shared_writer(
+                        &parked.state.writer,
+                        &parked.state.force_sealed,
+                        |writer| {
+                            self.record_denial(
+                                writer,
+                                &denial.event(&result, Some((&plan_id, index))),
+                            );
+                        },
                     );
                     result["tool_id"] = json!(tool_id);
                     result["status"] = json!("failed");
@@ -15528,9 +15624,10 @@ where
             let _ = self
                 .service
                 .with_store(|store| store.expire_agent_plan(&plan_id));
-            if !force_sealed.load(Ordering::Acquire)
-                && !self.is_run_stale(&session_id, session_epoch, &truncated)
-            {
+            if matches!(
+                self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true),
+                Ok(true)
+            ) {
                 self.seal_open_stream_events_for_run(
                     &session_id,
                     session_epoch,
@@ -15539,7 +15636,6 @@ where
                     "cancelled",
                     "工具执行已取消",
                 );
-                let _ = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
                 let _ = self.append_event_for_run(
                     &session_id,
                     session_epoch,
@@ -15891,16 +15987,19 @@ where
             parked_payload["answer_summary_zh"] = json!(summary_zh);
             payload = parked_payload.clone();
         }
-        let _ = self.trace(
-            &mut parked.state.writer,
-            "tool_result",
-            &json!({
-                "tool_id": "ask_user_question",
-                "question_id": question_id,
-                "status": status_str,
-                "answer_count": normalized_answers.len(),
-            }),
-        );
+        let _ =
+            Self::with_shared_writer(&parked.state.writer, &parked.state.force_sealed, |writer| {
+                self.trace(
+                    writer,
+                    "tool_result",
+                    &json!({
+                        "tool_id": "ask_user_question",
+                        "question_id": question_id,
+                        "status": status_str,
+                        "answer_count": normalized_answers.len(),
+                    }),
+                )
+            });
         let _ = self.append_event_for_run(
             &session_id,
             session_epoch,
@@ -16158,11 +16257,17 @@ where
                 );
             }
         }
-        if broken_json {
-            state.writer.append(
-                "conclusion_unparsed",
-                &json!({"chars": answer.text.chars().count()}),
-            )?;
+        if broken_json
+            && Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+                writer.append(
+                    "conclusion_unparsed",
+                    &json!({"chars": answer.text.chars().count()}),
+                )
+            })
+            .transpose()?
+            .is_none()
+        {
+            return Ok(());
         }
         let clean_thinking = history::outbound_text(reasoning_text.trim());
         let mut answer_trace = json!({"claims": checked.claims.len(), "verified": verified});
@@ -16178,11 +16283,20 @@ where
             return Ok(());
         }
         let source_ledger = std::mem::take(&mut state.source_ledger);
-        state.writer.append("answer", &answer_trace)?;
+        if Self::with_shared_writer(&state.writer, &state.force_sealed, |writer| {
+            writer.append("answer", &answer_trace)
+        })
+        .transpose()?
+        .is_none()
+        {
+            return Ok(());
+        }
         let session_id = state.session_id.clone();
         let run_id = state.run_id.clone();
         let closing_text = answer.text.clone();
-        self.seal(state, "completed", Some(&closing_text), true)?;
+        if !self.seal(state, "completed", Some(&closing_text), true)? {
+            return Ok(());
+        }
         if self.is_run_stale(&session_id, session_epoch, &truncated) {
             return Ok(());
         }
@@ -16254,6 +16368,7 @@ where
                     run.session_epoch,
                     Arc::clone(&run.truncated),
                     Arc::clone(&run.force_sealed),
+                    Arc::clone(&run.writer),
                 ))
             } else {
                 None
@@ -16282,13 +16397,15 @@ where
                         .service
                         .with_store(|store| store.expire_agent_plan(&plan_id));
                     let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-                    self.append_event_for_run(
-                        &session_id,
-                        session_epoch,
-                        &truncated,
-                        "error",
-                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
-                    )?;
+                    if !matches!(sealed, Ok(false)) {
+                        self.append_event_for_run(
+                            &session_id,
+                            session_epoch,
+                            &truncated,
+                            "error",
+                            json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": plan_id}),
+                        )?;
+                    }
                     sealed?;
                 }
                 ParkedKind::Question { mut payload, .. } => {
@@ -16301,64 +16418,75 @@ where
                         payload,
                     );
                     let sealed = self.seal(parked.state, "cancelled", Some("[上一轮已取消]"), true);
-                    self.append_event_for_run(
-                        &session_id,
-                        session_epoch,
-                        &truncated,
-                        "error",
-                        json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
-                    )?;
-                    sealed?;
-                }
-            }
-            return Ok(true);
-        }
-        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed)) = wait_ctx {
-            let (count, cvar) = &*worker_done;
-            let active = lock(count);
-            if *active > 0 {
-                let _ = cvar.wait_timeout_while(active, Duration::from_millis(150), |c| *c > 0);
-            }
-            let still_live = lock(&self.live).remove(run_id);
-            if let Some(live_entry) = still_live {
-                let sealed_ok = matches!(
-                    self.service.with_store(|store| {
-                        run::seal_run_dir_from_trace(
-                            &self.root,
-                            store,
-                            run_id,
-                            "cancelled",
-                            &now_run(),
-                            0,
-                        )
-                    }),
-                    Ok(Ok(_))
-                );
-                if sealed_ok {
-                    force_sealed.store(true, Ordering::Release);
-                    if !self.is_run_stale(&session_id, session_epoch, &truncated) {
-                        self.seal_open_stream_events_for_run(
-                            &session_id,
-                            session_epoch,
-                            &truncated,
-                            run_id,
-                            "cancelled",
-                            "工具执行已取消",
-                        );
-                        let _ = self.append_event_for_run(
+                    if !matches!(sealed, Ok(false)) {
+                        self.append_event_for_run(
                             &session_id,
                             session_epoch,
                             &truncated,
                             "error",
                             json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
-                        );
+                        )?;
                     }
-                    self.announce_activity(&[session_id.as_str()]);
-                } else {
-                    // Store is temporarily unavailable; restore the live entry (with
-                    // cancel already signalled) so the owning caller or worker can
-                    // seal the run once the store recovers.
-                    lock(&self.live).insert(run_id.to_owned(), live_entry);
+                    sealed?;
+                }
+            }
+            return Ok(true);
+        }
+        if let Some((worker_done, session_id, session_epoch, truncated, force_sealed, writer)) =
+            wait_ctx
+        {
+            let (count, cvar) = &*worker_done;
+            let active = lock(count);
+            if *active > 0 {
+                let _ = cvar.wait_timeout_while(active, Duration::from_millis(150), |c| *c > 0);
+            }
+            // Serialize timeout takeover against every trace writer and seal_untruncated
+            // using the shared per-run writer mutex (lock order: writer -> live).
+            let mut writer_guard = lock(&writer);
+            if !force_sealed.load(Ordering::Acquire) {
+                let still_live = lock(&self.live).remove(run_id);
+                if let Some(live_entry) = still_live {
+                    let taken_writer = writer_guard.take();
+                    let sealed_ok = matches!(
+                        self.service.with_store(|store| {
+                            run::seal_run_dir_from_trace(
+                                &self.root,
+                                store,
+                                run_id,
+                                "cancelled",
+                                &now_run(),
+                                0,
+                            )
+                        }),
+                        Ok(Ok(_))
+                    );
+                    if sealed_ok {
+                        force_sealed.store(true, Ordering::Release);
+                        drop(writer_guard);
+                        if !self.is_run_stale(&session_id, session_epoch, &truncated) {
+                            self.seal_open_stream_events_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                run_id,
+                                "cancelled",
+                                "工具执行已取消",
+                            );
+                            let _ = self.append_event_for_run(
+                                &session_id,
+                                session_epoch,
+                                &truncated,
+                                "error",
+                                json!({"run_id": run_id, "code": "cancelled", "status": "cancelled", "plan_id": Value::Null}),
+                            );
+                        }
+                        self.announce_activity(&[session_id.as_str()]);
+                    } else {
+                        // Store is temporarily unavailable; restore the writer and live entry
+                        // under the same mutex so the owning worker can seal once Store recovers.
+                        *writer_guard = taken_writer;
+                        lock(&self.live).insert(run_id.to_owned(), live_entry);
+                    }
                 }
             }
         }

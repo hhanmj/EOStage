@@ -270,7 +270,12 @@ export function AgentThinkingCard({
         : outerWorkClock?.pauseStartedAtMs && outerWorkClock.pauseStartedAtMs > 0
           ? outerWorkClock.pauseStartedAtMs
           : nowMs;
-    const pausedDeduct = outerWorkClock?.pausedAccumMs ?? 0;
+    const pausedDeduct =
+      outerWorkClock &&
+      outerWorkClock.startedAtMs > 0 &&
+      effectiveStartMs <= outerWorkClock.startedAtMs
+        ? outerWorkClock.pausedAccumMs ?? 0
+        : 0;
     return Math.max(0, effectiveNow - effectiveStartMs - pausedDeduct);
   };
 

@@ -17947,3 +17947,159 @@ fn tool_execution_timeout_seals_tool_round_failed_and_concludes() {
 
     let _ = release_tx.send(());
 }
+
+#[test]
+fn run_cancel_timeout_takeover_preserves_trace_integrity_and_emits_single_cancelled_error() {
+    // Part 1: Detached tool thread completes AFTER run_cancel 150ms force-seal takeover.
+    {
+        let f = fixture("cancel-takeover-integrity", vec![]);
+        f.host
+            .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+            name: "copernicus_pod_orbit".into(),
+            description: "blocking pod orbit lookup".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+            "ok": true,
+            "tool_id": "copernicus_pod_orbit",
+        }));
+
+        let gate_id = format!(
+            "cancel-integrity-{}",
+            f.root.file_name().unwrap().to_string_lossy()
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        extension_wait_gates()
+            .lock()
+            .unwrap()
+            .insert(gate_id.clone(), (started_tx, release_rx));
+
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                "detached-ext-call",
+                "copernicus_pod_orbit",
+                json!({"gate_id": gate_id}),
+            ),
+            raw_turn("不应到达这里"),
+        ]);
+
+        let run_id = f
+            .host
+            .send(&f.session, "检查精密轨道", SendContext::default())
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("extension tool did not enter wait gate");
+
+        assert!(f.host.run_cancel(&run_id).unwrap());
+        assert_eq!(f.run_status(&run_id), "cancelled");
+
+        // Release detached tool thread after force-seal and let it attempt post-call paths.
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Trace hash chain on disk must strictly match SQLite agent_runs.trace_sha256.
+        let detail = f
+            .host
+            .run_open(&run_id)
+            .expect("run_open must not fail with RunError::Integrity after detached thread exits");
+        assert_eq!(detail.run.status, "cancelled");
+
+        // Terminal cancelled error event must be emitted strictly once.
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        let cancelled_errors: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.kind == "error"
+                    && e.payload["run_id"] == json!(run_id)
+                    && e.payload["code"] == json!("cancelled")
+            })
+            .collect();
+        assert_eq!(
+            cancelled_errors.len(),
+            1,
+            "expected strictly one cancelled error event, got {}: {events:?}",
+            cancelled_errors.len()
+        );
+    }
+
+    // Part 2: Boundary race right around the 150ms takeover window between worker and run_cancel.
+    for round in 0..5 {
+        let f = fixture(&format!("cancel-race-{round}"), vec![]);
+        f.host
+            .permission_mode_set_session(&f.session, Some(PermissionMode::AutoApprove))
+            .unwrap();
+        *f.fake.extension_tools.lock().unwrap() = vec![insar_agent_model::ToolDescription {
+            name: "copernicus_pod_orbit".into(),
+            description: "blocking pod orbit lookup".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        *f.fake.extension_next_result.lock().unwrap() = Some(json!({
+            "ok": true,
+            "tool_id": "copernicus_pod_orbit",
+        }));
+
+        let gate_id = format!(
+            "cancel-race-{round}-{}",
+            f.root.file_name().unwrap().to_string_lossy()
+        );
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        extension_wait_gates()
+            .lock()
+            .unwrap()
+            .insert(gate_id.clone(), (started_tx, release_rx));
+
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn(
+                &format!("race-ext-call-{round}"),
+                "copernicus_pod_orbit",
+                json!({"gate_id": gate_id}),
+            ),
+            raw_turn("不应到达这里"),
+        ]);
+
+        let run_id = f
+            .host
+            .send(&f.session, "检查精密轨道", SendContext::default())
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("extension tool did not enter wait gate");
+
+        let delay_ms = 140 + (round as u64) * 5;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            let _ = release_tx.send(());
+        });
+
+        assert!(f.host.run_cancel(&run_id).unwrap());
+        let _ = releaser.join();
+        std::thread::sleep(Duration::from_millis(60));
+
+        let detail = f
+            .host
+            .run_open(&run_id)
+            .expect("trace hash chain must remain intact under 150ms boundary race");
+        assert_eq!(detail.run.status, "cancelled");
+
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        let cancelled_errors: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.kind == "error"
+                    && e.payload["run_id"] == json!(run_id)
+                    && e.payload["code"] == json!("cancelled")
+            })
+            .collect();
+        assert_eq!(
+            cancelled_errors.len(),
+            1,
+            "round {round}: expected strictly one cancelled error event, got {}: {events:?}",
+            cancelled_errors.len()
+        );
+    }
+}

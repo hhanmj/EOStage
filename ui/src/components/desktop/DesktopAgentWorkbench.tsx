@@ -3716,10 +3716,11 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const elapsed = Date.parse(run.ended_at) - Date.parse(run.started_at);
       if (!Number.isFinite(elapsed) || elapsed <= 0) continue;
       const toolMs = toolMsByRun.get(run.run_id) ?? 0;
-      map.set(run.run_id, Math.max(100, elapsed - toolMs));
+      const pausedMs = parkedClockByRun[run.run_id]?.pausedAccumMs ?? 0;
+      map.set(run.run_id, Math.max(100, elapsed - toolMs - pausedMs));
     }
     return map;
-  }, [classifiedItems, runs]);
+  }, [classifiedItems, parkedClockByRun, runs]);
 
   // 整轮端到端总工作时长（严格保留运行真实壁钟 elapsed，不被较短的单个 thinking_ms 倒退覆盖）
   const wallClockTurnMsByRun = useMemo(() => {
@@ -4022,6 +4023,16 @@ function saveStoredSessionDraft(key: string, value: string): void {
             !collapsibleIndices.includes(replyIdx)
           ) {
             collapsibleIndices.push(replyIdx);
+            if (
+              typeof replyItem.thinking_ms === "number" &&
+              replyItem.thinking_ms > 0 &&
+              (!replyItem.thinking_text ||
+                !standaloneThinkingTextsByRunId
+                  .get(replyItem.run_id)
+                  ?.has(normalizeInlineReasoning(replyItem.thinking_text)))
+            ) {
+              sumThinkingMs += replyItem.thinking_ms;
+            }
           }
         }
         collapsibleIndices.sort((a, b) => a - b);
@@ -4212,6 +4223,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
     forcedSubscene,
     parkedClockByRun,
     runs,
+    standaloneThinkingTextsByRunId,
     stepDetailMode,
     turnDurationMsByRun,
     wallClockTurnMsByRun,
@@ -6637,6 +6649,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                                     status="done"
                                     thinkingText={item.thinking_text}
                                     durationMs={item.thinking_ms ?? null}
+                                    outerActive={foldMeta.isActive}
+                                    maxDurationMs={
+                                      !foldMeta.isActive && foldMeta.durationMs > 0
+                                        ? foldMeta.durationMs
+                                        : undefined
+                                    }
+                                    outerWorkClock={
+                                      foldMeta.startedAtMs &&
+                                      (foldMeta.isActive ||
+                                        foldMeta.isPaused ||
+                                        foldMeta.isCancelling)
+                                        ? {
+                                            startedAtMs: foldMeta.startedAtMs,
+                                            pausedAccumMs: foldMeta.pausedAccumMs,
+                                            pauseStartedAtMs: foldMeta.pauseStartedAtMs,
+                                            frozenAtMs: foldMeta.frozenAtMs,
+                                          }
+                                        : undefined
+                                    }
                                     stepDetailMode={stepDetailMode}
                                     embeddedInTurn
                                   />
@@ -6979,7 +7010,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               ? foldMeta.durationMs
                               : undefined;
                           const outerWorkClock =
-                            foldMeta && foldMeta.startedAtMs
+                            foldMeta &&
+                            foldMeta.startedAtMs &&
+                            (foldMeta.isActive || foldMeta.isPaused || foldMeta.isCancelling)
                               ? {
                                   startedAtMs: foldMeta.startedAtMs,
                                   pausedAccumMs: foldMeta.pausedAccumMs,
@@ -7138,6 +7171,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
                               status="done"
                               thinkingText={foldMeta.inlineConclusionThinkingText}
                               durationMs={foldMeta.inlineConclusionThinkingMs}
+                              outerActive={foldMeta.isActive}
+                              maxDurationMs={
+                                !foldMeta.isActive && foldMeta.durationMs > 0
+                                  ? foldMeta.durationMs
+                                  : undefined
+                              }
+                              outerWorkClock={
+                                foldMeta.startedAtMs &&
+                                (foldMeta.isActive ||
+                                  foldMeta.isPaused ||
+                                  foldMeta.isCancelling)
+                                  ? {
+                                      startedAtMs: foldMeta.startedAtMs,
+                                      pausedAccumMs: foldMeta.pausedAccumMs,
+                                      pauseStartedAtMs: foldMeta.pauseStartedAtMs,
+                                      frozenAtMs: foldMeta.frozenAtMs,
+                                    }
+                                  : undefined
+                              }
                               stepDetailMode={stepDetailMode}
                               embeddedInTurn
                             />

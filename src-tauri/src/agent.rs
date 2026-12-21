@@ -5999,7 +5999,9 @@ impl DesktopModels {
                 }
             }
         }
-        let client = model_client(&self.application, timeout)?;
+        let watchdog = timeout.min(Duration::from_secs(180));
+        let client =
+            model_client(&self.application, timeout)?.with_stream_watchdogs(watchdog, watchdog);
         if let Ok(mut guard) = self.client_cache.lock() {
             *guard = Some((key.0, key.1, key.2, client.clone()));
         }

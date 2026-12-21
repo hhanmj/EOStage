@@ -436,6 +436,9 @@ impl StreamDecoder {
                         pending.id = item["call_id"].as_str().unwrap_or("").to_owned();
                         pending.name = item["name"].as_str().unwrap_or("").to_owned();
                         pending.arguments = item["arguments"].as_str().unwrap_or("").to_owned();
+                    } else if item["type"] == "reasoning" {
+                        self.semantic_progress_count =
+                            self.semantic_progress_count.saturating_add(1);
                     }
                 }
             }
@@ -629,6 +632,8 @@ impl StreamDecoder {
                         }
                         self.normalizer.push_reasoning(thinking, emit);
                     }
+                } else if block["type"] == "redacted_thinking" {
+                    self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
                 } else if block["type"] == "text" {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         if !text.is_empty() {
@@ -691,6 +696,8 @@ impl StreamDecoder {
                         }
                         pending.arguments.push_str(partial);
                     }
+                } else if delta["type"] == "signature_delta" {
+                    self.semantic_progress_count = self.semantic_progress_count.saturating_add(1);
                 }
             }
             "message_delta" => {
@@ -1260,6 +1267,79 @@ mod semantic_watchdog_tests {
         assert!(
             msg_idle.contains("连接假活超时"),
             "unexpected semantic idle diagnostic: {msg_idle}"
+        );
+    }
+
+    #[test]
+    fn anthropic_redacted_thinking_and_signature_delta_advance_semantic_progress() {
+        let cancel = CancellationToken::new();
+        let mut decoder = StreamDecoder::new(Protocol::AnthropicMessages);
+        let mut events = Vec::new();
+
+        // Ping event must not advance semantic progress.
+        decoder
+            .feed(
+                "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed ping");
+        assert_eq!(decoder.semantic_progress_count(), 0);
+
+        // Redacted thinking block start advances semantic progress.
+        decoder
+            .feed(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-ciphertext\"}}\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed redacted_thinking");
+        let after_redacted = decoder.semantic_progress_count();
+        assert_eq!(after_redacted, 1);
+
+        // Signature delta during thinking advances semantic progress.
+        decoder
+            .feed(
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-abc\"}}\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed signature_delta");
+        assert!(decoder.semantic_progress_count() > after_redacted);
+    }
+
+    #[test]
+    fn responses_reasoning_output_item_added_advances_semantic_progress() {
+        let cancel = CancellationToken::new();
+        let mut decoder = StreamDecoder::new(Protocol::Responses);
+        let mut events = Vec::new();
+
+        decoder
+            .feed(
+                "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+                &cancel,
+                &mut |ev| events.push(ev),
+            )
+            .expect("feed reasoning item added");
+        assert_eq!(decoder.semantic_progress_count(), 1);
+    }
+
+    #[test]
+    fn model_client_default_watchdogs_do_not_truncate_long_reasoning_timeout_to_45s() {
+        let long_client = crate::transport::ModelClient::new(std::time::Duration::from_secs(300))
+            .expect("create 300s client");
+        let (ttfb, idle) = long_client.stream_watchdogs();
+        assert_eq!(ttfb, std::time::Duration::from_secs(180));
+        assert_eq!(idle, std::time::Duration::from_secs(180));
+
+        let short_client = crate::transport::ModelClient::new(std::time::Duration::from_secs(30))
+            .expect("create 30s client");
+        assert_eq!(
+            short_client.stream_watchdogs(),
+            (
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(30)
+            )
         );
     }
 }

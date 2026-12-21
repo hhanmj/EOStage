@@ -359,3 +359,154 @@ test("工作台交互：点击停止按钮立即冻结双层计时器且不等�
 
   resolveCancel(true);
 });
+
+test("组件级回归：挂起恢复后后续步骤思考块拥有自身 startedAtMs，不得误扣历史 pausedAccumMs 卡死 0.0 秒", () => {
+  const now = Date.now();
+  // 整轮 55s 前开始：Step 0 思考 2s -> 确认卡挂起 50s -> 恢复后 Step 1 思考了 3s
+  const turnStartMs = now - 55_000;
+  const step1StartMs = now - 3_000;
+  const outerWorkClock = {
+    startedAtMs: turnStartMs,
+    pausedAccumMs: 50_000,
+    pauseStartedAtMs: null,
+    frozenAtMs: null,
+  };
+
+  const view = render(
+    <div>
+      <AgentThinkingCard
+        status="thinking"
+        thinkingText="恢复后的 Step 1 思考"
+        startedAtMs={step1StartMs}
+        outerActive={true}
+        outerWorkClock={outerWorkClock}
+        embeddedInTurn={true}
+      />
+      <AgentThinkingCard
+        status="thinking"
+        thinkingText="复用整轮起点的占位思考"
+        startedAtMs={turnStartMs}
+        outerActive={true}
+        outerWorkClock={outerWorkClock}
+        embeddedInTurn={true}
+      />
+    </div>
+  );
+
+  const cards = view.getAllByTestId("agent-thinking-card");
+  assert.equal(cards.length, 2);
+
+  // Step 1 自身耗时约 3_000ms，绝不能因为扣掉 50_000ms 而卡死在 0ms
+  const step1Ms = Number(cards[0].getAttribute("data-thinking-ms"));
+  assert.ok(
+    step1Ms >= 2_500 && step1Ms <= 5_500,
+    `恢复后 Step 1 思考耗时应约为 3000ms 且 <= 外层有效 5000ms，实际 ${step1Ms}ms`
+  );
+
+  // 复用整轮起点的占位卡仍需扣除 50_000ms 暂停时长，约为 5_000ms
+  const fallbackMs = Number(cards[1].getAttribute("data-thinking-ms"));
+  assert.ok(
+    fallbackMs >= 4_500 && fallbackMs <= 5_500,
+    `复用整轮起点的占位卡应扣除 50000ms 暂停，实际 ${fallbackMs}ms`
+  );
+});
+
+test("工作台回归：时间线内嵌思考卡受外层上界钳制且终态轮次不再注入动态 outerWorkClock", async () => {
+  const startMs = Date.now() - 4_000;
+  const startedIso = new Date(startMs).toISOString();
+  const endedIso = new Date(startMs + 2_000).toISOString();
+
+  const events: AgentStreamEvent[] = [
+    {
+      seq: 1,
+      ts: startedIso,
+      kind: "message",
+      payload: { run_id: "run-settled", role: "user", text: "分析任务状态", context: null },
+    },
+    {
+      seq: 2,
+      ts: startedIso,
+      kind: "tool_round",
+      payload: {
+        run_id: "run-settled",
+        call_id: "call-1",
+        tool_id: "list_tasks",
+        status: "done",
+        duration_ms: 800,
+        summary_zh: "列出任务",
+      },
+    },
+    {
+      seq: 3,
+      ts: endedIso,
+      kind: "message",
+      payload: {
+        run_id: "run-settled",
+        role: "assistant",
+        text: "先看一下中间结果。",
+        thinking_text: "中间过渡思考文本",
+        thinking_ms: 1_500,
+      },
+    },
+    {
+      seq: 4,
+      ts: endedIso,
+      kind: "conclusion",
+      payload: {
+        run_id: "run-settled",
+        text: "最终结论：任务已完成。",
+        thinking_text: "结论阶段内嵌思考文本",
+        thinking_ms: 900,
+        claims: [],
+        verified: true,
+      },
+    },
+  ];
+
+  installBridge({
+    streamPoll: async (_sid, cursor) =>
+      cursor === 0 ? { events, cursor: 4 } : { events: [], cursor: 4 },
+    runsList: async () => [
+      {
+        run_id: "run-settled",
+        session_id: "sess-timer",
+        status: "completed",
+        started_at: startedIso,
+        ended_at: endedIso,
+      },
+    ],
+  });
+
+  const view = render(<DesktopAgentWorkbench openSessionId="sess-timer" />);
+  const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+
+  // 展开折叠的时间线，验证内嵌的中间过渡思考卡与结论思考卡
+  fireEvent.click(toggle);
+
+  const cards = await waitFor(() => {
+    const found = view.getAllByTestId("agent-thinking-card");
+    assert.ok(found.length >= 2, `期望至少 2 张内嵌思考卡，实际 ${found.length}`);
+    return found;
+  });
+
+  const outerMs0 = Number(toggle.getAttribute("data-work-ms"));
+  assert.ok(
+    outerMs0 >= 3_200,
+    `外层耗时应计入工具(800ms)+中间思考(1500ms)+结论思考(900ms)=3200ms，实际 ${outerMs0}ms`
+  );
+  const innerMs0 = cards.map((card) => Number(card.getAttribute("data-thinking-ms")));
+  for (const ms of innerMs0) {
+    assert.ok(
+      ms <= outerMs0,
+      `内嵌思考卡耗时 ${ms}ms 不得超过外层已工作 ${outerMs0}ms`
+    );
+  }
+
+  // 等待 300ms 确认已终态落定的轮次内外数值完全静止不跳变
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(Number(toggle.getAttribute("data-work-ms")), outerMs0);
+  const innerMs1 = view
+    .getAllByTestId("agent-thinking-card")
+    .map((card) => Number(card.getAttribute("data-thinking-ms")));
+  assert.deepEqual(innerMs1, innerMs0);
+});

@@ -940,8 +940,8 @@ pub enum ModelProxy<'a> {
     Manual(&'a str),
 }
 
-pub const DEFAULT_TTFB_TIMEOUT: Duration = Duration::from_secs(45);
-pub const DEFAULT_SEMANTIC_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TTFB_TIMEOUT: Duration = Duration::from_secs(180);
+pub const DEFAULT_SEMANTIC_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Secrets are borrowed only for one request; never retained, serialized or placed in ModelError.
 #[derive(Clone)]
@@ -993,6 +993,11 @@ impl ModelClient {
         self.ttfb_timeout = ttfb_timeout;
         self.semantic_idle_timeout = semantic_idle_timeout;
         self
+    }
+
+    /// Returns the configured `(ttfb_timeout, semantic_idle_timeout)` watchdog pair.
+    pub fn stream_watchdogs(&self) -> (Duration, Duration) {
+        (self.ttfb_timeout, self.semantic_idle_timeout)
     }
 
     fn authenticated(
