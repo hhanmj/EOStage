@@ -1,5 +1,6 @@
 import { getDesktopShellBridge } from "@/lib/desktopShellBridge";
 import { pushGeeMapLayer } from "@/lib/geeCloudSuiteClient";
+import type { MapWorkspaceId } from "@/lib/mapLayerStore";
 
 /**
  * Leaflet non-filled vector styling constants kept outside `.tsx` view files
@@ -281,7 +282,8 @@ export async function geoVectorArtifactGet(
 
 export function pushGeoVectorLayerToMap(
   artifact: GeoVectorArtifactRecord,
-  title?: string
+  title?: string,
+  workspaceId: MapWorkspaceId = "manual"
 ): boolean {
   const geojson = artifact.features_geojson_4326 ?? artifact.boundaries_geojson ?? null;
   if (!geojson || !Array.isArray(geojson.features) || geojson.features.length === 0) {
@@ -311,7 +313,8 @@ export function pushGeoVectorLayerToMap(
       opacity: 0.95,
       pinned: false,
     },
-    true
+    true,
+    workspaceId
   );
   return true;
 }

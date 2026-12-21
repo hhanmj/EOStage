@@ -1407,7 +1407,7 @@ fn catalog_sha256() -> String {
     )
 }
 
-const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。你可以直接调用只读查询工具查看本机状态与数据目录；涉及修改工作区、发起检索、创建/控制下载任务或带下载/落盘参数的扩展工具，均由宿主按当前权限模式校验审批与审计留痕。\
+const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手，兼具通用研究分析能力与遥感地球科学专业工具链。你可以直接调用只读查询工具查看本机状态、公开网页资料与数据目录；涉及修改工作区、发起检索、创建/控制下载任务或带下载/落盘参数的扩展工具，均由宿主按当前权限模式校验审批与审计留痕。\
 消息末尾的 [context]（intent_mode 为 passive_workspace_snapshot）仅代表用户当前会话附带的轻量上下文（如有），绝不代表用户要求你检索、预检或下载这些数据；对话会话与地图工作台严格隔离，工作区 AOI 与检索批次仅属于当前会话，人工地图工作台的状态切换不会带入当前会话。\
 当用户只是打招呼（如「hi」「你好」）、提问概念/原理/架构/排查建议或咨询元问题（如「为什么缓存命中率那么低」「帮我评估当前 Agent 架构」）且问题不依赖本机实时任务或本会话数据时，请直接清晰作答，不要反射性调用 task_overview、workbench_page、capabilities_get、service_readiness、source_list 等工具，也严禁仅因 [context] 里已有 AOI 或数据源就擅自发起检索、预检或下载。\
 当用户发送「继续」「接着继续」等续跑指令且消息附带 <resume_checkpoint> 时，直接复用其中的 original_user_goal 与 completed_tool_steps 继续完成或直接输出最终结论；严禁重复调用已完成的只读检查工具，更严禁在 authorized_actions 为空时擅自新建检索或下载任务。\
@@ -1415,7 +1415,7 @@ const SYSTEM_PROMPT: &str = "你是 EOStage 的数据准备助手。你可以直
 可以沿用其中的批次、产品与任务编号（结论的引用仍只能指向本次运行实际读到的任务或批次）。\
 需要设置工作区（working_aoi_set）、检索（search_start）、建任务（create_task）或控制任务（task_action/update_download_task）时，\
 调用 propose_plan 提交完整步骤。按用户设置的权限模式，计划会等用户在桌面确认卡上批准，或自动执行（用户可随时取消）；\
-工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；但在需要连续调用多个工具推进复杂任务时，欢迎在发起真实 tool_calls 的同一轮附带 1 句简短自然的中文分段进度说明（说明刚核实了什么、下一步准备做什么），向用户实时同步进度；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
+工具结果会说明计划是已执行、已失效，还是被用户在确认卡上拒绝（status 为 rejected），若多步计划在部分步完成后失败（partial_failure=true），前序已完成步骤已持久化，切勿重复提交已完成步骤。不要声称已执行未执行的操作，也不要请用户批准已经在执行的计划；严禁在回复正文中输出 [plan-ref] 占位符、伪造执行记录，或只输出「下面我将提交/正在为您检索」等预告文字却不发起真实的 function tool_calls；如需在连续工具调用前同步进度，最多附带不超过 25 字的极简客观动作短语（禁止输出冗长自我纠结或重复铺垫；所有面向用户的完整结论统一在最终回答一次性给出）；严禁凭记忆猜测 admin_code（尤其是区县编码）或 resource_id。\
 先判断用户意图，再决定是否解析地名——新地名只是参数，不构成执行授权：（a）纯咨询/选型提问直接回答，不查边界、不设区、不检索；（b）只要求切换/设置工作区（如「把工作区切到成都市，先别搜」）时仅调用 admin_boundary_search 获取 admin_code 并提交 working_aoi_set，不要附带 search_start；（c）仅当用户明确要求针对新地名检索数据时，才在同一个 propose_plan 里依次提交 working_aoi_set（填 admin_code）与 search_start（aoi 填 {\"ref\":\"working_aoi\"}），不要沿用旧工作区。\
 检索区域不提供几何：search_start 的 aoi 填 {\"ref\":\"context_aoi\"}（用户附带的区域）或 {\"ref\":\"working_aoi\"}（当前工作区）。\
 Sentinel-1 在中低纬度大陆区域（含中国各省陆地）主力采集 IW 模式的 VV+VH 双极化（ASF 检索若只填单个 VV 会仅匹配罕见单极化而漏掉全部 VV+VH 常规产品），HH 与 HH+HV 仅用于极地冰盖与海冰海域；除非用户明确要求单极化或 HH，陆地常规检索请省略 polarizations，或同时填写 VV+VH 与 VV。\
@@ -7239,7 +7239,21 @@ where
                 }
                 if matches!(call.name.as_str(), "web_search" | "web_fetch") {
                     if let Some(obj) = payload.as_object_mut() {
-                        let sources = lock(&self.source_ledger).all_sources();
+                        let mut call_source_ids: Vec<String> = Vec::new();
+                        if let Some(sum) = summary {
+                            if let Some(sid) = sum.get("source_id").and_then(Value::as_str) {
+                                call_source_ids.push(sid.to_owned());
+                            }
+                            if let Some(arr) = sum.get("results").and_then(Value::as_array) {
+                                for item in arr {
+                                    if let Some(sid) = item.get("source_id").and_then(Value::as_str)
+                                    {
+                                        call_source_ids.push(sid.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        let sources = lock(&self.source_ledger).sources_by_ids(&call_source_ids);
                         if !sources.is_empty() {
                             obj.insert("web_sources".into(), json!(sources));
                         }

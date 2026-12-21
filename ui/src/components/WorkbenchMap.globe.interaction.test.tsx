@@ -1704,34 +1704,68 @@ test("Local PMTiles uses archive_id in protocol URL and local-pmtiles-fly-to tri
   assert.deepEqual(globe.state.fits.at(-1).bounds, [[112, 29], [115, 32]]);
 });
 
-test("Local raster previewDataUrl renders in Agent Map without leaking cloud GEE layers, and respects group-hide", async () => {
+test("Local raster previewDataUrl and workspace-scoped GEE layers render per workspace without cross-workspace leakage, and respect group-hide", async () => {
   resetGeeLayerStoreForTest();
   resetMapLayerStoreForTest();
   try {
-    pushGeeMapLayer({
-      id: "local-tif-1",
-      title: "Local Elevation TIF",
-      datasetId: "local-tif",
-      sourceKind: "local_raster",
-      bbox: [110, 30, 111, 31],
-      previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
-      visible: true,
-      opacity: 0.85,
-      pinned: false,
-    });
-    pushGeeMapLayer({
-      id: "cloud-gee-1",
-      title: "Cloud NDVI",
-      datasetId: "COPERNICUS/S2",
-      sourceKind: "gee",
-      bbox: [110, 30, 111, 31],
-      tileUrlTemplate: "/mock-gee/{z}/{x}/{y}.png",
-      visible: true,
-      opacity: 0.9,
-      pinned: false,
-    });
+    pushGeeMapLayer(
+      {
+        id: "local-tif-agent-1",
+        title: "Agent Local Elevation TIF",
+        datasetId: "local-tif",
+        sourceKind: "local_raster",
+        bbox: [110, 30, 111, 31],
+        previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        visible: true,
+        opacity: 0.85,
+        pinned: false,
+      },
+      "agent",
+    );
+    pushGeeMapLayer(
+      {
+        id: "agent-cloud-gee-1",
+        title: "Agent Flood Diff",
+        datasetId: "COPERNICUS/S1_GRD",
+        sourceKind: "gee",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "/mock-agent-gee/{z}/{x}/{y}.png",
+        visible: true,
+        opacity: 0.9,
+        pinned: false,
+      },
+      "agent",
+    );
+    pushGeeMapLayer(
+      {
+        id: "local-tif-1",
+        title: "Manual Local Elevation TIF",
+        datasetId: "local-tif",
+        sourceKind: "local_raster",
+        bbox: [110, 30, 111, 31],
+        previewDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+        visible: true,
+        opacity: 0.85,
+        pinned: false,
+      },
+      "manual",
+    );
+    pushGeeMapLayer(
+      {
+        id: "cloud-gee-1",
+        title: "Cloud NDVI",
+        datasetId: "COPERNICUS/S2",
+        sourceKind: "gee",
+        bbox: [110, 30, 111, 31],
+        tileUrlTemplate: "/mock-gee/{z}/{x}/{y}.png",
+        visible: true,
+        opacity: 0.9,
+        pinned: false,
+      },
+      "manual",
+    );
 
-    // 1) Agent Map: local_raster renders, cloud GEE layer must NOT leak!
+    // 1) Agent Map: renders Agent's own local_raster & cloud GEE layers, while Manual layers must NOT leak!
     const agentGlobe = fakeRuntime();
     const agentView = render(
       <WorkbenchMap
@@ -1755,16 +1789,25 @@ test("Local raster previewDataUrl renders in Agent Map without leaking cloud GEE
         globeImageLoader={fakeImageLoader}
       />,
     );
-    await waitFor(() =>
+    await waitFor(() => {
       assert.ok(
-        [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
-        "local_raster previewDataUrl must render in Agent Map",
-      ),
-    );
+        [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-agent-1-")),
+        "Agent local_raster previewDataUrl must render in Agent Map",
+      );
+      assert.ok(
+        agentGlobe.sources.has("globe-gee-raster-agent-cloud-gee-1"),
+        "Agent workspace-scoped cloud GEE layer must render in Agent Map",
+      );
+    });
     assert.equal(
       agentGlobe.sources.has("globe-gee-raster-cloud-gee-1"),
       false,
-      "cloud GEE layers must NOT leak into Agent Map",
+      "Manual cloud GEE layers must NOT leak into Agent Map",
+    );
+    assert.equal(
+      [...agentGlobe.sources.keys()].some((id) => id.startsWith("globe-image-gee-preview-local-tif-1-")),
+      false,
+      "Manual local_raster layers must NOT leak into Agent Map",
     );
     agentView.unmount();
 

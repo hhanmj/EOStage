@@ -17,10 +17,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use insar_agent::web::{
-    decode_html_entities, extract_html_title, generate_web_nonce, html_to_markdown,
-    parse_and_validate_http_url, resolve_and_validate_socket_addr, truncate_web_text,
-    wrap_untrusted_web_content, ParsedHttpUrl, SsrfPolicy, WebPolicyError, WEB_FETCH_MAX_BYTES,
-    WEB_FETCH_MAX_CHARS, WEB_FETCH_MAX_REDIRECTS, WEB_HTTP_TIMEOUT_SECS, WEB_SEARCH_CACHE_TTL_SECS,
+    classify_web_domain_quality, decode_html_entities, extract_html_title,
+    extract_relevance_tokens, generate_web_nonce, html_to_markdown, parse_and_validate_http_url,
+    resolve_and_validate_socket_addr, truncate_web_text, wrap_untrusted_web_content, ParsedHttpUrl,
+    SsrfPolicy, WebDomainQuality, WebPolicyError, WEB_FETCH_MAX_BYTES, WEB_FETCH_MAX_CHARS,
+    WEB_FETCH_MAX_REDIRECTS, WEB_HTTP_TIMEOUT_SECS, WEB_SEARCH_CACHE_TTL_SECS,
     WEB_SEARCH_MAX_RESULTS,
 };
 use insar_core::ProxyPolicy;
@@ -1578,6 +1579,70 @@ fn format_query_with_focus(query: &str, focus: &str) -> String {
     }
 }
 
+/// Filters out low-signal content-farm / scraper spam when higher-signal results exist
+/// and ranks authoritative documentation/scientific domains ahead of secondary aggregators.
+pub(crate) fn filter_and_rank_search_results(
+    items: Vec<SearchResultEntry>,
+    query: &str,
+    max_results: usize,
+) -> Vec<SearchResultEntry> {
+    if items.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let mut deduped: Vec<SearchResultEntry> = Vec::with_capacity(items.len());
+    let mut seen_urls = std::collections::BTreeSet::new();
+    for item in items {
+        let key = item
+            .url
+            .split('#')
+            .next()
+            .unwrap_or(&item.url)
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if !key.is_empty() && seen_urls.insert(key) {
+            deduped.push(item);
+        }
+    }
+
+    let query_tokens = extract_relevance_tokens(query);
+    let mut scored: Vec<(usize, WebDomainQuality, usize, SearchResultEntry)> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let quality = classify_web_domain_quality(&item.url);
+            let item_tokens = extract_relevance_tokens(&format!(
+                "{} {} {}",
+                item.title, item.snippet, item.domain
+            ));
+            let overlap = if query_tokens.is_empty() {
+                1
+            } else {
+                query_tokens.intersection(&item_tokens).count()
+            };
+            (idx, quality, overlap, item)
+        })
+        .collect();
+
+    let has_non_spam = scored
+        .iter()
+        .any(|(_, q, _, _)| *q != WebDomainQuality::LowSignalSpam);
+    if has_non_spam {
+        scored.retain(|(_, q, _, _)| *q != WebDomainQuality::LowSignalSpam);
+    }
+
+    scored.sort_by(|a, b| {
+        let a_has_match = a.2 > 0;
+        let b_has_match = b.2 > 0;
+        b_has_match
+            .cmp(&a_has_match)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    scored.truncate(max_results);
+    scored.into_iter().map(|(_, _, _, item)| item).collect()
+}
+
 pub(crate) struct SearchRequest<'a> {
     pub settings: &'a WebSearchSettings,
     pub query: &'a str,
@@ -1713,9 +1778,10 @@ pub(crate) fn run_search_with_endpoints_tracked(
                     attempt_errors.push("searxng: endpoint URL not configured".to_owned());
                     return None;
                 }
+                let candidate_max = (effective_max * 2).clamp(effective_max, 16);
                 search_searxng(
                     &effective_query,
-                    effective_max,
+                    candidate_max,
                     &settings.searxng_url,
                     settings.allow_local_searxng,
                     proxy_policy,
@@ -1723,36 +1789,50 @@ pub(crate) fn run_search_with_endpoints_tracked(
                     remote_contacted,
                 )
             }
-            "duckduckgo" => search_duckduckgo(
-                &effective_query,
-                effective_max,
-                &endpoints.duckduckgo_url,
-                proxy_policy,
-                allow_private_test,
-                remote_contacted,
-            ),
-            "bing" => search_bing_rss(
-                &effective_query,
-                effective_max,
-                &endpoints.bing_rss_url,
-                proxy_policy,
-                allow_private_test,
-                remote_contacted,
-            ),
+            "duckduckgo" => {
+                let candidate_max = (effective_max * 2).clamp(effective_max, 16);
+                search_duckduckgo(
+                    &effective_query,
+                    candidate_max,
+                    &endpoints.duckduckgo_url,
+                    proxy_policy,
+                    allow_private_test,
+                    remote_contacted,
+                )
+            }
+            "bing" => {
+                let candidate_max = (effective_max * 2).clamp(effective_max, 16);
+                search_bing_rss(
+                    &effective_query,
+                    candidate_max,
+                    &endpoints.bing_rss_url,
+                    proxy_policy,
+                    allow_private_test,
+                    remote_contacted,
+                )
+            }
             other => {
                 attempt_errors.push(format!("unknown provider {other}"));
                 return None;
             }
         };
         match res {
-            Ok(results) => Some(SearchExecutionOutcome {
-                ok: true,
-                provider: provider_name.to_owned(),
-                query: trimmed_query.to_owned(),
-                focus: effective_focus.clone(),
-                cached: false,
-                results,
-            }),
+            Ok(results) => {
+                let filtered =
+                    filter_and_rank_search_results(results, trimmed_query, effective_max);
+                if filtered.is_empty() {
+                    attempt_errors.push(format!("{provider_name}: 0 quality results"));
+                    return None;
+                }
+                Some(SearchExecutionOutcome {
+                    ok: true,
+                    provider: provider_name.to_owned(),
+                    query: trimmed_query.to_owned(),
+                    focus: effective_focus.clone(),
+                    cached: false,
+                    results: filtered,
+                })
+            }
             Err(err) => {
                 attempt_errors.push(err);
                 None
@@ -3051,5 +3131,61 @@ mod tests {
         let bing_entries = parse_bing_rss(&bing_xml, 8, false);
         assert_eq!(bing_entries.len(), 1);
         assert_eq!(bing_entries[0].domain, "mintpy.readthedocs.io");
+    }
+
+    #[test]
+    fn search_pollution_filter_excludes_content_farms_and_ranks_authoritative_docs_first() {
+        let mk_entry = |host: &str, slug: &str, title: &str, snippet: &str| {
+            let proto = "https";
+            SearchResultEntry {
+                url: format!("{proto}://{host}/{slug}"),
+                domain: host.to_owned(),
+                title: title.to_owned(),
+                snippet: snippet.to_owned(),
+                provider: "bing".to_owned(),
+            }
+        };
+        let raw = vec![
+            mk_entry(
+                "wenku.baidu.com",
+                "view-999",
+                "NISAR 卫星参数下载 VIP 文档",
+                "NISAR L-band SAR",
+            ),
+            mk_entry(
+                "www.sohu.com",
+                "a-12345",
+                "搜狐转载 Windows 资源管理器技巧",
+                "无关内容",
+            ),
+            mk_entry(
+                "blog.csdn.net",
+                "details-888",
+                "CSDN 转载 NISAR 简介",
+                "NISAR L-band SAR orbit",
+            ),
+            mk_entry(
+                "nisar.jpl.nasa.gov",
+                "quick-facts",
+                "NISAR Quick Facts - NASA JPL",
+                "Official NISAR L-band SAR orbit parameters",
+            ),
+            mk_entry(
+                "mintpy.readthedocs.io",
+                "latest",
+                "MintPy Documentation",
+                "NISAR and Sentinel-1 time-series InSAR",
+            ),
+        ];
+
+        let filtered = filter_and_rank_search_results(raw, "NISAR L-band SAR orbit", 5);
+        assert_eq!(
+            filtered.len(),
+            3,
+            "wenku.baidu.com and sohu.com must be excluded"
+        );
+        assert_eq!(filtered[0].domain, "nisar.jpl.nasa.gov");
+        assert_eq!(filtered[1].domain, "mintpy.readthedocs.io");
+        assert_eq!(filtered[2].domain, "blog.csdn.net");
     }
 }

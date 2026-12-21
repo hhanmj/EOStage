@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { Check, Globe, KeyRound, RefreshCw, ShieldAlert } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Check, ChevronDown, Globe, KeyRound, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useI18n } from "@/i18n";
 import { explainErrorCode, explainMessageKey } from "@/shell/api/errorExplanations";
@@ -58,11 +58,25 @@ function formatWebSearchError(err: unknown, fallback: string): string {
   return fallback;
 }
 
+function validateSearxngUrlSyntax(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (!/^https?:\/\/\S+$/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function AgentWebSearchSettingsTab() {
   const { t } = useI18n();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [searxngUrlError, setSearxngUrlError] = useState<string | null>(null);
   const [settings, setSettings] = useState<AgentWebSearchSettingsView>({
     enabled: true,
     provider: "auto",
@@ -109,11 +123,20 @@ export function AgentWebSearchSettingsTab() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [t]);
 
   const activeByokTarget: ByokProvider = isByokProvider(settings.provider)
     ? settings.provider
     : editingKeyProvider;
+
+  const configuredCredentialCount = useMemo(() => {
+    let count = 0;
+    for (const p of BYOK_PROVIDERS) {
+      if (settings.api_keys_ready[p]) count += 1;
+    }
+    if (settings.searxng_url.trim().length > 0) count += 1;
+    return count;
+  }, [settings.api_keys_ready, settings.searxng_url]);
 
   const persistSettings = useCallback(
     async (
@@ -122,6 +145,13 @@ export function AgentWebSearchSettingsTab() {
       nextCleared: Partial<Record<ByokProvider, boolean>>,
       announceSaved = true
     ): Promise<boolean> => {
+      if (!validateSearxngUrlSyntax(nextView.searxng_url)) {
+        const invalidMsg = t("settings.webSearch.searxngUrlInvalid");
+        setSearxngUrlError(invalidMsg);
+        setStatusMessage({ tone: "error", text: invalidMsg });
+        return false;
+      }
+      setSearxngUrlError(null);
       setSaving(true);
       try {
         const apiKeysPayload: Record<string, string | null> = {};
@@ -191,6 +221,14 @@ export function AgentWebSearchSettingsTab() {
     await persistSettings(settings, nextDrafts, nextCleared, true);
   };
 
+  const handleSearxngBlur = () => {
+    if (!validateSearxngUrlSyntax(settings.searxng_url)) {
+      setSearxngUrlError(t("settings.webSearch.searxngUrlInvalid"));
+    } else {
+      setSearxngUrlError(null);
+    }
+  };
+
   const handleTestConnection = async () => {
     setTesting(true);
     setStatusMessage(null);
@@ -231,6 +269,10 @@ export function AgentWebSearchSettingsTab() {
   };
 
   const keyReady = settings.api_keys_ready[activeByokTarget];
+  const showByokCard =
+    isByokProvider(settings.provider) || (settings.provider === "auto" && advancedOpen);
+  const showSearxngCard =
+    settings.provider === "searxng" || (settings.provider === "auto" && advancedOpen);
 
   return (
     <div className="eo-settings-layout" data-testid="web-search-settings-tab">
@@ -242,10 +284,10 @@ export function AgentWebSearchSettingsTab() {
           <span
             data-testid="web-search-enabled-badge"
             className={cn(
-              "inline-flex items-center gap-1 rounded-sp-sm border px-2 py-1 text-xs",
+              "inline-flex items-center gap-1 rounded-full border border-sp-line px-2 py-1 text-xs",
               settings.enabled
-                ? "border-sp-line bg-sp-surface text-sp-text"
-                : "border-sp-line bg-sp-canvas text-sp-text-muted"
+                ? "bg-sp-surface text-sp-text"
+                : "bg-sp-canvas text-sp-text-muted"
             )}
           >
             <Globe className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -258,7 +300,7 @@ export function AgentWebSearchSettingsTab() {
             </span>
           </span>
         </div>
-        <p className="mt-1 text-xs text-sp-text-secondary">
+        <p className="mt-1 text-[13px] text-sp-text-secondary">
           {t("settings.webSearch.description")}
         </p>
       </div>
@@ -266,14 +308,14 @@ export function AgentWebSearchSettingsTab() {
       <div className="eo-settings-section">
         <div className="eo-settings-card">
           <div className="eo-settings-card-content">
-            {/* Enable / Disable Toggle */}
+            {/* Row 1: Enable / Disable Switch */}
             <div className="eo-settings-card-row">
               <div className="flex items-center justify-between gap-4">
                 <div className="flex min-w-0 flex-1 flex-col gap-1">
                   <h4 className="text-[14px] font-normal text-sp-text">
                     {t("settings.webSearch.enableLabel")}
                   </h4>
-                  <div className="text-[12.5px] text-sp-text-secondary">
+                  <div className="text-xs text-sp-text-secondary">
                     {t("settings.webSearch.enableHint")}
                   </div>
                 </div>
@@ -285,7 +327,7 @@ export function AgentWebSearchSettingsTab() {
                   disabled={loading || saving}
                   onClick={handleToggleEnabled}
                   className={cn(
-                    "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border border-sp-line transition-colors disabled:opacity-50",
+                    "relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border border-sp-line text-[13px] transition-colors disabled:opacity-50",
                     settings.enabled ? "bg-sp-accent" : "bg-sp-canvas"
                   )}
                 >
@@ -299,14 +341,14 @@ export function AgentWebSearchSettingsTab() {
               </div>
             </div>
 
-            {/* Provider Selector */}
+            {/* Row 2: Provider Selector */}
             <div className="eo-settings-card-row">
               <div className="flex flex-col gap-2">
                 <div className="flex flex-col gap-1">
                   <h4 className="text-[14px] font-normal text-sp-text">
                     {t("settings.webSearch.providerLabel")}
                   </h4>
-                  <div className="text-[12.5px] text-sp-text-secondary">
+                  <div className="text-xs text-sp-text-secondary">
                     {t("settings.webSearch.providerHint")}
                   </div>
                 </div>
@@ -327,13 +369,13 @@ export function AgentWebSearchSettingsTab() {
                         data-active={active}
                         onClick={() => handleSelectProvider(p)}
                         className={cn(
-                          "inline-flex items-center gap-1 rounded-sp-sm border px-3 py-1 text-xs cursor-pointer transition-colors",
+                          "inline-flex items-center gap-1 rounded-sp-sm border px-3 py-1 text-[13px] cursor-pointer transition-colors",
                           active
-                            ? "border-sp-accent bg-sp-surface text-sp-text"
-                            : "border-sp-line bg-sp-canvas text-sp-text-secondary hover:text-sp-text"
+                            ? "border-sp-accent bg-sp-surface font-semibold text-sp-text"
+                            : "border-sp-line bg-sp-canvas font-normal text-sp-text-secondary hover:text-sp-text"
                         )}
                       >
-                        {active && <Check className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                        {active && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                         <span>{t(`settings.webSearch.providers.${p}`)}</span>
                       </button>
                     );
@@ -342,8 +384,41 @@ export function AgentWebSearchSettingsTab() {
               </div>
             </div>
 
-            {/* BYOK API Key Management */}
-            {settings.provider !== "searxng" && (
+            {/* Progressive Disclosure Header in Auto Mode */}
+            {settings.provider === "auto" && (
+              <div className="eo-settings-card-row">
+                <button
+                  type="button"
+                  data-testid="web-search-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-3 text-left text-[13px] text-sp-text cursor-pointer"
+                >
+                  <span className="font-normal text-sp-text">
+                    {t("settings.webSearch.advancedTitle")}
+                  </span>
+                  <span className="inline-flex items-center gap-2 text-xs text-sp-text-secondary">
+                    <span>
+                      {configuredCredentialCount > 0
+                        ? t("settings.webSearch.advancedSummaryConfigured", {
+                            count: String(configuredCredentialCount),
+                          })
+                        : t("settings.webSearch.advancedSummaryDefault")}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        "h-4 w-4 text-sp-text-muted transition-transform duration-fast ease-sp",
+                        advancedOpen && "rotate-180"
+                      )}
+                      aria-hidden="true"
+                    />
+                  </span>
+                </button>
+              </div>
+            )}
+
+            {/* BYOK API Key Input (shown when BYOK provider selected or Advanced opened in Auto) */}
+            {showByokCard && (
               <div className="eo-settings-card-row">
                 <div className="flex flex-col gap-2">
                   <div className="flex items-center justify-between gap-2">
@@ -377,7 +452,7 @@ export function AgentWebSearchSettingsTab() {
                           data-active={activeByokTarget === p}
                           aria-pressed={activeByokTarget === p}
                           onClick={() => setEditingKeyProvider(p)}
-                          className="eo-segmented-pill h-[26px] px-3 text-xs cursor-pointer"
+                          className="eo-segmented-pill h-[28px] px-3 text-[13px] cursor-pointer"
                         >
                           <span>
                             {t(`settings.webSearch.providers.${p}`)}
@@ -400,7 +475,7 @@ export function AgentWebSearchSettingsTab() {
                         setKeyDrafts((prev) => ({ ...prev, [activeByokTarget]: val }));
                       }}
                       placeholder={t("settings.webSearch.apiKeyPlaceholder")}
-                      className="flex-1 min-w-0 rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:outline-none focus:border-sp-accent"
+                      className="eo-settings-input flex-1 min-w-0 text-[13px]"
                     />
                     {keyReady && (
                       <button
@@ -408,7 +483,7 @@ export function AgentWebSearchSettingsTab() {
                         data-testid="web-search-clear-key-btn"
                         disabled={saving}
                         onClick={() => void handleClearActiveKey()}
-                        className="eo-settings-btn-secondary shrink-0 disabled:opacity-50"
+                        className="eo-settings-btn-secondary shrink-0 text-[13px] disabled:opacity-50"
                       >
                         {t("settings.webSearch.clearKeyButton")}
                       </button>
@@ -418,8 +493,8 @@ export function AgentWebSearchSettingsTab() {
               </div>
             )}
 
-            {/* SearXNG Configuration */}
-            {(settings.provider === "searxng" || settings.provider === "auto") && (
+            {/* SearXNG Endpoint Configuration (shown when SearXNG selected or Advanced opened in Auto) */}
+            {showSearxngCard && (
               <div className="eo-settings-card-row">
                 <div className="flex flex-col gap-2">
                   <h4 className="text-[14px] font-normal text-sp-text">
@@ -428,14 +503,31 @@ export function AgentWebSearchSettingsTab() {
                   <input
                     type="url"
                     data-testid="web-search-searxng-url-input"
+                    aria-invalid={Boolean(searxngUrlError)}
                     value={settings.searxng_url}
-                    onChange={(e) =>
-                      setSettings((prev) => ({ ...prev, searxng_url: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSettings((prev) => ({ ...prev, searxng_url: val }));
+                      if (searxngUrlError && validateSearxngUrlSyntax(val)) {
+                        setSearxngUrlError(null);
+                      }
+                    }}
+                    onBlur={handleSearxngBlur}
                     placeholder={t("settings.webSearch.searxngUrlPlaceholder")}
-                    className="w-full rounded-sp-sm border border-sp-line bg-sp-canvas px-3 py-2 text-xs text-sp-text placeholder:text-sp-text-muted focus:outline-none focus:border-sp-accent"
+                    className={cn(
+                      "eo-settings-input w-full text-[13px]",
+                      searxngUrlError && "border-sp-danger-text"
+                    )}
                   />
-                  <label className="flex items-start gap-2 pt-1 cursor-pointer">
+                  {searxngUrlError && (
+                    <span
+                      data-testid="web-search-searxng-url-error"
+                      className="text-xs text-sp-danger-text"
+                    >
+                      {searxngUrlError}
+                    </span>
+                  )}
+                  <label className="flex w-full items-start gap-2 rounded-sp-sm py-1 text-[13px] cursor-pointer select-none">
                     <input
                       type="checkbox"
                       data-testid="web-search-allow-local-searxng"
@@ -446,15 +538,14 @@ export function AgentWebSearchSettingsTab() {
                           allow_local_searxng: e.target.checked,
                         }))
                       }
-                      className="mt-1 shrink-0"
+                      className="mt-1 shrink-0 text-[13px]"
                     />
-                    <span className="flex flex-col gap-1 text-xs">
-                      <span className="text-sp-text">
+                    <span className="flex flex-col gap-1">
+                      <span className="text-[13px] text-sp-text">
                         {t("settings.webSearch.allowLocalSearxngLabel")}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-sp-text-secondary">
-                        <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span>{t("settings.webSearch.allowLocalSearxngHint")}</span>
+                      <span className="text-xs text-sp-text-secondary">
+                        {t("settings.webSearch.allowLocalSearxngHint")}
                       </span>
                     </span>
                   </label>
@@ -471,7 +562,7 @@ export function AgentWebSearchSettingsTab() {
                     data-testid="web-search-test-btn"
                     disabled={loading || saving || testing}
                     onClick={() => void handleTestConnection()}
-                    className="eo-settings-btn-secondary inline-flex items-center gap-2 disabled:opacity-50"
+                    className="eo-settings-btn-secondary inline-flex items-center gap-2 text-[13px] disabled:opacity-50"
                   >
                     <RefreshCw
                       className={cn("h-3.5 w-3.5 shrink-0", testing && "animate-spin")}
@@ -491,19 +582,18 @@ export function AgentWebSearchSettingsTab() {
                     data-testid="web-search-save-btn"
                     disabled={loading || saving}
                     onClick={() => void persistSettings(settings, keyDrafts, clearedKeys, true)}
-                    className="eo-settings-btn-primary disabled:opacity-50"
+                    className="eo-settings-btn-primary text-[13px] disabled:opacity-50"
                   >
                     {t("settings.webSearch.saveKeyButton")}
                   </button>
                 </div>
 
-                {/* Fixed min-height slot prevents layout shift on feedback updates */}
-                <div
-                  data-testid="web-search-status-banner"
-                  role="status"
-                  className="min-h-[28px] flex items-center text-xs"
-                >
-                  {statusMessage && (
+                {statusMessage && (
+                  <div
+                    data-testid="web-search-status-banner"
+                    role="status"
+                    className="flex items-center text-xs"
+                  >
                     <span
                       className={cn(
                         "rounded-sp-sm border border-sp-line px-2 py-1",
@@ -514,8 +604,8 @@ export function AgentWebSearchSettingsTab() {
                     >
                       {statusMessage.text}
                     </span>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>

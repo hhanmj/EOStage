@@ -27,6 +27,8 @@ pub const WEB_SEARCH_MAX_RESULTS: usize = 8;
 pub const WEB_SEARCH_CACHE_TTL_SECS: u64 = 15 * 60;
 /// Maximum entries recorded in a single turn's `SourceLedger`.
 pub const SOURCE_LEDGER_MAX_ENTRIES: usize = 64;
+/// Maximum fallback sources surfaced when an answer neither cites `[S#]` nor reads via `web_fetch`.
+pub const SOURCE_LEDGER_FALLBACK_MAX: usize = 3;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1378,20 +1380,408 @@ impl SourceLedger {
         self.entries.clone()
     }
 
-    /// Projects ledger entries for the final answer, annotating which sources were
-    /// explicitly cited via `[S1]` or full URL in `answer_text`.
-    pub fn project_for_answer(&self, answer_text: &str) -> Vec<VerifiedWebSource> {
+    /// Projects only the ledger entries matching `source_ids` (in ledger registration order).
+    pub fn sources_by_ids(&self, source_ids: &[String]) -> Vec<VerifiedWebSource> {
+        if source_ids.is_empty() {
+            return Vec::new();
+        }
         self.entries
+            .iter()
+            .filter(|entry| {
+                source_ids
+                    .iter()
+                    .any(|id| entry.source_id.eq_ignore_ascii_case(id.trim()))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Projects ledger entries for the final answer:
+    /// - Annotates `cited = true` when cited via `[S1]`, compound `[S1, S7]` / `[S2-S4]`,
+    ///   canonical URL, or explicit non-generic domain mention in `answer_text`.
+    /// - Surfaces ONLY sources that were actually read (`fetched == true`) or cited (`cited == true`).
+    /// - Falls back to at most `SOURCE_LEDGER_FALLBACK_MAX` (3) top relevant non-spam sources
+    ///   only when zero sources were read or cited and the answer shares lexical overlap.
+    pub fn project_for_answer(&self, answer_text: &str) -> Vec<VerifiedWebSource> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
+        let cited_ids = extract_cited_source_ids(answer_text);
+        let annotated: Vec<VerifiedWebSource> = self
+            .entries
             .iter()
             .map(|entry| {
                 let mut projected = entry.clone();
-                let bracket_id = format!("[{}]", entry.source_id);
+                let url_key = url_dedup_key(&entry.url);
+                let url_mentioned = !entry.url.is_empty()
+                    && (answer_text.contains(&entry.url)
+                        || (!url_key.is_empty() && answer_text.contains(&url_key)));
+                let domain_mentioned = classify_web_domain_quality(&entry.url)
+                    != WebDomainQuality::LowSignalSpam
+                    && domain_explicitly_referenced(answer_text, &entry.domain);
                 projected.cited =
-                    answer_text.contains(&bracket_id) || answer_text.contains(&entry.url);
+                    cited_ids.contains(&entry.source_id) || url_mentioned || domain_mentioned;
                 projected
             })
+            .collect();
+
+        let read_or_cited: Vec<VerifiedWebSource> = annotated
+            .iter()
+            .filter(|entry| entry.cited || entry.fetched)
+            .cloned()
+            .collect();
+        if !read_or_cited.is_empty() {
+            return read_or_cited;
+        }
+
+        if answer_text.trim().is_empty() {
+            return Vec::new();
+        }
+
+        let answer_tokens = extract_relevance_tokens(answer_text);
+        let mut candidates: Vec<(usize, WebDomainQuality, usize, VerifiedWebSource)> = annotated
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let quality = classify_web_domain_quality(&entry.url);
+                if quality == WebDomainQuality::LowSignalSpam {
+                    return None;
+                }
+                let overlap = score_source_overlap(&entry, &answer_tokens);
+                Some((idx, quality, overlap, entry))
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let any_overlap = candidates.iter().any(|(_, _, overlap, _)| *overlap > 0);
+        if any_overlap {
+            candidates.retain(|(_, _, overlap, _)| *overlap > 0);
+        }
+        let has_high_tier = candidates.iter().any(|(_, q, _, _)| {
+            matches!(
+                q,
+                WebDomainQuality::Authoritative | WebDomainQuality::Standard
+            )
+        });
+        if has_high_tier {
+            candidates.retain(|(_, q, _, _)| *q != WebDomainQuality::DemotedAggregator);
+        }
+
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        candidates.truncate(SOURCE_LEDGER_FALLBACK_MAX);
+        candidates.sort_by_key(|(idx, _, _, _)| *idx);
+        candidates
+            .into_iter()
+            .map(|(_, _, _, entry)| entry)
             .collect()
     }
+}
+
+/// Quality tier used by search ranking and `SourceLedger` pollution filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WebDomainQuality {
+    /// Low-signal scraper, doc-paywall farm, Q&A spam, or portal clickbait.
+    LowSignalSpam = 0,
+    /// Secondary UGC blog aggregator or generic encyclopedia; demoted behind primary docs.
+    DemotedAggregator = 1,
+    /// Standard public domain.
+    Standard = 2,
+    /// Primary scientific, governmental, academic, or official documentation domain.
+    Authoritative = 3,
+}
+
+pub fn is_low_signal_content_farm_domain(domain_or_url: &str) -> bool {
+    classify_web_domain_quality(domain_or_url) == WebDomainQuality::LowSignalSpam
+}
+
+pub fn classify_web_domain_quality(domain_or_url: &str) -> WebDomainQuality {
+    let trimmed = domain_or_url.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return WebDomainQuality::Standard;
+    }
+    let scheme_sep = [':', '/', '/'].iter().collect::<String>();
+    let without_scheme = trimmed
+        .split_once(&scheme_sep)
+        .map(|(_, rest)| rest)
+        .unwrap_or(&trimmed);
+    let authority = match without_scheme.find(['/', '?', '#']) {
+        Some(idx) => &without_scheme[..idx],
+        None => without_scheme,
+    };
+    let host_only = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .trim_end_matches('.')
+        .trim_start_matches("www.");
+    if host_only.is_empty() {
+        return WebDomainQuality::Standard;
+    }
+    let labels: Vec<&str> = host_only.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.len() < 2 {
+        return WebDomainQuality::Standard;
+    }
+
+    const LOW_SIGNAL_SUFFIXES: &[&[&str]] = &[
+        &["wenku", "baidu", "com"],
+        &["jingyan", "baidu", "com"],
+        &["zhidao", "baidu", "com"],
+        &["baijiahao", "baidu", "com"],
+        &["tieba", "baidu", "com"],
+        &["360doc", "com"],
+        &["docin", "com"],
+        &["doc88", "com"],
+        &["renrendoc", "com"],
+        &["book118", "com"],
+        &["download", "csdn", "net"],
+        &["sohu", "com"],
+        &["163", "com"],
+        &["toutiao", "com"],
+    ];
+    if LOW_SIGNAL_SUFFIXES.iter().any(|pat| labels.ends_with(pat)) {
+        return WebDomainQuality::LowSignalSpam;
+    }
+
+    const DEMOTED_AGGREGATOR_SUFFIXES: &[&[&str]] = &[
+        &["csdn", "net"],
+        &["baike", "baidu", "com"],
+        &["jb51", "net"],
+        &["51cto", "com"],
+    ];
+    if DEMOTED_AGGREGATOR_SUFFIXES
+        .iter()
+        .any(|pat| labels.ends_with(pat))
+    {
+        return WebDomainQuality::DemotedAggregator;
+    }
+
+    let last = *labels.last().unwrap_or(&"");
+    let second_last = labels
+        .get(labels.len().saturating_sub(2))
+        .copied()
+        .unwrap_or("");
+    if matches!(last, "gov" | "edu" | "int") || matches!(second_last, "gov" | "edu" | "ac") {
+        return WebDomainQuality::Authoritative;
+    }
+
+    const AUTHORITATIVE_SUFFIXES: &[&[&str]] = &[
+        &["copernicus", "eu"],
+        &["copernicus", "org"],
+        &["earthengine", "google", "com"],
+        &["developers", "google", "com"],
+        &["planetarycomputer", "microsoft", "com"],
+        &["arxiv", "org"],
+        &["doi", "org"],
+        &["nature", "com"],
+        &["science", "org"],
+        &["sciencedirect", "com"],
+        &["springer", "com"],
+        &["wiley", "com"],
+        &["ieee", "org"],
+        &["mdpi", "com"],
+        &["agu", "org"],
+        &["readthedocs", "io"],
+        &["readthedocs", "org"],
+        &["docs", "rs"],
+        &["crates", "io"],
+        &["github", "com"],
+        &["github", "io"],
+        &["gitlab", "com"],
+        &["gdal", "org"],
+        &["osgeo", "org"],
+        &["qgis", "org"],
+        &["proj", "org"],
+        &["geopandas", "org"],
+        &["xarray", "dev"],
+        &["scipy", "org"],
+        &["numpy", "org"],
+        &["stacspec", "org"],
+        &["stacindex", "org"],
+    ];
+    if AUTHORITATIVE_SUFFIXES
+        .iter()
+        .any(|pat| labels.ends_with(pat))
+    {
+        return WebDomainQuality::Authoritative;
+    }
+
+    WebDomainQuality::Standard
+}
+
+/// Extracts canonical `S<n>` source IDs from `[S1]`, `[S1, S7]`, `[S1、S7]`, and `[S2-S4]`.
+pub fn extract_cited_source_ids(answer_text: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut rest = answer_text;
+    while let Some(open_idx) = rest.find('[') {
+        let after_open = &rest[open_idx + 1..];
+        let Some(close_idx) = after_open.find(']') else {
+            break;
+        };
+        if let Some(nested_open) = after_open[..close_idx].find('[') {
+            rest = &after_open[nested_open..];
+            continue;
+        }
+        let group = after_open[..close_idx].trim();
+        rest = &after_open[close_idx + 1..];
+        if group.is_empty() || group.len() > 64 {
+            continue;
+        }
+        for part in group
+            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | '、' | ';' | '；' | '/'))
+        {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some((lhs, rhs)) = token
+                .split_once('-')
+                .or_else(|| token.split_once('~'))
+                .or_else(|| token.split_once('–'))
+            {
+                if let (Some(a), Some(b)) = (parse_s_id_num(lhs), parse_s_id_or_bare_num(rhs)) {
+                    if a >= 1 && b >= a && (b - a) <= 16 {
+                        for n in a..=b {
+                            out.insert(format!("S{n}"));
+                        }
+                    }
+                }
+            } else if let Some(n) = parse_s_id_num(token) {
+                if n >= 1 {
+                    out.insert(format!("S{n}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_s_id_num(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let digits = trimmed
+        .strip_prefix('S')
+        .or_else(|| trimmed.strip_prefix('s'))?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn parse_s_id_or_bare_num(raw: &str) -> Option<u32> {
+    if let Some(n) = parse_s_id_num(raw) {
+        return Some(n);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 3 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u32>().ok()
+}
+
+fn domain_explicitly_referenced(answer_text: &str, domain: &str) -> bool {
+    let clean_domain = domain
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if clean_domain.len() < 6 || !clean_domain.contains('.') {
+        return false;
+    }
+    let lower = answer_text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = clean_domain.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(&clean_domain) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let left_ok =
+            pos == 0 || (!bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'-');
+        let right_ok = end >= bytes.len()
+            || (!bytes[end].is_ascii_alphanumeric() && !matches!(bytes[end], b'-' | b'.'));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + needle.len();
+    }
+    false
+}
+
+pub fn extract_relevance_tokens(text: &str) -> std::collections::BTreeSet<String> {
+    let mut tokens = std::collections::BTreeSet::new();
+    let mut ascii_buf = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |buf: &mut String, out: &mut std::collections::BTreeSet<String>| {
+        if buf.len() >= 3 {
+            let lower = buf.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "the"
+                    | "and"
+                    | "for"
+                    | "with"
+                    | "from"
+                    | "that"
+                    | "this"
+                    | "are"
+                    | "was"
+                    | "http"
+                    | "https"
+                    | "www"
+                    | "com"
+                    | "org"
+                    | "net"
+            ) {
+                out.insert(lower);
+            }
+        }
+        buf.clear();
+    };
+    let flush_cjk = |run: &mut Vec<char>, out: &mut std::collections::BTreeSet<String>| {
+        if run.len() >= 2 {
+            for pair in run.windows(2) {
+                let mut s = String::with_capacity(6);
+                s.push(pair[0]);
+                s.push(pair[1]);
+                out.insert(s);
+            }
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            ascii_buf.push(ch);
+        } else if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            cjk_run.push(ch);
+        } else {
+            flush_ascii(&mut ascii_buf, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii_buf, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
+    tokens
+}
+
+fn score_source_overlap(
+    entry: &VerifiedWebSource,
+    target_tokens: &std::collections::BTreeSet<String>,
+) -> usize {
+    if target_tokens.is_empty() {
+        return 0;
+    }
+    let combined = format!("{} {} {}", entry.title, entry.snippet, entry.domain);
+    let src_tokens = extract_relevance_tokens(&combined);
+    target_tokens.intersection(&src_tokens).count()
 }
 
 fn url_dedup_key(raw: &str) -> String {
@@ -1805,10 +2195,120 @@ mod tests {
             Some("https://asf.alaska.edu/datasets/sar/")
         );
 
+        // Only read (`fetched == true`) or cited (`cited == true`) sources surface; unread uncited S2 is omitted.
         let projected = ledger.project_for_answer("See details in [S1].");
-        assert_eq!(projected.len(), 2);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].source_id, "S1");
         assert!(projected[0].cited);
-        assert!(!projected[1].cited);
+        assert!(projected[0].fetched);
+    }
+
+    #[test]
+    fn source_ledger_filters_20_raw_snippets_and_content_farms_cleanly() {
+        let mk_url = |labels: &[&str], slug: &str| {
+            let proto = "https";
+            let host = labels.join(".");
+            format!("{proto}://{host}/{slug}")
+        };
+        let mut ledger = SourceLedger::new();
+        let noisy_hosts: &[&[&str]] = &[
+            &["wenku", "baidu", "com"],
+            &["jingyan", "baidu", "com"],
+            &["www", "sohu", "com"],
+            &["baijiahao", "baidu", "com"],
+            &["www", "163", "com"],
+            &["360doc", "com"],
+            &["doc88", "com"],
+            &["blog", "csdn", "net"],
+            &["baike", "baidu", "com"],
+        ];
+        for i in 0..18 {
+            let host = noisy_hosts[i % noisy_hosts.len()];
+            let u = mk_url(host, &format!("post-{i}"));
+            ledger.record_source(
+                &u,
+                &format!("Unrelated Windows Explorer Post {i}"),
+                "Clickbait aggregator content",
+                "duckduckgo",
+                false,
+            );
+        }
+        let s19 = ledger
+            .record_source(
+                &mk_url(&["nisar", "jpl", "nasa", "gov"], "quick-facts"),
+                "NISAR Quick Facts",
+                "12-day exact repeat L-band and S-band SAR orbit.",
+                "web_fetch",
+                true,
+            )
+            .unwrap();
+        let s20 = ledger
+            .record_source(
+                &mk_url(&["asf", "alaska", "edu"], "datasets"),
+                "ASF NISAR Data Products",
+                "RSLC, GSLC, GUNW, GOFF product specifications.",
+                "duckduckgo",
+                false,
+            )
+            .unwrap();
+        assert_eq!(s19, "S19");
+        assert_eq!(s20, "S20");
+        assert_eq!(ledger.len(), 20);
+
+        // Compound bracket citation `[S19, S20]` keeps ONLY S19 & S20, dropping all 18 unread links.
+        let projected = ledger.project_for_answer(
+            "NISAR adopts a 12-day repeat cycle and RSLC/GUNW products [S19, S20].",
+        );
+        assert_eq!(projected.len(), 2);
+        assert_eq!(projected[0].source_id, "S19");
+        assert!(projected[0].cited);
+        assert!(projected[0].fetched);
+        assert_eq!(projected[1].source_id, "S20");
+        assert!(projected[1].cited);
+        assert!(!projected[1].fetched);
+
+        // Fallback mode (zero fetched, zero [S#] citations): caps at <= 3 and excludes content farms!
+        let mut fallback_ledger = SourceLedger::new();
+        for (host, slug) in [
+            (&["wenku", "baidu", "com"][..], "v1"),
+            (&["jingyan", "baidu", "com"][..], "v2"),
+            (&["www", "sohu", "com"][..], "v3"),
+            (&["blog", "csdn", "net"][..], "v4"),
+        ] {
+            fallback_ledger.record_source(
+                &mk_url(host, slug),
+                "NISAR SAR note",
+                "NISAR orbit",
+                "bing",
+                false,
+            );
+        }
+        for (host, slug) in [
+            (&["nisar", "jpl", "nasa", "gov"][..], "overview"),
+            (&["asf", "alaska", "edu"][..], "nisar"),
+            (&["earthdata", "nasa", "gov"][..], "nisar"),
+            (&["esa", "int"][..], "observing"),
+        ] {
+            fallback_ledger.record_source(
+                &mk_url(host, slug),
+                "NISAR Official SAR Mission",
+                "NISAR L-band orbit",
+                "bing",
+                false,
+            );
+        }
+        let fb = fallback_ledger
+            .project_for_answer("NISAR L-band SAR orbit overview without bracket tags.");
+        assert!(
+            fb.len() <= 3,
+            "fallback must cap at <= 3 sources, got {}",
+            fb.len()
+        );
+        assert!(fb
+            .iter()
+            .all(|s| !is_low_signal_content_farm_domain(&s.url)));
+        let csdn_host = ["blog", "csdn", "net"].join(".");
+        assert!(fb.iter().all(|s| s.domain != csdn_host));
     }
 
     #[test]

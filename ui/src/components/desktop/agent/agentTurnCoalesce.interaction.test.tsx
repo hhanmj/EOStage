@@ -1036,7 +1036,7 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
   );
 
   await suite.test(
-    "8. 用户显式选择「全部回复」时中间回复逐条可见，但仍不产生重复操作栏（设置真实生效）",
+    "8. 历史遗留 foldedReplies='all' 自动迁移至单树架构：折叠态绝不外泄中间回复与已思考，展开单树可完整查看",
     async () => {
       setWorkStepsPrefs({
         stepDetailMode: "concise",
@@ -1046,18 +1046,26 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       installHistory(buildMultiStepEvents());
       const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
 
-      await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
-      const outlines = await waitFor(() => view.getAllByTestId("agent-assistant-message"));
-      assert.equal(outlines.length, 2, "全部回复模式应逐条展示 2 段中间回复");
-      assert.ok(
-        (view.container.textContent || "").includes("我来读取当前对话工作台里的检索批次信息。"),
-        "全部回复模式应可见第一段中间回复"
+      const toggle = await waitFor(() => view.getByTestId("agent-turn-process-toggle"));
+      assert.equal(
+        view.queryAllByTestId("agent-assistant-message").length,
+        0,
+        "单树折叠态外层绝不能泄漏中间回复气泡"
+      );
+      assert.equal(
+        view.queryAllByTestId("agent-thinking-card").length,
+        0,
+        "单树折叠态外层绝不能泄漏同级 > 已思考 卡片"
       );
       assert.equal(
         view.queryAllByTestId("agent-assistant-turn-actions").length,
         1,
-        "全部回复模式也只能有唯一一个操作栏"
+        "外层只能有唯一一个操作栏"
       );
+
+      fireEvent.click(toggle);
+      const intermediate = await waitFor(() => view.getAllByTestId("agent-intermediate-reply"));
+      assert.equal(intermediate.length, 2, "展开单树后应在树内完整保留 2 段中间说明");
     }
   );
 
@@ -1089,13 +1097,8 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
   );
 
   await suite.test(
-    "10. 混合 message/conclusion 终态在全部回复模式下只保留一份终稿和一份结束控件",
+    "10. 混合 message/conclusion 终态在单树架构下只保留一份终稿和一份结束控件，展开单树可查看中间说明",
     async () => {
-      setWorkStepsPrefs({
-        stepDetailMode: "concise",
-        collapseTiming: "completion",
-        foldedReplies: "all",
-      });
       for (const finalKinds of [["message", "conclusion"], ["conclusion", "message"]] as const) {
         installExportTurn([...finalKinds]);
         const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
@@ -1115,10 +1118,18 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
           1,
           `${finalKinds.join("→")} 只能有一个用量入口`
         );
-        assert.ok(
-          (view.container.textContent || "").includes("我先导出结果表格。") &&
-            (view.container.textContent || "").includes(EXPORT_ADVICE),
-          "全部回复设置仍应展示中间回复"
+        assert.equal(
+          view.queryAllByTestId("agent-thinking-card").length,
+          0,
+          `${finalKinds.join("→")} 折叠态外层不应泄漏任何独立思考头`
+        );
+        fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+        await waitFor(() =>
+          assert.ok(
+            (view.container.textContent || "").includes("我先导出结果表格。") &&
+              (view.container.textContent || "").includes(EXPORT_ADVICE),
+            "展开单树后应能查看中间过渡说明"
+          )
         );
         cleanup();
       }
@@ -1321,13 +1332,8 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
   );
 
   await suite.test(
-    "17. 失败或取消终态保持在先前回复之后作为显示边界",
+    "17. 失败或取消终态保持在工作过程树与先前回复之后作为显示边界，工具前口播不逃逸出工作树",
     async () => {
-      setWorkStepsPrefs({
-        stepDetailMode: "concise",
-        collapseTiming: "completion",
-        foldedReplies: "all",
-      });
       for (const status of ["failed", "cancelled"] as const) {
         const events: AgentStreamEvent[] = [
           ...buildExportTurnEvents(["message"]),
@@ -1346,11 +1352,17 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
         ];
         installExportEvents(events);
         const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
-        const replyNode = await waitFor(() => view.getByText("我先导出结果表格。"));
+        const processBlock = await waitFor(() => view.getByTestId("agent-turn-process-block"));
         const errorCard = await waitFor(() => view.getByTestId("agent-error-card"));
         assert.ok(
+          processBlock.compareDocumentPosition(errorCard) & Node.DOCUMENT_POSITION_FOLLOWING,
+          `${status} 终态不能移动到工作过程树之前`
+        );
+        fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+        const replyNode = await waitFor(() => view.getByText("我先导出结果表格。"));
+        assert.ok(
           replyNode.compareDocumentPosition(errorCard) & Node.DOCUMENT_POSITION_FOLLOWING,
-          `${status} 终态不能移动到先前回复之前`
+          `${status} 终态不能移动到树内先前回复之前`
         );
         cleanup();
       }
@@ -1385,6 +1397,191 @@ test("多步工具调用回合中间回复折入工作过程时间线", async (s
       fireEvent.click(thinkingToggle as HTMLElement);
       await waitFor(() =>
         assert.ok((conclusionCard.textContent || "").includes(thinkingText))
+      );
+    }
+  );
+
+  await suite.test(
+    "19. P1 严格单树架构：多段思考 + 工具前自纠口播 + workspace_sync/goal_manifest 中断事件 + 工具中途报错 100% 严密收纳在单一 TurnWorkProcessTree 内",
+    async () => {
+      const SELF_CORRECTION = "第一轮检索的结果一半是无关内容，现在直接去读官网页面核实。";
+      const FINAL_CLEAN = "根据 NASA JPL 官方核实，NISAR 采用 12 天精确重访周期。";
+      const multiThinkEvents: AgentStreamEvent[] = [
+        {
+          seq: 1,
+          ts: "2026-12-21T00:00:01Z",
+          kind: "message",
+          payload: { run_id: "run-p1-tree", role: "user", text: "核实 NISAR 重访周期", context: null },
+        },
+        {
+          seq: 2,
+          ts: "2026-12-21T00:00:03Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-p1-tree",
+            step_index: 0,
+            status: "done",
+            text: "先执行一轮通用联网检索。",
+            thinking_ms: 4000,
+          },
+        },
+        {
+          seq: 3,
+          ts: "2026-12-21T00:00:05Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-p1-tree",
+            call_id: "call-ws-1",
+            tool_id: "web_search",
+            status: "done",
+            duration_ms: 1200,
+          },
+        },
+        {
+          seq: 4,
+          ts: "2026-12-21T00:00:06Z",
+          kind: "workspace_sync",
+          payload: { run_id: "run-p1-tree", action: "noop" },
+        },
+        {
+          seq: 5,
+          ts: "2026-12-21T00:00:06Z",
+          kind: "goal_manifest",
+          payload: { run_id: "run-p1-tree", goals: [] },
+        },
+        {
+          seq: 6,
+          ts: "2026-12-21T00:00:07Z",
+          kind: "thinking",
+          payload: {
+            run_id: "run-p1-tree",
+            step_index: 1,
+            status: "done",
+            text: "第一轮摘要混入无关词条，直接精读官网。",
+            thinking_ms: 300,
+          },
+        },
+        {
+          seq: 7,
+          ts: "2026-12-21T00:00:07Z",
+          kind: "message",
+          payload: {
+            run_id: "run-p1-tree",
+            role: "assistant",
+            text: SELF_CORRECTION,
+            context: null,
+          },
+        },
+        {
+          seq: 8,
+          ts: "2026-12-21T00:00:09Z",
+          kind: "tool_round",
+          payload: {
+            run_id: "run-p1-tree",
+            call_id: "call-wf-1",
+            tool_id: "web_fetch",
+            status: "done",
+            duration_ms: 900,
+          },
+        },
+        {
+          seq: 9,
+          ts: "2026-12-21T00:00:12Z",
+          kind: "conclusion",
+          payload: {
+            run_id: "run-p1-tree",
+            text: FINAL_CLEAN,
+            thinking_text: "官网参数已确认，输出简洁结论。",
+            thinking_ms: 500,
+            claims: [],
+          },
+        },
+      ];
+
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0 ? { events: multiThinkEvents, cursor: 9 } : { events: [], cursor: 9 },
+        runsList: async () => [
+          {
+            run_id: "run-p1-tree",
+            session_id: "sess-coalesce",
+            status: "completed",
+            started_at: "2026-12-21T00:00:01Z",
+            ended_at: "2026-12-21T00:00:15Z",
+          },
+        ],
+      });
+
+      const view = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      const blocks = await waitFor(() => view.getAllByTestId("agent-turn-process-block"));
+      assert.equal(blocks.length, 1, "即使夹有 workspace_sync/goal_manifest 也只能生成唯一一个 TurnWorkProcessTree 容器");
+      assert.equal(
+        view.queryAllByTestId("agent-thinking-card").length,
+        0,
+        "折叠态外层 DOM 绝不允许出现同级 > 已思考 4.0 秒 / 0.3 秒卡片"
+      );
+      assert.equal(
+        (view.container.textContent || "").includes(SELF_CORRECTION),
+        false,
+        "折叠态外层绝不能泄漏工具前自纠口播"
+      );
+      assert.ok((view.container.textContent || "").includes(FINAL_CLEAN));
+
+      // 展开单树后：所有思考卡、工具步骤与中间口播全部严格位于同一个 agent-turn-process-tree-body 子树内
+      fireEvent.click(view.getByTestId("agent-turn-process-toggle"));
+      const treeBody = await waitFor(() => view.getByTestId("agent-turn-process-tree-body"));
+      const allThinkingCards = view.getAllByTestId("agent-thinking-card");
+      assert.equal(allThinkingCards.length, 3, "步骤0、步骤1与终稿前推理共 3 段思考全部位于单树内部");
+      for (const card of allThinkingCards) {
+        assert.equal(treeBody.contains(card), true, "每一张思考卡必须是单树导轨容器的子节点");
+        assert.equal(
+          (card.textContent || "").includes("已思考"),
+          false,
+          `树内思考必须采用内嵌样式而非顶层 '已思考'，实际：${card.textContent}`
+        );
+      }
+      assert.equal(treeBody.contains(view.getByTestId("agent-intermediate-reply")), true);
+      cleanup();
+
+      // 子场景 B：工具执行后报错/取消且尚无终稿时，工具前过渡口播同样严格留在单树内部，绝不被误判为终稿逃逸
+      const abortedMidToolEvents: AgentStreamEvent[] = [
+        ...multiThinkEvents.slice(0, 8),
+        {
+          seq: 9,
+          ts: "2026-12-21T00:00:10Z",
+          kind: "error",
+          payload: {
+            run_id: "run-p1-tree",
+            code: "cancelled",
+            status: "cancelled",
+            plan_id: null,
+          },
+        },
+      ];
+      installBridge({
+        streamPoll: async (_sid, cursor) =>
+          cursor === 0 ? { events: abortedMidToolEvents, cursor: 9 } : { events: [], cursor: 9 },
+        runsList: async () => [
+          {
+            run_id: "run-p1-tree",
+            session_id: "sess-coalesce",
+            status: "cancelled",
+            started_at: "2026-12-21T00:00:01Z",
+            ended_at: "2026-12-21T00:00:10Z",
+          },
+        ],
+      });
+      const cancelledView = render(<DesktopAgentWorkbench openSessionId="sess-coalesce" />);
+      await waitFor(() => cancelledView.getByTestId("agent-error-card"));
+      assert.equal(
+        cancelledView.queryAllByTestId("agent-assistant-message").length,
+        0,
+        "工具中途取消时，工具前过渡语不得被误判为终稿外泄"
+      );
+      assert.equal(
+        cancelledView.queryAllByTestId("agent-thinking-card").length,
+        0,
+        "工具中途取消折叠态下外层不得泄漏 > 已思考"
       );
     }
   );

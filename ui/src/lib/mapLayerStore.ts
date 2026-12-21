@@ -1,6 +1,6 @@
 import type { Bbox } from "./bridge.ts";
 
-export type MapWorkspaceId = "manual" | "agent:draft" | `agent:${string}`;
+export type MapWorkspaceId = "manual" | "agent" | "agent:draft" | `agent:${string}`;
 
 export type MapLayerGroup = "overlay" | "vector";
 

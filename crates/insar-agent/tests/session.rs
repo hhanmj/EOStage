@@ -16814,7 +16814,8 @@ fn web_search_and_fetch_populate_source_ledger_and_taint_blocks_auto_side_effect
         .expect("web-tainted direct download tool_round failure event");
     assert_eq!(dl_failed.payload["tool_id"], json!("open_geodata_query"));
 
-    // Verify tool_round and conclusion emit SourceLedger web_sources cleanly with cited bit
+    // Verify tool_round scopes web_sources to the call's own source_ids and conclusion
+    // surfaces ONLY read/cited sources (omitting unread uncited S2).
     let wf_done = page
         .events
         .iter()
@@ -16825,20 +16826,17 @@ fn web_search_and_fetch_populate_source_ledger_and_taint_blocks_auto_side_effect
         })
         .expect("web_fetch done event");
     let wf_sources = wf_done.payload["web_sources"].as_array().unwrap();
-    assert_eq!(wf_sources.len(), 2);
+    assert_eq!(wf_sources.len(), 1);
     assert_eq!(wf_sources[0]["source_id"], json!("S1"));
     assert_eq!(wf_sources[0]["fetched"], json!(true));
-    assert_eq!(wf_sources[1]["source_id"], json!("S2"));
-    assert_eq!(wf_sources[1]["fetched"], json!(false));
 
     let conc_sources = conc["web_sources"]
         .as_array()
         .expect("conclusion web_sources");
-    assert_eq!(conc_sources.len(), 2);
+    assert_eq!(conc_sources.len(), 1);
     assert_eq!(conc_sources[0]["source_id"], json!("S1"));
     assert_eq!(conc_sources[0]["cited"], json!(true));
-    assert_eq!(conc_sources[1]["source_id"], json!("S2"));
-    assert_eq!(conc_sources[1]["cited"], json!(false));
+    assert_eq!(conc_sources[0]["fetched"], json!(true));
 }
 
 #[test]

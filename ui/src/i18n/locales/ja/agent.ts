@@ -174,8 +174,11 @@ export const agent: Messages["agent"] = {
   conclusion: {
     expandDetails: "詳細を展開",
     collapseDetails: "詳細を折りたたむ",
-    verifiedSources: "検証済みウェブ参照元",
+    verifiedSources: "{count} 件の参照元",
+    citedSourcesPill: "{count} 件の参照元",
     fetchedBadge: "全文取得済み",
+    citedBadge: "引用",
+    toggleSourcesAria: "参照元を開閉",
     uncited: "証拠が引用されていません",
     evidence: "根拠",
     referenceCount: "（{count} 件の参照）",
