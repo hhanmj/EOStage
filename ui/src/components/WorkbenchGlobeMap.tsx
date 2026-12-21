@@ -100,6 +100,8 @@ function ensurePmTilesProtocol(runtime: MapLibreRuntime): void {
   }
 }
 
+const FOCUS_FIT_PADDING = { top: 48, right: 48, bottom: 56, left: 76 } as const;
+
 function validBbox(bbox: Bbox | null | undefined): bbox is Bbox {
   return Boolean(
     bbox
@@ -107,6 +109,10 @@ function validBbox(bbox: Bbox | null | undefined): bbox is Bbox {
     && bbox.west < bbox.east
     && bbox.south < bbox.north,
   );
+}
+
+function bboxSignature(bbox: Bbox): string {
+  return `${bbox.west.toFixed(6)},${bbox.south.toFixed(6)},${bbox.east.toFixed(6)},${bbox.north.toFixed(6)}`;
 }
 
 function bboxFromGeometry(geometry: unknown): Bbox | null {
@@ -849,7 +855,7 @@ export function WorkbenchGlobeMap({
       currentBearing: map.getBearing(),
       width,
       maxZoom: 13,
-      padding: 40,
+      padding: FOCUS_FIT_PADDING,
       reducedMotion: durationOverride === 0 || prefersReducedMotion(),
     });
     if (!cmd) return;
@@ -870,7 +876,7 @@ export function WorkbenchGlobeMap({
     } else {
       map.fitBounds(
         [[targetBbox.west, targetBbox.south], [targetBbox.east, targetBbox.north]],
-        { padding: 40, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
+        { padding: FOCUS_FIT_PADDING, maxZoom: 13, bearing: map.getBearing(), duration: durationOverride ?? 0 },
       );
     }
     const center = map.getCenter();
@@ -1095,10 +1101,17 @@ export function WorkbenchGlobeMap({
         isInteractive: () => isVisibleRef.current,
         callbacks: {
           onRectDraw: (bbox) => {
+            if (validBbox(bbox)) {
+              lastFitSigRef.current = bboxSignature(bbox);
+            }
             onRectDrawRef.current?.(bbox);
             onDrawActiveChangeRef.current?.(false);
           },
           onPolygonDraw: (ring) => {
+            const emittedBbox = bboxFromGeometry({ type: "Polygon", coordinates: [ring] });
+            if (emittedBbox) {
+              lastFitSigRef.current = bboxSignature(emittedBbox);
+            }
             onPolygonDrawRef.current?.(ring);
             if (drawModeRef.current !== "edit") {
               onDrawActiveChangeRef.current?.(false);
@@ -1193,8 +1206,9 @@ export function WorkbenchGlobeMap({
         emitStatus(map);
       };
 
-      const onClick = (event: { point: { x: number; y: number } }) => {
+      const onClick = (event: { point: { x: number; y: number }; originalEvent?: { detail?: number } }) => {
         if (drawActiveRef.current) return;
+        if ((event.originalEvent?.detail ?? 1) >= 2) return;
         const coord = safeMapPointerLonLat({
           map: map as never,
           projection: projectionRef.current,
@@ -1210,19 +1224,26 @@ export function WorkbenchGlobeMap({
       };
 
       // Scene footprint double-click zoom-to-focus (preserved alongside AOI vertex drag-edit!)
-      const onDblClick = (event: { point: { x: number; y: number }; preventDefault?: () => void }) => {
+      const onDblClick = (event: {
+        point: { x: number; y: number };
+        preventDefault?: () => void;
+        originalEvent?: { preventDefault?: () => void };
+      }) => {
         if (drawActiveRef.current && drawModeRef.current === "polygon") return;
         const coord = safeMapPointerLonLat({
           map: map as never,
           projection: projectionRef.current,
           point: event.point,
         });
-        if (!coord || !styleReadyRef.current || !map.getLayer("globe-scene-fill")) return;
-        const hits = map.queryRenderedFeatures(event.point as never, { layers: ["globe-scene-fill"] });
+        if (!coord || !styleReadyRef.current) return;
+        const hitLayers = ["globe-selected-fill", "globe-scene-fill"].filter((id) => Boolean(map.getLayer(id)));
+        if (hitLayers.length === 0) return;
+        const hits = map.queryRenderedFeatures(event.point as never, { layers: hitLayers });
         const sceneId = (hits[0]?.properties as Record<string, unknown> | undefined)?.sceneId;
         if (typeof sceneId !== "string" || !sceneId) return;
 
         event.preventDefault?.();
+        event.originalEvent?.preventDefault?.();
         const feature = layersRef.current.scenes.features.find(
           (f) => (f.properties as Record<string, unknown> | undefined)?.sceneId === sceneId,
         );
@@ -1496,10 +1517,12 @@ export function WorkbenchGlobeMap({
       return;
     }
     if (validBbox(fitBbox)) {
-      const sig = `${fitBbox.west.toFixed(6)},${fitBbox.south.toFixed(6)},${fitBbox.east.toFixed(6)},${fitBbox.north.toFixed(6)}`;
+      const sig = bboxSignature(fitBbox);
       if (sig !== lastFitSigRef.current) {
         lastFitSigRef.current = sig;
-        applyCameraFocus(map, fitBbox);
+        if (!(drawActiveRef.current && drawModeRef.current === "edit")) {
+          applyCameraFocus(map, fitBbox);
+        }
       }
     }
   }, [fitBbox, fitResetEpoch, focusBoundsRequest, styleVersion, applyCameraFocus]);

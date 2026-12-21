@@ -2535,3 +2535,204 @@ test("MultiPolygon AOI disables vertex-edit toggle and stays visibly rendered", 
   assert.equal(globe.layers.get("globe-aoi-fill")?.layout?.visibility, "visible", "MultiPolygon AOI fill must stay visible");
   assert.equal(globe.layers.get("globe-aoi-fill-outline")?.layout?.visibility, "visible", "MultiPolygon AOI outline must stay visible");
 });
+
+test("vertex drag in edit mode updates AOI geometry without yanking camera, while external fitBbox still focuses", async () => {
+  const globe = fakeRuntime();
+  const initialRing: [number, number][] = [[110, 30], [111, 30], [111, 31], [110, 31], [110, 30]];
+  function EditHarness() {
+    const [currentBbox, setCurrentBbox] = useState<Bbox>(bbox);
+    const [currentGeom, setCurrentGeom] = useState<any>({ type: "Polygon", coordinates: [initialRing] });
+    const [drawMode, setDrawMode] = useState<WorkbenchDrawMode>("rect");
+    const [drawActive, setDrawActive] = useState(false);
+    return (
+      <div style={{ width: 900, height: 600 }}>
+        <WorkbenchMap
+          mapWorkspaceId="manual"
+          bbox={currentBbox}
+          aoiBbox={currentBbox}
+          aoiGeometry={currentGeom}
+          scenes={[]}
+          layerKey="cartoLight"
+          tiandituToken=""
+          drawMode={drawMode}
+          drawActive={drawActive}
+          onLayerChange={() => {}}
+          onDrawModeChange={setDrawMode}
+          onDrawActiveChange={setDrawActive}
+          onClearLayers={() => {}}
+          onRectDraw={(next) => setCurrentBbox(next)}
+          onPolygonDraw={(ring) => {
+            const lons = ring.map(([lon]) => lon);
+            const lats = ring.map(([, lat]) => lat);
+            setCurrentGeom({ type: "Polygon", coordinates: [ring] });
+            setCurrentBbox({
+              west: Math.min(...lons),
+              south: Math.min(...lats),
+              east: Math.max(...lons),
+              north: Math.max(...lats),
+              crs: "EPSG:4326",
+            });
+          }}
+          onPointDraw={() => {}}
+          globeRuntimeLoader={async () => globe.runtime}
+          globeImageLoader={fakeImageLoader}
+        />
+        <button
+          type="button"
+          data-testid="btn-external-aoi-change"
+          onClick={() => {
+            const extBbox = { west: 115, south: 33, east: 117, north: 35, crs: "EPSG:4326" };
+            setCurrentBbox(extBbox);
+            setCurrentGeom({
+              type: "Polygon",
+              coordinates: [[[115, 33], [117, 33], [117, 35], [115, 35], [115, 33]]],
+            });
+          }}
+        >
+          External AOI
+        </button>
+        <output data-testid="current-aoi-bbox">{JSON.stringify(currentBbox)}</output>
+      </div>
+    );
+  }
+
+  const view = render(<EditHarness />);
+  await waitFor(() => assert.ok(globe.layers.has("globe-aoi-fill"), "AOI layer must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
+
+  // Enter vertex-edit mode
+  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  await waitFor(() => {
+    const features = (globe.sources.get("aoi") as any)?.data?.features ?? [];
+    assert.ok(features.some((f: any) => f.properties?.kind === "vertex"), "vertex handles must render");
+  });
+
+  const fitsBeforeDrag = globe.state.fits.length;
+  const fliesBeforeDrag = globe.state.flies.length;
+
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("aoi-vertices")) {
+      return [{ properties: { kind: "vertex", index: 1 } }];
+    }
+    return [];
+  };
+
+  act(() => {
+    globe.emit("mousedown", { point: { x: 111, y: 30 }, preventDefault() {} });
+    globe.emit("mousemove", { point: { x: 113, y: 29 } });
+    globe.emit("mouseup", { point: { x: 113, y: 29 } });
+  });
+
+  await waitFor(() => {
+    const parsed = JSON.parse(view.getByTestId("current-aoi-bbox").textContent || "{}");
+    assert.equal(parsed.east, 113);
+    assert.equal(parsed.south, 29);
+  });
+
+  // Releasing vertex drag must NOT yank camera via fitBounds or flyTo
+  assert.equal(globe.state.fits.length, fitsBeforeDrag, "vertex drag must not call fitBounds");
+  assert.equal(globe.state.flies.length, fliesBeforeDrag, "vertex drag must not call flyTo");
+
+  // Exit edit mode and trigger an external fitBbox update (e.g., admin region or KML import)
+  fireEvent.click(view.getByTestId("map-tool-btn-edit-vertices"));
+  fireEvent.click(view.getByTestId("btn-external-aoi-change"));
+
+  await waitFor(() => assert.ok(globe.state.fits.length > fitsBeforeDrag, "external fitBbox must focus camera"));
+  const lastFit = globe.state.fits.at(-1);
+  assert.deepEqual(lastFit.bounds, [[115, 33], [117, 35]]);
+  assert.ok(
+    typeof lastFit.options?.padding === "object" && lastFit.options.padding.left >= 76,
+    "focus fitBounds must include left padding clearing the floating toolbar",
+  );
+});
+
+test("double-clicking a stacked scene footprint focuses camera and closes activeStackScenes popover", async () => {
+  const globe = fakeRuntime();
+  const stackedBbox = { west: 112.0, south: 31.0, east: 114.5, north: 33.2, crs: "EPSG:4326" };
+  const stackedPoly = {
+    type: "Polygon",
+    coordinates: [[[112.0, 31.0], [114.5, 31.0], [114.5, 33.2], [112.0, 33.2], [112.0, 31.0]]],
+  };
+  const stackedScenes: SceneRow[] = [
+    {
+      ...scenes[0]!,
+      scene_id: "S1A_STACK_1",
+      product_key: "S1A_STACK_1",
+      acquisition_datetime: "2026-01-01T10:00:00Z",
+      footprint_bbox: stackedBbox,
+      footprint_geojson: stackedPoly,
+    },
+    {
+      ...scenes[0]!,
+      scene_id: "S1A_STACK_2",
+      product_key: "S1A_STACK_2",
+      acquisition_datetime: "2026-01-13T10:00:00Z",
+      footprint_bbox: stackedBbox,
+      footprint_geojson: stackedPoly,
+    },
+  ];
+  const selectedIds: string[] = [];
+  const view = render(
+    <div style={{ width: 900, height: 600 }}>
+      <WorkbenchMap
+        mapWorkspaceId="manual"
+        declutter
+        bbox={bbox}
+        aoiBbox={bbox}
+        aoiGeometry={aoi}
+        scenes={stackedScenes}
+        selectedSceneId={null}
+        stackScenesFor={() => stackedScenes}
+        onSceneSelect={(id) => selectedIds.push(id)}
+        layerKey="cartoLight"
+        tiandituToken=""
+        drawMode="rect"
+        drawActive={false}
+        onLayerChange={() => {}}
+        onDrawModeChange={() => {}}
+        onDrawActiveChange={() => {}}
+        onClearLayers={() => {}}
+        onRectDraw={() => {}}
+        onPolygonDraw={() => {}}
+        onPointDraw={() => {}}
+        globeRuntimeLoader={async () => globe.runtime}
+        globeImageLoader={fakeImageLoader}
+      />
+    </div>,
+  );
+  await waitFor(() => assert.ok(globe.layers.has("globe-scene-fill"), "scene layer must mount"));
+  await waitFor(() => assert.ok(globe.state.fits.length >= 1, "initial fitBounds must settle"));
+
+  globe.state.queryRenderedFeaturesOverride = (_point, opts) => {
+    if (opts?.layers?.includes("globe-scene-fill") || opts?.layers?.includes("globe-selected-fill")) {
+      return [{ properties: { sceneId: "S1A_STACK_1" } }];
+    }
+    return [];
+  };
+
+  // Click #1 opens the stacked-scene picker popover
+  act(() => {
+    globe.emit("click", { point: { x: 113, y: 32 }, originalEvent: { detail: 1 } });
+  });
+  await waitFor(() => assert.ok(view.getByRole("dialog"), "click #1 on stacked footprint opens stack popover"));
+
+  // Click #2 (detail: 2) followed by dblclick must focus the scene and dismiss the stack popover
+  const fitsBeforeDbl = globe.state.fits.length;
+  let prevented = false;
+  let origPrevented = false;
+  act(() => {
+    globe.emit("click", { point: { x: 113, y: 32 }, originalEvent: { detail: 2 } });
+    globe.emit("dblclick", {
+      point: { x: 113, y: 32 },
+      preventDefault() { prevented = true; },
+      originalEvent: { detail: 2, preventDefault() { origPrevented = true; } },
+    });
+  });
+
+  assert.equal(prevented, true, "dblclick must preventDefault on MapLibre event");
+  assert.equal(origPrevented, true, "dblclick must preventDefault on originalEvent");
+  await waitFor(() => assert.equal(view.queryByRole("dialog"), null, "dblclick must close activeStackScenes popover"));
+  assert.ok(globe.state.fits.length > fitsBeforeDbl, "dblclick on stacked footprint must focus camera via fitBounds");
+  assert.deepEqual(globe.state.fits.at(-1).bounds, [[112.0, 31.0], [114.5, 33.2]]);
+  assert.equal(selectedIds.at(-1), "S1A_STACK_1", "dblclick must select the focused scene");
+});

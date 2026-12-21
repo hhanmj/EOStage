@@ -4441,6 +4441,15 @@ function WorkbenchMapComponent({
     },
     [stackScenesFor]
   );
+  const handleSceneDoubleClick = useCallback(
+    (sceneId: string) => {
+      setActiveStackScenes(null);
+      setMapHoveredSceneId(null);
+      hideSceneTooltip();
+      onSceneSelectRef.current?.(sceneId);
+    },
+    [hideSceneTooltip],
+  );
   const handleSceneTooltipShow = useCallback((
     scene: SceneRow,
     index: number,
@@ -5625,6 +5634,7 @@ function WorkbenchMapComponent({
         fitResetEpoch={cameraFitResetEpoch}
         layers={globeLayers}
         onSceneSelect={handleSceneSelect}
+        onSceneDoubleClick={handleSceneDoubleClick}
         onSceneHover={(sceneId, point) => {
           setMapHoveredSceneId(sceneId);
           if (!sceneId || !point || disableSceneHoverCard) {

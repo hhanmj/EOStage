@@ -135,6 +135,10 @@ export function safeMapPointerLonLat(opts: {
   return [lon, raw.lat];
 }
 
+export type MapLibrePadding =
+  | number
+  | { top: number; right: number; bottom: number; left: number };
+
 export type SceneFocusCommand =
   | {
       kind: "flyTo";
@@ -146,7 +150,7 @@ export type SceneFocusCommand =
   | {
       kind: "fitBounds";
       bounds: [[number, number], [number, number]];
-      padding: number;
+      padding: MapLibrePadding;
       maxZoom: number;
       bearing: number;
       duration: number;
@@ -212,7 +216,7 @@ export function computeSceneFocusCamera(opts: {
   currentBearing: number;
   width: number;
   maxZoom?: number;
-  padding?: number;
+  padding?: MapLibrePadding;
   reducedMotion?: boolean;
 }): SceneFocusCommand | null {
   const { bbox, geojson, currentBearing, width, maxZoom = 13, padding = 40, reducedMotion = false } = opts;
