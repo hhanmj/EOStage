@@ -270,6 +270,32 @@ impl ReqwestCdseTokenEndpoint {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_loopback(endpoint: Url) -> Result<Self, CdseAuthError> {
+        if endpoint.scheme() != "http"
+            || !matches!(endpoint.host_str(), Some("127.0.0.1") | Some("::1"))
+            || endpoint.port().is_none()
+            || endpoint.path() != "/auth/realms/CDSE/protocol/openid-connect/token"
+        {
+            return Err(CdseAuthError::Configuration);
+        }
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .cookie_store(false)
+            .referer(false)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|_| CdseAuthError::Configuration)?;
+        Ok(Self {
+            client: std::sync::RwLock::new(client),
+            endpoint,
+            network_policy: std::sync::RwLock::new(ProviderNetworkPolicy::direct()),
+        })
+    }
+
     pub fn network_policy(&self) -> ProviderNetworkPolicy {
         *self
             .network_policy
@@ -1160,5 +1186,208 @@ mod tests {
             CdseTokenGrant::new("token", None, Some(0)).unwrap_err(),
             CdseAuthError::ResponseInvalid
         );
+    }
+
+    struct OAuthLoopbackServer {
+        endpoint: Url,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<usize>>,
+    }
+
+    impl OAuthLoopbackServer {
+        fn endpoint(&self) -> Url {
+            self.endpoint.clone()
+        }
+
+        fn finish(mut self) -> usize {
+            self.stop.store(true, Ordering::Release);
+            self.handle
+                .take()
+                .expect("oauth loopback handle")
+                .join()
+                .expect("join oauth server")
+        }
+    }
+
+    impl Drop for OAuthLoopbackServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_oauth_loopback(responses: Vec<Vec<u8>>) -> OAuthLoopbackServer {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oauth loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("configure nonblocking oauth loopback");
+        let addr = listener.local_addr().expect("oauth loopback addr");
+        let endpoint = Url::parse(&format!(
+            "http://{addr}/auth/realms/CDSE/protocol/openid-connect/token"
+        ))
+        .expect("oauth loopback url");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut count = 0usize;
+            let mut index = 0usize;
+            while index < responses.len() && !stop_worker.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        count += 1;
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req = Vec::new();
+                        let mut chunk = [0_u8; 1024];
+                        while let Ok(read) = stream.read(&mut chunk) {
+                            if read == 0 {
+                                break;
+                            }
+                            req.extend_from_slice(&chunk[..read]);
+                            if let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&req[..end]);
+                                let content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req.len() >= end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = stream.write_all(&responses[index]);
+                        let _ = stream.flush();
+                        index += 1;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+            count
+        });
+        OAuthLoopbackServer {
+            endpoint,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn oauth_http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut raw = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw.push_str("\r\n");
+        let mut bytes = raw.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    #[test]
+    fn cdse_oauth_503_maintenance_is_transport_not_password_error_and_recovers() {
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "access_token": "fixture-access-value",
+            "refresh_token": "fixture-refresh-value",
+            "expires_in": 600
+        }))
+        .expect("serialize fixture token payload");
+        let server = spawn_oauth_loopback(vec![
+            oauth_http_response(
+                "503 Service Unavailable",
+                &[("Retry-After", "30")],
+                b"{\"error\":\"temporarily_unavailable\"}",
+            ),
+            oauth_http_response("200 OK", &[], &ok_body),
+            oauth_http_response(
+                "503 Service Unavailable",
+                &[("Retry-After", "15")],
+                b"{\"error\":\"maintenance\"}",
+            ),
+        ]);
+        let http_endpoint =
+            Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(server.endpoint()).unwrap());
+        let session = CdseOAuthSession::new(
+            ProviderNetworkPolicy::direct(),
+            http_endpoint,
+            Arc::new(FixedClock(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+            )),
+        )
+        .expect("session");
+
+        // 503 during password grant must NEVER be misclassified as wrong password (Rejected/LoginMaterialInvalid).
+        let err = session
+            .login(login_material())
+            .expect_err("503 maintenance must fail");
+        assert_eq!(err, CdseAuthError::Transport);
+        assert_eq!(err.code(), "CDSE_OAUTH_TRANSPORT_FAILED");
+        assert_ne!(err, CdseAuthError::Rejected);
+        assert_ne!(err, CdseAuthError::LoginMaterialInvalid);
+
+        // Once upstream recovers to 200 OK, login succeeds cleanly.
+        let snapshot = session.login(login_material()).expect("recovered login");
+        assert!(snapshot.authenticated);
+        assert!(snapshot.refresh_available);
+        let (generation, _) = session.bearer_token_for_download().expect("bearer");
+
+        // 503 during refresh grant is also classified as transient Transport, never Rejected.
+        let refresh_err = session
+            .refresh_after_rejection(generation)
+            .expect_err("503 refresh");
+        assert_eq!(refresh_err, CdseAuthError::Transport);
+        assert_ne!(refresh_err, CdseAuthError::Rejected);
+        assert_eq!(server.finish(), 3);
+    }
+
+    #[test]
+    fn cdse_oauth_401_and_403_fail_immediately_without_retry_and_redact_secrets() {
+        let server = spawn_oauth_loopback(vec![
+            oauth_http_response(
+                "401 Unauthorized",
+                &[],
+                b"{\"error\":\"invalid_grant\",\"secret\":\"fixture-password-should-not-leak\"}",
+            ),
+            oauth_http_response(
+                "403 Forbidden",
+                &[],
+                b"{\"error\":\"access_denied\",\"token\":\"fixture-token-should-not-leak\"}",
+            ),
+        ]);
+        let http_endpoint =
+            Arc::new(ReqwestCdseTokenEndpoint::new_for_loopback(server.endpoint()).unwrap());
+        let session = CdseOAuthSession::new(
+            ProviderNetworkPolicy::direct(),
+            http_endpoint,
+            Arc::new(FixedClock(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(100),
+            )),
+        )
+        .expect("session");
+
+        let err_401 = session.login(login_material()).expect_err("401");
+        assert_eq!(err_401, CdseAuthError::Rejected);
+        assert!(!format!("{err_401:?} {err_401}").contains("fixture-password-should-not-leak"));
+
+        let err_403 = session.login(login_material()).expect_err("403");
+        assert_eq!(err_403, CdseAuthError::Rejected);
+        assert!(!format!("{err_403:?} {err_403}").contains("fixture-token-should-not-leak"));
+
+        assert_eq!(server.finish(), 2, "401/403 must not retry");
     }
 }
