@@ -130,6 +130,16 @@ test("a Tauri ShellError message_key is shown through the current-locale errors 
   assert.equal(unknown.ok ? null : unknown.error, "unknown.message_key");
 });
 
+test("ASF timeout banner preserves the code and localized recovery advice", () => {
+  mount("en");
+  const reason = formatSourceSearchFailureReason({
+    code: "ASF_TIMEOUT", message_zh: "检索失败，请查看错误码与诊断",
+    retryable: true, needs_account: null, needs_user_confirmation: false,
+  }, null);
+  assert.match(reason ?? "", /ASF_TIMEOUT/);
+  assert.match(reason ?? "", /proxy|network/i);
+});
+
 test("formatSourceSearchFailureReason localizes BHOONIDHI_RESPONSE_INVALID across zh-CN, en, and ja without leaking Chinese", () => {
   const bhoonidhiErr = {
     code: "BHOONIDHI_RESPONSE_INVALID",

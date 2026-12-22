@@ -107,7 +107,7 @@ fn zip_bytes(entries: &[(&str, &[u8])], zip64: bool) -> Vec<u8> {
 }
 
 /// A little-endian TIFF with one strip at the end of the file.
-fn tiff_bytes(strip: &[u8], strip_offset_shift: u32) -> Vec<u8> {
+pub(crate) fn tiff_bytes(strip: &[u8], strip_offset_shift: u32) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"II");
     out.extend_from_slice(&42_u16.to_le_bytes());
@@ -536,6 +536,31 @@ fn a_missing_destination_downloads_and_a_directory_is_unsafe() {
         decide(&scratch.0.join("folder.zip"), Some(5), None, None),
         LocalReuseDecision::Unsafe
     );
+}
+
+#[test]
+fn unledgered_burst_pairs_require_intact_strips_and_complete_xml() {
+    let scratch = Scratch::new("burst");
+    for (name, bytes) in [
+        ("7.tiff", tiff_bytes(&[1; 32], 0)),
+        ("7.xml", b"<product><burst/></product>".to_vec()),
+    ] {
+        let path = scratch.write(name, &bytes);
+        assert_eq!(
+            grade(&decide(&path, None, None, None)),
+            Some(ReuseGrade::SizeAndFormat)
+        );
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert_eq!(
+            decide(&path, None, None, None),
+            LocalReuseDecision::Conflict(ConflictReason::UnknownSize)
+        );
+    }
+    let path = scratch.write("7.xml", b"<product/>garbage");
+    assert!(matches!(
+        decide(&path, None, None, None),
+        LocalReuseDecision::Conflict(_)
+    ));
 }
 
 #[test]

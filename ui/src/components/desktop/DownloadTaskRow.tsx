@@ -2217,7 +2217,9 @@ export function DownloadTaskRow({
             </div>
           ) : sceneItems && sceneItems.length > 0 ? (
             <>
-              {sceneItems.map((item) => {
+              {sceneItems.map((sourceItem) => {
+                const parentPaused = task.status === "paused" && ["queued", "running", "paused"].includes(sourceItem.status);
+                const item = parentPaused ? { ...sourceItem, status: "paused" as const } : sourceItem;
                 const rawItemTotal =
                   typeof item.total_bytes === "number" && item.total_bytes > 0
                     ? item.total_bytes
@@ -2328,8 +2330,10 @@ export function DownloadTaskRow({
                           !independentOrbit &&
                           Boolean(item.item_id) &&
                           Boolean(onItemAction) && (() => {
-                            const canPauseItem = eligibleMemberIdsForAction(item, "pause").length > 0;
-                            const canResumeItem = eligibleMemberIdsForAction(item, "resume").length > 0;
+                            const canPauseItem = item.status !== "paused" && eligibleMemberIdsForAction(item, "pause").length > 0;
+                            const canResumeItem = item.status === "paused" && (parentPaused
+                              ? Boolean(onResume)
+                              : eligibleMemberIdsForAction(sourceItem, "resume").length > 0);
                             const canRetryItem = eligibleMemberIdsForAction(item, "retry").length > 0;
                             const canCancelItem = eligibleMemberIdsForAction(item, "cancel").length > 0;
                             if (!canPauseItem && !canResumeItem && !canRetryItem && !canCancelItem) {
@@ -2353,7 +2357,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "resume")}
+                                    onClick={() => parentPaused && onResume ? void runAction(onResume) : void runSceneItemAction(sourceItem, "resume")}
                                     aria-label={t("downloads.row.resumeSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.resumeSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-accent-strong hover:bg-sp-surface disabled:opacity-50 cursor-pointer"
@@ -2377,7 +2381,7 @@ export function DownloadTaskRow({
                                   <button
                                     type="button"
                                     disabled={itemBusyKey !== null}
-                                    onClick={() => void runSceneItemAction(item, "cancel")}
+                                    onClick={() => void runSceneItemAction(sourceItem, "cancel")}
                                     aria-label={t("downloads.row.cancelSceneAria", { scene: item.scene_id })}
                                     title={t("downloads.row.cancelSceneTooltip")}
                                     className="flex h-6 w-6 items-center justify-center rounded-sp-sm text-sp-text-secondary hover:bg-sp-danger-bg hover:text-sp-danger-text disabled:opacity-50 cursor-pointer"

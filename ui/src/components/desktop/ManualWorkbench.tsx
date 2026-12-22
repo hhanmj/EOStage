@@ -186,6 +186,10 @@ export function formatSourceSearchFailureReason(
   fallbackSearchError: string | null | undefined,
 ): string | null {
   if (lastError) {
+    if (lastError.code?.startsWith("ASF")) {
+      const reason = formatBridgeErrorValue({ code: lastError.code, context: lastError.message_zh });
+      return reason.includes(lastError.code) ? reason : `[${lastError.code}] ${reason}`;
+    }
     if (lastError.code && explainErrorCode(lastError.code)) {
       return preferCodeExplanation(lastError.message_zh, lastError.code);
     }
@@ -3065,13 +3069,13 @@ export function ManualWorkbench({
                   )}
                 </div>
               )}
-              {(loadMoreError || (arrival === "ready" && !deliveryLoading && (hasMoreResults || loadingMore))) && (
+              {(loadMoreError || (arrival === "ready" && (hasMoreResults || loadingMore))) && (
                 <div className="flex min-h-11 flex-wrap items-center justify-center gap-2 px-4 py-2 text-xs text-sp-text-secondary">
                   <button
                     type="button"
                     onClick={onLoadMore}
-                    aria-busy={loadingMore}
-                    disabled={loadingMore || !onLoadMore}
+                    aria-busy={loadingMore || deliveryLoading}
+                    disabled={loadingMore || deliveryLoading || !onLoadMore}
                     className="inline-flex min-w-[104px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
                   >
                     {showLoadMoreSpinner && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />}
@@ -3082,11 +3086,11 @@ export function ManualWorkbench({
                       type="button"
                       data-testid="btn-load-all-results"
                       onClick={onLoadAll}
-                      aria-busy={loadingMore}
-                      disabled={loadingMore || !onLoadAll}
+                      aria-busy={loadingMore || deliveryLoading}
+                      disabled={loadingMore || deliveryLoading || !onLoadAll}
                       className="inline-flex min-w-[96px] justify-center items-center gap-1.5 rounded-sp-sm border border-sp-line bg-sp-surface px-3 py-1.5 font-medium text-sp-text-secondary hover:text-sp-text hover:bg-sp-hover disabled:cursor-wait disabled:opacity-60 cursor-pointer transition-colors"
                     >
-                      <span>{loadingMore ? t("mapWorkbench.results.loadingAll") : t("mapWorkbench.results.loadAll")}</span>
+                      <span>{loadingMore || deliveryLoading ? t("mapWorkbench.results.loadingAll") : t("mapWorkbench.results.loadAll")}</span>
                     </button>
                   )}
                   {loadMoreError && (

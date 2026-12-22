@@ -107,8 +107,8 @@ pub struct HttpLimits {
 impl Default for HttpLimits {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(17),
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(40),
             max_json_bytes: 64 * 1024 * 1024,
             max_count_bytes: 1024 * 1024,
         }
@@ -1088,6 +1088,21 @@ impl AsfHttpClient {
     /// contract. `page_num` is deliberately removed because CMR forbids mixing
     /// it with the `CMR-Search-After` request header.
     pub(crate) fn cmr_catalog_page(
+        &self,
+        params: &[(String, String)],
+        search_after: Option<&str>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> ProviderResult<CmrUmmPage> {
+        match self.cmr_catalog_page_once(params, search_after, cancelled) {
+            Err(error) if matches!(error.code.as_str(), "ASF_TIMEOUT" | "ASF_SERVER_ERROR") => {
+                wait_metadata_retry(1, Some(&error), cancelled)?;
+                self.cmr_catalog_page_once(params, search_after, cancelled)
+            }
+            result => result,
+        }
+    }
+
+    fn cmr_catalog_page_once(
         &self,
         params: &[(String, String)],
         search_after: Option<&str>,
@@ -2084,6 +2099,40 @@ fn cmr_feature_matches_asf_params(
 #[cfg(test)]
 mod cmr_fallback_tests {
     use super::*;
+
+    #[test]
+    fn asf_burst_retries_server_failure_with_same_cursor() {
+        use std::io::{BufRead, BufReader, Write};
+        let limits = HttpLimits::default();
+        assert_eq!(limits.request_timeout, Duration::from_secs(40));
+        assert_eq!(limits.connect_timeout, Duration::from_secs(10));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in ["503 Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>();
+                assert!(headers
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("cmr-search-after: cursor")));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let endpoints = RemoteEndpoints::loopback_for_tests(&base, &base).unwrap();
+        let client = AsfHttpClient::with_test_endpoints(endpoints, limits).unwrap();
+        client
+            .cmr_catalog_page(&[], Some("cursor"), &|| false)
+            .unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn cmr_fallback_post_filter_enforces_polarization_beam_level_and_direction() {

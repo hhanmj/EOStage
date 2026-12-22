@@ -180,6 +180,38 @@ test("DownloadTaskRow shows '估算中…' when bytes_per_second drops to 0 afte
   assert.equal(view.queryByText(/分剩余/), null);
 });
 
+for (const parent of ["paused", "running"] as const) {
+  test(`Burst child has one resume control under a ${parent} task`, async () => {
+    const paused = parent === "running";
+    const task: ApplicationTask = {
+      task_id: `pair-${parent}`, revision: 1, category: "scene_download",
+      name: "Burst", provider: "ASF", dataset: "SLC-BURST", status: parent,
+      done_bytes: 0, total_bytes: 100, items_count: 2, completed_items_count: 0,
+      failed_items_count: 0, output_dir: "fixture-output",
+      scene_items: [{
+        item_id: "7.tiff", scene_id: "S1_TEST-BURST", status: paused ? "paused" : "queued",
+        asset_basenames: ["7.tiff"], done_bytes: 0, total_bytes: 90,
+      }, {
+        item_id: "7.xml", scene_id: "S1_TEST-BURST", status: "queued",
+        asset_basenames: ["7.xml"], done_bytes: 0, total_bytes: 10,
+      }],
+    };
+    const resumed: string[] = [];
+    const view = render(<I18nProvider><DownloadTaskRow task={task}
+      onResume={async () => { resumed.push("task"); }}
+      onItemAction={async (_, item) => { resumed.push(item.item_id!); }}
+    /></I18nProvider>);
+    fireEvent.click(view.getByRole("button", { name: /展开/ }));
+    const row = view.getByRole("listitem");
+    assert.match(row.textContent ?? "", /已暂停/);
+    assert.equal(row.querySelectorAll('[aria-label^="暂停 "]').length, 0);
+    const buttons = row.querySelectorAll('[aria-label^="继续 "]');
+    assert.equal(buttons.length, 1);
+    fireEvent.click(buttons[0]!);
+    await waitFor(() => assert.deepEqual(resumed, [paused ? "7.tiff" : "task"]));
+  });
+}
+
 test("100%-transferred running item and task show verifying state instead of stuck downloading", async () => {
   const finalizingTask: ApplicationTask = {
     task_id: "nisar-finalizing-task",

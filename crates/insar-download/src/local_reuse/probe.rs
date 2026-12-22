@@ -586,8 +586,14 @@ fn probe_tiff(reader: &mut File, size: u64) -> io::Result<ProbeOutcome> {
         }
         let next_at = entries as usize * entry_width as usize;
         next = tiff.offset(&table, next_at);
-        if !tags.contains_key(&256) || !tags.contains_key(&257) {
-            return Ok(ProbeOutcome::Unreadable);
+        for tag in [256, 257] {
+            let Some(entry) = tags.get(&tag) else {
+                return Ok(ProbeOutcome::Unreadable);
+            };
+            let values = tiff_values(reader, &tiff, entry, size, &mut budget)?;
+            if entry.count != 1 || values.is_none_or(|values| values.len() != 1 || values[0] == 0) {
+                return Ok(ProbeOutcome::Unreadable);
+            }
         }
         let (offsets_tag, counts_tag) = if tags.contains_key(&324) {
             (324, 325)
@@ -609,7 +615,11 @@ fn probe_tiff(reader: &mut File, size: u64) -> io::Result<ProbeOutcome> {
         if offset_values
             .iter()
             .zip(&count_values)
-            .any(|(offset, count)| offset.checked_add(*count).is_none_or(|end| end > size))
+            .any(|(offset, count)| {
+                *count == 0
+                    || *offset < 8
+                    || offset.checked_add(*count).is_none_or(|end| end > size)
+            })
         {
             return Ok(ProbeOutcome::Unreadable);
         }
@@ -819,6 +829,14 @@ fn probe_xml(reader: &mut File, size: u64) -> io::Result<ProbeOutcome> {
                     return Ok(ProbeOutcome::Unreadable);
                 }
                 depth -= 1;
+            }
+            Ok(quick_xml::events::Event::Text(text))
+                if depth == 0 && !text.iter().all(u8::is_ascii_whitespace) =>
+            {
+                return Ok(ProbeOutcome::Unreadable)
+            }
+            Ok(quick_xml::events::Event::CData(_)) if depth == 0 => {
+                return Ok(ProbeOutcome::Unreadable)
             }
             Ok(quick_xml::events::Event::Eof) => break,
             Ok(_) => {}
