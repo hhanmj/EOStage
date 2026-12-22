@@ -4177,7 +4177,7 @@ pub struct ApplicationService {
     catalogue_before_publication: Option<CataloguePublicationHook>,
     catalogue_after_publication: Option<CataloguePublicationHook>,
     nisar_rslc_concat_rearm_hook: Mutex<Option<NisarRslcConcatRearmHook>>,
-    runtime: Mutex<Option<ServiceRuntime>>,
+    runtime: RwLock<Option<ServiceRuntime>>,
     cdse_session: Mutex<Option<CdseSessionRuntime>>,
     bhoonidhi_session: Mutex<Option<BhoonidhiSessionRuntime>>,
     usgs_session: Mutex<Option<UsgsM2mSessionRuntime>>,
@@ -4205,6 +4205,7 @@ pub struct ApplicationService {
     // Couples authoritative AOI reads used for capability planning/task
     // creation with every mutation that can change the active AOI identity.
     aoi_policy_gate: Mutex<()>,
+    dem_settings_gate: Mutex<()>,
     gacos_submission_gate: Mutex<Option<Instant>>,
     gacos_result_links: Arc<gacos_result_worker::GacosResultLinkCache>,
     quicklook_cancellations: CancellationRegistry,
@@ -4282,7 +4283,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4299,6 +4300,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(
                 gacos_result_worker::GacosResultLinkCache::with_desktop_credentials(),
@@ -4608,7 +4610,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4625,6 +4627,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4664,7 +4667,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4681,6 +4684,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4798,7 +4802,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4815,6 +4819,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4853,7 +4858,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4870,6 +4875,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4908,7 +4914,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4925,6 +4931,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -4963,7 +4970,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -4980,6 +4987,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -5018,7 +5026,7 @@ impl ApplicationService {
             catalogue_before_publication: None,
             catalogue_after_publication: None,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -5035,6 +5043,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -5097,7 +5106,7 @@ impl ApplicationService {
             catalogue_before_publication,
             catalogue_after_publication,
             nisar_rslc_concat_rearm_hook: Mutex::new(None),
-            runtime: Mutex::new(None),
+            runtime: RwLock::new(None),
             cdse_session: Mutex::new(None),
             bhoonidhi_session: Mutex::new(None),
             usgs_session: Mutex::new(None),
@@ -5114,6 +5123,7 @@ impl ApplicationService {
             ),
             catalogue_policy_gate: Mutex::new(()),
             aoi_policy_gate: Mutex::new(()),
+            dem_settings_gate: Mutex::new(()),
             gacos_submission_gate: Mutex::new(None),
             gacos_result_links: Arc::new(gacos_result_worker::GacosResultLinkCache::default()),
             quicklook_cancellations: CancellationRegistry::default(),
@@ -5131,7 +5141,7 @@ impl ApplicationService {
         }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         if runtime.is_some() {
             Ok(ServiceStatus::StoreReady)
@@ -5154,9 +5164,23 @@ impl ApplicationService {
             return Ok(ServiceReadiness::liveness_only());
         }
 
+        if let Some(read_store) = self
+            .runtime
+            .read()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?
+            .as_ref()
+            .map(ServiceRuntime::select_read_store)
+        {
+            let health = read_store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?
+                .health()?;
+            return Ok(ServiceReadiness::store_ready(&health));
+        }
+
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         if runtime.is_none() {
@@ -5687,11 +5711,16 @@ impl ApplicationService {
         settings: &DemTaskSettings,
     ) -> Result<DemTaskSettings, ApplicationServiceError> {
         validate_dem_task_settings(settings)?;
-        // Serialize publication with startup/shutdown. Startup holds this same
-        // lifecycle lock while loading the sidecar, so it cannot install stale limits.
+        // Serialize DEM settings writes against each other and with startup/shutdown.
+        // Startup/shutdown hold `self.runtime.write()`, while shared `.read()` here
+        // avoids blocking concurrent WAL reader queries if `store.lock()` is busy.
+        let _dem_gate = self
+            .dem_settings_gate
+            .lock()
+            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let path = self.dem_task_settings_path()?;
         let parent = path
@@ -7820,7 +7849,7 @@ impl ApplicationService {
         };
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let mut session = self
             .cdse_session
@@ -13174,7 +13203,7 @@ impl ApplicationService {
         self.shutting_down.store(true, Ordering::SeqCst);
         let mut runtime = self
             .runtime
-            .lock()
+            .write()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         let taken = runtime.take();
         drop(runtime);
@@ -13212,12 +13241,12 @@ impl ApplicationService {
         }
         let deadline = std::time::Instant::now() + timeout;
         let runtime_taken = loop {
-            match self.runtime.try_lock() {
+            match self.runtime.try_write() {
                 Ok(mut guard) => break Some(guard.take()),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Err(TryLockError::Poisoned(poisoned)) => {
                     break Some(poisoned.into_inner().take());
                 }
-                Err(std::sync::TryLockError::WouldBlock) => {
+                Err(TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
                         if let Some(token) = &stop_token {
                             token.signal_fast_drop();
@@ -13363,7 +13392,7 @@ impl ApplicationService {
         self.ensure_running()?;
         let runtime_observations = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .as_ref()
             .map(|runtime| runtime.capability_observations.clone())
@@ -14130,7 +14159,7 @@ impl ApplicationService {
         {
             let runtime = self
                 .runtime
-                .lock()
+                .read()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             if let Some(rt) = runtime.as_ref() {
                 return Ok(Arc::clone(&rt.store));
@@ -14139,7 +14168,7 @@ impl ApplicationService {
         self.startup()?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         runtime
@@ -14156,7 +14185,7 @@ impl ApplicationService {
         {
             let runtime = self
                 .runtime
-                .lock()
+                .read()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
             if let Some(rt) = runtime.as_ref() {
                 return Ok(rt.select_read_store());
@@ -14165,7 +14194,7 @@ impl ApplicationService {
         self.startup()?;
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         runtime
@@ -14174,10 +14203,11 @@ impl ApplicationService {
             .ok_or(ApplicationServiceError::StoreNotReady)
     }
 
-    /// Run a bounded business operation while holding the runtime lifecycle
-    /// lock. Shutdown acquires the same lock before removing the scheduler and
-    /// Store lease, so a mutation either completes with its authoritative Store
-    /// projection or is rejected before it can obtain the Store writer.
+    /// Run a bounded business operation while holding a shared read guard on the
+    /// runtime lifecycle `RwLock`. `shutdown` acquires an exclusive write guard
+    /// before removing the scheduler and Store lease, while concurrent reader
+    /// queries (`read_store_handle`) share the read lock without blocking on a
+    /// business mutation waiting for `runtime.store.lock()`.
     fn with_business_runtime<T>(
         &self,
         operation: impl FnOnce(&ServiceRuntime) -> Result<T, ApplicationServiceError>,
@@ -14189,7 +14219,7 @@ impl ApplicationService {
         self.apply_pending_network_policy();
         let needs_startup = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?
             .is_none();
         if needs_startup {
@@ -14197,7 +14227,7 @@ impl ApplicationService {
         }
         let runtime = self
             .runtime
-            .lock()
+            .read()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
         self.ensure_running()?;
         let runtime = runtime

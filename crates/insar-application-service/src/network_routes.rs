@@ -120,7 +120,7 @@ impl crate::ApplicationService {
     /// runtime or disturbing active connection state until the next request.
     pub(crate) fn apply_live_network_policy(&self) {
         let policies = self.channel_proxy_policies();
-        if let Ok(runtime) = self.runtime.try_lock() {
+        if let Ok(runtime) = self.runtime.try_read() {
             if let Some(scheduler) = runtime
                 .as_ref()
                 .and_then(|runtime| runtime.scheduler.as_ref())
@@ -196,7 +196,7 @@ impl crate::ApplicationService {
         let Ok(_gate) = self.catalogue_policy_gate.try_lock() else {
             return ApplyOutcome::Contended;
         };
-        let Ok(mut runtime) = self.runtime.try_lock() else {
+        let Ok(mut runtime) = self.runtime.try_write() else {
             return ApplyOutcome::Contended;
         };
         let Ok(mut cdse) = self.cdse_session.try_lock() else {

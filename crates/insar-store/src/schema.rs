@@ -1063,6 +1063,55 @@ impl TaskStore {
             .collect::<Result<Vec<String>, _>>()?;
         Ok(names)
     }
+
+    /// Whether the underlying SQLite connection is currently in autocommit mode
+    /// (i.e. no explicit transaction is open on this connection).
+    pub fn is_autocommit(&self) -> bool {
+        self.connection.is_autocommit()
+    }
+
+    /// Execute `operation` inside a single SQLite `BEGIN DEFERRED` snapshot so
+    /// multi-query read projections (such as `task_overview` combining active
+    /// queue, archived history, failure summaries, and pause reasons) observe
+    /// one atomic point-in-time WAL read mark. An RAII drop guard rolls back any
+    /// unfinished transaction on error or unwind so a WAL read mark can never
+    /// leak open.
+    pub fn with_read_transaction<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if !self.connection.is_autocommit() {
+            return operation(self);
+        }
+        struct ReadTransactionGuard<'a> {
+            connection: &'a Connection,
+            finished: bool,
+        }
+        impl Drop for ReadTransactionGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished && !self.connection.is_autocommit() {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(StoreError::from)
+        })?;
+        let mut guard = ReadTransactionGuard {
+            connection: &self.connection,
+            finished: false,
+        };
+        let output = operation(self)?;
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("COMMIT")
+                .map_err(StoreError::from)
+        })?;
+        guard.finished = true;
+        Ok(output)
+    }
 }
 
 /// Retries `operation` while SQLite reports the database busy or locked,

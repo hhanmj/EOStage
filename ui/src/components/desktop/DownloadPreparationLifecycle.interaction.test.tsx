@@ -12,7 +12,9 @@ import { setCurrentLocale } from "@/i18n";
 import {
   DesktopDownloadDrawer,
   PREPARATION_MANUAL_DISMISS_AFTER_MS,
+  reconcilePendingPreparations,
   shouldReconcilePendingPreparation,
+  upsertFailedPendingPreparation,
   type DesktopPendingDownloadPreparation,
 } from "./DesktopDownloadDrawer";
 import { createTaskOverviewSource } from "@/shell/api/taskOverviewSource";
@@ -53,6 +55,10 @@ const S2_RESOURCE_ID = "science.sentinel-2.l2a.v1";
 const WORLDCOVER_RESOURCE_ID = "science.esa.worldcover.v1";
 const SAR_RESOURCE_ID = "science.sentinel-1.standard.v1";
 const DEFAULT_OUTPUT = "D:\\EOStage\\downloads";
+
+if (typeof window !== "undefined" && typeof window.HTMLElement !== "undefined") {
+  window.HTMLElement.prototype.scrollIntoView ??= () => {};
+}
 
 test.afterEach(() => {
   cleanup();
@@ -808,4 +814,362 @@ test("Task-appearance reconciliation clears in-flight preparing cards when match
     staleAndFailedView.container.querySelector('[data-download-preparation-card="prep-failed-s1"]'),
     null,
   );
+});
+
+test("Preparation correlation never falls through mismatched createdTaskId or sourceBatchId, excludes baseline tasks, and claims each new task at most once", () => {
+  const nowMs = Date.now();
+  const sameRootFamilyTask: ApplicationTask = {
+    task_id: "task-other-s2",
+    batch_id: "batch-other",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-2 L2A",
+    dataset: "optical.sentinel-2.l2a",
+    status: "running",
+    done_bytes: 0,
+    output_dir: DEFAULT_OUTPUT,
+    created_at: new Date(nowMs + 100).toISOString(),
+  };
+
+  // 1. Mismatched createdTaskId MUST NOT fall through to family/outputRoot matching
+  assert.equal(
+    shouldReconcilePendingPreparation(
+      {
+        id: "prep-explicit-id",
+        title: "Sentinel-2",
+        count: 2,
+        outputRoot: DEFAULT_OUTPUT,
+        status: "preparing",
+        createdAtMs: nowMs,
+        createdTaskId: "task-expected-s2",
+        resourceId: S2_RESOURCE_ID,
+      },
+      [sameRootFamilyTask],
+    ),
+    false,
+  );
+
+  // 2. Mismatched sourceBatchId MUST NOT fall through to family/outputRoot matching
+  assert.equal(
+    shouldReconcilePendingPreparation(
+      {
+        id: "prep-explicit-batch",
+        title: "Sentinel-2",
+        count: 2,
+        outputRoot: DEFAULT_OUTPUT,
+        status: "preparing",
+        createdAtMs: nowMs,
+        sourceBatchId: "batch-expected",
+        resourceId: S2_RESOURCE_ID,
+      },
+      [sameRootFamilyTask],
+    ),
+    false,
+  );
+
+  // 3. Pre-existing task created 2 seconds earlier (or listed in baselineTaskIds) MUST NOT match
+  const twoSecondsEarlierTask: ApplicationTask = {
+    ...sameRootFamilyTask,
+    task_id: "task-2s-earlier",
+    batch_id: "batch-expected",
+    created_at: new Date(nowMs - 2_000).toISOString(),
+  };
+  assert.equal(
+    shouldReconcilePendingPreparation(
+      {
+        id: "prep-after-2s",
+        title: "Sentinel-2",
+        count: 2,
+        outputRoot: DEFAULT_OUTPUT,
+        status: "preparing",
+        createdAtMs: nowMs,
+        sourceBatchId: "batch-expected",
+        resourceId: S2_RESOURCE_ID,
+      },
+      [twoSecondsEarlierTask],
+    ),
+    false,
+  );
+  assert.equal(
+    shouldReconcilePendingPreparation(
+      {
+        id: "prep-baseline-excluded",
+        title: "ESA WorldCover",
+        count: 1,
+        outputRoot: DEFAULT_OUTPUT,
+        status: "preparing",
+        createdAtMs: nowMs,
+        baselineTaskIds: ["task-already-present"],
+        resourceId: WORLDCOVER_RESOURCE_ID,
+      },
+      [
+        {
+          task_id: "task-already-present",
+          revision: 1,
+          category: "scene_download",
+          name: "ESA WorldCover",
+          dataset: "esa_worldcover",
+          status: "completed",
+          done_bytes: 8_300_000,
+          output_dir: DEFAULT_OUTPUT,
+          created_at: new Date(nowMs + 50).toISOString(),
+        },
+      ],
+    ),
+    false,
+  );
+
+  // 4. Two concurrent heuristic preparations for the same (outputRoot, dataset): 1 arriving task clears ONLY the older card
+  const prepOlder: DesktopPendingDownloadPreparation = {
+    id: "prep-wc-1",
+    title: "ESA WorldCover",
+    count: 1,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs,
+    baselineTaskIds: [],
+    resourceId: WORLDCOVER_RESOURCE_ID,
+  };
+  const prepNewer: DesktopPendingDownloadPreparation = {
+    id: "prep-wc-2",
+    title: "ESA WorldCover",
+    count: 1,
+    outputRoot: DEFAULT_OUTPUT,
+    status: "preparing",
+    createdAtMs: nowMs + 100,
+    baselineTaskIds: [],
+    resourceId: WORLDCOVER_RESOURCE_ID,
+  };
+  const singleArrivedWcTask: ApplicationTask = {
+    task_id: "ext-wc-single-new",
+    revision: 1,
+    category: "scene_download",
+    name: "ESA WorldCover",
+    dataset: "esa_worldcover",
+    status: "completed",
+    done_bytes: 8_300_000,
+    output_dir: DEFAULT_OUTPUT,
+    created_at: new Date(nowMs + 200).toISOString(),
+  };
+  const remaining = reconcilePendingPreparations([prepNewer, prepOlder], [singleArrivedWcTask]);
+  assert.deepEqual(
+    remaining.map((item) => item.id),
+    ["prep-wc-2"],
+    "single newly arrived task must reconcile at most one preparation card (oldest first)",
+  );
+
+  // 5. upsertFailedPendingPreparation restores Retry card even when card was removed from prev
+  let retryInvoked = 0;
+  const upserted = upsertFailedPendingPreparation(
+    [],
+    {
+      ...prepNewer,
+      onRetry: () => {
+        retryInvoked += 1;
+      },
+    },
+    { error: "网络超时，任务未能写入" },
+  );
+  assert.equal(upserted.length, 1);
+  assert.equal(upserted[0].id, "prep-wc-2");
+  assert.equal(upserted[0].status, "failed");
+  assert.equal(upserted[0].error, "网络超时，任务未能写入");
+  void upserted[0].onRetry?.();
+  assert.equal(retryInvoked, 1);
+});
+
+test("Submitting a 2nd batch to the same outputRoot and dataset 2s after an existing task keeps the 2nd preparing card and renders failed Retry card on failure", async () => {
+  const base = createWorkbenchTestDesktopShellBridge();
+  const existingCreatedAt = new Date(Date.now() - 2_000).toISOString();
+  let historyItems: StoreTaskHistoryItem[] = [
+    makeHistoryItem({
+      task_id: "ext-worldcover-existing-2s-ago",
+      created_at: existingCreatedAt,
+      updated_at: existingCreatedAt,
+      archived_at: existingCreatedAt,
+      output_root: DEFAULT_OUTPUT,
+    }),
+  ];
+  let rejectOrResolveDownload!: {
+    resolve: (res: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+  };
+  let downloadAttempts = 0;
+
+  registerTestDesktopShellBridge({
+    ...base,
+    kind: "tauri",
+    application: {
+      ...base.application,
+      desktopActiveResourceGet: async () => WORLDCOVER_RESOURCE_ID,
+      coreRestore: async () => {
+        const snap = opticalTaskReceiptFixture(
+          { task_id: "init", output_root: DEFAULT_OUTPUT, created_at: "2026-12-21T00:00:00Z" },
+          "dem-",
+          0,
+        );
+        return {
+          ...snap,
+          core: {
+            ...snap.core,
+            workbench: null,
+            tasks: [],
+          },
+        };
+      },
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: {
+          type: "Polygon",
+          coordinates: [
+            [
+              [103.7, 1.25],
+              [104.0, 1.25],
+              [104.0, 1.45],
+              [103.7, 1.45],
+              [103.7, 1.25],
+            ],
+          ],
+        },
+        bbox: { west: 103.7, south: 1.25, east: 104.0, north: 1.45, crs: "EPSG:4326" },
+        crs: "EPSG:4326",
+        display_name: "Singapore AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        mode: "manual",
+        max_concurrent_items: 2,
+        organize_by_product: false,
+        default_output_root: DEFAULT_OUTPUT,
+      }),
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [worldCoverSource(), sarSource()],
+        sourceViews: async () => [],
+        recordSourceViewBatch: async (resourceId, _providerId, _aoiName, _aoiGeo, _query, items) => ({
+          view: {
+            resource_id: resourceId,
+            batch_id: `nonbatch-${resourceId}`,
+            revision: 0,
+            item_count: items.length,
+            searched_at: new Date().toISOString(),
+            pending_request_id: null,
+            last_error: null,
+          },
+          retired_task_ids: [],
+        }),
+        taskOverview: async () => ({
+          queue: [],
+          history_page: {
+            page_size: 50,
+            has_more: false,
+            next_cursor: null,
+            items: historyItems,
+          },
+        }),
+      },
+      openGeodataQuery: async (request: Record<string, unknown>) => {
+        const kw = String(request.keyword ?? "");
+        if (kw.endsWith("|download") || kw === "download") {
+          downloadAttempts += 1;
+          return new Promise((resolve, reject) => {
+            rejectOrResolveDownload = { resolve, reject };
+          });
+        }
+        return {
+          ok: true,
+          dataset: "esa_worldcover",
+          count: 1,
+          items: [
+            {
+              id: "ESA_WorldCover_10m_2021_v200_N00E105_Map",
+              title: "ESA_WorldCover_10m_2021_v200_N00E105_Map.tif",
+              datetime: "2021-01-01T00:00:00Z",
+              bbox: [105.0, 0.0, 108.0, 3.0],
+              size_bytes: 8_500_000,
+              downloadable: true,
+            },
+          ],
+        };
+      },
+    },
+  });
+
+  window.location.hash = "#/workbench";
+  const view = render(<DesktopWorkbench dark={false} onToggleDark={() => {}} />);
+  await waitFor(() => assert.ok(view.getByTestId("manual-workbench")));
+
+  const searchBtn = await waitFor(() => {
+    const btn = view.getByTestId("btn-start-search") as HTMLButtonElement;
+    assert.equal(btn.disabled, false);
+    return btn;
+  });
+  fireEvent.click(searchBtn);
+
+  const wcRow = await waitFor(() => {
+    const el = view.container.querySelector(
+      '[data-scene-id="ESA_WorldCover_10m_2021_v200_N00E105_Map"]',
+    );
+    assert.ok(el);
+    return el as HTMLElement;
+  });
+
+  // Ensure the 2-second-old existing WorldCover task is already loaded in c1Tasks before 2nd submission
+  fireEvent.click(within(wcRow).getByRole("button", { name: "下载", exact: true }));
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
+
+  await waitFor(() => assert.equal(downloadAttempts, 1));
+
+  // 2nd preparation card MUST remain visible and MUST NOT be cleared by the existing 2s-earlier task!
+  await new Promise((r) => setTimeout(r, 120));
+  const preparingCard = view.container.querySelector("[data-download-preparation-card]") as HTMLElement | null;
+  assert.ok(preparingCard, "2nd preparation card must not be falsely reconciled by 2s-earlier task");
+  assert.equal(view.queryByTestId("prep-retry-btn"), null);
+
+  // Now fail the 2nd creation -> failed card with error + Retry button MUST render cleanly
+  await act(async () => {
+    rejectOrResolveDownload.reject(new Error("WorldCover 瓦片网关连接超时"));
+  });
+
+  const failedCard = await waitFor(() => {
+    const card = view.container.querySelector("[data-download-preparation-card]") as HTMLElement | null;
+    assert.ok(card, "failed 2nd preparation card must stay visible");
+    assert.ok(card.textContent?.includes("WorldCover 瓦片网关连接超时"));
+    return card;
+  });
+  const retryBtn = within(failedCard).getByTestId("prep-retry-btn");
+  assert.ok(retryBtn, "Retry button must render on failed 2nd preparation card");
+
+  // Click Retry -> succeeds and clears the preparation card
+  fireEvent.click(retryBtn);
+  await waitFor(() => assert.equal(downloadAttempts, 2));
+
+  const secondTaskNow = new Date().toISOString();
+  historyItems = [
+    makeHistoryItem({
+      task_id: "ext-worldcover-second-batch",
+      created_at: secondTaskNow,
+      updated_at: secondTaskNow,
+      archived_at: secondTaskNow,
+      output_root: DEFAULT_OUTPUT,
+    }),
+    ...historyItems,
+  ];
+  await act(async () => {
+    rejectOrResolveDownload.resolve({
+      ok: true,
+      dataset: "esa_worldcover",
+      downloaded_file: `${DEFAULT_OUTPUT}\\ESA_WorldCover_10m_2021_v200_N00E105_Map.tif`,
+      downloaded_bytes: 8_500_000,
+      task_recorded: true,
+      task_id: "ext-worldcover-second-batch",
+      task_revision: 1,
+      output_root: DEFAULT_OUTPUT,
+      items: [{ id: "ESA_WorldCover_10m_2021_v200_N00E105_Map", datetime: "2021-01-01T00:00:00Z" }],
+    });
+  });
+
+  await waitFor(() => {
+    assert.equal(view.container.querySelector("[data-download-preparation-card]"), null);
+  });
 });

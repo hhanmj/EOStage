@@ -181,6 +181,7 @@ export interface DesktopPendingDownloadPreparation {
   createdAtMs?: number;
   createdTaskId?: string | null;
   sourceBatchId?: string | null;
+  baselineTaskIds?: readonly string[];
   resourceId?: string | null;
   error?: string | null;
   onRetry?: () => void | Promise<void>;
@@ -224,43 +225,79 @@ function extractDatasetFamilies(tokens: ReadonlyArray<string | null | undefined>
   if (/xyz|wayback/.test(joined)) families.add("xyz");
   if (/\bdem\b|cop30|glo[-_\s]?30|srtm/.test(joined)) families.add("dem");
   if (/orbit|poeorb|resorb/.test(joined)) families.add("orbit");
+  if (/gacos/.test(joined)) families.add("gacos");
+  if (/licsar|comet/.test(joined)) families.add("licsar");
+  if (/seasat/.test(joined)) families.add("seasat");
+  if (/terrasar/.test(joined)) families.add("terrasar");
   return families;
 }
 
-/**
- * Returns true when an active `preparing` placeholder card corresponds to a real
- * task already present in `tasks` (either in the active queue or archived history).
- * Failed preparation cards (`status === "failed"`) are never auto-dismissed.
- */
-export function shouldReconcilePendingPreparation(
+function resolveTaskBatchId(task: ApplicationTask): string {
+  const direct = typeof task.batch_id === "string" ? task.batch_id.trim() : "";
+  if (direct) return direct;
+  const legacy = (task as { source_batch_id?: unknown }).source_batch_id;
+  return typeof legacy === "string" ? legacy.trim() : "";
+}
+
+function findReconcilableTaskId(
   prep: DesktopPendingDownloadPreparation,
   tasks: readonly ApplicationTask[],
-): boolean {
-  if (prep.status !== "preparing" || tasks.length === 0) return false;
+  claimedTaskIds?: ReadonlySet<string>,
+): string | null {
+  if (prep.status !== "preparing" || tasks.length === 0) return null;
+  const hasBaselineSnapshot = Array.isArray(prep.baselineTaskIds);
+  const baselineSet =
+    hasBaselineSnapshot && prep.baselineTaskIds && prep.baselineTaskIds.length > 0
+      ? new Set(prep.baselineTaskIds)
+      : null;
+
   const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
-  if (explicitTaskId && tasks.some((task) => task.task_id === explicitTaskId)) {
-    return true;
+  if (explicitTaskId) {
+    const matched = tasks.find(
+      (task) =>
+        task.task_id === explicitTaskId &&
+        !baselineSet?.has(task.task_id) &&
+        !claimedTaskIds?.has(task.task_id),
+    );
+    return matched ? matched.task_id : null;
   }
+
   const createdAtMs =
     typeof prep.createdAtMs === "number" && Number.isFinite(prep.createdAtMs)
       ? prep.createdAtMs
       : null;
-  if (createdAtMs === null) return false;
+  if (createdAtMs === null) return null;
+
   const prepDir = normalizePreparationOutputDir(prep.outputRoot);
   const prepBatchId = typeof prep.sourceBatchId === "string" ? prep.sourceBatchId.trim() : "";
   const prepFamilies = extractDatasetFamilies([prep.resourceId, prep.title]);
+  if (!prepDir || prepFamilies.size === 0) return null;
 
   for (const task of tasks) {
-    const rawTaskTs = task.created_at || task.updated_at || "";
-    const taskTsMs = rawTaskTs ? Date.parse(rawTaskTs) : NaN;
-    if (!Number.isFinite(taskTsMs) || taskTsMs < createdAtMs - 5_000) {
+    if (baselineSet?.has(task.task_id) || claimedTaskIds?.has(task.task_id)) {
       continue;
     }
-    if (prepBatchId && task.batch_id && task.batch_id === prepBatchId) {
-      return true;
+    if (prepBatchId) {
+      const taskBatchId = resolveTaskBatchId(task);
+      if (taskBatchId !== prepBatchId) {
+        continue;
+      }
+    }
+    const rawTaskTs = task.created_at || "";
+    const taskTsMs = rawTaskTs ? Date.parse(rawTaskTs) : NaN;
+    if (!Number.isFinite(taskTsMs)) {
+      continue;
+    }
+    const hasSubsecondPrecision = /T\d{2}:\d{2}:\d{2}\.\d+/.test(rawTaskTs);
+    const minAllowedTaskTsMs =
+      !hasSubsecondPrecision && hasBaselineSnapshot
+        ? Math.floor(createdAtMs / 1_000) * 1_000
+        : createdAtMs;
+    if (taskTsMs < minAllowedTaskTsMs) {
+      continue;
     }
     const taskDir = normalizePreparationOutputDir(taskOutputDir(task));
-    if (prepDir && taskDir && prepDir !== taskDir) {
+    if (!taskDir || prepDir !== taskDir) {
       continue;
     }
     const taskFamilies = extractDatasetFamilies([
@@ -272,11 +309,107 @@ export function shouldReconcilePendingPreparation(
     ]);
     for (const fam of prepFamilies) {
       if (taskFamilies.has(fam)) {
-        return true;
+        return task.task_id;
       }
     }
   }
-  return false;
+  return null;
+}
+
+/**
+ * Returns true when an active `preparing` placeholder card corresponds to a real
+ * task already present in `tasks` (either in the active queue or archived history).
+ * Failed preparation cards (`status === "failed"`) are never auto-dismissed.
+ */
+export function shouldReconcilePendingPreparation(
+  prep: DesktopPendingDownloadPreparation,
+  tasks: readonly ApplicationTask[],
+): boolean {
+  return findReconcilableTaskId(prep, tasks) !== null;
+}
+
+/**
+ * Reconciles active `preparing` placeholder cards against `tasks` with 1-to-1
+ * task claiming so a single newly arrived task can never clear multiple
+ * concurrent preparation cards targeting the same `(outputRoot, dataset)`.
+ */
+export function reconcilePendingPreparations(
+  preparations: readonly DesktopPendingDownloadPreparation[],
+  tasks: readonly ApplicationTask[],
+): DesktopPendingDownloadPreparation[] {
+  if (preparations.length === 0 || tasks.length === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+  const preparingItems = preparations.filter((item) => item.status === "preparing");
+  if (preparingItems.length === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+
+  const claimedTaskIds = new Set<string>();
+  const reconciledPrepIds = new Set<string>();
+
+  for (const prep of preparingItems) {
+    const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+    if (!explicitTaskId) continue;
+    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+    if (matchedTaskId) {
+      claimedTaskIds.add(matchedTaskId);
+      reconciledPrepIds.add(prep.id);
+    }
+  }
+
+  const heuristicItems = preparingItems
+    .filter((prep) => {
+      const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+      return !explicitTaskId && !reconciledPrepIds.has(prep.id);
+    })
+    .slice()
+    .sort(
+      (a, b) =>
+        (a.createdAtMs ?? Number.POSITIVE_INFINITY) - (b.createdAtMs ?? Number.POSITIVE_INFINITY),
+    );
+
+  for (const prep of heuristicItems) {
+    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+    if (matchedTaskId) {
+      claimedTaskIds.add(matchedTaskId);
+      reconciledPrepIds.add(prep.id);
+    }
+  }
+
+  if (reconciledPrepIds.size === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+  return preparations.filter((item) => !reconciledPrepIds.has(item.id));
+}
+
+/**
+ * Marks a pending download preparation as `"failed"` and upserts it back into
+ * `prev` if it was no longer present, ensuring error details and `Retry` are
+ * never silently lost.
+ */
+export function upsertFailedPendingPreparation(
+  prev: readonly DesktopPendingDownloadPreparation[],
+  fallback: DesktopPendingDownloadPreparation,
+  patch: {
+    error: string;
+    actionAccountId?: AccountId | null;
+    actionLabel?: string | null;
+  },
+): DesktopPendingDownloadPreparation[] {
+  const applyPatch = (
+    base: DesktopPendingDownloadPreparation,
+  ): DesktopPendingDownloadPreparation => ({
+    ...base,
+    status: "failed",
+    error: patch.error,
+    ...(patch.actionAccountId ? { actionAccountId: patch.actionAccountId } : {}),
+    ...(patch.actionLabel ? { actionLabel: patch.actionLabel } : {}),
+  });
+  if (prev.some((item) => item.id === fallback.id)) {
+    return prev.map((item) => (item.id === fallback.id ? applyPatch(item) : item));
+  }
+  return [applyPatch(fallback), ...prev];
 }
 
 export interface DesktopDownloadDrawerProps {

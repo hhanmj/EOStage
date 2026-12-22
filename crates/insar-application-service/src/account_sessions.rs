@@ -693,7 +693,7 @@ impl ApplicationService {
         &self,
     ) -> Option<std::sync::Arc<dyn insar_download::EarthdataSessionOwner>> {
         self.runtime
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(|runtime| runtime.earthdata_sessions.clone())
