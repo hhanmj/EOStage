@@ -16,3 +16,8 @@ Standard Sentinel-1 SLC frames span $250\text{ km} \times 170\text{ km}$ (~4.5 G
 
 1. Specify working AOI, date window, flight direction (`ASCENDING` / `DESCENDING`), and relative orbit (`Path`).
 2. Group candidate bursts by `(relative_orbit, subswath, burst_index)` to verify multi-epoch temporal completeness before queueing downloads.
+
+## Boundaries
+
+- **Auth prerequisites**: Searching and downloading bursts requires Copernicus CDSE or ASF Earthdata credentials; extracting bursts from already local SLC products needs none.
+- **Out of scope**: Do not use for non-Sentinel-1 missions, for full-scene GRD downloads, or for building interferograms without TOPS burst processing.

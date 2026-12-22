@@ -182,3 +182,8 @@ flood mapping and continuous monitoring.
 - **Failure modes:** reject results for cloud or shadow leakage, incomparable processing levels, undocumented or mismatched processing baselines, resampling artifacts, label leakage, nodata contamination, or claims beyond sensor resolution.
 - **Deliverables:** analysis-ready imagery or features, processing manifest, masks, derived products, validation metrics and error map for classification and change products, reproducible code, and limitations.
 - **Source freshness:** consult [the authoritative source registry](references/authoritative-sources.md) at execution time for product, calibration, and catalog changes.
+
+## Boundaries
+
+- **Auth prerequisites**: Catalog searches for Sentinel, Landsat or STAC assets require the provider credentials configured in desktop settings; local raster analysis needs none.
+- **Out of scope**: Do not use for deep-learning segmentation (use geo-deep-learning), for deformation time series, or for scenes whose processing level or radiometric baseline is unverified.

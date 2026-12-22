@@ -14,3 +14,8 @@ description: "Glacier surface elevation change, 3D DEM coregistration, and geode
 4. **密度转换与误差传播**：计算大地测量物质平衡（通常冰体转换因子 $850 \pm 60\,\text{kg/m}^3$，Huss 2013），利用空间自相关变差函数（Variogram）严谨估算区域均值标准误。
 
 详尽 `xDEM` 可运行代码流程见 [references/xdem-glacier-mass-balance.md](references/xdem-glacier-mass-balance.md)。
+
+## Boundaries
+
+- **Auth prerequisites**: No credentials are required for local xDEM processing; downloading Copernicus DEM, NASADEM or GEM-15 tiles needs the provider credentials configured in desktop settings.
+- **Out of scope**: Do not use for InSAR phase unwrapping, glacier velocity tracking, or terrain and hydrological routing.

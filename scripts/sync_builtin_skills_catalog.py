@@ -262,7 +262,9 @@ def collect_disk_files(skill_dir: Path) -> tuple[list[dict], int]:
     return files_meta, total_bytes
 
 
-PLUGIN_SKILLS_GLOB = "runtime/plugins/*/skills/*/SKILL.md"
+PLUGIN_SKILLS_GLOB = "runtime/plugins/*/skills/**/SKILL.md"
+PLUGIN_MANIFESTS_GLOB = "runtime/plugins/*/plugin.json"
+BUILTIN_SKILLS_GLOB = "ui/public/skills/*/SKILL.md"
 MAX_SKILL_LINES = 500
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
 AUTH_PREREQ_RE = re.compile(
@@ -273,57 +275,165 @@ OUT_OF_SCOPE_RE = re.compile(
     r"\b(out\s+of\s+scope|out-of-scope|not\s+supported|do\s+not\s+use)\b",
     re.IGNORECASE,
 )
+FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+BOUNDARIES_HEADING_RE = re.compile(r"^##\s+Boundaries\s*$")
+NEXT_HEADING_RE = re.compile(r"^##\s+")
 
 
 def extract_boundaries_section(text: str) -> str | None:
+    """Return the `## Boundaries` section body, ignoring fenced code blocks.
+
+    A `## Boundaries` heading inside a code fence is not a declaration, and a
+    `## ` line inside a fenced example does not end the section.
+    """
     lines = text.splitlines()
-    start_idx: int | None = None
+    fence: str | None = None
+    start: int | None = None
     for idx, line in enumerate(lines):
-        if re.match(r"^##\s+Boundaries\s*$", line):
-            start_idx = idx + 1
-            break
-    if start_idx is None:
-        return None
-    end_idx = len(lines)
-    for idx in range(start_idx, len(lines)):
-        if re.match(r"^##\s+", lines[idx]):
-            end_idx = idx
-            break
-    return "\n".join(lines[start_idx:end_idx]).strip()
-
-
-def check_plugin_skill_boundaries() -> int:
-    skill_paths = sorted(ROOT.glob(PLUGIN_SKILLS_GLOB))
-    if not skill_paths:
-        print(f"ERROR: No plugin SKILL.md files matched {PLUGIN_SKILLS_GLOB}")
-        return 1
-
-    errors: list[str] = []
-    for skill_path in skill_paths:
-        rel = skill_path.relative_to(ROOT).as_posix()
-        text = skill_path.read_text(encoding="utf-8")
-        line_count = len(text.splitlines())
-        if line_count > MAX_SKILL_LINES:
-            errors.append(f"{rel}: exceeds {MAX_SKILL_LINES} lines ({line_count} lines)")
-
-        boundaries = extract_boundaries_section(text)
-        if not boundaries:
-            errors.append(f"{rel}: missing non-empty '## Boundaries' section")
+        match = FENCE_RE.match(line)
+        if fence is None:
+            if match:
+                fence = match.group(1)
+                continue
+        else:
+            if match:
+                marker = match.group(1)
+                stripped = line.strip()
+                if (
+                    marker[0] == fence[0]
+                    and len(marker) >= len(fence)
+                    and stripped
+                    and set(stripped) == {fence[0]}
+                ):
+                    fence = None
             continue
+        if start is None:
+            if BOUNDARIES_HEADING_RE.match(line):
+                start = idx + 1
+        elif NEXT_HEADING_RE.match(line):
+            return "\n".join(lines[start:idx]).strip()
+    if start is None:
+        return None
+    return "\n".join(lines[start:]).strip()
 
-        if CJK_RE.search(boundaries):
-            errors.append(f"{rel}: '## Boundaries' section contains CJK characters (must be English only)")
-        if not AUTH_PREREQ_RE.search(boundaries):
-            errors.append(f"{rel}: '## Boundaries' section must declare auth prerequisites")
-        if not OUT_OF_SCOPE_RE.search(boundaries):
-            errors.append(f"{rel}: '## Boundaries' section must declare out-of-scope operations")
+
+def validate_boundaries_file(skill_path: Path, root: Path) -> list[str]:
+    rel = skill_path.relative_to(root).as_posix()
+    errors: list[str] = []
+    text = skill_path.read_text(encoding="utf-8")
+    line_count = len(text.splitlines())
+    if line_count > MAX_SKILL_LINES:
+        errors.append(f"{rel}: exceeds {MAX_SKILL_LINES} lines ({line_count} lines)")
+
+    boundaries = extract_boundaries_section(text)
+    if not boundaries:
+        errors.append(f"{rel}: missing non-empty '## Boundaries' section")
+        return errors
+
+    if CJK_RE.search(boundaries):
+        errors.append(f"{rel}: '## Boundaries' section contains CJK characters (must be English only)")
+    if not AUTH_PREREQ_RE.search(boundaries):
+        errors.append(f"{rel}: '## Boundaries' section must declare auth prerequisites")
+    if not OUT_OF_SCOPE_RE.search(boundaries):
+        errors.append(f"{rel}: '## Boundaries' section must declare out-of-scope operations")
+    return errors
+
+
+def check_plugin_manifest_skill_paths(root: Path = ROOT) -> list[str]:
+    """Verify every plugin.json `bundledSkills[].path` exactly, both ways.
+
+    A declared path that is missing fails, and so does a SKILL.md on disk that
+    no plugin.json declares: deleting or moving one skill can never pass by
+    leaving another file behind.
+    """
+    errors: list[str] = []
+    declared: set[Path] = set()
+    for manifest_path in sorted(root.glob(PLUGIN_MANIFESTS_GLOB)):
+        rel_manifest = manifest_path.relative_to(root).as_posix()
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel_manifest}: invalid JSON ({exc})")
+            continue
+        plugin_dir = manifest_path.parent.resolve()
+        bundled = data.get("bundledSkills")
+        if not isinstance(bundled, list) or not bundled:
+            errors.append(f"{rel_manifest}: bundledSkills must be a non-empty list")
+            continue
+        for entry in bundled:
+            if not isinstance(entry, dict):
+                errors.append(f"{rel_manifest}: bundledSkills entry must be an object")
+                continue
+            path_value = entry.get("path")
+            if not isinstance(path_value, str) or not path_value.strip():
+                errors.append(f"{rel_manifest}: bundledSkills entry is missing a path")
+                continue
+            resolved = (plugin_dir / path_value).resolve()
+            if not resolved.is_relative_to(plugin_dir):
+                errors.append(
+                    f"{rel_manifest}: bundledSkills path escapes the plugin directory: {path_value}"
+                )
+                continue
+            if not resolved.is_file():
+                errors.append(
+                    f"{rel_manifest}: bundledSkills path does not exist: {path_value}"
+                )
+                continue
+            declared.add(resolved)
+    disk = {p.resolve() for p in root.glob(PLUGIN_SKILLS_GLOB)}
+    for orphan in sorted(disk - declared):
+        rel = orphan.relative_to(root.resolve()).as_posix()
+        errors.append(f"{rel}: SKILL.md is not declared by its plugin.json bundledSkills")
+    return errors
+
+
+def check_builtin_skills_boundaries(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    skill_paths = sorted(root.glob(BUILTIN_SKILLS_GLOB))
+    if not skill_paths:
+        return [f"No built-in SKILL.md files matched {BUILTIN_SKILLS_GLOB}"]
+    manifest_path = root / "ui/public/skills/manifest.json"
+    manifest_ids: set[str] = set()
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_ids = {str(skill.get("id", "")) for skill in manifest.get("skills", [])}
+    for skill_path in skill_paths:
+        errors.extend(validate_boundaries_file(skill_path, root))
+        skill_id = skill_path.parent.name
+        if manifest_ids and skill_id not in manifest_ids:
+            errors.append(
+                f"ui/public/skills/{skill_id}/SKILL.md: skill id is not listed in ui/public/skills/manifest.json"
+            )
+    for skill_id in sorted(manifest_ids):
+        if not (root / "ui/public/skills" / skill_id / "SKILL.md").is_file():
+            errors.append(
+                f"ui/public/skills/manifest.json: skill {skill_id!r} has no SKILL.md on disk"
+            )
+    return errors
+
+
+def check_plugin_skill_boundaries(root: Path = ROOT) -> int:
+    errors: list[str] = []
+    builtin_paths = sorted(root.glob(BUILTIN_SKILLS_GLOB))
+    plugin_paths = sorted(root.glob(PLUGIN_SKILLS_GLOB))
+    if not builtin_paths:
+        errors.append(f"No built-in SKILL.md files matched {BUILTIN_SKILLS_GLOB}")
+    if not plugin_paths:
+        errors.append(f"No plugin SKILL.md files matched {PLUGIN_SKILLS_GLOB}")
+    errors.extend(check_plugin_manifest_skill_paths(root))
+    errors.extend(check_builtin_skills_boundaries(root))
+    for skill_path in plugin_paths:
+        errors.extend(validate_boundaries_file(skill_path, root))
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}")
         return 1
 
-    print(f"Verified '## Boundaries' sections across {len(skill_paths)} built-in plugin skills.")
+    print(
+        "Verified '## Boundaries' sections across "
+        f"{len(builtin_paths)} built-in skills and {len(plugin_paths)} plugin skills."
+    )
     return 0
 
 
@@ -345,7 +455,7 @@ def main() -> None:
         "--check-boundaries",
         action="store_true",
         default=False,
-        help="Verify that every runtime/plugins/*/skills/*/SKILL.md declares an English '## Boundaries' section (auth prerequisites + out-of-scope operations) within 500 lines.",
+        help="Verify that every ui/public/skills/*/SKILL.md and runtime/plugins/*/skills/*/SKILL.md declares an English '## Boundaries' section (auth prerequisites + out-of-scope operations) within 500 lines, and that plugin.json bundledSkills paths match disk exactly.",
     )
     args = parser.parse_args()
     if args.check_boundaries:

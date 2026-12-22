@@ -100,8 +100,11 @@ jobs:
       - name: Run public repository hygiene gate
         run: python3 scripts/check_public_hygiene.py
 
-      - name: Check built-in plugin skill boundaries
+      - name: Check built-in and plugin skill boundaries
         run: python3 scripts/sync_builtin_skills_catalog.py --check-boundaries
+
+      - name: Run built-in skill boundary gate unit tests
+        run: python3 -m unittest scripts/test_sync_builtin_skills_catalog.py
 
       - run: python3 -m unittest scripts/test_extract_changelog_for_release.py
 
@@ -112,6 +115,10 @@ jobs:
           node-version: "24.14.1"
           cache: npm
           cache-dependency-path: ui/package-lock.json
+
+      - name: Check generated v3 contract bindings are in sync
+        if: needs.changes.outputs.docs_only != 'true'
+        run: node scripts/generate_v3_contracts.mjs --check
 
       - name: Install frontend dependencies
         if: needs.changes.outputs.docs_only != 'true'
