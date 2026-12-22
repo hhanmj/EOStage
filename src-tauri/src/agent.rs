@@ -823,6 +823,33 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     }
                 }),
             },
+            ToolDescription {
+                name: "plan_local_s1_burst_safe".into(),
+                description: "只读扫描本地 Sentinel-1 SLC-BURST 目录（支持子目录 7.tiff+7.xml 与平铺命名，自动忽略 *.eostage-conflict-* 与已有 *.SAFE），按平台与任务号规划标准 ESA .SAFE 分组、统计孤立文件并检查 ESD 连续性。绝不修改或删除任何原始文件。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" }
+                    },
+                    "required": ["input_dir"]
+                }),
+            },
+            ToolDescription {
+                name: "reconstruct_local_s1_burst_safe".into(),
+                description: "将本地已下载的 Sentinel-1 SLC-BURST 目录离线重组为标准 ESA .SAFE 目录（原子写入与校验）。默认不覆盖已存在的 .SAFE（overwrite_existing=false），且绝不修改或删除原始 Burst .tiff/.xml 与 *.eostage-conflict-* 备份。".into(),
+                parameters: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "input_dir": { "type": "string", "description": "本地 Sentinel-1 Burst 目录的绝对路径（须位于受控/授权目录内）" },
+                        "output_dir": { "type": "string", "description": "可选输出目录绝对路径（留空则默认与 input_dir 相同）" },
+                        "overwrite_existing": { "type": "boolean", "description": "是否覆盖已存在的同名 .SAFE 目录（默认 false，跳过已存在目录）" }
+                    },
+                    "required": ["input_dir"]
+                }),
+            },
         ]);
         if gdal_stream_active {
             tools.push(ToolDescription {
@@ -1336,6 +1363,24 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
                 None
             }
+            "reconstruct_local_s1_burst_safe" => {
+                let app_data_dir = self.inner.data_root()?;
+                let configured_root = self.inner.application_default_output_root().ok().flatten();
+                if let Err(err) = validate_local_burst_safe_agent_input(
+                    &app_data_dir,
+                    configured_root.as_deref(),
+                    &clean,
+                    true,
+                ) {
+                    return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": tool_id,
+                        "code": "TOOL_ARGS_INVALID",
+                        "error": err,
+                    })));
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -1547,6 +1592,20 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
             }
             return Some(self.call_gis_extension_tool(tool_id, &clean_input));
+        }
+        if matches!(
+            tool_id,
+            "plan_local_s1_burst_safe" | "reconstruct_local_s1_burst_safe"
+        ) {
+            let clean_input = if tool_id == "reconstruct_local_s1_burst_safe" {
+                match self.verify_persisted_extension_approval(tool_id, input) {
+                    Ok(v) => v,
+                    Err(denied) => return Some(Ok(denied)),
+                }
+            } else {
+                input.clone()
+            };
+            return Some(self.call_local_burst_safe_extension_tool(tool_id, &clean_input));
         }
         if !matches!(
             tool_id,
@@ -1852,9 +1911,9 @@ fn build_desktop_extension_system_prompt(app_data_dir: Option<&Path>) -> String 
         prompt.push_str("\n\n");
     }
     let local_gis_summary = if gdal_stream_active {
-        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_local_process` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`\n"
     } else {
-        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
+        "- `local_gis`: `gis_toolchains_status` / `gis_external_execute` / `geo_vector_prepare` / `geo_vector_inspect_tile` / `geo_vector_vectorize` / `plan_local_s1_burst_safe` / `reconstruct_local_s1_burst_safe`（`gis_local_process` 需在「插件与技能」启用 `eostage-gdal-stream-plugin`）\n"
     };
     prompt.push_str(
         "<available_toolsets>\n\
@@ -3377,6 +3436,79 @@ impl DesktopGeeAgentService {
 }
 
 impl DesktopGeeAgentService {
+    fn call_local_burst_safe_extension_tool(
+        &self,
+        tool_id: &str,
+        input: &Value,
+    ) -> Result<Value, ErrorClass> {
+        let Some(app_data_dir) = self.inner.data_root() else {
+            return Err(ErrorClass::Internal);
+        };
+        let configured_root = self.inner.application_default_output_root().ok().flatten();
+        let allow_create_output = tool_id == "reconstruct_local_s1_burst_safe";
+        let (resolved_input, resolved_output) = match validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            configured_root.as_deref(),
+            input,
+            allow_create_output,
+        ) {
+            Ok(paths) => paths,
+            Err(err) => {
+                return Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": err,
+                })));
+            }
+        };
+        let input_str = resolved_input.to_string_lossy().to_string();
+        let output_str = resolved_output.to_string_lossy().to_string();
+        match tool_id {
+            "plan_local_s1_burst_safe" => {
+                let req = insar_s1_safe::LocalBurstSafePlanRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                };
+                match insar_s1_safe::plan_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "plan": report,
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "plan_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            "reconstruct_local_s1_burst_safe" => {
+                let overwrite_existing = input
+                    .get("overwrite_existing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let req = insar_s1_safe::LocalBurstSafeReconstructRequest {
+                    input_dir: input_str,
+                    output_dir: Some(output_str),
+                    overwrite_existing,
+                };
+                match insar_s1_safe::reconstruct_local_s1_burst_safe(&req) {
+                    Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": true,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "result": report,
+                    }))),
+                    Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
+                        "ok": false,
+                        "tool_id": "reconstruct_local_s1_burst_safe",
+                        "error": err,
+                    }))),
+                }
+            }
+            _ => Err(ErrorClass::Unsupported),
+        }
+    }
+
     fn call_gis_extension_tool(&self, tool_id: &str, input: &Value) -> Result<Value, ErrorClass> {
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(ErrorClass::Internal);
@@ -4056,6 +4188,66 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     }
     crate::geodata_tools::preflight_validate_open_geodata_request(&req)?;
     Ok(())
+}
+
+fn validate_local_burst_safe_agent_input(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+    input: &Value,
+    allow_create_output: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let raw_input = input
+        .get("input_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_input.is_empty() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: 缺少有效的 input_dir 目录路径".to_owned());
+    }
+    let resolved_input = insar_agent::local_files::resolve_scoped_directory(raw_input, false)
+        .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?;
+    if !resolved_input.is_dir() {
+        return Err("LOCAL_BURST_SAFE_INVALID_INPUT_DIR: input_dir 不存在或不是目录".to_owned());
+    }
+    let raw_output = input
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_output = match raw_output {
+        Some(out) => insar_agent::local_files::resolve_scoped_directory(out, allow_create_output)
+            .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?,
+        None => resolved_input.clone(),
+    };
+    if let Some(root_str) = configured_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut authorized_roots: Vec<PathBuf> = Vec::new();
+        if let Ok(canon_root) = std::fs::canonicalize(root_str) {
+            authorized_roots.push(canon_root);
+        } else {
+            authorized_roots.push(PathBuf::from(root_str));
+        }
+        if let Ok(canon_data) = std::fs::canonicalize(app_data_dir) {
+            authorized_roots.push(canon_data);
+        } else {
+            authorized_roots.push(app_data_dir.to_path_buf());
+        }
+        let within_authorized = |candidate: &Path| -> bool {
+            authorized_roots
+                .iter()
+                .any(|root| candidate.starts_with(root))
+        };
+        if !within_authorized(&resolved_input) {
+            return Err(
+                "LOCAL_BURST_SAFE_PATH_DENIED: input_dir 超出当前授权工作区目录范围".to_owned(),
+            );
+        }
+        if !within_authorized(&resolved_output) {
+            return Err(
+                "LOCAL_BURST_SAFE_PATH_DENIED: output_dir 超出当前授权工作区目录范围".to_owned(),
+            );
+        }
+    }
+    Ok((resolved_input, resolved_output))
 }
 
 fn validate_gis_local_process_agent_input(
@@ -9974,9 +10166,9 @@ data: [DONE]
             inner: AgentApplication(Arc::new(svc_inner)),
         };
 
-        // 1. Fresh dir has no installed plugins -> 13 base non-plugin tools (including web_search + web_fetch; no gee_*, gis_local_process, or open_geodata_query)
+        // 1. Fresh dir has no installed plugins -> 15 base non-plugin tools (including web_search + web_fetch + local S1 burst SAFE tools; no gee_*, gis_local_process, or open_geodata_query)
         let tools_without = svc.application_extension_tools();
-        assert_eq!(tools_without.len(), 13, "{tools_without:?}");
+        assert_eq!(tools_without.len(), 15, "{tools_without:?}");
         assert!(!tools_without.iter().any(|t| t.name.starts_with("gee_")));
         assert!(!tools_without.iter().any(|t| t.name == "gis_local_process"));
         assert!(!tools_without.iter().any(|t| t.name == "open_geodata_query"));
@@ -10048,7 +10240,7 @@ data: [DONE]
             r#"{"id":"eostage-gee-plugin","name":"GEE","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 21);
+        assert_eq!(svc.application_extension_tools().len(), 23);
 
         let gdal_dir = root.join("plugins").join("eostage-gdal-stream-plugin");
         std::fs::create_dir_all(&gdal_dir).unwrap();
@@ -10057,7 +10249,7 @@ data: [DONE]
             r#"{"id":"eostage-gdal-stream-plugin","name":"GDAL","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 22);
+        assert_eq!(svc.application_extension_tools().len(), 24);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10070,7 +10262,7 @@ data: [DONE]
             r#"{"id":"eostage-open-geodata-plugin","name":"OpenGeodata","version":"1.0.0","enabled":true}"#,
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 23);
+        assert_eq!(svc.application_extension_tools().len(), 25);
         assert!(svc
             .application_extension_tools()
             .iter()
@@ -10110,7 +10302,7 @@ data: [DONE]
         assert_eq!(pre_ok["ready"], true);
 
         std::fs::write(plugin_dir.join(".disabled"), b"disabled").unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 15);
+        assert_eq!(svc.application_extension_tools().len(), 17);
         assert!(!svc
             .application_extension_system_prompt()
             .unwrap()
@@ -10130,7 +10322,7 @@ data: [DONE]
             b"disabled",
         )
         .unwrap();
-        assert_eq!(svc.application_extension_tools().len(), 13);
+        assert_eq!(svc.application_extension_tools().len(), 15);
 
         // Disabling controlled web search removes BOTH web_search and web_fetch tools + prompt section cleanly
         crate::web_tools::save_web_search_settings_at(
@@ -10142,7 +10334,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_disabled = svc.application_extension_tools();
-        assert_eq!(tools_web_disabled.len(), 11);
+        assert_eq!(tools_web_disabled.len(), 13);
         assert!(!tools_web_disabled
             .iter()
             .any(|t| t.name == "web_search" || t.name == "web_fetch"));
@@ -10160,7 +10352,7 @@ data: [DONE]
         )
         .unwrap();
         let tools_web_reenabled = svc.application_extension_tools();
-        assert_eq!(tools_web_reenabled.len(), 13);
+        assert_eq!(tools_web_reenabled.len(), 15);
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_search"));
         assert!(tools_web_reenabled.iter().any(|t| t.name == "web_fetch"));
 
@@ -14315,6 +14507,263 @@ data: [DONE]
             .unwrap()
             .unwrap()
             .is_empty());
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_tools_are_registered_and_enforce_authorized_directory_fence() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-fence-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let authorized_workspace = root.join("authorized_workspace");
+        let outside_dir = root.join("outside_unauthorized");
+        std::fs::create_dir_all(&authorized_workspace).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let svc_inner = crate::application::ApplicationServiceState::new_for_tests(
+            root.join("data"),
+            crate::config::AppConfig::default(),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        let tools = svc.application_extension_tools();
+        assert!(tools.iter().any(|t| t.name == "plan_local_s1_burst_safe"));
+        assert!(tools
+            .iter()
+            .any(|t| t.name == "reconstruct_local_s1_burst_safe"));
+
+        // Authorized-directory fence rejects directories outside configured_root
+        let outside_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": outside_dir.to_string_lossy() }),
+            false,
+        )
+        .expect_err("outside directory must be rejected by authorized-directory fence");
+        assert!(outside_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Sensitive system directories and relative traversal paths are rejected
+        let sensitive_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "/etc" }),
+            false,
+        )
+        .expect_err("sensitive system dir must be rejected");
+        assert!(sensitive_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        let rel_err = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            None,
+            &json!({ "input_dir": "../escape" }),
+            false,
+        )
+        .expect_err("relative path must be rejected");
+        assert!(rel_err.contains("LOCAL_BURST_SAFE_PATH_DENIED"));
+
+        // Path inside authorized workspace succeeds
+        let (resolved_in, resolved_out) = validate_local_burst_safe_agent_input(
+            &root.join("data"),
+            Some(authorized_workspace.to_string_lossy().as_ref()),
+            &json!({ "input_dir": authorized_workspace.to_string_lossy() }),
+            false,
+        )
+        .expect("authorized workspace path must succeed");
+        assert_eq!(resolved_in, resolved_out);
+
+        let _ = svc.inner.0.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_returns_structured_deliverables()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "eostage-agent-local-burst-safe-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bursts_dir = root.join("bursts");
+        let burst_sub = bursts_dir.join("S1_053831_IW2_20220110T111520_VV_4066-BURST");
+        std::fs::create_dir_all(&burst_sub).unwrap();
+
+        let burst_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<product>
+  <adsHeader>
+    <missionId>S1A</missionId>
+    <productType>SLC</productType>
+    <polarisation>VV</polarisation>
+    <mode>IW</mode>
+    <swath>IW2</swath>
+    <startTime>2022-01-10T11:15:20.000000</startTime>
+    <stopTime>2022-01-10T11:15:23.000000</stopTime>
+    <absoluteOrbitNumber>41398</absoluteOrbitNumber>
+    <missionDataTakeId>327029</missionDataTakeId>
+    <imageNumber>002</imageNumber>
+  </adsHeader>
+  <generalAnnotation>
+    <productInformation>
+      <pass>Ascending</pass>
+      <timelinessCategory>Fast-24h</timelinessCategory>
+      <platformHeading>-10.5</platformHeading>
+      <projection>Slant Range</projection>
+      <rangeSamplingRate>6.434523812571428e+07</rangeSamplingRate>
+      <radarFrequency>5.405000454334350e+09</radarFrequency>
+      <azimuthSteeringRate>1.590368784000000e+00</azimuthSteeringRate>
+    </productInformation>
+  </generalAnnotation>
+  <imageAnnotation>
+    <imageInformation>
+      <productFirstLineUtcTime>2022-01-10T11:15:20.000000</productFirstLineUtcTime>
+      <productLastLineUtcTime>2022-01-10T11:15:23.000000</productLastLineUtcTime>
+      <ascendingNodeTime>2022-01-10T10:50:00.000000</ascendingNodeTime>
+      <anchorTime>2022-01-10T11:15:20.000000</anchorTime>
+      <productComposition>Individual</productComposition>
+      <sliceNumber>1</sliceNumber>
+      <sliceList count="0"/>
+      <slantRangeTime>5.330000000000000e-03</slantRangeTime>
+      <pixelValue>Complex</pixelValue>
+      <outputPixels>16 bit Signed Integer</outputPixels>
+      <rangePixelSpacing>2.329562e+00</rangePixelSpacing>
+      <azimuthPixelSpacing>1.388000e+01</azimuthPixelSpacing>
+      <azimuthTimeInterval>2.055556299999998e-03</azimuthTimeInterval>
+      <azimuthFrequency>4.864863102995529e+02</azimuthFrequency>
+      <numberOfSamples>4</numberOfSamples>
+      <numberOfLines>2</numberOfLines>
+      <zeroDopMinusRoll>0.0</zeroDopMinusRoll>
+      <incidenceAngleMidSwath>38.5</incidenceAngleMidSwath>
+    </imageInformation>
+  </imageAnnotation>
+  <swathTiming>
+    <linesPerBurst>2</linesPerBurst>
+    <samplesPerBurst>4</samplesPerBurst>
+    <burstList count="1">
+      <burst>
+        <azimuthTime>2022-01-10T11:15:20.000000</azimuthTime>
+        <azimuthAnxTime>1520.0</azimuthAnxTime>
+        <sensingTime>2022-01-10T11:15:20.100000</sensingTime>
+        <byteOffset>0</byteOffset>
+        <firstValidSample count="2">0 0</firstValidSample>
+        <lastValidSample count="2">3 3</lastValidSample>
+      </burst>
+    </burstList>
+  </swathTiming>
+  <geolocationGrid>
+    <geolocationGridPointList count="2">
+      <geolocationGridPoint>
+        <azimuthTime>2022-01-10T11:15:20.000000</azimuthTime>
+        <slantRangeTime>5.330000000000000e-03</slantRangeTime>
+        <line>0</line>
+        <pixel>0</pixel>
+        <latitude>30.0</latitude>
+        <longitude>114.0</longitude>
+        <height>10.0</height>
+        <incidenceAngle>38.0</incidenceAngle>
+        <elevationAngle>34.0</elevationAngle>
+      </geolocationGridPoint>
+      <geolocationGridPoint>
+        <azimuthTime>2022-01-10T11:15:23.000000</azimuthTime>
+        <slantRangeTime>5.400000000000000e-03</slantRangeTime>
+        <line>2</line>
+        <pixel>4</pixel>
+        <latitude>30.5</latitude>
+        <longitude>114.5</longitude>
+        <height>10.0</height>
+        <incidenceAngle>39.0</incidenceAngle>
+        <elevationAngle>35.0</elevationAngle>
+      </geolocationGridPoint>
+    </geolocationGridPointList>
+  </geolocationGrid>
+</product>"#;
+        let tiff_path = burst_sub.join("7.tiff");
+        let xml_path = burst_sub.join("7.xml");
+        std::fs::write(&xml_path, burst_xml).unwrap();
+        // Minimal valid little-endian TIFF (4x2 CInt16 = 32 bytes payload)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&10u16.to_le_bytes());
+        let pixel_offset = (8 + 2 + 10 * 12 + 4) as u32;
+        let push_tag = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+        push_tag(&mut tiff, 256, 4, 1, 4);
+        push_tag(&mut tiff, 257, 4, 1, 2);
+        push_tag(&mut tiff, 258, 3, 1, 32);
+        push_tag(&mut tiff, 259, 3, 1, 1);
+        push_tag(&mut tiff, 262, 3, 1, 1);
+        push_tag(&mut tiff, 273, 4, 1, pixel_offset);
+        push_tag(&mut tiff, 277, 3, 1, 1);
+        push_tag(&mut tiff, 278, 4, 1, 2);
+        push_tag(&mut tiff, 279, 4, 1, 32);
+        push_tag(&mut tiff, 339, 3, 1, 5);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&vec![0u8; 32]);
+        std::fs::write(&tiff_path, &tiff).unwrap();
+
+        let svc_inner = crate::application::ApplicationServiceState::new_for_tests(
+            root.join("data"),
+            crate::config::AppConfig::default(),
+        );
+        svc_inner.startup().expect("startup");
+        let svc = DesktopGeeAgentService {
+            inner: AgentApplication(Arc::new(svc_inner)),
+        };
+
+        // 1. Dry-run plan tool runs read-only without approval
+        let plan_res = svc
+            .application_call_extension_tool(
+                "plan_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("plan handled")
+            .expect("plan ok");
+        assert_eq!(plan_res["ok"], true, "{plan_res:?}");
+        assert_eq!(plan_res["plan"]["planned_safe_count"], 1);
+        assert_eq!(plan_res["plan"]["source_files_preserved"], true);
+
+        // 2. Reconstruct without persisted approval is refused
+        let unapproved = svc
+            .application_call_extension_tool(
+                "reconstruct_local_s1_burst_safe",
+                &json!({ "input_dir": bursts_dir.to_string_lossy() }),
+            )
+            .expect("reconstruct handled")
+            .expect("reconstruct refusal envelope");
+        assert_eq!(unapproved["ok"], false);
+
+        // 3. Reconstruct with persisted approval writes .SAFE and preserves original Burst files
+        let approved_input = approve_test_extension_call(
+            &svc,
+            "reconstruct_local_s1_burst_safe",
+            json!({ "input_dir": bursts_dir.to_string_lossy(), "overwrite_existing": false }),
+        );
+        let exec_res = svc
+            .application_call_extension_tool("reconstruct_local_s1_burst_safe", &approved_input)
+            .expect("reconstruct handled")
+            .expect("reconstruct ok");
+        assert_eq!(exec_res["ok"], true, "{exec_res:?}");
+        assert_eq!(exec_res["result"]["source_files_preserved"], true);
+        let created = exec_res["result"]["created_safe_dirs"]
+            .as_array()
+            .expect("created_safe_dirs array");
+        assert_eq!(created.len(), 1);
+        assert!(tiff_path.exists() && xml_path.exists());
+
         let _ = svc.inner.0.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -432,6 +432,89 @@ export type DesktopS1BurstSafePlanReport = {
   unparseable_burst_ids: string[];
 };
 
+export type DesktopLocalBurstSafePlanRequest = {
+  input_dir: string;
+  output_dir?: string | null;
+};
+
+export type DesktopLocalBurstSafeOrphanFile = {
+  path: string;
+  kind: string;
+  reason: string;
+};
+
+export type DesktopPlannedSafeGroupSummary = {
+  group_key: string;
+  planned_safe_name: string;
+  platform: string;
+  mission_data_take_id: number;
+  absolute_orbit: number;
+  acquisition_date: string;
+  start_time_utc: string;
+  stop_time_utc: string;
+  swaths: string[];
+  polarizations: string[];
+  burst_count: number;
+  esd_ok: boolean;
+  esd_warnings: string[];
+  already_exists: boolean;
+  existing_safe_path?: string | null;
+};
+
+export type DesktopLocalBurstSafePlanReport = {
+  input_dir: string;
+  output_dir: string;
+  discovered_pair_count: number;
+  valid_burst_count: number;
+  orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  planned_safe_count: number;
+  existing_safe_count: number;
+  groups: DesktopPlannedSafeGroupSummary[];
+  planning_errors: string[];
+  source_files_preserved: boolean;
+};
+
+export type DesktopLocalBurstSafeReconstructRequest = {
+  input_dir: string;
+  output_dir?: string | null;
+  overwrite_existing?: boolean;
+};
+
+export type DesktopReconstructedSafeDeliverable = {
+  group_key: string;
+  safe_name: string;
+  safe_dir: string;
+  platform: string;
+  mission_data_take_id: number;
+  acquisition_date: string;
+  swaths: string[];
+  polarizations: string[];
+  burst_count: number;
+  stream_count: number;
+  manifest_md5_hex: string;
+  esd_ok: boolean;
+  esd_warnings: string[];
+  overwritten_existing: boolean;
+};
+
+export type DesktopLocalBurstSafeFailedGroup = {
+  group_key: string;
+  planned_safe_name?: string | null;
+  error: string;
+};
+
+export type DesktopLocalBurstSafeReconstructReport = {
+  input_dir: string;
+  output_dir: string;
+  discovered_pair_count: number;
+  orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  created_safe_dirs: DesktopReconstructedSafeDeliverable[];
+  skipped_existing: DesktopPlannedSafeGroupSummary[];
+  failed_groups: DesktopLocalBurstSafeFailedGroup[];
+  elapsed_ms: number;
+  source_files_preserved: boolean;
+};
+
 export type DesktopBurstAppendAssetTaskRequest = {
   request_id: string;
   task_id: string;
@@ -2043,6 +2126,12 @@ export type DesktopApplicationBridge = {
   planS1BurstSafe?(
     request: DesktopS1BurstSafePlanRequest,
   ): Promise<DesktopS1BurstSafePlanReport | DesktopApplicationError>;
+  planLocalS1BurstSafe?(
+    request: DesktopLocalBurstSafePlanRequest,
+  ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError>;
+  reconstructLocalS1BurstSafe?(
+    request: DesktopLocalBurstSafeReconstructRequest,
+  ): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError>;
   appendBurstAssetTask(
     request: DesktopBurstAppendAssetTaskRequest,
   ): Promise<DesktopCoreRestoreSnapshot>;
@@ -2450,6 +2539,8 @@ function createUnavailableDesktopShellBridge(): DesktopShellBridge {
         const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
         return computeLocalS1BurstSafePlan(request);
       },
+      planLocalS1BurstSafe: async () => unavailableApplicationError(),
+      reconstructLocalS1BurstSafe: async () => unavailableApplicationError(),
       appendBurstAssetTask: async () => unavailableApplicationError(),
       createHistoricalBurstAssetTask: async () => unavailableApplicationError(),
       workspacePrepareLocation: async () => unavailableApplicationError(),

@@ -662,8 +662,9 @@ import {
   type GeeArtifactRecord,
 } from "@/lib/geeCloudSuiteClient";
 import type { GeeSyncedResultsPayload } from "@/components/desktop/GeeCatalogAutocomplete";
+import { WORKBENCH_LOCALE_TEXT } from "@/lib/manualWorkbenchLocale";
 
-export type ScientificMode = "sar" | "dem" | "orbit" | "convert" | "gee";
+export type ScientificMode = "sar" | "dem" | "orbit" | "convert" | "burst_safe" | "gee";
 
 export interface DesktopWorkbenchProps {
   dark: boolean;
@@ -12770,6 +12771,9 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
     if (scientificMode === "convert") {
       return translate("mapWorkbench.conditions.elevationConversion");
     }
+    if (scientificMode === "burst_safe") {
+      return WORKBENCH_LOCALE_TEXT[locale].modes.burstSafe;
+    }
     if (isNisarLogicalResourceId(activeResourceId)) {
       return localizedSourceDisplayName(activeResourceId, locale) || CATALOG_METADATA_REGISTRY[activeResourceId]?.name || canonicalSourceDisplayName(activeResourceId);
     }
@@ -14881,6 +14885,10 @@ export function DesktopWorkbench({ dark, onToggleDark }: DesktopWorkbenchProps) 
                   updateWorkbenchToolOptions({ convertOutputMode: presetTool });
                 }
                 setScientificMode("convert");
+                return;
+              }
+              if (mode === "burst_safe") {
+                setScientificMode("burst_safe");
                 return;
               }
               if (mode === "dem") {

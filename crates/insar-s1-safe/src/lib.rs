@@ -4,6 +4,7 @@
 
 pub mod assemble;
 pub mod error;
+pub mod local_batch;
 pub mod manifest;
 pub mod planner;
 pub mod sbas;
@@ -15,6 +16,13 @@ pub mod xml_reconstruct;
 
 pub use assemble::{assemble_safe_product, AssembleOptions, AssembleReport, AssembledStreamReport};
 pub use error::S1SafeError;
+pub use local_batch::{
+    plan_local_s1_burst_safe, reconstruct_local_s1_burst_safe, FailedSafeGroupEntry,
+    LocalBurstOrphanEntry, LocalBurstOrphanKind, LocalBurstSafePlanReport,
+    LocalBurstSafePlanRequest, LocalBurstSafeReconstructReport, LocalBurstSafeReconstructRequest,
+    PlannedSafeGroupSummary, ReconstructedSafeDeliverable, SkippedSafeEntry,
+    LOCAL_BURST_SCAN_MAX_DEPTH,
+};
 pub use manifest::{
     build_manifest_safe_bytes, build_map_overlay_kml_bytes, compute_product_footprint,
     crc16_ccitt_false, format_safe_dir_name, format_stream_stem, validate_posix_relative_href,

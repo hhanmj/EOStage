@@ -35,8 +35,13 @@ import {
   type DesktopAppendTaskFromSourceBatchRequest,
   type DesktopBurstAppendAssetTaskRequest,
   type DesktopBurstCreateAssetTaskRequest,
+  type DesktopApplicationError,
   type DesktopS1BurstSafePlanReport,
   type DesktopS1BurstSafePlanRequest,
+  type DesktopLocalBurstSafePlanReport,
+  type DesktopLocalBurstSafePlanRequest,
+  type DesktopLocalBurstSafeReconstructReport,
+  type DesktopLocalBurstSafeReconstructRequest,
   type DesktopBurstCreateHistoricalAssetTaskRequest,
   type DesktopCreateTaskFromHistoricalSourceBatchRequest,
   type DesktopTaskSourceBatchPageRequest,
@@ -2915,6 +2920,34 @@ export async function planApplicationS1BurstSafe(
   }
   const { computeLocalS1BurstSafePlan } = await import("./s1BurstSafePlanFallback");
   return computeLocalS1BurstSafePlan(request);
+}
+
+export async function planApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafePlanRequest,
+): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.planLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE planner is only available in the desktop runtime.",
+    };
+  }
+  return bridge.planLocalS1BurstSafe(request);
+}
+
+export async function reconstructApplicationLocalS1BurstSafe(
+  request: DesktopLocalBurstSafeReconstructRequest,
+): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError> {
+  const bridge = getDesktopShellBridge().application;
+  if (typeof bridge.reconstructLocalS1BurstSafe !== "function") {
+    return {
+      ok: false,
+      code: "LOCAL_S1_BURST_SAFE_UNAVAILABLE",
+      error: "Local Burst to .SAFE reconstruction is only available in the desktop runtime.",
+    };
+  }
+  return bridge.reconstructLocalS1BurstSafe(request);
 }
 
 export async function appendApplicationBurstAssetTask(

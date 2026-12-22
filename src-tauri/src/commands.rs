@@ -3313,6 +3313,39 @@ pub async fn application_plan_s1_burst_safe(
 }
 
 #[tauri::command]
+pub async fn application_plan_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafePlanRequest,
+) -> Result<insar_s1_safe::LocalBurstSafePlanReport, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::plan_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context("V3_LOCAL_S1_BURST_SAFE_PLAN_FAILED", err)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
+pub async fn application_reconstruct_local_s1_burst_safe(
+    window: tauri::WebviewWindow,
+    request: insar_s1_safe::LocalBurstSafeReconstructRequest,
+) -> Result<insar_s1_safe::LocalBurstSafeReconstructReport, ShellError> {
+    validate_application_window(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        insar_s1_safe::reconstruct_local_s1_burst_safe(&request).map_err(|err| {
+            ShellError::application_service_with_context(
+                "V3_LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
+                err,
+            )
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+}
+
+#[tauri::command]
 pub async fn application_append_burst_asset_task(
     window: tauri::WebviewWindow,
     request: BurstAppendAssetTaskRequest,
@@ -9470,6 +9503,36 @@ pub fn dispatch_macos_cdp_command(
         "application_plan_s1_burst_safe" => {
             let arg_request: S1BurstSafePlanRequest = extract_cdp_arg(args, "request", "request")?;
             match tauri::async_runtime::block_on(application_plan_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_plan_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafePlanRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_plan_local_s1_burst_safe(
+                window.clone(),
+                arg_request,
+            )) {
+                Ok(val) => serde_json::to_value(val).map_err(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                ),
+                Err(err) => Err(serde_json::to_value(err).unwrap_or_else(
+                    |e| serde_json::json!({"code": "SERDE_ERR", "message": e.to_string()}),
+                )),
+            }
+        }
+        "application_reconstruct_local_s1_burst_safe" => {
+            let arg_request: insar_s1_safe::LocalBurstSafeReconstructRequest =
+                extract_cdp_arg(args, "request", "request")?;
+            match tauri::async_runtime::block_on(application_reconstruct_local_s1_burst_safe(
                 window.clone(),
                 arg_request,
             )) {

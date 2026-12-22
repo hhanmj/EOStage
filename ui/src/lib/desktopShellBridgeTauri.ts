@@ -97,6 +97,10 @@ import type {
   DesktopBurstCreateAssetTaskRequest,
   DesktopS1BurstSafePlanReport,
   DesktopS1BurstSafePlanRequest,
+  DesktopLocalBurstSafePlanReport,
+  DesktopLocalBurstSafePlanRequest,
+  DesktopLocalBurstSafeReconstructReport,
+  DesktopLocalBurstSafeReconstructRequest,
   DesktopBurstCreateHistoricalAssetTaskRequest,
   DesktopCreateTaskFromHistoricalSourceBatchRequest,
   DesktopCreateLandsatBundleTaskRequest,
@@ -2544,6 +2548,8 @@ export function createTauriDesktopShellBridge(
       createTaskFromHistoricalSourceBatch: async () => applicationFailed(),
       createBurstAssetTask: async () => applicationFailed(),
       planS1BurstSafe: async () => applicationFailed(),
+      planLocalS1BurstSafe: async () => applicationFailed(),
+      reconstructLocalS1BurstSafe: async () => applicationFailed(),
       appendBurstAssetTask: async () => applicationFailed(),
       createHistoricalBurstAssetTask: async () => applicationFailed(),
         workspacePrepareLocation: async () => applicationFailed(),
@@ -4504,6 +4510,36 @@ export function createTauriDesktopShellBridge(
           return {
             ok: false,
             code: "S1_BURST_SAFE_PLAN_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+      planLocalS1BurstSafe: async (
+        request: DesktopLocalBurstSafePlanRequest,
+      ): Promise<DesktopLocalBurstSafePlanReport | DesktopApplicationError> => {
+        try {
+          return (await dependencies.invoke("application_plan_local_s1_burst_safe", {
+            request,
+          })) as DesktopLocalBurstSafePlanReport;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_PLAN_FAILED",
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+      },
+      reconstructLocalS1BurstSafe: async (
+        request: DesktopLocalBurstSafeReconstructRequest,
+      ): Promise<DesktopLocalBurstSafeReconstructReport | DesktopApplicationError> => {
+        try {
+          return (await dependencies.invoke("application_reconstruct_local_s1_burst_safe", {
+            request,
+          })) as DesktopLocalBurstSafeReconstructReport;
+        } catch (error) {
+          return {
+            ok: false,
+            code: "LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
             error: error instanceof Error ? error.message : String(error),
           };
         }
