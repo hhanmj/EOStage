@@ -27,6 +27,52 @@ import {
   RDBU_R_LEGEND_GRADIENT,
 } from "@/lib/insarMintpyPlot";
 import type { MintpyPixelData } from "./InsarMintpyResultPanel";
+import type {
+  GlobeExternalVectorLabelStyle,
+  GlobeExternalVectorPointStyle,
+} from "@/lib/spatial/globeLayers";
+
+/**
+ * MapLibre point styles for the InSAR reference and queried pixel markers.
+ *
+ * The reference star keeps its amber fill, larger radius and white ring; the
+ * queried pixel keeps the dark crosshair tone so the two never blur together.
+ */
+export const INSAR_MARKER_POINT_STYLES: readonly GlobeExternalVectorPointStyle[] = [
+  {
+    kind: "insar_reference",
+    color: MINTPY_PLOT_COLORS.referenceStar,
+    radius: 6,
+    strokeColor: MINTPY_PLOT_COLORS.referenceStarStroke,
+    strokeWidth: 2,
+  },
+  {
+    kind: "insar_pixel",
+    color: MINTPY_PLOT_COLORS.crosshair,
+    radius: 5,
+    strokeColor: MINTPY_PLOT_COLORS.crosshairRing,
+    strokeWidth: 2,
+  },
+  {
+    color: MINTPY_PLOT_COLORS.crosshair,
+    radius: 5,
+    strokeColor: MINTPY_PLOT_COLORS.crosshairRing,
+    strokeWidth: 2,
+  },
+];
+
+/**
+ * Persistent `Ref ★` label for the reference star only, mirroring the former
+ * Leaflet tooltip that stayed visible while comparing pixels.
+ */
+export const INSAR_MARKER_LABEL_STYLE: GlobeExternalVectorLabelStyle = {
+  field: "label",
+  color: MINTPY_PLOT_COLORS.referenceStar,
+  haloColor: MINTPY_PLOT_COLORS.referenceStarStroke,
+  kinds: ["insar_reference"],
+  size: 12,
+  offset: [0, -1.4],
+};
 
 /**
  * Clean declarative overlay binding passed into `WorkbenchMap` so InSAR state
@@ -82,7 +128,7 @@ export function buildInsarOverlayMarkerGeoJson(
     features.push({
       type: "Feature",
       geometry: { type: "Point", coordinates: [activeRefLon, activeRefLat] },
-      properties: { kind: "insar_reference", label: "Ref" },
+      properties: { kind: "insar_reference", label: "Ref ★" },
     });
   }
 

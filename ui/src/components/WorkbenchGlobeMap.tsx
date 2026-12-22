@@ -8,6 +8,8 @@ import type { PlaceLabelMode } from "@/lib/mapPlaceLabels";
 import { sampleMapLibreMetersPerPixel as computeMapLibreMetersPerPixel } from "@/lib/mapScale";
 import { isUiSmokeMode, markUiSmoke } from "@/lib/uiSmoke";
 import {
+  type GlobeExternalVectorLayer,
+  type GlobeExternalVectorPointStyle,
   type GlobeExtraVectorLayer,
   type GlobeGeeRasterLayer,
   type GlobeLayers,
@@ -407,9 +409,33 @@ function normalizeVectorGeoJson(raw: unknown): FeatureCollection {
   return { type: "FeatureCollection", features: [] };
 }
 
+/**
+ * Builds a MapLibre expression that picks a value per `properties.kind`.
+ * Falls back to the kind-less point style, then to the caller default.
+ */
+function externalVectorKindExpression(
+  points: readonly GlobeExternalVectorPointStyle[] | undefined,
+  pick: (style: GlobeExternalVectorPointStyle) => string | number,
+  fallback: string | number,
+): string | number | unknown[] {
+  const kinded = (points ?? []).filter(
+    (style): style is GlobeExternalVectorPointStyle & { kind: string } =>
+      typeof style.kind === "string" && style.kind.length > 0,
+  );
+  const defaultStyle = (points ?? []).find((style) => !style.kind);
+  const defaultValue = defaultStyle ? pick(defaultStyle) : fallback;
+  if (kinded.length === 0) return defaultValue;
+  return [
+    "match",
+    ["get", "kind"],
+    ...kinded.flatMap((style) => [style.kind, pick(style)]),
+    defaultValue,
+  ];
+}
+
 function syncExternalVectors(
   map: MapLibreMap,
-  vectors: readonly { id: string; geojson: unknown; opacity: number }[],
+  vectors: readonly GlobeExternalVectorLayer[],
   activeIds: Set<string>,
   prefix = "globe-external-vector:",
   colors = { fill: "#8b5cf6", line: "#8b5cf6", point: "#8b5cf6" },
@@ -422,10 +448,23 @@ function syncExternalVectors(
     const fillId = sourceId;
     const outlineId = `${sourceId}-outline`;
     const pointId = `${sourceId}-point`;
+    const labelId = `${sourceId}-label`;
     nextIds.add(sourceId);
     const data = normalizeVectorGeoJson(vec.geojson);
     const opacity = Math.max(0, Math.min(1, vec.opacity ?? 1));
     const fillOpacity = opacity * 0.35;
+    const pointColor = externalVectorKindExpression(vec.points, (style) => style.color, colors.point);
+    const pointRadius = externalVectorKindExpression(vec.points, (style) => style.radius, 5);
+    const pointStrokeColor = externalVectorKindExpression(
+      vec.points,
+      (style) => style.strokeColor ?? "#ffffff",
+      "#ffffff",
+    );
+    const pointStrokeWidth = externalVectorKindExpression(
+      vec.points,
+      (style) => style.strokeWidth ?? 1.5,
+      1.5,
+    );
 
     const existing = map.getSource(sourceId);
     if (existing?.type === "geojson") {
@@ -467,11 +506,11 @@ function syncExternalVectors(
           source: sourceId,
           filter: ["==", ["geometry-type"], "Point"],
           paint: {
-            "circle-radius": 5,
-            "circle-color": colors.point,
+            "circle-radius": pointRadius as never,
+            "circle-color": pointColor as never,
             "circle-opacity": opacity,
-            "circle-stroke-color": "#ffffff",
-            "circle-stroke-width": 1.5,
+            "circle-stroke-color": pointStrokeColor as never,
+            "circle-stroke-width": pointStrokeWidth as never,
           },
         },
         anchor,
@@ -479,11 +518,46 @@ function syncExternalVectors(
     } else {
       map.setPaintProperty(pointId, "circle-opacity", opacity);
     }
+    if (vec.label) {
+      const labelFilter = (
+        vec.label.kinds && vec.label.kinds.length > 0
+          ? [
+              "all",
+              ["==", ["geometry-type"], "Point"],
+              ["in", ["get", "kind"], ["literal", [...vec.label.kinds]]],
+            ]
+          : ["==", ["geometry-type"], "Point"]
+      ) as never;
+      if (!map.getLayer(labelId)) {
+        map.addLayer(
+          {
+            id: labelId,
+            type: "symbol",
+            source: sourceId,
+            filter: labelFilter,
+            layout: {
+              "text-field": ["to-string", ["get", vec.label.field]],
+              "text-size": vec.label.size ?? 11,
+              "text-offset": [...(vec.label.offset ?? [0, -1.25])],
+              "text-anchor": "bottom",
+              "text-allow-overlap": true,
+              "text-ignore-placement": true,
+            },
+            paint: {
+              "text-color": vec.label.color,
+              "text-halo-color": vec.label.haloColor ?? "#ffffff",
+              "text-halo-width": 1.5,
+            },
+          },
+          anchor,
+        );
+      }
+    }
   }
 
   for (const staleId of Array.from(activeIds)) {
     if (nextIds.has(staleId)) continue;
-    for (const lid of [`${staleId}-point`, `${staleId}-outline`, staleId]) {
+    for (const lid of [`${staleId}-label`, `${staleId}-point`, `${staleId}-outline`, staleId]) {
       if (map.getLayer(lid)) map.removeLayer(lid);
     }
     if (map.getSource(staleId)) map.removeSource(staleId);

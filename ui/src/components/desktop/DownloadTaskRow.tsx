@@ -112,7 +112,6 @@ import { OrbitChildRow, OrbitPageMessage } from "./OrbitChildRow.tsx";
 import { TaskConflictCleanup } from "./TaskConflictCleanup.tsx";
 import { BurstLocal2SafeActionBar } from "./BurstLocal2SafeActionBar.tsx";
 import { CompletedTaskRasterProbe } from "./CompletedTaskRasterProbe.tsx";
-import { exportDownloadFolderCatalogFiles } from "../../lib/downloadFolderCatalog.ts";
 import { stripInternalDiagnosticSuffix } from "../../shell/api/resultListLogic.ts";
 
 interface OrbitTaskPage {

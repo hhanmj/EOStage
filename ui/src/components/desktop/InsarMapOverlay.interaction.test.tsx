@@ -3,7 +3,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { InsarMapHudAndInspector } from "./InsarMapOverlay";
+import {
+  buildInsarOverlayMarkerGeoJson,
+  INSAR_MARKER_LABEL_STYLE,
+  INSAR_MARKER_POINT_STYLES,
+  InsarMapHudAndInspector,
+} from "./InsarMapOverlay";
 import {
   createInsarMapGenerationTracker,
   type InsarMapOverlayLayer,
@@ -364,4 +369,24 @@ test("Full-map reference apply clears applyingFullRef after follow-up pixel refr
     view.unmount();
     cleanup();
   }
+});
+
+test("InSAR overlay markers keep the reference star and queried pixel visually distinct", () => {
+  const markers = buildInsarOverlayMarkerGeoJson(SAMPLE_LAYER, ZERO_PIXEL);
+  assert.ok(markers, "visible layer with reference + queried pixel emits markers");
+  const features = (markers as { features: Array<Record<string, any>> }).features;
+  assert.deepEqual(
+    features.map((feature) => feature.properties.kind),
+    ["insar_reference", "insar_pixel"],
+  );
+  assert.equal(features[0]!.properties.label, "Ref \u2605");
+  assert.deepEqual(features[0]!.geometry.coordinates, [117.22, 31.82]);
+
+  const reference = INSAR_MARKER_POINT_STYLES.find((style) => style.kind === "insar_reference");
+  const pixel = INSAR_MARKER_POINT_STYLES.find((style) => style.kind === "insar_pixel");
+  assert.ok(reference && pixel, "both marker kinds carry an explicit point style");
+  assert.notEqual(reference.color, pixel.color, "reference and pixel must not share a colour");
+  assert.notEqual(reference.radius, pixel.radius, "reference and pixel must not share a radius");
+  assert.deepEqual(INSAR_MARKER_LABEL_STYLE.kinds, ["insar_reference"]);
+  assert.equal(INSAR_MARKER_LABEL_STYLE.field, "label");
 });

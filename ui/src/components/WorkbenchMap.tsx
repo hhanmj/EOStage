@@ -136,10 +136,18 @@ import {
 import { WorkbenchGlobeMap, type GlobeRuntime, type GlobeMapStatus, type GlobeZoomControls } from "./WorkbenchGlobeMap";
 import {
   buildInsarOverlayMarkerGeoJson,
+  INSAR_MARKER_LABEL_STYLE,
+  INSAR_MARKER_POINT_STYLES,
   InsarMapHudAndInspector,
   type InsarMapOverlayBinding,
 } from "./desktop/InsarMapOverlay";
-import { buildGlobeLayers, rasterSourceId, unwrapDatelineGeometry, type GlobeRasterOverlay } from "@/lib/spatial/globeLayers";
+import {
+  buildGlobeLayers,
+  rasterSourceId,
+  unwrapDatelineGeometry,
+  type GlobeExternalVectorLayer,
+  type GlobeRasterOverlay,
+} from "@/lib/spatial/globeLayers";
 
 function isEditableSingleRingAoiGeometry(geometry: Json | null | undefined): boolean {
   if (!geometry || typeof geometry !== "object") return false;
@@ -3901,7 +3909,7 @@ function WorkbenchMapComponent({
     // Store-ordered 3D overlays: external rasters, geodata and previews follow
     // the live mapLayerStore z-order instead of a hardcoded array.
     const images: GlobeRasterOverlay[] = [];
-    const externalVectors: { id: string; geojson: unknown; opacity: number }[] = [];
+    const externalVectors: GlobeExternalVectorLayer[] = [];
     const storeOverlayIds = new Set<string>();
     for (const layer of gisRenderable) {
       if (layer.kind === "external_raster") {
@@ -3987,6 +3995,8 @@ function WorkbenchMapComponent({
           id: `insar-markers-${insarLayer.id}`,
           geojson: insarMarkers,
           opacity: 1,
+          points: INSAR_MARKER_POINT_STYLES,
+          label: INSAR_MARKER_LABEL_STYLE,
         });
       }
     }

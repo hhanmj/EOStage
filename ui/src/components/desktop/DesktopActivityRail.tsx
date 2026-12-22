@@ -139,6 +139,23 @@ export const NAV_ITEMS = [
   { route: "plugins", labelKey: "shell.nav.plugins", icon: Blocks },
 ] as const;
 
+/**
+ * Single source of truth for primary-rail button indices.
+ *
+ * Buttons render in exactly this order (new chat -> workbench -> downloads ->
+ * InSAR -> data catalogue -> all conversations -> plugins), so `navBtnRefs`,
+ * the hover index and `activePrimaryNavIdx` always describe the same button.
+ */
+export const PRIMARY_RAIL_NAV_INDEX = {
+  newChat: 0,
+  workbench: 1,
+  downloads: 2,
+  insar: 3,
+  dataCatalog: 4,
+  allChats: 5,
+  plugins: 6,
+} as const;
+
 const DEFAULT_SIDEBAR_WIDTH = 248;
 const MIN_SIDEBAR_WIDTH = 200;
 const MAX_SIDEBAR_WIDTH = 360;
@@ -631,17 +648,17 @@ export function DesktopActivityRail({
 
   // `+ 新建会话` 仅作为触发动作，不锁定固定选中阴影块，悬停滑出后彻底消失
   const activePrimaryNavIdx = dataCatalogOpen
-    ? 4
+    ? PRIMARY_RAIL_NAV_INDEX.dataCatalog
     : activeRoute === "workbench"
-      ? 1
+      ? PRIMARY_RAIL_NAV_INDEX.workbench
       : activeRoute === "downloads"
-        ? 2
+        ? PRIMARY_RAIL_NAV_INDEX.downloads
         : activeRoute === "insar"
-          ? 3
+          ? PRIMARY_RAIL_NAV_INDEX.insar
           : activeRoute === "history"
-            ? 5
+            ? PRIMARY_RAIL_NAV_INDEX.allChats
             : activeRoute === "plugins"
-              ? 6
+              ? PRIMARY_RAIL_NAV_INDEX.plugins
               : null;
 
   // 4-substep 1D 侧边栏丝滑弹簧收放：收起时文字带右缘羽化渐变柔和消融、同一组导航图标连续上移归位零生硬切换（jsdom 与 reduced-motion 保持同步静态）
@@ -1525,10 +1542,10 @@ export function DesktopActivityRail({
             <div data-rail-spring-row="">
               <button
                 ref={(el) => {
-                  navBtnRefs.current[0] = el;
+                  navBtnRefs.current[PRIMARY_RAIL_NAV_INDEX.newChat] = el;
                 }}
                 type="button"
-                onMouseEnter={() => setHoveredNavIdx(0)}
+                onMouseEnter={() => setHoveredNavIdx(PRIMARY_RAIL_NAV_INDEX.newChat)}
                 onMouseLeave={(e) => {
                   const next = e.relatedTarget;
                   if (
@@ -1563,7 +1580,13 @@ export function DesktopActivityRail({
               const isInsar = item.route === "insar";
               const isActive = !dataCatalogOpen && activeRoute === item.route;
               const Icon = item.icon;
-              const navIdx = isWorkbench ? 1 : isDownloads ? 2 : isInsar ? 3 : 6;
+              const navIdx = isWorkbench
+                ? PRIMARY_RAIL_NAV_INDEX.workbench
+                : isDownloads
+                  ? PRIMARY_RAIL_NAV_INDEX.downloads
+                  : isInsar
+                    ? PRIMARY_RAIL_NAV_INDEX.insar
+                    : PRIMARY_RAIL_NAV_INDEX.plugins;
               const expandedText = t(item.labelKey);
               return (
                 <React.Fragment key={item.route}>
@@ -1656,16 +1679,18 @@ export function DesktopActivityRail({
                     </button>
                   </div>
 
-                  {isDownloads && (
+                  {/* Data catalogue and all-conversations rows render right after the
+                      InSAR entry so DOM order matches PRIMARY_RAIL_NAV_INDEX (3 -> 4 -> 5). */}
+                  {isInsar && (
                     <>
                       <div data-rail-spring-row="">
                         <button
                           ref={(el) => {
-                            navBtnRefs.current[4] = el;
+                            navBtnRefs.current[PRIMARY_RAIL_NAV_INDEX.dataCatalog] = el;
                           }}
                           type="button"
                           data-testid="rail-nav-data-catalog"
-                          onMouseEnter={() => setHoveredNavIdx(3)}
+                          onMouseEnter={() => setHoveredNavIdx(PRIMARY_RAIL_NAV_INDEX.dataCatalog)}
                           onMouseLeave={(e) => {
                             const next = e.relatedTarget;
                             if (
@@ -1727,10 +1752,10 @@ export function DesktopActivityRail({
                       <div data-rail-spring-row="">
                         <button
                           ref={(el) => {
-                            navBtnRefs.current[5] = el;
+                            navBtnRefs.current[PRIMARY_RAIL_NAV_INDEX.allChats] = el;
                           }}
                           type="button"
-                          onMouseEnter={() => setHoveredNavIdx(4)}
+                          onMouseEnter={() => setHoveredNavIdx(PRIMARY_RAIL_NAV_INDEX.allChats)}
                           onMouseLeave={(e) => {
                             const next = e.relatedTarget;
                             if (

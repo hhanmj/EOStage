@@ -7,6 +7,11 @@ import { act, waitFor, within } from "@testing-library/react";
 import type { AgentChannelView } from "@/lib/generated/v3-contracts";
 import { AgentComposer } from "./AgentComposer";
 import { syncAgentModelSelection } from "./agentModelSelection";
+import {
+  GLOBAL_MODEL_SESSION_KEY,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+  loadSessionModelSelections,
+} from "@/shell/api/agentModelSelectionMemory";
 
 const channels: AgentChannelView[] = [{
   id: "custom-openai",
@@ -92,13 +97,17 @@ test("cross-tab global storage sync updates a draft composer without affecting s
   await openContextHud(savedView);
 
   await act(async () => {
-    window.localStorage.setItem("eostage.agent.modelSelection", JSON.stringify({
-      channel_id: "custom-openai",
-      model_id: "model-b",
-    }));
+    const nextMap = {
+      ...loadSessionModelSelections(),
+      [GLOBAL_MODEL_SESSION_KEY]: { channel_id: "custom-openai", model_id: "model-b" },
+    };
+    window.localStorage.setItem(
+      SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+      JSON.stringify(nextMap),
+    );
     window.dispatchEvent(new window.StorageEvent("storage", {
-      key: "eostage.agent.modelSelection",
-      newValue: window.localStorage.getItem("eostage.agent.modelSelection"),
+      key: SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+      newValue: window.localStorage.getItem(SESSION_MODEL_SELECTIONS_STORAGE_KEY),
     }));
   });
 

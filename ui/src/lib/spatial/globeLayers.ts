@@ -38,6 +38,39 @@ export type GlobeExtraVectorLayer = {
   opacity?: number;
 };
 
+/**
+ * Per-kind point styling for an external vector overlay. `kind` matches the
+ * feature's `properties.kind`; omit it to describe the fallback style.
+ */
+export type GlobeExternalVectorPointStyle = {
+  kind?: string;
+  color: string;
+  radius: number;
+  strokeColor?: string;
+  strokeWidth?: number;
+};
+
+/** Persistent point label styling for an external vector overlay. */
+export type GlobeExternalVectorLabelStyle = {
+  /** Feature property rendered as the persistent label text. */
+  field: string;
+  color: string;
+  haloColor?: string;
+  /** Only these `properties.kind` values render a label; omit for every point. */
+  kinds?: readonly string[];
+  size?: number;
+  offset?: readonly [number, number];
+};
+
+/** Declarative external vector overlay (geodata, InSAR markers, GEE vectors...). */
+export type GlobeExternalVectorLayer = {
+  id: string;
+  geojson: unknown;
+  opacity: number;
+  points?: readonly GlobeExternalVectorPointStyle[];
+  label?: GlobeExternalVectorLabelStyle | null;
+};
+
 export type GlobeLocalPmTilesLayer = {
   id: string;
   archiveId: string;
@@ -62,7 +95,7 @@ export type GlobeLayers = {
   selectedScenes: FeatureCollection;
   images: GlobeRasterOverlay[];
   /** Declarative external vector overlays (e.g. InSAR velocity polygons) rendered in 2D/3D. */
-  externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  externalVectors?: readonly GlobeExternalVectorLayer[];
   geeRasterLayers?: readonly GlobeGeeRasterLayer[];
   geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
   extraVectorLayers?: readonly GlobeExtraVectorLayer[];
@@ -675,7 +708,7 @@ export function buildGlobeLayers(input: {
   selectedSceneId?: string | null;
   hoveredSceneId?: string | null;
   images?: readonly GlobeRasterOverlay[];
-  externalVectors?: readonly { id: string; geojson: unknown; opacity: number }[];
+  externalVectors?: readonly GlobeExternalVectorLayer[];
   geeRasterLayers?: readonly GlobeGeeRasterLayer[];
   geeVectorLayers?: readonly { id: string; geojson: unknown; opacity: number }[];
   extraVectorLayers?: readonly GlobeExtraVectorLayer[];

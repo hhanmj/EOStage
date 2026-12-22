@@ -20,7 +20,7 @@ const hooks = registerHooks({
     return nextLoad(url, context);
   },
 });
-const { DesktopActivityRail } = await import("./DesktopActivityRail");
+const { DesktopActivityRail, PRIMARY_RAIL_NAV_INDEX } = await import("./DesktopActivityRail");
 const { DesktopWelcomeOnboarding, WELCOME_ONBOARDING_STORAGE_KEY } = await import("./DesktopWelcomeOnboarding");
 const { ATLAS_COUNTRY_LIST, classifyOceanName, STAGE1_HERO_SLOT_INDEX } = await import("./onboarding/onboardingAtlasData");
 const {
@@ -158,6 +158,57 @@ test("InSAR cloud sidebar entry exposes a Beta badge and navigates to the dedica
   assert.ok(getByTestId("rail-nav-insar-beta-badge").textContent?.includes("Beta"));
   fireEvent.click(entry);
   assert.deepEqual(navigated, ["insar"]);
+});
+
+test("hovering each primary nav button reports its own monotonic rail index", async () => {
+  const { container } = render(
+    <DesktopActivityRail
+      activeRoute="workbench"
+      expanded={true}
+      sidebarWidth={248}
+      onNavigate={() => {}}
+    />
+  );
+  const primaryNav = container.querySelector("[data-hovered-nav]") as HTMLElement | null;
+  assert.ok(primaryNav, "primary nav container should render");
+  const buttons = Array.from(primaryNav.querySelectorAll("button"));
+  const labelOf = (button: Element) =>
+    button.getAttribute("data-testid") || button.getAttribute("aria-label") || "";
+  assert.deepEqual(
+    buttons.map(labelOf),
+    [
+      "新对话",
+      "rail-nav-workbench",
+      "rail-nav-downloads",
+      "rail-nav-insar",
+      "rail-nav-data-catalog",
+      "全部对话",
+      "rail-nav-plugins",
+    ],
+    "primary nav DOM order must match PRIMARY_RAIL_NAV_INDEX"
+  );
+  assert.deepEqual(
+    {
+      newChat: PRIMARY_RAIL_NAV_INDEX.newChat,
+      workbench: PRIMARY_RAIL_NAV_INDEX.workbench,
+      downloads: PRIMARY_RAIL_NAV_INDEX.downloads,
+      insar: PRIMARY_RAIL_NAV_INDEX.insar,
+      dataCatalog: PRIMARY_RAIL_NAV_INDEX.dataCatalog,
+      allChats: PRIMARY_RAIL_NAV_INDEX.allChats,
+      plugins: PRIMARY_RAIL_NAV_INDEX.plugins,
+    },
+    { newChat: 0, workbench: 1, downloads: 2, insar: 3, dataCatalog: 4, allChats: 5, plugins: 6 },
+  );
+  for (const [index, button] of buttons.entries()) {
+    await act(async () => {
+      fireEvent.mouseEnter(button);
+    });
+    assert.equal(
+      primaryNav.getAttribute("data-hovered-nav"),
+      String(index),
+      `hovering ${labelOf(button)} must highlight its own rail index ${index}`
+    );
+  }
 });
 
 test("top-left search button opens GlobalCommandPalette and settings defaults to appearance instead of models", () => {
@@ -1221,8 +1272,8 @@ test("collapsing rail and returning from settings to map workbench keep ? button
   }
 });
 
-test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中心 -> 数据清单 -> 全部对话 -> 插件与技能 order in expanded and collapsed states", async () => {
-  const expectedOrder = ["新对话", "地图工作台", "下载中心", "数据清单", "全部对话", "插件与技能"];
+test("Issue #48: primary nav preserves 新对话 -> 地图工作台 -> 下载中心 -> InSAR 云处理 -> 数据清单 -> 全部对话 -> 插件与技能 order in expanded and collapsed states", async () => {
+  const expectedOrder = ["新对话", "地图工作台", "下载中心", "InSAR 云处理", "数据清单", "全部对话", "插件与技能"];
   for (const expanded of [true, false]) {
     const { container } = render(
       <DesktopActivityRail

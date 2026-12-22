@@ -15,6 +15,17 @@ import {
   type InsarLiveContextInput,
 } from "@/lib/insarLiveContext";
 import { syncAgentModelSelection } from "./AgentModelPicker";
+import {
+  GLOBAL_MODEL_SESSION_KEY,
+  LEGACY_MODEL_SELECTION_STORAGE_KEY,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+  loadSessionModelSelections,
+} from "@/shell/api/agentModelSelectionMemory";
+
+function clearModelSelectionStorage() {
+  window.localStorage.removeItem(SESSION_MODEL_SELECTIONS_STORAGE_KEY);
+  window.localStorage.removeItem(LEGACY_MODEL_SELECTION_STORAGE_KEY);
+}
 
 function makeSnapshot(overrides: Partial<InsarLiveContextInput> = {}) {
   return buildInsarLiveContextSnapshot({
@@ -648,9 +659,14 @@ test("saved session model selection wins over the global default for pill and se
       "send must use the saved session selection shown by the pill, not the global default",
     );
     assert.equal(
-      JSON.parse(window.localStorage.getItem("eostage.agent.modelSelection") ?? "null")?.model_id,
+      loadSessionModelSelections()[GLOBAL_MODEL_SESSION_KEY]?.model_id,
       "model-b",
       "sending in a saved session must not overwrite the global draft default",
+    );
+    assert.equal(
+      loadSessionModelSelections()["sess-model-a"]?.model_id,
+      "model-a",
+      "the saved session keeps its own selection entry",
     );
     await waitFor(() =>
       assert.ok(view.getAllByTestId("floating-agent-msg-assistant").length >= 2),
@@ -683,7 +699,7 @@ test("saved session model selection wins over the global default for pill and se
     view.unmount();
     cleanup();
     syncAgentModelSelection(null, null);
-    window.localStorage.removeItem("eostage.agent.modelSelection");
+    clearModelSelectionStorage();
   }
 });
 
@@ -691,8 +707,10 @@ test("switching interface changes the model persists into pill and send on reope
   const opened: Array<string | null | undefined> = [];
   const recorder = makeRecorder();
   window.localStorage.setItem(
-    "eostage.agent.modelSelection",
-    JSON.stringify({ channel_id: "custom-openai", model_id: "model-b" }),
+    SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+    JSON.stringify({
+      [GLOBAL_MODEL_SESSION_KEY]: { channel_id: "custom-openai", model_id: "model-b" },
+    }),
   );
   const view = render(React.createElement(OpenHarness, { bridge: recorder.bridge, opened }));
   try {
@@ -712,7 +730,7 @@ test("switching interface changes the model persists into pill and send on reope
   } finally {
     view.unmount();
     cleanup();
-    window.localStorage.removeItem("eostage.agent.modelSelection");
+    clearModelSelectionStorage();
   }
 });
 

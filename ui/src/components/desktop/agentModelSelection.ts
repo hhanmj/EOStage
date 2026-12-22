@@ -1,11 +1,12 @@
 import type { AgentModelSelection } from "@/lib/generated/v3-contracts";
 import {
   GLOBAL_MODEL_SESSION_KEY,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
   readSessionModelSelection,
   saveSessionModelSelection,
 } from "@/shell/api/agentModelSelectionMemory";
 
-const STORAGE_KEY = "eostage.agent.modelSelection";
+const STORAGE_KEY = SESSION_MODEL_SELECTIONS_STORAGE_KEY;
 const GLOBAL_SESSION = GLOBAL_MODEL_SESSION_KEY;
 const MODEL_SELECTION_SYNC_EVENT = "eostage:agent-model-selection-sync";
 
@@ -26,9 +27,8 @@ export function setAgentModelSelection(
 ): void {
   const key = sessionId || GLOBAL_SESSION;
   const updateGlobal = options.updateGlobal !== false;
-  saveSessionModelSelection(sessionId, selection);
-  if (updateGlobal && sessionId) {
-    saveSessionModelSelection(null, selection);
+  if (options.persist !== false) {
+    saveSessionModelSelection(sessionId, selection, { updateGlobal });
   }
   if (options.broadcast === false || typeof window === "undefined") return;
   window.dispatchEvent(

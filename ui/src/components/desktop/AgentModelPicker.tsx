@@ -37,7 +37,6 @@ import {
   filterEnabledChannelGroups,
   isOfficialChannelId,
   modelSelectionLabel,
-  parseStoredModelSelection,
   resolveActiveModelMeta,
   resolveSelectionHealth,
 } from "@/shell/api/channelModels";
@@ -55,6 +54,8 @@ import {
 import {
   saveSessionModelSelection,
   readSessionModelSelection,
+  loadSessionModelSelections,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
   GLOBAL_MODEL_SESSION_KEY,
 } from "@/shell/api/agentModelSelectionMemory";
 import { ReasoningIntensitySlider } from "./agent/ReasoningIntensitySlider";
@@ -334,15 +335,19 @@ export function AgentModelPicker({
       if (!detail) return;
       const syncKey = detail.sessionKey || GLOBAL_SESSION;
       const sel = detail.selection ?? null;
-      const next = { ...memoryRef.current, [syncKey]: sel, [GLOBAL_SESSION]: sel };
+      const updateGlobal = detail.updateGlobal !== false;
+      const next = {
+        ...memoryRef.current,
+        [syncKey]: sel,
+        ...(updateGlobal ? { [GLOBAL_SESSION]: sel } : {}),
+      };
       memoryRef.current = next;
       setMemory(next);
-      saveSessionModelSelection(syncKey, sel);
+      saveSessionModelSelection(syncKey === GLOBAL_SESSION ? null : syncKey, sel, { updateGlobal });
     };
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== "eostage.agent.modelSelection") return;
-      const storedGlobal = parseStoredModelSelection(ev.newValue);
-      const next = { ...memoryRef.current, [GLOBAL_SESSION]: storedGlobal };
+      if (ev.key !== SESSION_MODEL_SELECTIONS_STORAGE_KEY) return;
+      const next = { ...memoryRef.current, ...loadSessionModelSelections() };
       memoryRef.current = next;
       setMemory(next);
     };

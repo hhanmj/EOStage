@@ -58,8 +58,11 @@ import {
 import { AgentPermissionMenu } from "./AgentPermissionMenu";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentContextHud } from "./AgentContextHud";
-import { parseStoredModelSelection, resolveActiveModelMeta } from "@/shell/api/channelModels";
-import { readSessionModelSelection } from "@/shell/api/agentModelSelectionMemory";
+import { resolveActiveModelMeta } from "@/shell/api/channelModels";
+import {
+  readSessionModelSelection,
+  SESSION_MODEL_SELECTIONS_STORAGE_KEY,
+} from "@/shell/api/agentModelSelectionMemory";
 import {
   getPerformanceAndUsagePrefs,
   subscribePerformanceAndUsagePrefs,
@@ -293,8 +296,8 @@ export function AgentComposer({
       }
     };
     const onStorage = (ev: StorageEvent) => {
-      if (!sessionId && ev.key === "eostage.agent.modelSelection") {
-        setSelectedModel(parseStoredModelSelection(ev.newValue));
+      if (!sessionId && ev.key === SESSION_MODEL_SELECTIONS_STORAGE_KEY) {
+        setSelectedModel(readSessionModelSelection(null));
       }
     };
     window.addEventListener("eostage:agent-model-selection-sync", onModelSync);

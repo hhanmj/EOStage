@@ -265,8 +265,13 @@ test("expanded download row mounts the action bar for bursts and preserves non-b
   await act(async () => {
     fireEvent.click(view.getByRole("button", { name: "展开分景进度" }));
   });
-  assert.ok(view.getByTestId(ACTION_BAR_TEST_ID));
-  assert.ok(view.getByTestId("download-catalog-bundle-bar"));
+  const compactBar = view.getByTestId(ACTION_BAR_TEST_ID);
+  assert.ok(compactBar, "expanded burst row mounts the local2safe action bar");
+  assert.ok(
+    compactBar.className.includes("p-2"),
+    "expanded row uses the compact action bar density",
+  );
+  assert.ok(view.getByTestId("burst-local2safe-copy"), "compact bar keeps the copy command action");
   cleanup();
 
   const otherView = render(
@@ -278,5 +283,8 @@ test("expanded download row mounts the action bar for bursts and preserves non-b
     fireEvent.click(otherView.getByRole("button", { name: "展开分景进度" }));
   });
   assert.ok(otherView.queryByTestId(ACTION_BAR_TEST_ID) === null);
-  assert.ok(otherView.getByTestId("download-catalog-bundle-bar"));
+  assert.ok(
+    otherView.getByRole("list", { name: "分景进度" }),
+    "non-burst expanded row keeps its scene list panel",
+  );
 });
