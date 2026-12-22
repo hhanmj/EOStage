@@ -24,12 +24,16 @@ test("P0-1: DesktopAgentWorkbench replays session artifacts when loading a finis
   );
   assert.ok(loadBody.includes("readSessionArtifact"), "replay must read session-scoped artifacts via IPC");
   assert.ok(
-    loadBody.includes("lastProcessedWorkspaceSeqRef.current = maxLoadedSeq;"),
-    "loadSessionHistory must align lastProcessedWorkspaceSeqRef regardless of runningRun",
+    loadBody.includes("firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq"),
+    "loadSessionHistory must align lastProcessedWorkspaceSeqRef for both running and finished sessions",
   );
   assert.ok(
     loadBody.includes("cursorRef.current = maxLoadedSeq;"),
     "loadSessionHistory must set the stream cursor to the loaded history max seq",
+  );
+  assert.ok(
+    loadBody.includes("events: historyEvents"),
+    "silent artifact replay must exclude active-run events so live auto-focus stays intact",
   );
   assert.ok(
     !loadBody.includes("if (!runningRun && typeof readSessionArtifact"),

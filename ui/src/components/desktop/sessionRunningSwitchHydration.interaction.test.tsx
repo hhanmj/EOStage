@@ -214,10 +214,11 @@ test("high-seq → running low-seq session switch hydrates history and processes
     "sess-low": {
       running: true,
       events: [
-        { seq: 3, kind: "message", payload: { role: "user", run_id: "run-low", text: "开始分析" } },
-        artifactRegisteredEvent(6, "sess-low", "run-low", "gee-art-low-6"),
+        { seq: 3, kind: "message", payload: { role: "user", run_id: "run-turn1", text: "开始分析" } },
+        artifactRegisteredEvent(6, "sess-low", "run-turn1", "gee-art-low-6"),
+        { seq: 10, kind: "message", payload: { role: "user", run_id: "run-sess-low", text: "继续当前轮" } },
       ],
-      live: [artifactRegisteredEvent(13, "sess-low", "run-low", "gee-art-live-13")],
+      live: [artifactRegisteredEvent(13, "sess-low", "run-sess-low", "gee-art-live-13")],
     },
   });
   const panelOpenCalls: boolean[] = [];
@@ -294,18 +295,19 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
     "sess-multi": {
       running: true,
       events: [
-        artifactRegisteredEvent(4, "sess-multi", "run-multi", "gee-art-turn1-4"),
+        artifactRegisteredEvent(4, "sess-multi", "run-turn1", "gee-art-turn1-4"),
         {
           seq: 5,
           kind: "workspace_sync",
           payload: {
-            run_id: "run-multi",
+            run_id: "run-turn1",
             session_id: "sess-multi",
             action: "open_panel",
             tab: "map",
           },
         },
-        artifactRegisteredEvent(12, "sess-multi", "run-multi", "gee-art-turn2-12"),
+        artifactRegisteredEvent(8, "sess-multi", "run-turn1", "gee-art-turn1-8"),
+        { seq: 10, kind: "message", payload: { role: "user", run_id: "run-sess-multi", text: "当前运行轮" } },
       ],
     },
   });
@@ -323,7 +325,7 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
   await waitFor(() => {
     const layers = getGeeLayerStoreSnapshot("agent:sess-multi").layers;
     assert.ok(layers.some((layer) => layer.id === "gee-art-turn1-4"));
-    assert.ok(layers.some((layer) => layer.id === "gee-art-turn2-12"));
+    assert.ok(layers.some((layer) => layer.id === "gee-art-turn1-8"));
   });
   const layers = getGeeLayerStoreSnapshot("agent:sess-multi").layers;
   assert.equal(
@@ -331,8 +333,8 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
     4,
   );
   assert.equal(
-    layers.find((layer) => layer.id === "gee-art-turn2-12")?.createdAtEventSeq,
-    12,
+    layers.find((layer) => layer.id === "gee-art-turn1-8")?.createdAtEventSeq,
+    8,
   );
   assert.equal(
     getGeeLayerStoreSnapshot("agent:sess-multi").zoomTarget,
@@ -344,4 +346,67 @@ test("zero-seq → multi-turn running session switch replays old turns silently 
     0,
     "historical workspace_sync open_panel/artifact events must not replay as live",
   );
+});
+
+test("running current-turn plan/aoi events still auto-expand the split map and sync AOI", async () => {
+  resetGeeLayerStoreForTest();
+  const { DesktopAgentWorkbench } = await loadDesktopAgentWorkbench();
+  createRunningSessionBridge({
+    "sess-live": {
+      running: true,
+      events: [
+        {
+          seq: 1,
+          kind: "plan_card",
+          payload: {
+            run_id: "run-sess-live",
+            plan_id: "plan-live",
+            plan_hash: "hash-live",
+            max_tier: 1,
+            auto_executed: true,
+            steps: [
+              { tool_id: "working_aoi_set", label_zh: "切换研究区", tier: 1, status: "done" },
+              { tool_id: "search_start", label_zh: "检索数据", tier: 1, status: "running" },
+            ],
+          },
+        },
+        {
+          seq: 2,
+          kind: "progress_card",
+          payload: {
+            run_id: "run-sess-live",
+            plan_id: "plan-live",
+            step_index: 0,
+            tool_id: "working_aoi_set",
+            status: "done",
+            code: null,
+          },
+        },
+        {
+          seq: 3,
+          kind: "workspace_sync",
+          payload: {
+            run_id: "run-sess-live",
+            action: "aoi_changed",
+            display_name: "四川省",
+            bbox: [97.35, 26.05, 108.54, 34.31],
+          },
+        },
+      ],
+    },
+  });
+  let aoiSyncedCount = 0;
+  const view = render(
+    <I18nProvider>
+      <DesktopAgentWorkbench
+        openSessionId="sess-live"
+        onSyncWorkingAoi={async () => {
+          aoiSyncedCount += 1;
+        }}
+      />
+    </I18nProvider>,
+  );
+  await waitFor(() => assert.ok(view.getByTestId("agent-split-panel-header")));
+  await waitFor(() => assert.ok(aoiSyncedCount >= 1, "working_aoi_set completion must sync AOI"));
+  assert.ok(view.getByTestId("eo-plan-card"));
 });

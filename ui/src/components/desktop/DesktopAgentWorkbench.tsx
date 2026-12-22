@@ -3389,28 +3389,49 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const runList = await bridge.agent.runsList(sessionId);
       if (!sessionGuard.stillCurrent(token)) return;
       const runningRun = runList.find((r) => r.status === "running");
+      const runningRunId =
+        typeof runningRun?.run_id === "string" ? runningRun.run_id.trim() : "";
       const maxLoadedSeq = page.events.reduce(
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
-      // Align both cursors to the loaded history tail regardless of runningRun:
-      // historical events are replayed silently below, and only genuinely newer
-      // streaming events (ev.seq > maxLoadedSeq) may later be processed live.
-      lastProcessedWorkspaceSeqRef.current = maxLoadedSeq;
+      const eventRunId = (event: AgentStreamEvent): string => {
+        const payload = (event.payload || {}) as Record<string, unknown>;
+        return typeof payload.run_id === "string" ? payload.run_id.trim() : "";
+      };
+      // Switching into a running multi-turn session must still treat prior
+      // completed turns as history, while events already emitted by the active
+      // running run keep their previous live behaviour (plan_card /
+      // progress_card(working_aoi_set) / workspace_sync(aoi_changed) auto-expand
+      // the split map and sync AOI). Align the stream cursor to the loaded
+      // history tail so only newer streaming events arrive from streamPoll.
+      let firstRunningRunSeq: number | null = null;
+      if (runningRunId) {
+        for (const event of page.events) {
+          if (typeof event.seq !== "number" || eventRunId(event) !== runningRunId) continue;
+          firstRunningRunSeq =
+            firstRunningRunSeq === null ? event.seq : Math.min(firstRunningRunSeq, event.seq);
+        }
+      }
+      lastProcessedWorkspaceSeqRef.current =
+        firstRunningRunSeq !== null ? Math.max(0, firstRunningRunSeq - 1) : maxLoadedSeq;
       cursorRef.current = maxLoadedSeq;
       loadedHistorySessionRef.current = sessionId;
       setEvents(page.events);
       setRuns(runList);
 
-      // Replay persisted artifacts from the loaded history into `agent:<sid>`
+      // Replay persisted artifacts from prior turns silently into `agent:<sid>`
       // (idempotent, autoZoom off, no forced panel open / chat re-emission).
-      // This also runs for a running session so switching sessions never loses
-      // artifacts already persisted in earlier turns or the active run.
+      // The active running run's events are excluded here and processed live so
+      // their existing auto-focus behaviour stays intact without duplicating them.
+      const historyEvents = runningRunId
+        ? page.events.filter((event) => eventRunId(event) !== runningRunId)
+        : page.events;
       const readSessionArtifact = bridge?.agent?.readSessionArtifact;
       if (typeof readSessionArtifact === "function") {
         void hydrateSessionArtifactsOnLoad({
           sessionId,
-          events: page.events,
+          events: historyEvents,
           readArtifact: (sid, artifactId) => readSessionArtifact(sid, artifactId),
           autoZoom: false,
           isStillCurrent: () =>
