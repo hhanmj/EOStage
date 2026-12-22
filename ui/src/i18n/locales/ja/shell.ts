@@ -317,6 +317,7 @@ export const shell: Messages["shell"] = {
     sharedDepsLabel: "ローカル共有ランタイム依存：",
     exampleTasksLabel: "実行例",
     promptContentLabel: "プロンプト本文 (SKILL.md)",
+    promptPreviewLoading: "SKILL.md を必要時に読み込み中…",
     copyFileContent: "ファイル内容をコピー",
     readingLocalSkillFile: "ローカルファイル {node} を読み込み中…",
     authorFileCountFooter: "{author} · {count} ファイル",

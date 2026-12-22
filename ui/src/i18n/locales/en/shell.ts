@@ -317,6 +317,8 @@ export const shell: Messages["shell"] = {
     sharedDepsLabel: "Shared Runtime Dependencies:",
     exampleTasksLabel: "Example Tasks",
     promptContentLabel: "Prompt Content (SKILL.md)",
+    promptPreviewLoading: "Loading SKILL.md on demand…",
+  
     copyFileContent: "Copy File Content",
     readingLocalSkillFile: "Reading local skill file {node}…",
     authorFileCountFooter: "{author} · {count} files",

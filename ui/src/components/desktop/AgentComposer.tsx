@@ -23,7 +23,9 @@ import {
 import {
   getAgentSkills,
   getEnabledAgentSkills,
-  loadBuiltinSkillPayload,
+  getHydratedBuiltinSkillPrompt,
+  hydrateBuiltinSkillPrompt,
+  subscribeSkillHydration,
   type AgentSkill,
 } from "@/lib/agentSkills";
 import { isTauriDesktopHost } from "@/lib/desktopShellBridge";
@@ -302,21 +304,71 @@ export function AgentComposer({
     });
   }, []);
 
+  const [skillHydrationVersion, setSkillHydrationVersion] = useState(0);
+  useEffect(
+    () => subscribeSkillHydration(() => setSkillHydrationVersion((v) => v + 1)),
+    []
+  );
+
   const knownSkills = useMemo(
     () => getAgentSkills().map((s) => localizeAgentSkillForDisplay(s, locale)),
-    [skillPickerOpen, locale]
+    // skillHydrationVersion re-reads the module-level hydrated SKILL.md map
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [skillPickerOpen, locale, skillHydrationVersion]
   );
 
   const allSkills = useMemo(() => {
     return skillPickerOpen
       ? getEnabledAgentSkills().map((s) => localizeAgentSkillForDisplay(s, locale))
       : [];
-  }, [skillPickerOpen, locale]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [skillPickerOpen, locale, skillHydrationVersion]);
 
   const { selectedSkills, cleanText } = useMemo(
     () => extractSelectedSkillsFromPrompt(value, knownSkills),
     [value, knownSkills]
   );
+
+  const pendingSkillSwapsRef = useRef<Map<string, string>>(new Map());
+  const pendingSubmitRef = useRef(false);
+
+  // Swap the placeholder prompt block for the lazily loaded SKILL.md once it
+  // resolves. Only that exact block is replaced, so text typed in the meantime
+  // survives and a capsule removed before hydration is left untouched.
+  useEffect(() => {
+    const swaps = pendingSkillSwapsRef.current;
+    if (swaps.size === 0) return;
+    let nextValue = value;
+    let changed = false;
+    for (const [skillId, insertedPrompt] of Array.from(swaps.entries())) {
+      const hydrated = getHydratedBuiltinSkillPrompt(skillId);
+      if (!hydrated) continue;
+      swaps.delete(skillId);
+      if (nextValue.includes(insertedPrompt)) {
+        nextValue = nextValue.replace(insertedPrompt, hydrated);
+        changed = true;
+      }
+    }
+    if (changed) onInputChange(nextValue);
+  }, [value, skillHydrationVersion, onInputChange]);
+
+  // Sending before hydration must never ship the localized placeholder: hold the
+  // submit until every selected built-in skill has its SKILL.md in the draft.
+  useEffect(() => {
+    if (!pendingSubmitRef.current) return;
+    const stillPending = selectedSkills.some(
+      (skill) => skill.isBuiltin && !getHydratedBuiltinSkillPrompt(skill.id)
+    );
+    if (stillPending) return;
+    const draftReady = selectedSkills.every((skill) => {
+      if (!skill.isBuiltin) return true;
+      const hydrated = getHydratedBuiltinSkillPrompt(skill.id);
+      return !hydrated || value.includes(hydrated);
+    });
+    if (!draftReady) return;
+    pendingSubmitRef.current = false;
+    onSubmit();
+  }, [value, selectedSkills, skillHydrationVersion, onSubmit]);
 
   const inlineEntityTokens = useMemo(
     () => tokenizeChatEntities(cleanText).filter((seg) => seg.kind !== "text"),
@@ -369,14 +421,9 @@ export function AgentComposer({
       : [...selectedSkills, skill];
     onInputChange(reconstructPromptWithSkills(cleanedDraft, nextSkills));
     setSkillPickerOpen(false);
-    if (skill.isBuiltin) {
-      void loadBuiltinSkillPayload(skill.id).then((payload) => {
-        if (!payload?.skillMd || payload.skillMd === skill.prompt) return;
-        const hydrated = nextSkills.map((s) =>
-          s.id === skill.id ? { ...s, prompt: payload.skillMd } : s
-        );
-        onInputChange(reconstructPromptWithSkills(cleanedDraft, hydrated));
-      });
+    if (skill.isBuiltin && !getHydratedBuiltinSkillPrompt(skill.id)) {
+      pendingSkillSwapsRef.current.set(skill.id, skill.prompt);
+      void hydrateBuiltinSkillPrompt(skill.id);
     }
     setTimeout(() => {
       if (textareaRef.current) {
@@ -633,8 +680,18 @@ export function AgentComposer({
   const handleTriggerSubmit = useCallback(() => {
     setPickerCloseNonce((prev) => prev + 1);
     if (!canSend) return;
+    const unhydrated = selectedSkills.filter(
+      (skill) => skill.isBuiltin && !getHydratedBuiltinSkillPrompt(skill.id)
+    );
+    if (unhydrated.length > 0) {
+      pendingSubmitRef.current = true;
+      for (const skill of unhydrated) {
+        void hydrateBuiltinSkillPrompt(skill.id);
+      }
+      return;
+    }
     onSubmit();
-  }, [canSend, onSubmit]);
+  }, [canSend, onSubmit, selectedSkills]);
 
   const handleCompositionStart = useCallback(() => {
     onImeCompositionStart(imeGuardRef.current);

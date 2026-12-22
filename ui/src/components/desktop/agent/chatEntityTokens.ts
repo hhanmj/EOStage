@@ -51,6 +51,10 @@ export function tokenizeChatEntities(text: string): ChatEntitySegment[] {
 /**
  * Extract selected skills whose prompt block appears verbatim in `rawValue`,
  * leaving clean editable user text without mutating external prompt contracts.
+ *
+ * A skill matches through its current `prompt` or any of its `promptAliases`, so a
+ * capsule stays visible while a lazily loaded SKILL.md replaces the placeholder
+ * block in the draft.
  */
 export function extractSelectedSkillsFromPrompt(
   rawValue: string,
@@ -60,25 +64,37 @@ export function extractSelectedSkillsFromPrompt(
     return { selectedSkills: [], cleanText: rawValue };
   }
 
-  const orderedSkills = [...skills]
-    .filter((s) => s.prompt && s.prompt.trim().length >= 8)
-    .sort((a, b) => b.prompt.length - a.prompt.length);
+  const candidates = skills
+    .flatMap((skill) =>
+      Array.from(
+        new Set([skill.prompt, ...(skill.promptAliases ?? [])].filter(Boolean)),
+      )
+        .filter((text) => text.trim().length >= 8)
+        .map((text) => ({ text, skill })),
+    )
+    .sort((a, b) => b.text.length - a.text.length);
 
   let working = rawValue;
   const found: Array<{ pos: number; skill: AgentSkill }> = [];
+  const matchedSkillIds = new Set<string>();
 
-  for (const skill of orderedSkills) {
-    const idx = working.indexOf(skill.prompt);
-    if (idx === -1) continue;
-    found.push({ pos: idx, skill });
-    const before = working.slice(0, idx);
-    const after = working.slice(idx + skill.prompt.length);
-    const trimmedBefore = before.replace(/\n{1,2}$/, "");
-    const trimmedAfter = after.replace(/^\n{1,2}/, "");
-    working =
-      trimmedBefore && trimmedAfter
-        ? `${trimmedBefore}\n\n${trimmedAfter}`
-        : `${trimmedBefore}${trimmedAfter}`;
+  for (const { text, skill } of candidates) {
+    let idx = working.indexOf(text);
+    while (idx !== -1) {
+      if (!matchedSkillIds.has(skill.id)) {
+        matchedSkillIds.add(skill.id);
+        found.push({ pos: idx, skill });
+      }
+      const before = working.slice(0, idx);
+      const after = working.slice(idx + text.length);
+      const trimmedBefore = before.replace(/\n{1,2}$/, "");
+      const trimmedAfter = after.replace(/^\n{1,2}/, "");
+      working =
+        trimmedBefore && trimmedAfter
+          ? `${trimmedBefore}\n\n${trimmedAfter}`
+          : `${trimmedBefore}${trimmedAfter}`;
+      idx = working.indexOf(text);
+    }
   }
 
   found.sort((a, b) => a.pos - b.pos);

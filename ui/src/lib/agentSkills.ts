@@ -32,6 +32,13 @@ export interface AgentSkill {
   description: string;
   overview?: string;
   prompt: string;
+  /**
+   * Alternate prompt blocks that still identify this skill in a draft.
+   * Built-in skills start from a localized placeholder (`overviewZh`) until the
+   * lazy SKILL.md payload resolves, so both forms must stay recognisable as the
+   * same skill capsule across hydration.
+   */
+  promptAliases?: readonly string[];
   isBuiltin: boolean;
   category: "core" | "sar" | "dem" | "orbit" | "gis" | "earth" | "custom";
   discipline?: SkillDiscipline;
@@ -101,6 +108,76 @@ export const GEOSCIENCE_SKILLS: readonly AgentSkill[] = GEOSCIENCE_SKILL_PACKAGE
  */
 export const BUILTIN_SKILLS: readonly AgentSkill[] = [...GEOSCIENCE_SKILLS];
 
+/**
+ * Lazily hydrated SKILL.md bodies keyed by built-in skill id. The catalog is a
+ * lightweight card index, so the full SKILL.md only exists after the payload
+ * chunk resolves; every consumer must observe the hydrated text instead of the
+ * placeholder overview.
+ */
+const hydratedBuiltinSkillPrompts = new Map<string, string>();
+const skillHydrationListeners = new Set<() => void>();
+const skillHydrationRequests = new Map<string, Promise<string | null>>();
+
+function notifySkillHydration(): void {
+  for (const listener of Array.from(skillHydrationListeners)) {
+    listener();
+  }
+}
+
+export function subscribeSkillHydration(listener: () => void): () => void {
+  skillHydrationListeners.add(listener);
+  return () => {
+    skillHydrationListeners.delete(listener);
+  };
+}
+
+export function getHydratedBuiltinSkillPrompt(skillId: string): string | undefined {
+  return hydratedBuiltinSkillPrompts.get(skillId);
+}
+
+/** Load the lazy SKILL.md payload for one built-in skill and cache it by id. */
+export function hydrateBuiltinSkillPrompt(skillId: string): Promise<string | null> {
+  const cached = hydratedBuiltinSkillPrompts.get(skillId);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const inflight = skillHydrationRequests.get(skillId);
+  if (inflight) return inflight;
+  const request = loadGeoscienceSkillPayload(skillId)
+    .then((payload) => {
+      const skillMd = payload?.skillMd ?? null;
+      if (skillMd && hydratedBuiltinSkillPrompts.get(skillId) !== skillMd) {
+        hydratedBuiltinSkillPrompts.set(skillId, skillMd);
+        notifySkillHydration();
+      }
+      return skillMd;
+    })
+    .catch(() => null)
+    .finally(() => {
+      skillHydrationRequests.delete(skillId);
+    });
+  skillHydrationRequests.set(skillId, request);
+  return request;
+}
+
+/** Hydrate every built-in SKILL.md (single lazy chunk request) for full-text search. */
+export async function hydrateAllBuiltinSkillPrompts(): Promise<void> {
+  await Promise.all(BUILTIN_SKILLS.map((skill) => hydrateBuiltinSkillPrompt(skill.id)));
+}
+
+function withHydratedBuiltinPrompt(skill: AgentSkill): AgentSkill {
+  if (!skill.isBuiltin) return skill;
+  const hydrated = hydratedBuiltinSkillPrompts.get(skill.id);
+  const placeholder = BUILTIN_SKILLS.find((entry) => entry.id === skill.id)?.prompt;
+  const prompt = hydrated ?? skill.prompt;
+  const aliases = [placeholder, skill.prompt, hydrated].filter(
+    (value): value is string => typeof value === "string" && value.length > 0 && value !== prompt,
+  );
+  if (aliases.length === 0) {
+    return prompt === skill.prompt ? skill : { ...skill, prompt };
+  }
+  const promptAliases = Array.from(new Set(aliases));
+  return { ...skill, prompt, promptAliases };
+}
+
 export function loadDisabledSkillIds(): Set<string> {
   if (typeof window === "undefined" || !window.localStorage) return new Set();
   try {
@@ -169,7 +246,7 @@ export function saveCustomSkills(skills: AgentSkill[]): void {
 
 export function getAllSkills(): AgentSkill[] {
   const custom = loadCustomSkills();
-  return [...BUILTIN_SKILLS, ...custom];
+  return [...BUILTIN_SKILLS.map(withHydratedBuiltinPrompt), ...custom];
 }
 
 export function getEnabledAgentSkills(): AgentSkill[] {
