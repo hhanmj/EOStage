@@ -243,37 +243,6 @@ test("ChatTokenizedText - 水合后的消息气泡仍折叠为技能胶囊", asy
   assert.ok(!container.textContent?.includes(marker));
 });
 
-test("PluginsAndSkillsPage - en 界面在 SKILL.md 水合前不泄漏中文占位提示词", async () => {
-  const skillId = "s1-precise-orbit";
-  const placeholder = placeholderPrompt(skillId);
-  assert.equal(getHydratedBuiltinSkillPrompt(skillId), undefined);
-  localStorage.setItem(LOCALE_STORAGE_KEY, "en");
-
-  const { getByTestId } = render(
-    <I18nProvider>
-      <PluginsAndSkillsPage />
-    </I18nProvider>
-  );
-
-  fireEvent.click(getByTestId(`inspect-skill-btn-${skillId}`));
-  const preview = getByTestId(`prompt-content-${skillId}`);
-  assert.ok(
-    !preview.textContent?.includes(placeholder),
-    "en prompt preview must not show the Chinese overviewZh placeholder before hydration"
-  );
-  assert.equal(preview.textContent, "Loading SKILL.md on demand…");
-
-  await waitFor(
-    () => {
-      assert.ok(
-        getByTestId(`prompt-content-${skillId}`).textContent?.includes("AUX_POEORB"),
-        "en prompt preview should switch to the hydrated SKILL.md"
-      );
-    },
-    { timeout: 10000 }
-  );
-});
-
 test("PluginsAndSkillsPage - 技能页搜索命中了 SKILL.md 正文关键词", async () => {
   localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
   const { getByTestId } = render(

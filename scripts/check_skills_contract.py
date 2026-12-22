@@ -143,10 +143,16 @@ BANNED_OS_ATTRS = frozenset(
 )
 BANNED_PTY_ATTRS = frozenset({"spawn", "fork", "openpty"})
 BANNED_MODULES = frozenset({"ctypes", "pickle", "_pickle", "cPickle", "marshal", "shelve"})
+REFLECTION_BUILTINS = frozenset({"globals", "locals", "vars"})
+BANNED_REFLECTION_ATTRS = frozenset({"__builtins__", "__dict__", "__globals__"})
+BANNED_OPERATOR_ATTRS = frozenset({"attrgetter", "methodcaller"})
 BANNED_ATTR_NAMES = (
     BANNED_BUILTIN_CALLABLES
     | BANNED_OS_ATTRS
     | SUBPROCESS_SHELL_ALWAYS_FNS
+    | REFLECTION_BUILTINS
+    | BANNED_REFLECTION_ATTRS
+    | BANNED_OPERATOR_ATTRS
     | frozenset({"import_module"})
 )
 
@@ -435,6 +441,48 @@ def _subprocess_shell_violation(node: ast.Call) -> str | None:
     return None
 
 
+def _subprocess_extra_errors(node: ast.Call, call_label: str) -> list[str]:
+    """Reject positional or unpacked subprocess arguments that could carry `shell`.
+
+    `subprocess.Popen` accepts many positional parameters (its `shell` flag is the
+    ninth), so only the first positional argument (`args`) is allowed; every other
+    parameter must be keyword-only, and `*args` unpacking is never accepted.
+    """
+    if any(isinstance(arg, ast.Starred) for arg in node.args):
+        return [
+            f"unsafe subprocess call '{call_label}(..., *args)' may forward shell positionally"
+        ]
+    if len(node.args) > 1:
+        return [
+            f"unsafe subprocess call '{call_label}(...)' passes positional arguments beyond args; "
+            "pass every other subprocess parameter by keyword"
+        ]
+    return []
+
+
+def _import_module_errors(node: ast.Call, call_label: str) -> list[str]:
+    """Validate importlib.import_module(): constant name, no banned module, no package escape."""
+    module_name = _constant_str(node.args[0] if node.args else None)
+    if module_name is None:
+        module_name = _constant_str(
+            next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+        )
+    if module_name is None:
+        return [f"dynamic import call '{call_label}()' requires a constant module name"]
+    if module_name.startswith("..") or (
+        module_name.startswith(".") and not module_name.lstrip(".")
+    ):
+        return [
+            f"import call '{call_label}()' relative import escapes the package: {module_name!r}"
+        ]
+    top = module_name.lstrip(".").split(".")[0]
+    if top in BANNED_MODULES:
+        return [
+            f"import call '{call_label}()' targets banned module '{top}' ({module_name!r})"
+        ]
+    return []
+
+
 BUILTIN_CALLABLE_ERROR = {
     "eval": "forbidden dynamic execution call",
     "exec": "forbidden dynamic execution call",
@@ -481,12 +529,16 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
     pty_aliases: set[str] = {"pty"}
     importlib_aliases: set[str] = {"importlib"}
     builtins_aliases: set[str] = {"builtins"}
+    operator_aliases: set[str] = {"operator"}
+    functools_aliases: set[str] = {"functools"}
     direct_banned_builtins: dict[str, str] = {}
     direct_forbidden_os: set[str] = set()
     direct_subprocess_fns: set[str] = set()
     direct_subprocess_always: set[str] = set()
     direct_forbidden_pty: set[str] = set()
     direct_import_module: set[str] = set()
+    direct_operator_dispatchers: set[str] = set()
+    direct_partial_fns: set[str] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -508,6 +560,10 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                     importlib_aliases.add(bound)
                 elif top == "builtins":
                     builtins_aliases.add(bound)
+                elif top == "operator":
+                    operator_aliases.add(bound)
+                elif top == "functools":
+                    functools_aliases.add(bound)
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             top = module.split(".")[0]
@@ -537,6 +593,12 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                 elif module == "builtins":
                     if alias.name in BANNED_BUILTIN_CALLABLES:
                         direct_banned_builtins[bound] = alias.name
+                elif module == "operator":
+                    if alias.name in BANNED_OPERATOR_ATTRS:
+                        direct_operator_dispatchers.add(bound)
+                elif module == "functools":
+                    if alias.name == "partial":
+                        direct_partial_fns.add(bound)
 
     has_utf8_guard = _has_utf8_console_guard(tree)
 
@@ -549,11 +611,16 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                 or node.id in direct_forbidden_os
                 or node.id in direct_subprocess_always
                 or node.id in direct_forbidden_pty
+                or node.id in direct_operator_dispatchers
             ):
+                return node.id
+            if node.id in REFLECTION_BUILTINS and isinstance(node.ctx, ast.Load):
                 return node.id
             return None
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owner = node.value.id
+            if owner in operator_aliases and node.attr in BANNED_OPERATOR_ATTRS:
+                return f"{owner}.{node.attr}"
             if owner in os_aliases and node.attr in BANNED_OS_ATTRS:
                 return f"{owner}.{node.attr}"
             if owner in subprocess_aliases and node.attr in SUBPROCESS_SHELL_ALWAYS_FNS:
@@ -619,14 +686,32 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                     errors.append(
                         f"{display_name}:{node.lineno}: unsafe subprocess call '{fn.id}(..., {violation})'"
                     )
+                for extra in _subprocess_extra_errors(node, fn.id):
+                    errors.append(f"{display_name}:{node.lineno}: {extra}")
             elif fn.id in direct_import_module:
-                arg0 = _constant_str(node.args[0] if node.args else None)
-                kw_name = _constant_str(
-                    next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                for problem in _import_module_errors(node, fn.id):
+                    errors.append(f"{display_name}:{node.lineno}: {problem}")
+            elif fn.id in direct_operator_dispatchers:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection dispatcher '{fn.id}()'"
                 )
-                if arg0 is None and kw_name is None:
+            elif fn.id in REFLECTION_BUILTINS:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection call '{fn.id}()'"
+                )
+            elif fn.id in direct_partial_fns:
+                banned_target = next(
+                    (
+                        target
+                        for arg in node.args
+                        if (target := _banned_value_target(arg)) is not None
+                    ),
+                    None,
+                )
+                if banned_target is not None:
                     errors.append(
-                        f"{display_name}:{node.lineno}: dynamic import call '{fn.id}()' requires a constant module name"
+                        f"{display_name}:{node.lineno}: forbidden functools.partial applied to "
+                        f"banned callable '{banned_target}'"
                     )
             elif fn.id == "print" and not has_utf8_guard:
                 if any(_node_contains_non_ascii_literal(arg) for arg in node.args):
@@ -645,25 +730,43 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                     errors.append(
                         f"{display_name}:{node.lineno}: unsafe '{owner}.{fn.attr}(..., {violation})'"
                     )
+                for extra in _subprocess_extra_errors(node, f"{owner}.{fn.attr}"):
+                    errors.append(f"{display_name}:{node.lineno}: {extra}")
             elif owner in pty_aliases and fn.attr in BANNED_PTY_ATTRS:
                 errors.append(f"{display_name}:{node.lineno}: forbidden call '{owner}.{fn.attr}()'")
             elif owner in builtins_aliases and fn.attr in BANNED_BUILTIN_CALLABLES:
                 errors.append(
                     f"{display_name}:{node.lineno}: {BUILTIN_CALLABLE_ERROR[fn.attr]} '{owner}.{fn.attr}()'"
                 )
+            elif owner in builtins_aliases and fn.attr in REFLECTION_BUILTINS:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection call '{owner}.{fn.attr}()'"
+                )
+            elif owner in operator_aliases and fn.attr in BANNED_OPERATOR_ATTRS:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection dispatcher '{owner}.{fn.attr}()'"
+                )
+            elif owner in functools_aliases and fn.attr == "partial":
+                banned_target = next(
+                    (
+                        target
+                        for arg in node.args
+                        if (target := _banned_value_target(arg)) is not None
+                    ),
+                    None,
+                )
+                if banned_target is not None:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: forbidden functools.partial applied to "
+                        f"banned callable '{banned_target}'"
+                    )
             elif owner in importlib_aliases and fn.attr == "__import__":
                 errors.append(
                     f"{display_name}:{node.lineno}: {BUILTIN_CALLABLE_ERROR['__import__']} '{owner}.{fn.attr}()'"
                 )
             elif owner in importlib_aliases and fn.attr == "import_module":
-                arg0 = _constant_str(node.args[0] if node.args else None)
-                kw_name = _constant_str(
-                    next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-                )
-                if arg0 is None and kw_name is None:
-                    errors.append(
-                        f"{display_name}:{node.lineno}: dynamic import call '{owner}.{fn.attr}()' requires a constant module name"
-                    )
+                for problem in _import_module_errors(node, f"{owner}.{fn.attr}"):
+                    errors.append(f"{display_name}:{node.lineno}: {problem}")
             elif (
                 fn.attr == "write"
                 and isinstance(fn.value, ast.Attribute)
@@ -683,6 +786,17 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
             errors.append(
                 f"{display_name}:{node.lineno}: forbidden reference to '{target}' as a value "
                 "(dynamic dispatch indirection)"
+            )
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id == "__builtins__" and isinstance(node.ctx, ast.Load):
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden reflection reference to '__builtins__'"
+                )
+        elif isinstance(node, ast.Attribute) and node.attr in BANNED_REFLECTION_ATTRS:
+            errors.append(
+                f"{display_name}:{node.lineno}: forbidden reflection attribute access '.{node.attr}'"
             )
 
     return errors

@@ -318,7 +318,6 @@ export const shell: Messages["shell"] = {
     exampleTasksLabel: "Example Tasks",
     promptContentLabel: "Prompt Content (SKILL.md)",
     promptPreviewLoading: "Loading SKILL.md on demand…",
-  
     copyFileContent: "Copy File Content",
     readingLocalSkillFile: "Reading local skill file {node}…",
     authorFileCountFooter: "{author} · {count} files",

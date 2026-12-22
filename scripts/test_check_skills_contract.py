@@ -462,6 +462,105 @@ class CheckSkillsContractTests(unittest.TestCase):
         )
         self.assertEqual(self._script_errors(legitimate), [])
 
+    def test_ast_guard_blocks_constant_banned_imports_positional_shell_and_reflection_dispatch(self) -> None:
+        cases = {
+            "import_module ctypes": (
+                "import importlib\nimportlib.import_module('ctypes')\n",
+                "import call 'importlib.import_module()' targets banned module 'ctypes' ('ctypes')",
+            ),
+            "import_module pickle kwargs": (
+                "from importlib import import_module\nimport_module(name='pickle')\n",
+                "import call 'import_module()' targets banned module 'pickle' ('pickle')",
+            ),
+            "import_module dotted banned": (
+                "import importlib as il\nil.import_module('pickle.loads')\n",
+                "import call 'il.import_module()' targets banned module 'pickle' ('pickle.loads')",
+            ),
+            "import_module relative escape": (
+                "import importlib\nimportlib.import_module('..ctypes')\n",
+                "import call 'importlib.import_module()' relative import escapes the package: '..ctypes'",
+            ),
+            "popen positional shell": (
+                "import subprocess\nsubprocess.Popen('id', 0, None, None, None, None, None, True, True)\n",
+                "unsafe subprocess call 'subprocess.Popen(...)' passes positional arguments beyond args",
+            ),
+            "popen starargs": (
+                "import subprocess\nopts = (['id'],)\nsubprocess.Popen(*opts)\n",
+                "unsafe subprocess call 'subprocess.Popen(..., *args)' may forward shell positionally",
+            ),
+            "check_output starargs tail": (
+                "import subprocess\nopts = (0, True)\nsubprocess.check_output(['id'], *opts)\n",
+                "unsafe subprocess call 'subprocess.check_output(..., *args)'",
+            ),
+            "from-import positional": (
+                "from subprocess import call\ncall(['id'], 0)\n",
+                "unsafe subprocess call 'call(...)' passes positional arguments beyond args",
+            ),
+            "dunder builtins": (
+                "x = __builtins__['eval']\n",
+                "forbidden reflection reference to '__builtins__'",
+            ),
+            "builtins dict": (
+                "import builtins\nf = builtins.__dict__['exec']\n",
+                "forbidden reflection attribute access '.__dict__'",
+            ),
+            "function globals": (
+                "def f():\n    pass\ng = f.__globals__\n",
+                "forbidden reflection attribute access '.__globals__'",
+            ),
+            "globals call": ("x = globals()\n", "forbidden reflection call 'globals()'"),
+            "locals call": (
+                "def f():\n    return locals()\n",
+                "forbidden reflection call 'locals()'",
+            ),
+            "vars call": ("import os\nx = vars(os)\n", "forbidden reflection call 'vars()'"),
+            "vars value indirection": (
+                "import os\nf = vars\nf(os)\n",
+                "forbidden reference to 'vars' as a value",
+            ),
+            "operator attrgetter": (
+                "import operator, os\noperator.attrgetter('system')(os)('id')\n",
+                "forbidden reflection dispatcher 'operator.attrgetter()'",
+            ),
+            "from operator attrgetter": (
+                "from operator import attrgetter\nimport os\nattrgetter('system')(os)\n",
+                "forbidden reflection dispatcher 'attrgetter()'",
+            ),
+            "operator methodcaller": (
+                "import operator\noperator.methodcaller('walk')\n",
+                "forbidden reflection dispatcher 'operator.methodcaller()'",
+            ),
+            "functools.partial exec": (
+                "import functools\nfunctools.partial(exec, 'x=1')\n",
+                "forbidden functools.partial applied to banned callable 'exec'",
+            ),
+            "from functools partial os.system": (
+                "from functools import partial\nimport os\npartial(os.system, 'id')\n",
+                "forbidden functools.partial applied to banned callable 'os.system'",
+            ),
+        }
+        for label, (source, needle) in cases.items():
+            with self.subTest(label=label):
+                joined = "\n".join(self._script_errors(source))
+                self.assertIn(needle, joined)
+
+        legitimate = (
+            "import importlib\n"
+            "import operator\n"
+            "import subprocess\n"
+            "from functools import partial\n"
+            "\n"
+            "def handler(value, extra):\n"
+            "    return value\n"
+            "\n"
+            "sibling = importlib.import_module('.sibling')\n"
+            "std = importlib.import_module('json')\n"
+            "total = operator.add(1, 2)\n"
+            "process = subprocess.Popen(['ls'], stdout=subprocess.PIPE, shell=False)\n"
+            "callback = partial(handler, 1)\n"
+        )
+        self.assertEqual(self._script_errors(legitimate), [])
+
     def test_console_guard_requires_real_ast_reconfiguration(self) -> None:
         comment_only = (
             "# PYTHONUTF8=1 and sys.stdout.reconfigure(...) are only mentioned here\n"
