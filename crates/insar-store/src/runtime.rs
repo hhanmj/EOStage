@@ -701,15 +701,38 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cancel_companions = request.command.kind == TaskStateCommandKind::CancelTask
-            && !transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM task_events WHERE event_id = ?1)",
-                [&request.event_id],
-                |row| row.get::<_, bool>(0),
-            )?;
+        let replayed = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_events WHERE event_id = ?1)",
+            [&request.event_id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let previous_status: Option<String> = transaction
+            .query_row(
+                "SELECT status FROM task_runtime WHERE task_id = ?1",
+                [&request.task_id],
+                |row| row.get(0),
+            )
+            .optional()?;
         let task = update_task_in_transaction(&transaction, request, &request_json)?;
         // Only the original cancellation cascades. Replaying it after an
         // explicit retry of the companion must not cancel that newer work.
+        //
+        // The download center expands a task into per-scene rows, so cancelling
+        // every row sends CancelItems instead of CancelTask; that path must
+        // cascade too, unless a sibling already completed or was locally reused
+        // (the orbit work is still wanted in that case).
+        let cancel_companions = !replayed
+            && match request.command.kind {
+                TaskStateCommandKind::CancelTask => true,
+                TaskStateCommandKind::CancelItems => {
+                    task.runtime.status == TaskLifecycleStatus::Cancelled
+                        && previous_status.as_deref()
+                            != Some(lifecycle_status_name(&TaskLifecycleStatus::Cancelled))
+                        && task.runtime.completed_item_ids.is_empty()
+                        && !has_locally_reused_items(&transaction, &request.task_id)?
+                }
+                _ => false,
+            };
         let cancelled_companions = if cancel_companions {
             crate::companion_cancel::cancel_companion_orbits(&transaction, request)?
         } else {
@@ -3085,6 +3108,20 @@ fn apply_selection_state(runtime: &mut TaskRuntimeSnapshot, state: TaskSelection
     runtime.skipped_item_ids = state.skipped_ids.into_iter().collect();
     runtime.cancelled_item_ids = state.cancelled_ids.into_iter().collect();
     runtime.task_paused = state.task_paused;
+}
+
+/// Whether the task already has locally reused items, i.e. siblings a pre-scan
+/// matched on disk. Cancelling the remaining items leaves that work wanted, so
+/// the companion Orbit task must stay alive.
+fn has_locally_reused_items(
+    transaction: &rusqlite::Transaction<'_>,
+    task_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_item_local_reuse WHERE task_id = ?1 AND disposition = 'reused')",
+        [task_id],
+        |row| row.get::<_, bool>(0),
+    )?)
 }
 
 pub(crate) fn lifecycle_status(runtime: &TaskRuntimeSnapshot) -> TaskLifecycleStatus {

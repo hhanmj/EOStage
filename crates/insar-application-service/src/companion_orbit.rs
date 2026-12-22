@@ -628,6 +628,152 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The download center expands a task into per-scene rows, so cancelling
+    /// every scene sends `CancelItems` instead of a task-level `CancelTask`.
+    /// Reaching Cancelled that way must cascade to the companion Orbit task
+    /// exactly like a task-level cancel does.
+    #[test]
+    fn per_scene_cancel_items_cascades_to_the_companion_orbit() {
+        let root = s4_root("cancel-items-companion");
+        let path = root.join("tasks.sqlite3");
+        let app = s4_service(&path, true, true);
+        seed(&app, &root, true);
+        app.create_companion_orbit_task("slc-task").unwrap();
+        app.with_business_runtime(|runtime| {
+            let mut store = runtime.store.lock().unwrap();
+            for (index, item_id) in ["product-0", "product-250"].into_iter().enumerate() {
+                let source = store.load_task("slc-task")?.unwrap();
+                let updated = store.update_task(&StoreUpdateTaskRequest {
+                    task_id: "slc-task".to_owned(),
+                    expected_revision: source.runtime.revision,
+                    command: StoreTaskCommand {
+                        kind: TaskStateCommandKind::CancelItems,
+                        item_ids: vec![item_id.to_owned()],
+                    },
+                    event_id: format!("per-scene-cancel-{index}"),
+                    occurred_at: "2026-12-22T00:00:00Z".to_owned(),
+                })?;
+                if index == 0 {
+                    // One sibling is still live, so the task is not cancelled yet
+                    // and the companion keeps running.
+                    assert_ne!(updated.runtime.status, TaskLifecycleStatus::Cancelled);
+                    assert_ne!(
+                        store.load_task("slc-task-orbit")?.unwrap().runtime.status,
+                        TaskLifecycleStatus::Cancelled
+                    );
+                }
+            }
+            let source = store.load_task("slc-task")?.unwrap();
+            assert_eq!(source.runtime.status, TaskLifecycleStatus::Cancelled);
+            let companion = store.load_task("slc-task-orbit")?.unwrap();
+            assert_eq!(companion.runtime.status, TaskLifecycleStatus::Cancelled);
+            Ok(())
+        })
+        .unwrap();
+        app.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Cancelling the last live scene of a task that already completed a
+    /// sibling must not tear down the companion Orbit task: the finished work
+    /// still needs its orbit data.
+    #[test]
+    fn per_scene_cancel_items_keeps_the_companion_when_a_sibling_completed() {
+        let root = s4_root("cancel-items-completed-sibling");
+        let path = root.join("tasks.sqlite3");
+        let app = s4_service(&path, true, true);
+        seed(&app, &root, true);
+        app.create_companion_orbit_task("slc-task").unwrap();
+        app.with_business_runtime(|runtime| {
+            let mut store = runtime.store.lock().unwrap();
+            let source = store.load_task("slc-task")?.unwrap();
+            let completed = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "slc-task".to_owned(),
+                expected_revision: source.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkCompleted,
+                    item_ids: vec!["product-0".to_owned()],
+                },
+                event_id: "complete-first-scene".to_owned(),
+                occurred_at: "2026-12-22T00:00:00Z".to_owned(),
+            })?;
+            let cancelled = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "slc-task".to_owned(),
+                expected_revision: completed.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["product-250".to_owned()],
+                },
+                event_id: "cancel-last-scene".to_owned(),
+                occurred_at: "2026-12-22T00:00:01Z".to_owned(),
+            })?;
+            assert_eq!(cancelled.runtime.status, TaskLifecycleStatus::Cancelled);
+            assert_eq!(cancelled.runtime.completed_item_ids.len(), 1);
+            assert_ne!(
+                store.load_task("slc-task-orbit")?.unwrap().runtime.status,
+                TaskLifecycleStatus::Cancelled
+            );
+            Ok(())
+        })
+        .unwrap();
+        app.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A locally reused sibling is wanted work too: cancelling the remaining
+    /// scene must not cancel the companion Orbit task.
+    #[test]
+    fn per_scene_cancel_items_keeps_the_companion_when_a_sibling_was_locally_reused() {
+        let root = s4_root("cancel-items-reused-sibling");
+        let path = root.join("tasks.sqlite3");
+        let app = s4_service(&path, true, true);
+        seed(&app, &root, true);
+        app.create_companion_orbit_task("slc-task").unwrap();
+        app.with_business_runtime(|runtime| {
+            let mut store = runtime.store.lock().unwrap();
+            store.record_task_item_local_reuse(&insar_store::StoreTaskItemLocalReuse {
+                task_id: "slc-task".to_owned(),
+                item_id: "product-0".to_owned(),
+                disposition: insar_store::StoreLocalReuseDisposition::Reused {
+                    grade: "size_and_format".to_owned(),
+                },
+                size_bytes: Some(42),
+                decided_at: "2026-12-22T00:00:00Z".to_owned(),
+            })?;
+            let source = store.load_task("slc-task")?.unwrap();
+            let marked = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "slc-task".to_owned(),
+                expected_revision: source.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::MarkSkipped,
+                    item_ids: vec!["product-0".to_owned()],
+                },
+                event_id: "skip-reused-scene".to_owned(),
+                occurred_at: "2026-12-22T00:00:00Z".to_owned(),
+            })?;
+            let cancelled = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "slc-task".to_owned(),
+                expected_revision: marked.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelItems,
+                    item_ids: vec!["product-250".to_owned()],
+                },
+                event_id: "cancel-remaining-scene".to_owned(),
+                occurred_at: "2026-12-22T00:00:01Z".to_owned(),
+            })?;
+            assert_eq!(cancelled.runtime.status, TaskLifecycleStatus::Cancelled);
+            assert!(cancelled.runtime.completed_item_ids.is_empty());
+            assert_ne!(
+                store.load_task("slc-task-orbit")?.unwrap().runtime.status,
+                TaskLifecycleStatus::Cancelled
+            );
+            Ok(())
+        })
+        .unwrap();
+        app.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn companion_orbit_without_region_freezes_cross_page_selection_and_reopens_idempotently() {
         let root = std::env::temp_dir().join(format!(
