@@ -130,6 +130,61 @@ pub(crate) fn tiff_bytes(strip: &[u8], strip_offset_shift: u32) -> Vec<u8> {
     out
 }
 
+#[test]
+fn a_truncated_geotiff_geo_tag_past_eof_is_unreadable() {
+    // Classic little-endian GeoTIFF: strip, then out-of-line GeoKeyDirectory
+    // (34735 SHORT, 8), ModelTiepoint (33922 DOUBLE, 6) and GDAL_METADATA
+    // (42112 ASCII, 64). The metadata array is the file's last 64 bytes.
+    let strip_at = 8 + 2 + 7 * 12 + 4;
+    let keys_at = strip_at + 32;
+    let tiepoint_at = keys_at + 16;
+    let metadata_at = tiepoint_at + 48;
+    let total = metadata_at + 64;
+    let entries: [(u16, u16, u32, u32); 7] = [
+        (256, 3, 1, 4),
+        (257, 3, 1, 4),
+        (273, 4, 1, strip_at as u32),
+        (279, 4, 1, 32),
+        (34735, 3, 8, keys_at as u32),
+        (33922, 12, 6, tiepoint_at as u32),
+        (42112, 2, 64, metadata_at as u32),
+    ];
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    out.extend_from_slice(&8_u32.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in entries {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&kind.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.resize(total, 0);
+    let scratch = Scratch::new("geotiff");
+    assert_eq!(
+        probe(&scratch.write("dem.tif", &out), ProbeFormat::Tiff, None),
+        ProbeOutcome::Readable
+    );
+    let truncated = scratch.write("truncated.tif", &out[..total - 8]);
+    assert_eq!(
+        probe(&truncated, ProbeFormat::Tiff, None),
+        ProbeOutcome::Unreadable
+    );
+    let mut into_header = out.clone();
+    let key_offset = 8 + 2 + 4 * 12 + 8;
+    into_header[key_offset..key_offset + 4].copy_from_slice(&0_u32.to_le_bytes());
+    assert_eq!(
+        probe(
+            &scratch.write("header.tif", &into_header),
+            ProbeFormat::Tiff,
+            None
+        ),
+        ProbeOutcome::Unreadable
+    );
+}
+
 /// A ustar archive with one member.
 fn tar_bytes(name: &str, data: &[u8]) -> Vec<u8> {
     let mut header = [0_u8; 512];

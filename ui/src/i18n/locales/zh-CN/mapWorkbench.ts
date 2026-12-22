@@ -40,6 +40,8 @@ export const mapWorkbench = {
     unsupportedControl: "暂不支持的控件类型: {control}",
     orbitDirection: "轨道方向",
     beamMode: "波束模式",
+    beamModeSwath: "波束模式 / 条带",
+    swath: "条带",
     lookDirection: "视向",
     lookRight: "右视",
     lookLeft: "左视",

@@ -5585,7 +5585,13 @@ export function ManualConditionsPanel({
 
                   {profile?.beamModes && visibleFilterFields(profile, "advanced").some((f) => f.id === "beamModes") && (
                     <div className="flex flex-col gap-1" data-condition-field="beamModes">
-                      <span className="text-xs text-sp-text-secondary">{t("mapWorkbench.conditions.beamMode")}{profile.selector === "SLC-BURST" && " / Swath"}</span>
+                      <span className="text-xs text-sp-text-secondary">
+                        {t(
+                          profile.selector === "SLC-BURST"
+                            ? "mapWorkbench.conditions.beamModeSwath"
+                            : "mapWorkbench.conditions.beamMode",
+                        )}
+                      </span>
                       {profile.beamModes.multiple ? (
                         <div className="flex flex-wrap gap-1.5 pt-0.5">
                           {profile.beamModes.options.map((mode) => {
@@ -5614,7 +5620,7 @@ export function ManualConditionsPanel({
                           })}
                         </div>
                       ) : (
-                        <div className="flex items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
+                        <div className="flex flex-wrap items-center gap-1 p-1 bg-sp-surface-muted rounded-sp-sm ring-1 ring-sp-line">
                           {[
                             { label: t("mapWorkbench.conditions.all"), val: "" },
                             ...profile.beamModes.options.map((m) => ({ label: m, val: m })),

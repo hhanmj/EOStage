@@ -149,7 +149,7 @@ export function buildManualConditionTags(
       } else if (key === "polarizations" || key === "polarization") {
         tags.push(tag("polarizations", t("mapWorkbench.helpers.conditionPolarization"), valueText(value), "orbit"));
       } else if (key === "burst" && value && typeof value === "object" && "subswath" in value) {
-        tags.push(tag("beamModes", "Swath", valueText(value.subswath), "orbit"));
+        tags.push(tag("beamModes", t("mapWorkbench.conditions.swath"), valueText(value.subswath), "orbit"));
       } else if (key === "beam_modes" || key === "beam_mode") {
         tags.push(tag("beamModes", t("mapWorkbench.helpers.conditionBeamMode"), valueText(value), "orbit"));
       } else if (key === "look_direction") {

@@ -814,6 +814,7 @@ fn search_error(error: &ApplicationServiceError) -> TypedError {
     let network = code.contains("NETWORK")
         || code.contains("TRANSPORT")
         || code.contains("TIMEOUT")
+        || code == "ASF_RATE_LIMITED"
         || code.ends_with("_SERVER_ERROR")
         || code == "CATALOGUE_HTTP_SERVER_FAILURE";
     let transient_invalid_response = matches!(
@@ -2253,6 +2254,22 @@ mod error_tests {
         assert_eq!(typed.code, "ASF_TIMEOUT");
         assert!(typed.message_zh.contains("超时"));
         assert!(typed.retryable);
+    }
+
+    #[test]
+    fn asf_rate_limited_and_transient_failures_stay_retryable() {
+        for code in [
+            "ASF_RATE_LIMITED",
+            "ASF_SERVER_ERROR",
+            "ASF_TRANSPORT_FAILED",
+        ] {
+            let source =
+                insar_core::ContractError::new(code, "fixture", serde_json::Map::new()).unwrap();
+            let typed = search_error(&ApplicationServiceError::Provider(source));
+            assert_eq!(typed.code, code);
+            assert!(typed.retryable, "{code} must stay retryable");
+            assert_ne!(typed.message_zh, "检索失败，请查看错误码与诊断");
+        }
     }
 
     #[test]
