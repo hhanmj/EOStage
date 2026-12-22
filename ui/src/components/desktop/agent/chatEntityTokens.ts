@@ -6,29 +6,13 @@
 
 import type { AgentSkill } from "@/lib/agentSkills";
 
+export {
+  extractSkillFrontmatterIds,
+  looksLikeSkillPromptBlock,
+  stripSkillPromptBlocks,
+} from "@/lib/skillPromptBlocks";
+
 export type ChatEntityTokenKind = "text" | "skill" | "dataset" | "aoi";
-
-/**
- * Matches a message/draft that carries an injected built-in skill prompt block:
- * the composer's SKILL.md block (YAML frontmatter) or the
- * `formatSkillInjectionPrompt` prefix.
- */
-const SKILL_PROMPT_BLOCK_RE = /(?:\[\u5de5\u4f5c\u6d41\/\u6280\u80fd: |(?:^|\n)---\r?\nname:\s*[a-z0-9-]+)/;
-const SKILL_FRONTMATTER_ID_RE = /(?:^|\n)---\r?\nname:\s*([a-z0-9][a-z0-9-]*)/g;
-
-export function looksLikeSkillPromptBlock(text: string): boolean {
-  return Boolean(text) && SKILL_PROMPT_BLOCK_RE.test(text);
-}
-
-/** Skill ids named by SKILL.md frontmatter blocks embedded in `text`. */
-export function extractSkillFrontmatterIds(text: string): string[] {
-  if (!text) return [];
-  const ids = new Set<string>();
-  for (const match of text.matchAll(SKILL_FRONTMATTER_ID_RE)) {
-    if (match[1]) ids.add(match[1]);
-  }
-  return Array.from(ids);
-}
 
 export interface ChatEntitySegment {
   kind: ChatEntityTokenKind;

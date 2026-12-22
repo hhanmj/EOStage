@@ -285,6 +285,7 @@ import {
   sessionTitleFromRequest,
   resolveActiveSession,
 } from "@/shell/api/agentHistoryLogic";
+import { stripSkillPromptBlocks } from "@/lib/skillPromptBlocks";
 import { truncateMiddle } from "@/shell/api/rowProjection";
 import { explainErrorCode, explainActionError } from "@/shell/api/errorExplanations";
 import {
@@ -4669,7 +4670,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
     }
 
     const sessionTitleSeed =
-      trimmed || wireAttachments[0]?.name || t("agent.workbench.attachmentAnalysisSeed");
+      stripSkillPromptBlocks(trimmed).trim() ||
+      wireAttachments[0]?.name ||
+      t("agent.workbench.attachmentAnalysisSeed");
 
     if (isFixtureMode) {
       const demoSessId = activeSessionId || `demo-sess-${Date.now().toString(36)}`;
