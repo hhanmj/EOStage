@@ -11,7 +11,7 @@ use crate::catalog::RouteUse;
 use super::odata_http::{odata_error, ODataHttpEngine};
 
 pub const CDSE_ODATA_CATALOGUE_BASE: &str = "https://catalogue.dataspace.copernicus.eu/odata/v1/";
-const MAX_PRODUCTION_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_PRODUCTION_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Fixed-origin CDSE discovery client. Construction does not make a public
 /// request and the caller cannot override the reviewed catalogue origin.

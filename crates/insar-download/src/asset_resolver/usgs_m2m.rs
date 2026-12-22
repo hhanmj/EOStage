@@ -653,6 +653,12 @@ fn map_provider_error(error: UsgsM2mError) -> ResolveError {
         | UsgsM2mErrorCode::AuthExpired => ResolveError::auth_failed(),
         UsgsM2mErrorCode::Timeout => ResolveError::timeout(),
         UsgsM2mErrorCode::Cancelled => ResolveError::cancelled(),
+        UsgsM2mErrorCode::RateLimited | UsgsM2mErrorCode::TransportFailed => {
+            ResolveError::unavailable()
+        }
+        UsgsM2mErrorCode::RemoteError if error.is_transient_upstream() => {
+            ResolveError::unavailable()
+        }
         UsgsM2mErrorCode::ConfigInvalid
         | UsgsM2mErrorCode::DownloadOptionInvalid
         | UsgsM2mErrorCode::DownloadIdentityConflict
@@ -1215,5 +1221,61 @@ mod tests {
                 &ResolveContext::new(&NoCredentials, &|| false, &FixedClock),
             )
             .is_err());
+    }
+
+    #[test]
+    fn map_provider_error_preserves_transient_unavailable_semantics() {
+        let rate_limited = UsgsM2mError::new(
+            UsgsM2mErrorCode::RateLimited,
+            insar_provider::usgs_m2m::UsgsM2mEndpointClass::DownloadRequest,
+        );
+        assert_eq!(
+            map_provider_error(rate_limited).kind(),
+            crate::ResolveErrorKind::Unavailable
+        );
+
+        let transport = UsgsM2mError::new(
+            UsgsM2mErrorCode::TransportFailed,
+            insar_provider::usgs_m2m::UsgsM2mEndpointClass::DownloadRequest,
+        );
+        assert_eq!(
+            map_provider_error(transport).kind(),
+            crate::ResolveErrorKind::Unavailable
+        );
+
+        for status in [500_u16, 502, 503, 504] {
+            let upstream_5xx = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                insar_provider::usgs_m2m::UsgsM2mEndpointClass::DownloadRequest,
+            )
+            .with_http_status(status);
+            assert_eq!(
+                map_provider_error(upstream_5xx).kind(),
+                crate::ResolveErrorKind::Unavailable,
+                "HTTP {status} must map to ResolveErrorKind::Unavailable"
+            );
+        }
+
+        for status in [400_u16, 404] {
+            let client_4xx = UsgsM2mError::new(
+                UsgsM2mErrorCode::RemoteError,
+                insar_provider::usgs_m2m::UsgsM2mEndpointClass::DownloadRequest,
+            )
+            .with_http_status(status);
+            assert_eq!(
+                map_provider_error(client_4xx).kind(),
+                crate::ResolveErrorKind::Failed,
+                "HTTP {status} must remain non-retryable Failed"
+            );
+        }
+
+        let auth_invalid = UsgsM2mError::new(
+            UsgsM2mErrorCode::AuthInvalid,
+            insar_provider::usgs_m2m::UsgsM2mEndpointClass::LoginToken,
+        );
+        assert_eq!(
+            map_provider_error(auth_invalid).kind(),
+            crate::ResolveErrorKind::AuthFailed
+        );
     }
 }

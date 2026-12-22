@@ -1492,12 +1492,24 @@ test("quick filter filters map footprints in lockstep and static JRC GSW hides t
   assert.strictEqual(jrcView.container.querySelector('[data-condition-group="time"]'), null);
   assert.strictEqual(jrcView.container.textContent?.includes("93 天"), false);
 
-  // Auto-pinned single scene starts with active highlighted 预览 button & deduplicates geodataRasterOverlay
+  // Auto-pinned single scene starts with active highlighted 预览 button,
+  // shows the map preview pill WITHOUT a redundant circular × clear button,
+  // and deduplicates geodataRasterOverlay.
   await waitFor(() => {
     const previewBtn = jrcView.getByTestId("row-preview-toggle");
     assert.equal(previewBtn.getAttribute("aria-pressed"), "true");
+    assert.ok(jrcView.queryByTestId("btn-toggle-map-preview") !== null, "map preview pill must be visible");
+    assert.strictEqual(jrcView.queryByTestId("btn-clear-map-preview"), null, "redundant circular × clear button next to map preview pill must be removed");
     assert.ok(jrcView.queryByTestId("btn-toggle-geodata-raster-overlay") === null, "duplicate geodataRasterOverlay chip must be suppressed");
   });
+
+  // Clicking the map preview pill toggles preview visibility cleanly without needing a separate × button
+  fireEvent.click(jrcView.getByTestId("btn-toggle-map-preview"));
+  await waitFor(() => {
+    assert.ok(jrcView.getByTestId("btn-toggle-map-preview").getAttribute("title"));
+    assert.strictEqual(jrcView.queryByTestId("btn-clear-map-preview"), null);
+  });
+  fireEvent.click(jrcView.getByTestId("btn-toggle-map-preview"));
 
   // Clicking row 预览 toggles OFF cleanly with zero stuck/second overlay
   fireEvent.click(jrcView.getByTestId("row-preview-toggle"));
