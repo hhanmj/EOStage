@@ -34,6 +34,61 @@ export const RELEASE_CHANGELOG_STORAGE_KEY = "eostage.changelog.lastSeenVersion"
 
 export const RELEASE_CHANGELOG_ENTRIES: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.1.3",
+    date: "2026-12-22",
+    title: "EOStage v0.1.3 正式版",
+    titleEn: "EOStage v0.1.3",
+    sections: [
+      {
+        category: "fixes",
+        items: [
+          "修复点击打开文件夹、暂停、继续、取消或创建下载任务时的界面卡顿，以及「正在创建下载任务」卡片偶发长期转圈不消失的问题。",
+          "修复地图 3D 地球与桌面端底图预览加载失败、跨极地影像在 2D 模式下变形，以及一般影像范围框残留青色遮挡与预览提示条出现多余关闭按钮的问题。",
+          "修复智能体在暂停或停止后计时器继续走动、长时间思考被误判超时中断，以及取消对话时正在运行的工具未同步停止的问题。",
+          "修复批量下载 ASF Sentinel-1 Burst 时因偶发波动导致整批任务自动暂停、切换界面时分景明细与账号状态闪烁，以及 Windows 覆盖升级后无法顺畅启动的问题。",
+          "修复 CDSE 与 USGS 检索或下载遇到服务端限流及临时故障时的错误分类与重试恢复问题。",
+        ],
+        itemsEn: [
+          "Fixed UI freezes when opening folders, pausing, resuming, canceling, or creating download tasks, and eliminated stuck \"Creating download task\" spinner cards.",
+          "Fixed 3D globe and desktop map preview load failures, polar-crossing footprint distortion in 2D view, unwanted cyan fill on footprints, and the redundant close button on the map preview pill.",
+          "Fixed assistant timers continuing to tick after pause or stop, long reasoning runs timing out prematurely, and active tool calls not canceling when stopping a run.",
+          "Fixed isolated hiccups auto-pausing entire ASF Sentinel-1 Burst batches, flickering scene details and account status badges on tab switches, and Windows in-place upgrades failing to relaunch cleanly.",
+          "Improved CDSE and USGS error handling and retry recovery for server rate limits and transient failures.",
+        ],
+      },
+      {
+        category: "features",
+        items: [
+          "新增 Sentinel-1 SLC-BURST 一键重构为标准 ESA SAFE 目录，支持跨帧连续拼接、SBAS 公共 Burst 对齐与 TOPS ESD 相邻 Burst 自动补全。",
+          "地图工作台与智能体分屏地图全面统一升级至新一代 2D/3D 一体化引擎，支持原地无缝切换 2D 与 3D 视图并保持视角与图层状态。",
+          "检索结果栏新增同轨归组（覆盖 SAR 与 Landsat / Sentinel-2 等瓦片光学影像），并支持按组控制地图范围显隐与单独聚焦。",
+          "应用内更新新增 GitCode 与 GitHub 双源镜像及免限频检测，单源异常时自动切换备用源并实时显示下载速率与来源。",
+          "新增 macOS Apple Silicon 自包含 Native GIS 运行时按需安装与校验能力，开箱即可完成本地栅格、矢量与高程基准转换。",
+        ],
+        itemsEn: [
+          "Added Sentinel-1 SLC-BURST to ESA SAFE reconstruction with cross-frame continuity planning, SBAS common-burst alignment, and automatic TOPS ESD adjacent-burst completion.",
+          "Unified the 2D/3D map workbench and assistant split map onto a single 2D/3D map engine for seamless in-place 2D/3D switching while preserving camera and layer state.",
+          "Added same-track grouping for SAR and tiled optical imagery (Landsat and Sentinel-2) along with per-group map footprint visibility toggles and solo focus.",
+          "Added dual-source GitCode and GitHub release mirroring with rate-limit-free update checks, automatic mirror failover, and live transfer speed display.",
+          "Added a self-contained on-demand macOS Apple Silicon Native GIS runtime installer with strict verification for local raster, vector, and vertical datum workflows.",
+        ],
+      },
+      {
+        category: "improvements",
+        items: [
+          "全面升级智能体对话体验：推理过程与工具步骤收敛为单一可折叠工作过程树，网页引用精简为单行折叠来源清单，联网搜索设置更简洁，且智能体分屏地图的 GEE 云端图层与卷帘对比与手动工作台完全隔离。",
+          "显著提升 ASF Sentinel-1 Burst 多分段并发下载与 202 预热速度，并大幅加快 500 景以上大批量下载确认弹窗的打开速度。",
+          "检索结果栏改为固定双行工具栏，平铺、同幅、同轨与全部折叠按钮位置稳定不跳动。",
+        ],
+        itemsEn: [
+          "Upgraded the assistant workspace with a single collapsible work-process tree, a compact collapsible web-source pill, streamlined web search settings, and full GEE cloud layer and swipe isolation in the assistant split map.",
+          "Accelerated ASF Sentinel-1 Burst downloads via multi-segment transfers and lookahead prewarming, and made 500+ scene batch download confirmation dialogs open instantaneously.",
+          "Pinned the results toolbar to a fixed two-row layout so Flat, Frame, Track, and Collapse/Expand controls stay steady when switching modes.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.1.2",
     date: "2026-12-20",
     title: "EOStage v0.1.2 正式版",

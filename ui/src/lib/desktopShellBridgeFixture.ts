@@ -454,7 +454,7 @@ export function createBrowserFixtureDesktopShellBridge(
       diagnosticsRecord: async (input: any) => ({
         report_id: "diag-fixture",
         created_at: new Date().toISOString(),
-        app_version: "0.1.2",
+        app_version: "0.1.3",
         os: "fixture",
         arch: "fixture",
         category: input?.category || "frontend_error",
@@ -478,7 +478,7 @@ export function createBrowserFixtureDesktopShellBridge(
         message_zh: "没有待上报的本地诊断记录。",
       }),
       checkAppUpdate: async () => ({
-        current_version: "0.1.2",
+        current_version: "0.1.3",
         latest_version: null,
         has_update: false,
         release_url: "https://github.com/hhanmj/EOStage/releases",
@@ -491,7 +491,7 @@ export function createBrowserFixtureDesktopShellBridge(
         install_strategy: "open_release_page",
         checked_at: new Date().toISOString(),
         status: "up_to_date",
-        message_zh: "当前已是最新版本（0.1.2）。",
+        message_zh: "当前已是最新版本（0.1.3）。",
       }),
       downloadAndApplyAppUpdate: async () => {
         throw new Error("Browser Fixture does not support installer downloads");
@@ -515,7 +515,7 @@ export function createBrowserFixtureDesktopShellBridge(
       }),
     },
     app: {
-      getInfo: async () => ({ name: "EOStage", version: "0.1.2", offline: true }),
+      getInfo: async () => ({ name: "EOStage", version: "0.1.3", offline: true }),
     },
     window: {
       minimize: async () => ({ ok: true }),

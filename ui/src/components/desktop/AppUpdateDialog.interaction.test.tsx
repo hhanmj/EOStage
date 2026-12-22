@@ -30,7 +30,7 @@ test.afterEach(() => {
 
 function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpdateCheckResultView {
   return {
-    current_version: "0.1.2",
+    current_version: "0.1.3",
     latest_version: "v0.2.0",
     has_update: true,
     release_url: "https://github.com/hhanmj/EOStage/releases/tag/v0.2.0",
@@ -45,7 +45,7 @@ function sampleUpdate(overrides: Partial<AppUpdateCheckResultView> = {}): AppUpd
     install_strategy: "macos_installer",
     checked_at: "2026-11-30T08:05:00Z",
     status: "update_available",
-    message_zh: "发现新版本 v0.2.0（当前 0.1.2），可下载安装。",
+    message_zh: "发现新版本 v0.2.0（当前 0.1.3），可下载安装。",
     ...overrides,
   };
 }
@@ -792,7 +792,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
       total_bytes?: number | null;
       bytes_per_second?: number | null;
     } | null>(null);
-    const upd = sampleUpdate({ latest_version: "v0.1.2" });
+    const upd = sampleUpdate({ latest_version: "v0.1.3" });
 
     return (
       <I18nProvider>
@@ -813,12 +813,12 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           open={open}
           update={upd}
           downloading={busy}
-          downloadingVersion={busy ? "0.1.2" : null}
+          downloadingVersion={busy ? "0.1.3" : null}
           downloadProgress={progress}
           onStartDownload={() => {
             setBusy(true);
             setProgress({
-              version: "0.1.2",
+              version: "0.1.3",
               phase: "connecting",
               downloaded_bytes: 0,
               total_bytes: 35_800_000,
@@ -838,7 +838,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           data-testid="emit-dl-progress"
           onClick={() =>
             setProgress({
-              version: "0.1.2",
+              version: "0.1.3",
               phase: "downloading",
               downloaded_bytes: 12_400_000,
               total_bytes: 35_800_000,
@@ -853,7 +853,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
           data-testid="emit-verify-progress"
           onClick={() =>
             setProgress({
-              version: "0.1.2",
+              version: "0.1.3",
               phase: "verifying",
               downloaded_bytes: 35_800_000,
               total_bytes: 35_800_000,
@@ -908,7 +908,7 @@ test("AppUpdateDialog supports live progress phases, background minimize with to
   fireEvent.click(skipBtn);
   assert.equal(view.queryByTestId("app-update-dialog"), null);
   assert.equal(cancelCalls.length, cancelsBeforeBg + 1);
-  assert.deepEqual(skippedVersions, ["v0.1.2"]);
+  assert.deepEqual(skippedVersions, ["v0.1.3"]);
   view.unmount();
 
   // 4. Standalone mode: stalled download shows localized error + GitHub fallback link + Retry,

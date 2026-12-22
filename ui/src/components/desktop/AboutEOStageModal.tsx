@@ -76,7 +76,7 @@ export function AboutEOStageModal({
   onStartUpdate,
 }: AboutEOStageModalProps) {
   const { t, locale } = useI18n();
-  const [appVersion, setAppVersion] = useState("0.1.2");
+  const [appVersion, setAppVersion] = useState("0.1.3");
   const [docView, setDocView] = useState<LegalDocView>("about");
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: "idle" });

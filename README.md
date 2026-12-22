@@ -237,7 +237,7 @@ If you use EOStage in your research, please cite [CITATION.cff](CITATION.cff):
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.2},
+  version = {0.1.3},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}
