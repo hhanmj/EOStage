@@ -6,6 +6,8 @@
   "windows": ["main"],
   "platforms": ["windows", "macOS"],
   "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
     "core:window:allow-close",
     "core:window:allow-inner-size",
     "core:window:allow-internal-toggle-maximize",

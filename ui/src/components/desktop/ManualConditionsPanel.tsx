@@ -2462,6 +2462,9 @@ export function ManualConditionsPanel({
                       className="sr-only"
                       tabIndex={-1}
                     >
+                      {!sourceGroups.some((group) => group.options.some((option) => option.value === activeResourceId)) && (
+                        <option value={activeResourceId}>{activeSourceCardTitle}</option>
+                      )}
                       {sourceGroups.map((grp) => (
                         <optgroup key={grp.group} label={grp.group}>
                           {grp.options.map((opt) => (

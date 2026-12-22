@@ -78,6 +78,20 @@ function pressed(group: HTMLElement): string[] {
     .map((button) => button.getAttribute("aria-label") ?? button.textContent ?? "");
 }
 
+test("accessible source selection follows thematic and tile sources absent from legacy SAR/optical options", () => {
+  for (const [resource_id, display_name_zh] of [
+    ["science.esa.worldcover.v1", "ESA WorldCover"],
+    ["auxiliary.xyz-tiles.v1", "XYZ 瓦片"],
+  ]) {
+    const source = { ...sentinel1, resource_id, display_name_zh, family: "thematic", search_mode: "open_geodata" } as SourceDescriptor;
+    const view = render(<ManualConditionsPanel {...panelProps({ availableSources: [sentinel1, source], activeResourceId: resource_id })} />);
+    const select = view.container.querySelector("select.sr-only") as HTMLSelectElement;
+    assert.equal(select.value, resource_id);
+    assert.equal(select.selectedOptions[0]?.textContent, view.getByTestId("data-source-card").querySelector("span")?.textContent);
+    view.unmount();
+  }
+});
+
 test("Sentinel-1 default and historical all-platform state show every chip selected without a restriction", () => {
   for (const platforms of [[], ["Sentinel-1A", "Sentinel-1B", "Sentinel-1C", "Sentinel-1D"]]) {
     const view = render(<ManualConditionsPanel {...panelProps({ platforms })} />);

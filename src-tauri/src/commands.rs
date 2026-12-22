@@ -5986,7 +5986,16 @@ pub async fn shell_download_and_apply_app_update(
         let application = app.state::<AgentHostState>().application().clone();
         let on_progress: crate::app_update::AppUpdateProgressCallback = std::sync::Arc::new(
             move |progress: crate::app_update::AppUpdateDownloadProgress| {
-                let _ = emit_app.emit("app-update:download-progress", &progress);
+                // Route through the shared host event emitter so native debug bridges observe
+                // update progress exactly like the other host events.
+                match serde_json::to_value(&progress) {
+                    Ok(payload) => {
+                        crate::emit_host_event(&emit_app, "app-update:download-progress", payload)
+                    }
+                    Err(error) => eprintln!(
+                        "[EOStage][event] app-update:download-progress serialize failed: {error}"
+                    ),
+                }
             },
         );
         crate::app_update::download_and_apply_app_update_with_progress(
