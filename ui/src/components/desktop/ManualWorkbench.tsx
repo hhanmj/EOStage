@@ -1601,38 +1601,26 @@ export function ManualWorkbench({
             </div>
           )}
           {(hasMapPreviewAvailable || pinnedPreviewIds.size > 0) && (
-            <div className="pointer-events-auto inline-flex items-center gap-1">
-              <button
-                type="button"
-                data-testid="btn-toggle-map-preview"
-                onClick={() => setMapPreviewEnabled((prev) => !prev)}
-                title={mapPreviewEnabled ? L.resultsExtra.hidePreviewTitle : L.resultsExtra.showPreviewTitle}
-                className={cn(
-                  "h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer",
-                  mapPreviewEnabled
-                    ? "bg-sp-accent-fill text-sp-accent-ink"
-                    : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text"
-                )}
-              >
-                {mapPreviewEnabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                <span>
-                  {(mapPreviewEnabled
-                    ? L.resultsExtra.mapPreviewBadge
-                    : L.resultsExtra.mapPreviewHiddenBadge
-                  ).replace("{count}", String(Math.max(pinnedPreviews.length, pinnedPreviewIds.size)))}
-                </span>
-              </button>
-              <button
-                type="button"
-                data-testid="btn-clear-map-preview"
-                onClick={clearPinnedPreviews}
-                title={L.resultsExtra.clearPreviewsAria}
-                aria-label={L.resultsExtra.clearPreviewsAria}
-                className="h-7 w-7 rounded-full bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text inline-flex items-center justify-center shadow-overlay transition-colors cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
+            <button
+              type="button"
+              data-testid="btn-toggle-map-preview"
+              onClick={() => setMapPreviewEnabled((prev) => !prev)}
+              title={mapPreviewEnabled ? L.resultsExtra.hidePreviewTitle : L.resultsExtra.showPreviewTitle}
+              className={cn(
+                "pointer-events-auto h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-overlay transition-colors cursor-pointer",
+                mapPreviewEnabled
+                  ? "bg-sp-accent-fill text-sp-accent-ink"
+                  : "bg-sp-surface/90 text-sp-text-secondary hover:text-sp-text"
+              )}
+            >
+              {mapPreviewEnabled ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              <span>
+                {(mapPreviewEnabled
+                  ? L.resultsExtra.mapPreviewBadge
+                  : L.resultsExtra.mapPreviewHiddenBadge
+                ).replace("{count}", String(Math.max(pinnedPreviews.length, pinnedPreviewIds.size)))}
+              </span>
+            </button>
           )}
           {mapFootprintControls?.(handleSceneSelectFromMap, visibleStackScenesFor)}
         </>

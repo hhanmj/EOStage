@@ -253,14 +253,7 @@ function syncSceneCollection(
   } else {
     map.addSource(sourceId, { type: "geojson", data: data as never });
   }
-  const fillOpacityExpr = [
-    "case",
-    ["boolean", ["get", "selected"], false],
-    0 * sceneScale,
-    ["boolean", ["get", "isGeneral"], false],
-    ["case", ["boolean", ["get", "hovered"], false], 0.14 * sceneScale, 0.08 * sceneScale],
-    0 * sceneScale,
-  ];
+  const fillOpacityExpr = 0;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -342,12 +335,7 @@ function syncSelectedSceneCollection(
   } else {
     map.addSource(sourceId, { type: "geojson", data: data as never });
   }
-  const selectedFillOpacity = [
-    "case",
-    ["boolean", ["get", "isGeneral"], false],
-    0.14 * sceneScale,
-    0 * sceneScale,
-  ];
+  const selectedFillOpacity = 0;
   if (!map.getLayer(layerId)) {
     map.addLayer({
       id: layerId,
@@ -731,6 +719,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange,
   onBaseTileEvent,
   onPreviewTileEvent,
+  onImageOverlayError,
   terrainEnabled = true,
   minTerrainZoom,
   placeLabelMode = "image",
@@ -766,6 +755,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChange?: (menu: { lat: number; lng: number; x: number; y: number } | null) => void;
   onPreviewTileEvent?: (sourceId: string, kind: "tileload" | "load" | "tileerror") => void;
   onBaseTileEvent?: (kind: "tileload" | "load" | "tileerror") => void;
+  onImageOverlayError?: (overlayId: string) => void;
   terrainEnabled?: boolean;
   minTerrainZoom?: number;
   placeLabelMode?: PlaceLabelMode;
@@ -801,6 +791,7 @@ export function WorkbenchGlobeMap({
   const onContextMenuChangeRef = useRef(onContextMenuChange);
   const onPreviewTileEventRef = useRef(onPreviewTileEvent);
   const onBaseTileEventRef = useRef(onBaseTileEvent);
+  const onImageOverlayErrorRef = useRef(onImageOverlayError);
   const onRectDrawRef = useRef(onRectDraw);
   const onPolygonDrawRef = useRef(onPolygonDraw);
   const onPointDrawRef = useRef(onPointDraw);
@@ -812,7 +803,11 @@ export function WorkbenchGlobeMap({
   const swipeControllerRef = useRef<MapLibreSwipeController | null>(null);
 
   const activeImageIdsRef = useRef<Map<string, string>>(new Map());
-  const imageSeqRef = useRef(0);
+  const activeImageCoordsRef = useRef<Map<string, string>>(new Map());
+  const nextImageLoadTokenRef = useRef(0);
+  const imageLoadTokenRef = useRef<Map<string, number>>(new Map());
+  const inflightImageLoadsRef = useRef<Map<string, { url: string; token: number; epoch: number }>>(new Map());
+  const styleEpochRef = useRef(0);
   const activeExtVectorIdsRef = useRef<Set<string>>(new Set());
   const activeGeeVectorIdsRef = useRef<Set<string>>(new Set());
   const activeExtraVectorIdsRef = useRef<Set<string>>(new Set());
@@ -837,6 +832,7 @@ export function WorkbenchGlobeMap({
   onContextMenuChangeRef.current = onContextMenuChange;
   onPreviewTileEventRef.current = onPreviewTileEvent;
   onBaseTileEventRef.current = onBaseTileEvent;
+  onImageOverlayErrorRef.current = onImageOverlayError;
   onRectDrawRef.current = onRectDraw;
   onPolygonDrawRef.current = onPolygonDraw;
   onPointDrawRef.current = onPointDraw;
@@ -913,22 +909,48 @@ export function WorkbenchGlobeMap({
 
   const syncRasterImages = useCallback(
     (map: MapLibreMap, images: readonly GlobeRasterOverlay[]) => {
-      const seq = ++imageSeqRef.current;
+      const epoch = styleEpochRef.current;
       const desired = new Map<string, GlobeRasterOverlay>();
       for (const img of images) {
         const key = rasterSourceId(img);
         desired.set(key, img);
       }
 
-      // Remove stale image/tile sources & layers.
+      // Remove stale image/tile sources & layers and cancel their pending loads.
       for (const [sourceId] of Array.from(activeImageIdsRef.current.entries())) {
         if (desired.has(sourceId)) continue;
+        imageLoadTokenRef.current.delete(sourceId);
+        inflightImageLoadsRef.current.delete(sourceId);
         if (map.getLayer(sourceId)) map.removeLayer(sourceId);
         if (map.getSource(sourceId)) map.removeSource(sourceId);
         activeImageIdsRef.current.delete(sourceId);
+        activeImageCoordsRef.current.delete(sourceId);
+      }
+      for (const [sourceId] of Array.from(inflightImageLoadsRef.current.entries())) {
+        if (desired.has(sourceId)) continue;
+        imageLoadTokenRef.current.delete(sourceId);
+        inflightImageLoadsRef.current.delete(sourceId);
       }
 
       const anchor = map.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
+      const clampTileBounds = (bbox: Bbox): [number, number, number, number] => {
+        const south = Math.max(-85.051129, Math.min(85.051129, bbox.south));
+        const north = Math.max(-85.051129, Math.min(85.051129, bbox.north));
+        if (bbox.east - bbox.west >= 360) {
+          return [-180, south, 180, north];
+        }
+        const normLon = (lon: number) => {
+          let v = ((lon + 180) % 360 + 360) % 360 - 180;
+          if (v === -180 && lon > 0) v = 180;
+          return v;
+        };
+        const west = normLon(bbox.west);
+        const east = normLon(bbox.east);
+        if (west >= east) {
+          return [-180, south, 180, north];
+        }
+        return [west, south, east, north];
+      };
 
       // Sync desired overlays in exact store order.
       for (const [sourceId, img] of desired.entries()) {
@@ -939,7 +961,7 @@ export function WorkbenchGlobeMap({
               type: "raster",
               tiles: [img.tileUrlTemplate],
               tileSize: 256,
-              bounds: [img.bbox.west, img.bbox.south, img.bbox.east, img.bbox.north],
+              bounds: clampTileBounds(img.bbox),
               maxzoom: img.maxZoom ?? 18,
               attribution: img.attribution,
             });
@@ -963,50 +985,98 @@ export function WorkbenchGlobeMap({
 
         if (!img.url) continue;
         const coords = imageCoordinates(img.bbox)[0]!.slice(0, 4);
+        const coordsSig = coords.map((pt) => `${pt[0]},${pt[1]}`).join(";");
         if (activeImageIdsRef.current.get(sourceId) === img.url && map.getSource(sourceId)) {
+          if (activeImageCoordsRef.current.get(sourceId) !== coordsSig) {
+            const existing = map.getSource(sourceId);
+            if (existing?.type === "image") {
+              (existing as ImageSource).setCoordinates?.(coords as never);
+              activeImageCoordsRef.current.set(sourceId, coordsSig);
+            }
+          }
           if (map.getLayer(sourceId)) {
             map.setPaintProperty(sourceId, "raster-opacity", opacity);
           }
           continue;
         }
 
+        // Keep an identical in-flight image load alive across unrelated layer syncs
+        // (e.g. hover/selection updates or GIS store revision bumps).
+        const inflight = inflightImageLoadsRef.current.get(sourceId);
+        if (inflight && inflight.url === img.url && inflight.epoch === epoch) {
+          continue;
+        }
+
+        nextImageLoadTokenRef.current += 1;
+        const token = nextImageLoadTokenRef.current;
+        imageLoadTokenRef.current.set(sourceId, token);
+        inflightImageLoadsRef.current.set(sourceId, { url: img.url, token, epoch });
         activeImageIdsRef.current.set(sourceId, img.url);
         void loadImage(img.url)
           .then((loaded) => {
-            if (seq !== imageSeqRef.current || !styleReadyRef.current || !mapRef.current) return;
-            if (!activeImageIdsRef.current.has(sourceId)) return;
+            if (
+              epoch !== styleEpochRef.current
+              || imageLoadTokenRef.current.get(sourceId) !== token
+              || !styleReadyRef.current
+              || !mapRef.current
+            ) {
+              return;
+            }
+            imageLoadTokenRef.current.delete(sourceId);
+            inflightImageLoadsRef.current.delete(sourceId);
+            const liveImg = layersRef.current.images.find((candidate) => rasterSourceId(candidate) === sourceId);
+            if (!liveImg || !activeImageIdsRef.current.has(sourceId)) return;
+            const liveOpacity = Math.max(0, Math.min(1, liveImg.opacity ?? 0.92));
+            const liveCoords = imageCoordinates(liveImg.bbox)[0]!.slice(0, 4);
+            const liveCoordsSig = liveCoords.map((pt) => `${pt[0]},${pt[1]}`).join(";");
             const live = mapRef.current;
             const liveAnchor = live.getLayer("globe-aoi-fill") ? "globe-aoi-fill" : undefined;
             const existing = live.getSource(sourceId);
             if (existing?.type === "image") {
-              (existing as ImageSource).updateImage({ image: loaded, coordinates: coords as never });
+              (existing as ImageSource).updateImage({ image: loaded, coordinates: liveCoords as never });
             } else {
               live.addSource(sourceId, {
                 type: "image",
-                coordinates: coords as never,
+                coordinates: liveCoords as never,
               });
               (live.getSource(sourceId) as ImageSource | undefined)?.updateImage({ image: loaded });
             }
+            activeImageCoordsRef.current.set(sourceId, liveCoordsSig);
             if (!live.getLayer(sourceId)) {
               live.addLayer(
                 {
                   id: sourceId,
                   type: "raster",
                   source: sourceId,
-                  paint: { "raster-opacity": opacity, "raster-fade-duration": 0 },
+                  paint: { "raster-opacity": liveOpacity, "raster-fade-duration": 0 },
                 },
                 liveAnchor,
               );
             } else {
-              live.setPaintProperty(sourceId, "raster-opacity", opacity);
+              live.setPaintProperty(sourceId, "raster-opacity", liveOpacity);
             }
             // Loading order is independent of the store. Re-stack every
             // mounted raster (including tiles) in this generation's order.
             orderRasterLayers(live, layersRef.current);
             ensureAoiOnTop(live);
+            live.triggerRepaint?.();
           })
           .catch(() => {
-            // Leave footprints visible if preview image fails to load.
+            const isCurrent =
+              epoch === styleEpochRef.current
+              && imageLoadTokenRef.current.get(sourceId) === token;
+            if (imageLoadTokenRef.current.get(sourceId) === token) {
+              imageLoadTokenRef.current.delete(sourceId);
+            }
+            if (inflightImageLoadsRef.current.get(sourceId)?.token === token) {
+              inflightImageLoadsRef.current.delete(sourceId);
+              if (!mapRef.current?.getSource(sourceId)) {
+                activeImageIdsRef.current.delete(sourceId);
+              }
+            }
+            if (isCurrent) {
+              onImageOverlayErrorRef.current?.(img.id);
+            }
           });
       }
     },
@@ -1103,7 +1173,11 @@ export function WorkbenchGlobeMap({
   const handleMapReady = useCallback(
     (map: MapLibreMap) => {
       mapRef.current = map;
+      styleEpochRef.current += 1;
       activeImageIdsRef.current.clear();
+      activeImageCoordsRef.current.clear();
+      inflightImageLoadsRef.current.clear();
+      imageLoadTokenRef.current.clear();
       activeExtVectorIdsRef.current.clear();
       activeGeeVectorIdsRef.current.clear();
       activeExtraVectorIdsRef.current.clear();
@@ -1477,7 +1551,11 @@ export function WorkbenchGlobeMap({
   const handleStyleReady = useCallback(
     (map: MapLibreMap, nextStyleVersion: number) => {
       styleReadyRef.current = true;
+      styleEpochRef.current += 1;
       activeImageIdsRef.current.clear();
+      activeImageCoordsRef.current.clear();
+      inflightImageLoadsRef.current.clear();
+      imageLoadTokenRef.current.clear();
       activeExtVectorIdsRef.current.clear();
       activeGeeVectorIdsRef.current.clear();
       activeExtraVectorIdsRef.current.clear();
@@ -1495,6 +1573,11 @@ export function WorkbenchGlobeMap({
       globalThis.clearTimeout(pendingDblClickFocusTimerRef.current);
       pendingDblClickFocusTimerRef.current = null;
     }
+    styleEpochRef.current += 1;
+    activeImageIdsRef.current.clear();
+    activeImageCoordsRef.current.clear();
+    inflightImageLoadsRef.current.clear();
+    imageLoadTokenRef.current.clear();
     cleanupListenersRef.current?.();
     cleanupListenersRef.current = null;
     aoiControllerRef.current?.detach();
@@ -1561,11 +1644,25 @@ export function WorkbenchGlobeMap({
     }
   }, [drawMode, drawActive, layers.aoi, styleVersion, syncAllLayers]);
 
-  // Update projection in AOI controller when toggling 2D <-> 3D.
+  // Update projection in AOI controller when toggling 2D <-> 3D and refresh
+  // mounted ImageSource coordinates so static quicklooks re-project cleanly.
   useEffect(() => {
     aoiControllerRef.current?.setProjection(projection);
     pendingZoomTargetRef.current = null;
-    if (mapRef.current) emitStatus(mapRef.current);
+    const map = mapRef.current;
+    if (map && styleReadyRef.current) {
+      for (const img of layersRef.current.images) {
+        if (img.tileUrlTemplate || !img.url) continue;
+        const sourceId = rasterSourceId(img);
+        const existing = map.getSource(sourceId);
+        if (existing?.type === "image") {
+          const coords = imageCoordinates(img.bbox)[0]!.slice(0, 4);
+          (existing as ImageSource).setCoordinates?.(coords as never);
+        }
+      }
+      map.triggerRepaint?.();
+    }
+    if (map) emitStatus(map);
   }, [projection, emitStatus]);
 
   // Clear transient drawing when clearEpoch increments.

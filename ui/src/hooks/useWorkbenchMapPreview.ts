@@ -730,42 +730,44 @@ export function useWorkbenchMapPreview({
     (sceneId: string) => {
       const sc = findSceneById(sceneId);
       const capturedBatchId = activeBatchRef.current;
+      const lockKey = capturedBatchId ? `fallback:${capturedBatchId}:${sceneId}` : null;
+      if (lockKey && inflightPinnedResolveRef.current.has(lockKey)) {
+        return;
+      }
       const alreadyDataUrl = resolvedPinnedUrls[sceneId]?.startsWith("data:");
       if (
         sc &&
         capturedBatchId &&
+        lockKey &&
         !alreadyDataUrl &&
         !fallbackAttemptedRef.current.has(sceneId)
       ) {
         const itemId = sc.product_key || sc.scene_id;
         fallbackAttemptedRef.current.add(sceneId);
-        const lockKey = `fallback:${capturedBatchId}:${sceneId}`;
-        if (!inflightPinnedResolveRef.current.has(lockKey)) {
-          inflightPinnedResolveRef.current.add(lockKey);
-          void getPreviewAsset({
-            request_id: `pin-fallback:${capturedBatchId}:${itemId}:${Date.now()}`,
-            batch_id: capturedBatchId,
-            item_id: itemId,
+        inflightPinnedResolveRef.current.add(lockKey);
+        void getPreviewAsset({
+          request_id: `pin-fallback:${capturedBatchId}:${itemId}:${Date.now()}`,
+          batch_id: capturedBatchId,
+          item_id: itemId,
+        })
+          .then((res) => {
+            if (!isMountedRef.current || activeBatchRef.current !== capturedBatchId) return;
+            if (res.ok && res.preview?.data_url) {
+              const dataUrl = res.preview.data_url;
+              setResolvedPinnedUrls((prev) => ({ ...prev, [sceneId]: dataUrl }));
+            } else {
+              unpinWithFailureNotice(sceneId);
+            }
           })
-            .then((res) => {
-              if (!isMountedRef.current || activeBatchRef.current !== capturedBatchId) return;
-              if (res.ok && res.preview?.data_url) {
-                const dataUrl = res.preview.data_url;
-                setResolvedPinnedUrls((prev) => ({ ...prev, [sceneId]: dataUrl }));
-              } else {
-                unpinWithFailureNotice(sceneId);
-              }
-            })
-            .catch(() => {
-              if (isMountedRef.current && activeBatchRef.current === capturedBatchId) {
-                unpinWithFailureNotice(sceneId);
-              }
-            })
-            .finally(() => {
-              inflightPinnedResolveRef.current.delete(lockKey);
-            });
-          return;
-        }
+          .catch(() => {
+            if (isMountedRef.current && activeBatchRef.current === capturedBatchId) {
+              unpinWithFailureNotice(sceneId);
+            }
+          })
+          .finally(() => {
+            inflightPinnedResolveRef.current.delete(lockKey);
+          });
+        return;
       }
       unpinWithFailureNotice(sceneId);
     },

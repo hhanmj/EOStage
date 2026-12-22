@@ -3912,11 +3912,14 @@ function WorkbenchMapComponent({
         });
       } else if (layer.kind === "preview" && layer.source.bbox) {
         storeOverlayIds.add(layer.id);
+        const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === layer.id);
         images.push({
           id: layer.id,
           bbox: layer.source.bbox,
           url: layer.source.imageUrl ?? undefined,
           tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
+          maxZoom: layer.source.tileUrlTemplate ? 15 : undefined,
+          attribution: matchingPinned?.tileLayer?.attribution,
           opacity: layer.opacity,
         });
       } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
@@ -3938,7 +3941,7 @@ function WorkbenchMapComponent({
         if (storeOverlayIds.has(storeId)) continue;
         if (!gisEffectiveVisible(storeId)) continue;
         images.push({
-          id: `preview-${entry.identity}`,
+          id: storeId,
           bbox: entry.bbox,
           url: entry.tileLayer ? null : entry.url,
           tileUrlTemplate: entry.tileLayer?.urlTemplate,
@@ -4400,6 +4403,13 @@ function WorkbenchMapComponent({
             setBaseTileRuntime(initialBaseTileRuntime());
           } else {
             setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
+          }
+        }}
+        onImageOverlayError={(overlayId) => {
+          if (!onPinnedPreviewError || !pinnedPreviews?.length) return;
+          const matched = pinnedPreviews.find((entry) => `preview:${entry.identity}` === overlayId);
+          if (matched) {
+            onPinnedPreviewError(matched.sceneId);
           }
         }}
         terrainEnabled={terrainEnabled}
