@@ -178,6 +178,8 @@ impl ModelError {
         };
         let cause_zh = match self.network_cause.as_deref() {
             Some("timeout") => Some("连接或响应超时"),
+            Some("ttfb_timeout") => Some("等待模型首条有效输出超时"),
+            Some("semantic_idle_timeout") => Some("流式输出长时间无有效进展（连接假活超时）"),
             Some("dns") => Some("域名解析失败"),
             Some("tls") => Some("TLS/证书握手失败"),
             Some("proxy") => Some("代理连接异常"),
@@ -555,4 +557,140 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .build()
         .expect("current-thread runtime")
         .block_on(future)
+}
+
+/// Outcome of a bounded, cancellable OS-thread blocking execution.
+pub enum BlockingOutcome<T> {
+    Completed(T),
+    Panicked,
+    Cancelled,
+    TimedOut,
+    SpawnFailed,
+}
+
+/// Executes `work` on a dedicated OS thread while awaiting cancellation or
+/// `timeout` without blocking the async event loop. Sets `cancel_flag` on cancel
+/// or timeout and waits briefly for fast cooperative unwind before returning.
+pub async fn run_blocking_cancellable<T, F>(
+    thread_name: &str,
+    cancel: &CancellationToken,
+    timeout: std::time::Duration,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: F,
+) -> BlockingOutcome<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let _ = tx.send(res);
+        });
+    if spawn_res.is_err() {
+        return BlockingOutcome::SpawnFailed;
+    }
+    tokio::select! {
+        () = cancel.cancelled() => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut rx).await;
+            BlockingOutcome::Cancelled
+        }
+        () = tokio::time::sleep(timeout) => {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut rx).await;
+            BlockingOutcome::TimedOut
+        }
+        recv_res = &mut rx => {
+            match recv_res {
+                Ok(Ok(val)) => BlockingOutcome::Completed(val),
+                Ok(Err(_)) | Err(_) => BlockingOutcome::Panicked,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod blocking_cancellable_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn run_blocking_cancellable_cancels_promptly_and_sets_flag() {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_async = Arc::clone(&flag);
+        let flag_for_worker = Arc::clone(&flag);
+
+        let started = Instant::now();
+        let outcome = block_on(async move {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                cancel_clone.cancel();
+            });
+            run_blocking_cancellable(
+                "test-cancel-worker",
+                &cancel,
+                Duration::from_secs(10),
+                flag_for_async,
+                move || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if flag_for_worker.load(Ordering::Acquire) {
+                            return "cooperative_stop";
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    "finished"
+                },
+            )
+            .await
+        });
+
+        assert!(matches!(outcome, BlockingOutcome::Cancelled));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation should return promptly instead of waiting for blocking thread"
+        );
+    }
+
+    #[test]
+    fn run_blocking_cancellable_times_out_promptly_and_sets_flag() {
+        let cancel = CancellationToken::new();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_worker = Arc::clone(&flag);
+
+        let started = Instant::now();
+        let outcome = block_on(run_blocking_cancellable(
+            "test-timeout-worker",
+            &cancel,
+            Duration::from_millis(60),
+            Arc::clone(&flag),
+            move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if flag_for_worker.load(Ordering::Acquire) {
+                        return "stopped_on_timeout";
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                "finished"
+            },
+        ));
+
+        assert!(matches!(outcome, BlockingOutcome::TimedOut));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout should fire promptly and signal cancel_flag"
+        );
+    }
 }
