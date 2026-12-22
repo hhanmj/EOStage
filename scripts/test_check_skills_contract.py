@@ -18,6 +18,91 @@ import check_skills_contract as validator  # noqa: E402
 import sync_builtin_skills_catalog as sync  # noqa: E402
 
 
+def _seed_sync_repo(root: Path) -> dict[str, Path]:
+    """Create a minimal skills tree + manifest + generated TS files in sync."""
+    skills = root / "skills"
+    skills.mkdir()
+    ids = ["geo-demo"] + [meta["id"] for meta in sync.NEW_SKILL_METADATA]
+    for sid in ids:
+        skill_dir = _write_skill(
+            skills, sid, f"---\nname: {sid}\ndescription: Demo skill.\n---\n\n# Demo\n"
+        )
+        if sid == "geo-demo":
+            (skill_dir / "references").mkdir()
+            (skill_dir / "references" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    meta_by_id = {meta["id"]: meta for meta in sync.NEW_SKILL_METADATA}
+    entries: list[dict[str, object]] = []
+    for sid in ids:
+        meta = meta_by_id.get(sid)
+        if meta is not None:
+            entries.append(
+                {
+                    key: meta[key]
+                    for key in (
+                        "id",
+                        "nameZh",
+                        "nameEn",
+                        "discipline",
+                        "disciplineLabel",
+                        "badge",
+                        "author",
+                        "license",
+                        "version",
+                        "slashCommand",
+                        "shortDescriptionZh",
+                        "overviewZh",
+                        "sharedComponents",
+                        "sharedComponentNote",
+                        "workbenchTool",
+                        "exampleTasks",
+                    )
+                }
+            )
+        else:
+            entries.append(
+                {
+                    "id": sid,
+                    "nameZh": "地理演示",
+                    "nameEn": "Geo Demo",
+                    "discipline": "insar-sar",
+                    "disciplineLabel": "遥感",
+                    "badge": "官方",
+                    "author": "EOStage",
+                    "license": "MIT",
+                    "version": "1.0.0",
+                    "slashCommand": f"/{sid}",
+                    "shortDescriptionZh": "演示",
+                    "overviewZh": "演示概述",
+                    "sharedComponents": [],
+                    "sharedComponentNote": "",
+                    "workbenchTool": None,
+                    "exampleTasks": [],
+                }
+            )
+    manifest = root / "manifest.json"
+    manifest.write_text(
+        json.dumps({"schemaVersion": 2, "skills": entries}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    catalog = root / "geoscienceSkillsCatalog.ts"
+    catalog.write_text(
+        "export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [];",
+        encoding="utf-8",
+    )
+    payloads = root / "geoscienceSkillsPayloads.ts"
+    payloads.write_text(
+        "export const GEOSCIENCE_SKILL_PAYLOADS: Readonly<Record<string, GeoscienceSkillPayload>> = {};",
+        encoding="utf-8",
+    )
+    manifest_text, catalog_text, payloads_text = sync.build_synced_outputs(
+        skills, manifest, catalog, payloads
+    )
+    manifest.write_text(manifest_text, encoding="utf-8")
+    catalog.write_text(catalog_text, encoding="utf-8")
+    payloads.write_text(payloads_text, encoding="utf-8")
+    return {"skills": skills, "manifest": manifest, "catalog": catalog, "payloads": payloads}
+
+
 def _write_skill(
     root: Path,
     slug: str,
@@ -255,6 +340,43 @@ class CheckSkillsContractTests(unittest.TestCase):
             files_meta, total_bytes = sync.collect_disk_files(skill_dir)
             self.assertEqual([f["path"] for f in files_meta], ["SKILL.md", "scripts/run.py"])
             self.assertEqual(total_bytes, sum(f["sizeBytes"] for f in files_meta))
+
+    def test_catalog_sync_check_is_bidirectional_and_catches_content_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _seed_sync_repo(Path(tmp))
+            check = sync.check_sync(repo["skills"], repo["manifest"], repo["catalog"], repo["payloads"])
+            self.assertEqual(check, [], f"seeded repo should be in sync: {check}")
+
+            # Disk-only edit: SKILL.md changes without re-running sync.
+            skill_md = repo["skills"] / "geo-demo" / "SKILL.md"
+            skill_md.write_text(skill_md.read_text(encoding="utf-8") + "Extra line\n", encoding="utf-8")
+            joined = "\n".join(
+                sync.check_sync(repo["skills"], repo["manifest"], repo["catalog"], repo["payloads"])
+            )
+            self.assertIn("manifest.json:geo-demo: sizeBytes drift for 'SKILL.md'", joined)
+            self.assertIn("geoscienceSkillsPayloads.ts:geo-demo: SKILL.md content hash drift", joined)
+
+            # New disk file that never made it into the manifest or payload.
+            new_ref = repo["skills"] / "geo-demo" / "references" / "new.md"
+            new_ref.write_text("# New\n", encoding="utf-8")
+            joined = "\n".join(
+                sync.check_sync(repo["skills"], repo["manifest"], repo["catalog"], repo["payloads"])
+            )
+            self.assertIn("manifest.json:geo-demo: disk file not listed in manifest.json: references/new.md", joined)
+            self.assertIn("out of sync with ui/public/skills on disk", joined)
+
+            # Manifest-only edit: a synthetic skill without a directory.
+            manifest = json.loads(repo["manifest"].read_text(encoding="utf-8"))
+            manifest["skills"].append(dict(manifest["skills"][0], id="ghost-skill"))
+            repo["manifest"].write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            joined = "\n".join(
+                sync.check_sync(repo["skills"], repo["manifest"], repo["catalog"], repo["payloads"])
+            )
+            self.assertIn("manifest.json: skill 'ghost-skill' has no directory", joined)
+            self.assertIn("geoscienceSkillsCatalog.ts: missing package 'ghost-skill'", joined)
+            self.assertIn("geoscienceSkillsPayloads.ts: missing payload for 'ghost-skill'", joined)
 
     def _script_errors(self, source: str, rel: str = "scripts/a.py") -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
