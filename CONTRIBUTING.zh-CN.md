@@ -26,7 +26,7 @@
 
 ## 贡献者署名与 PR 质量标准
 
-- **贡献者署名：** 每一个结构清晰、具有实际价值、通过代码评审与 CI 检查并合入 `main` 分支的 PR 均会保留作者署名，作者将自动列入 [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) 列表与 README 贡献者墙。
+- **贡献者署名：** 每一个结构清晰、具有实际价值、通过代码评审与 CI 检查并合入 `main` 分支的 PR 均会保留 Git 作者署名；在符合 GitHub 关联邮箱与贡献者统计规则的前提下，作者将展示于 [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) 与 README 贡献者墙中。
 - **范围对齐：** 文档完善、翻译校对和聚焦的小型 Bug 修复可以直接提交 PR；涉及较大新功能、新数据源接入或架构调整的改动，建议先开 Issue 对齐方案与范围，避免重复返工。
 - **质量底线：** 为保证评审高效且有价值，我们会礼貌婉拒低质量或“刷提交”式 PR——包括无意义的格式化改动、刻意拆分的零碎拼写 PR、未经验证的原始 AI 代码倾倒，以及缺少清晰动机、触发场景或验证说明的 PR。
 

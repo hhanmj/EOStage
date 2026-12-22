@@ -249,7 +249,7 @@ If you use EOStage in your research, please cite [CITATION.cff](CITATION.cff):
 We warmly welcome [bug reports](https://github.com/hhanmj/EOStage/issues/new?template=bug_report.yml), [feature ideas](https://github.com/hhanmj/EOStage/issues/new?template=feature_request.yml), [new data source proposals](https://github.com/hhanmj/EOStage/issues/new?template=research_proposal.yml), and pull requests!
 
 - **How to Contribute:** Read [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) before opening a PR. External contributions follow DCO 1.1 (`Signed-off-by`).
-- **Contributor Recognition:** Well-structured, practical PRs merged into `main` preserve author attribution and automatically feature their authors in [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) and on the wall below.
+- **Contributor Recognition:** Well-structured, practical PRs merged into `main` preserve Git author attribution, featuring eligible contributors in [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) and on the wall below.
 
 <a href="https://github.com/hhanmj/EOStage/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=hhanmj/EOStage" alt="EOStage Contributors" />
