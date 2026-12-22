@@ -26,7 +26,7 @@ Looking for a place to start? Browse open [`good first issue`](https://github.co
 
 ## Contributor Recognition & PR Quality Standards
 
-- **Automatic Contributor Recognition:** Every well-structured PR with practical value that passes review and CI and is merged into `main` automatically lists its author in GitHub Contributors, the README Contributors wall, and the corresponding GitHub Release's **New Contributors** credits (author attribution is preserved on merge).
+- **Contributor Recognition:** Every well-structured PR with practical value that passes review and CI and is merged into `main` preserves author attribution and automatically lists its author in [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) and the README Contributors wall.
 - **Scope Alignment:** Documentation improvements, translations, and small focused bug fixes may open a PR directly. For larger features, new providers, or architectural changes, please open an Issue first so we can align on design and scope before you invest significant effort.
 - **Quality Bar:** To keep reviews fast and meaningful for everyone, we politely decline drive-by or low-value PRs—such as meaningless formatting churn, split micro-typo PRs, unverified raw AI-generated code dumps, or PRs missing clear motivation, reproduction steps, or verification notes.
 
