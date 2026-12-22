@@ -850,6 +850,93 @@ struct BurstSessionState {
     epoch: u64,
 }
 
+#[derive(Default)]
+struct BurstSessionGate {
+    state: Mutex<BurstSessionState>,
+    cv: std::sync::Condvar,
+}
+
+impl BurstSessionGate {
+    fn ensure_cancellable(
+        &self,
+        transfer: &HttpTransfer,
+        credential: &TransferAuth,
+        endpoints: &BurstAuthEndpoints,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), BurstSessionError> {
+        const WAIT_SLICE: Duration = Duration::from_millis(50);
+        let epoch = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            loop {
+                if state.ready {
+                    if transfer.has_burst_session_cookie(endpoints) {
+                        return Ok(());
+                    }
+                    state.ready = false;
+                }
+                if cancelled() {
+                    return Err(BurstSessionError::Remote);
+                }
+                if !state.establishing {
+                    state.establishing = true;
+                    break state.epoch;
+                }
+                state = self
+                    .cv
+                    .wait_timeout(state, WAIT_SLICE)
+                    .unwrap_or_else(|err| err.into_inner())
+                    .0;
+            }
+        };
+        struct ResetEstablishing<'a> {
+            state: &'a Mutex<BurstSessionState>,
+            cv: &'a std::sync::Condvar,
+            done: bool,
+        }
+        impl Drop for ResetEstablishing<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+                    state.establishing = false;
+                    self.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = ResetEstablishing {
+            state: &self.state,
+            cv: &self.cv,
+            done: false,
+        };
+        let established =
+            transfer.establish_burst_session_cancellable(credential, endpoints, cancelled);
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.establishing = false;
+        guard.done = true;
+        match established {
+            Ok(()) if state.epoch == epoch => {
+                state.ready = true;
+                self.cv.notify_all();
+                Ok(())
+            }
+            Ok(()) => {
+                self.cv.notify_all();
+                Err(BurstSessionError::Remote)
+            }
+            Err(error) => {
+                self.cv.notify_all();
+                Err(error)
+            }
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.ready = false;
+        state.epoch = state.epoch.wrapping_add(1);
+        self.cv.notify_all();
+    }
+}
+
 pub struct ProductionDownloadWorker {
     asf: std::sync::RwLock<AsfHttpClient>,
     orbit: std::sync::RwLock<OrbitHttpClient>,
@@ -864,8 +951,7 @@ pub struct ProductionDownloadWorker {
     /// clients and keep the configured/system network route.
     mpc_transfer: Arc<HttpTransfer>,
     transfer_options: TransferOptions,
-    burst_session_state: Mutex<BurstSessionState>,
-    burst_session_cv: std::sync::Condvar,
+    burst_session_gate: Arc<BurstSessionGate>,
     shadow: Option<Arc<ResolverShadowRuntime>>,
     resolver_runtime: std::sync::RwLock<ResolverExecutionRuntime>,
     pending_resolver_policies: Mutex<Option<insar_core::ChannelProxyPolicies>>,
@@ -879,6 +965,7 @@ pub struct ProductionDownloadWorker {
     #[cfg(feature = "nisar-subset-production")]
     nisar_writer_output_slots: Arc<crate::nisar_writer_admission_v2::NisarWriterOutputSlotsV2>,
     transfer_activity: Arc<TaskTransferActivityRegistry>,
+    burst_prewarm: Arc<BurstPrewarmCoordinator>,
     #[cfg(test)]
     nisar_subset_v2_planning_fixture: Option<NisarSubsetV2PlanningFixtureRuntime>,
     #[cfg(test)]
@@ -1099,8 +1186,7 @@ impl ProductionDownloadWorker {
             usgs_transfer: None,
             mpc_transfer,
             transfer_options: options,
-            burst_session_state: Mutex::new(BurstSessionState::default()),
-            burst_session_cv: std::sync::Condvar::new(),
+            burst_session_gate: Arc::new(BurstSessionGate::default()),
             shadow: None,
             resolver_runtime: std::sync::RwLock::new(resolver_runtime),
             pending_resolver_policies: Mutex::new(None),
@@ -1115,6 +1201,7 @@ impl ProductionDownloadWorker {
             nisar_writer_output_slots:
                 crate::nisar_writer_admission_v2::nisar_writer_output_slots_from_environment(),
             transfer_activity: Arc::new(TaskTransferActivityRegistry::default()),
+            burst_prewarm: Arc::new(BurstPrewarmCoordinator::new()),
             #[cfg(test)]
             nisar_subset_v2_planning_fixture: None,
             #[cfg(test)]
@@ -2535,6 +2622,14 @@ impl DownloadWorker for ProductionDownloadWorker {
         self.transfer_activity
             .recent_stall_count(task_id, Instant::now())
             .unwrap_or(0)
+    }
+
+    fn notify_queued_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        self.dispatch_burst_lookahead(task_id, queued_work);
+    }
+
+    fn cancel_task_lookahead(&self, task_id: &str) {
+        self.burst_prewarm.cancel_task(task_id);
     }
 
     fn execute_with_authority(
@@ -4633,84 +4728,15 @@ impl ProductionDownloadWorker {
         credential: &TransferAuth,
         control: &WorkerControl,
     ) -> Result<(), BurstSessionError> {
-        const WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
-        let epoch = {
-            let mut state = self
-                .burst_session_state
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            loop {
-                if state.ready {
-                    return Ok(());
-                }
-                if control.is_cancelled() || control.is_paused() {
-                    return Err(BurstSessionError::Remote);
-                }
-                if !state.establishing {
-                    state.establishing = true;
-                    break state.epoch;
-                }
-                state = self
-                    .burst_session_cv
-                    .wait_timeout(state, WAIT_SLICE)
-                    .unwrap_or_else(|err| err.into_inner())
-                    .0;
-            }
-        };
-        struct ResetEstablishing<'a> {
-            state: &'a Mutex<BurstSessionState>,
-            cv: &'a std::sync::Condvar,
-            done: bool,
-        }
-        impl Drop for ResetEstablishing<'_> {
-            fn drop(&mut self) {
-                if !self.done {
-                    let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-                    state.establishing = false;
-                    self.cv.notify_all();
-                }
-            }
-        }
-        let mut guard = ResetEstablishing {
-            state: &self.burst_session_state,
-            cv: &self.burst_session_cv,
-            done: false,
-        };
-        let established = self.transfer.establish_burst_session_cancellable(
-            credential,
-            &BurstAuthEndpoints::official(),
-            &|| control.is_cancelled() || control.is_paused(),
-        );
-        let mut state = self
-            .burst_session_state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        state.establishing = false;
-        guard.done = true;
-        match established {
-            Ok(()) if state.epoch == epoch => {
-                state.ready = true;
-                self.burst_session_cv.notify_all();
-                Ok(())
-            }
-            Ok(()) => {
-                self.burst_session_cv.notify_all();
-                Err(BurstSessionError::Remote)
-            }
-            Err(error) => {
-                self.burst_session_cv.notify_all();
-                Err(error)
-            }
-        }
+        let endpoints = self.transfer.default_burst_auth_endpoints();
+        self.burst_session_gate
+            .ensure_cancellable(&self.transfer, credential, &endpoints, &|| {
+                control.is_cancelled() || control.is_paused()
+            })
     }
 
     fn invalidate_burst_session(&self) {
-        let mut state = self
-            .burst_session_state
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        state.ready = false;
-        state.epoch = state.epoch.wrapping_add(1);
+        self.burst_session_gate.invalidate();
     }
 
     fn resolve_standard_earthdata_auth(
@@ -5228,6 +5254,445 @@ fn is_burst_asset(work: &DownloadWork) -> bool {
             .get("burst_asset")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
+}
+
+const BURST_PREWARM_MAX_LOOKAHEAD: usize = 6;
+const BURST_PREWARM_MAX_INFLIGHT: usize = 2;
+const BURST_PREWARM_DEFAULT_PACING: Duration = Duration::from_millis(400);
+const BURST_PREWARM_SEEN_CAP: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BurstPrewarmStats {
+    pub triggered_count: u64,
+    pub already_warm_count: u64,
+    pub rate_limited_count: u64,
+}
+
+#[cfg(test)]
+type PrewarmTestAuthFactory = Arc<dyn Fn() -> Option<TransferAuth> + Send + Sync>;
+
+struct BurstPrewarmState {
+    seen_urls: std::collections::HashSet<String>,
+    inflight_urls: std::collections::HashSet<String>,
+    inflight_workers: usize,
+    cooldown_until: Option<Instant>,
+    last_probe_at: Option<Instant>,
+    pacing: Duration,
+    allow_loopback_for_test: bool,
+    task_tokens: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    stats: BurstPrewarmStats,
+    #[cfg(test)]
+    test_auth_factory: Option<PrewarmTestAuthFactory>,
+    #[cfg(test)]
+    test_burst_endpoints: Option<BurstAuthEndpoints>,
+    #[cfg(test)]
+    test_panic_on_url_substring: Option<String>,
+}
+
+struct BurstPrewarmCoordinator {
+    state: Mutex<BurstPrewarmState>,
+}
+
+impl BurstPrewarmCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BurstPrewarmState {
+                seen_urls: std::collections::HashSet::new(),
+                inflight_urls: std::collections::HashSet::new(),
+                inflight_workers: 0,
+                cooldown_until: None,
+                last_probe_at: None,
+                pacing: BURST_PREWARM_DEFAULT_PACING,
+                allow_loopback_for_test: false,
+                task_tokens: std::collections::HashMap::new(),
+                stats: BurstPrewarmStats::default(),
+                #[cfg(test)]
+                test_auth_factory: None,
+                #[cfg(test)]
+                test_burst_endpoints: None,
+                #[cfg(test)]
+                test_panic_on_url_substring: None,
+            }),
+        }
+    }
+
+    fn cancel_task(&self, task_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = guard.task_tokens.remove(task_id) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// RAII drop guard ensuring background prewarm workers always release their
+/// `inflight_workers` slot and any unconsumed `inflight_urls` entries even on
+/// early `break` (e.g. `RateLimited`, session establishment failure) or panic.
+struct PrewarmWorkerGuard {
+    coordinator: Arc<BurstPrewarmCoordinator>,
+    pending_urls: Vec<String>,
+}
+
+impl PrewarmWorkerGuard {
+    fn new(coordinator: Arc<BurstPrewarmCoordinator>, pending_urls: Vec<String>) -> Self {
+        Self {
+            coordinator,
+            pending_urls,
+        }
+    }
+
+    fn finish_url(&mut self, url_key: &str) {
+        self.pending_urls.retain(|u| u != url_key);
+    }
+}
+
+impl Drop for PrewarmWorkerGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for url_key in self.pending_urls.drain(..) {
+            guard.inflight_urls.remove(&url_key);
+        }
+        guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
+    }
+}
+
+impl ProductionDownloadWorker {
+    #[doc(hidden)]
+    pub fn configure_burst_prewarm_for_testing(&self, pacing: Duration, allow_loopback: bool) {
+        let mut guard = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.pacing = pacing;
+        guard.allow_loopback_for_test = allow_loopback;
+    }
+
+    #[doc(hidden)]
+    pub fn burst_prewarm_stats(&self) -> BurstPrewarmStats {
+        self.burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    pub(crate) fn dispatch_burst_lookahead(&self, task_id: &str, queued_work: &[DownloadWork]) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        if queued_work.is_empty() {
+            return;
+        }
+        let allow_loopback = self
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow_loopback_for_test;
+        let mut candidates: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        for work in queued_work.iter().take(BURST_PREWARM_MAX_LOOKAHEAD) {
+            let is_burst = work
+                .item
+                .execution_policy
+                .as_ref()
+                .is_some_and(|p| p.policy_id == "asf.sentinel-1.burst.asset.v1")
+                || work
+                    .item
+                    .payload
+                    .get("burst_asset")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+            let is_primary = work
+                .item
+                .asset_access
+                .as_ref()
+                .is_some_and(|a| a.role == insar_core::AssetRole::Primary)
+                || work
+                    .item
+                    .payload
+                    .get("asset_role")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| r == "primary");
+            if !is_burst || !is_primary {
+                continue;
+            }
+            let href_opt = work
+                .item
+                .asset_access
+                .as_ref()
+                .and_then(|a| a.descriptor.stable_href.as_deref())
+                .or_else(|| {
+                    work.item
+                        .metadata
+                        .get("official_href")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .or_else(|| {
+                    work.item
+                        .payload
+                        .get("download_url")
+                        .and_then(serde_json::Value::as_str)
+                });
+            let Some(href) = href_opt else {
+                continue;
+            };
+            let Ok(mut asset) = crate::asset_resolver::ResolvedAsset::new(
+                href,
+                crate::asset_resolver::ResolvedMethod::Get,
+            ) else {
+                continue;
+            };
+            if !allow_loopback {
+                asset = asset
+                    .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1);
+            }
+            if let Some(policy) = asset.host_policy() {
+                if !policy.allows_authenticated_request_url(asset.effective_url()) {
+                    continue;
+                }
+            }
+            candidates.push(asset);
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut to_spawn: Vec<crate::asset_resolver::ResolvedAsset> = Vec::new();
+        let mut reserved_urls: Vec<String> = Vec::new();
+        let cancel_token = {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.cooldown_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if guard.inflight_workers >= BURST_PREWARM_MAX_INFLIGHT {
+                return;
+            }
+            let token = guard
+                .task_tokens
+                .entry(task_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
+            if token.load(Ordering::Acquire) {
+                let fresh = Arc::new(AtomicBool::new(false));
+                guard.task_tokens.insert(task_id.to_owned(), fresh.clone());
+                fresh
+            } else {
+                token
+            }
+        };
+
+        #[cfg(test)]
+        let (test_auth_factory, test_endpoints, test_panic_substr) = {
+            let guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (
+                guard.test_auth_factory.clone(),
+                guard.test_burst_endpoints.clone(),
+                guard.test_panic_on_url_substring.clone(),
+            )
+        };
+
+        {
+            let mut guard = self
+                .burst_prewarm
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let slots = BURST_PREWARM_MAX_INFLIGHT.saturating_sub(guard.inflight_workers);
+            if slots == 0 {
+                return;
+            }
+            if guard.seen_urls.len() >= BURST_PREWARM_SEEN_CAP {
+                guard.seen_urls.clear();
+            }
+            for asset in candidates {
+                let url_key = asset.effective_url().as_str().to_owned();
+                if guard.seen_urls.contains(&url_key) || guard.inflight_urls.contains(&url_key) {
+                    continue;
+                }
+                guard.inflight_urls.insert(url_key.clone());
+                reserved_urls.push(url_key);
+                to_spawn.push(asset);
+                if to_spawn.len() >= BURST_PREWARM_MAX_LOOKAHEAD {
+                    break;
+                }
+            }
+            if to_spawn.is_empty() {
+                return;
+            }
+            guard.inflight_workers += 1;
+        }
+
+        let mut worker_guard =
+            PrewarmWorkerGuard::new(Arc::clone(&self.burst_prewarm), reserved_urls);
+        let runtime_auth: Option<TransferAuth> = {
+            #[cfg(test)]
+            {
+                if let Some(factory) = test_auth_factory {
+                    factory()
+                } else if allow_loopback {
+                    None
+                } else {
+                    resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
+                        .ok()
+                        .or_else(|| resolve_earthdata_burst_credential(None).ok())
+                }
+            }
+            #[cfg(not(test))]
+            {
+                if allow_loopback {
+                    None
+                } else {
+                    resolve_earthdata_credential(EarthdataCredentialSource::Auto, None)
+                        .ok()
+                        .or_else(|| resolve_earthdata_burst_credential(None).ok())
+                }
+            }
+        };
+        let burst_endpoints = {
+            #[cfg(test)]
+            {
+                test_endpoints.unwrap_or_else(|| self.transfer.default_burst_auth_endpoints())
+            }
+            #[cfg(not(test))]
+            {
+                self.transfer.default_burst_auth_endpoints()
+            }
+        };
+        let transfer = Arc::clone(&self.transfer);
+        let coordinator = Arc::clone(&self.burst_prewarm);
+        let session_gate = Arc::clone(&self.burst_session_gate);
+        std::thread::spawn(move || {
+            let _keep_guard_alive = &worker_guard;
+            for asset in to_spawn {
+                let url_key = asset.effective_url().as_str().to_owned();
+                #[cfg(test)]
+                if let Some(ref needle) = test_panic_substr {
+                    if url_key.contains(needle.as_str()) {
+                        panic!("injected burst prewarm worker panic for {url_key}");
+                    }
+                }
+                if cancel_token.load(Ordering::Acquire) {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    drop(guard);
+                    worker_guard.finish_url(&url_key);
+                    continue;
+                }
+                if let Some(policy) = asset.host_policy() {
+                    if !policy.allows_authenticated_request_url(asset.effective_url()) {
+                        let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.inflight_urls.remove(&url_key);
+                        drop(guard);
+                        worker_guard.finish_url(&url_key);
+                        continue;
+                    }
+                }
+                if let Some(ref basic_auth @ TransferAuth::Basic { .. }) = runtime_auth {
+                    if session_gate
+                        .ensure_cancellable(&transfer, basic_auth, &burst_endpoints, &|| {
+                            cancel_token.load(Ordering::Acquire)
+                        })
+                        .is_err()
+                    {
+                        // Leave remaining inflight_urls to PrewarmWorkerGuard::drop without
+                        // polluting seen_urls, so subsequent ticks retry once session is ready.
+                        break;
+                    }
+                }
+                let wait_delay = {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    if guard.cooldown_until.is_some_and(|until| now < until) {
+                        guard.inflight_urls.remove(&url_key);
+                        drop(guard);
+                        worker_guard.finish_url(&url_key);
+                        continue;
+                    }
+                    let delay = guard
+                        .last_probe_at
+                        .map(|last| {
+                            guard
+                                .pacing
+                                .saturating_sub(now.saturating_duration_since(last))
+                        })
+                        .unwrap_or(Duration::ZERO);
+                    guard.last_probe_at = Some(now + delay);
+                    delay
+                };
+                if !wait_delay.is_zero()
+                    && crate::transient_retry::wait_unless_stopped(wait_delay, &|| {
+                        cancel_token.load(Ordering::Acquire)
+                    })
+                {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    drop(guard);
+                    worker_guard.finish_url(&url_key);
+                    continue;
+                }
+                let prewarm_auth = match runtime_auth.as_ref() {
+                    Some(TransferAuth::Basic { .. }) => Some(&TransferAuth::None),
+                    other => other,
+                };
+                let outcome = transfer.prewarm_burst_extraction_once_with_endpoints(
+                    &asset,
+                    prewarm_auth,
+                    &burst_endpoints,
+                    &|| cancel_token.load(Ordering::Acquire),
+                );
+                let mut is_auth_required = false;
+                {
+                    let mut guard = coordinator.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.inflight_urls.remove(&url_key);
+                    match outcome {
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::ExtractionTriggered {
+                            retry_after,
+                        }) => {
+                            guard.seen_urls.insert(url_key.clone());
+                            guard.stats.triggered_count += 1;
+                            if let Some(hint) = retry_after {
+                                let gentle = hint.min(Duration::from_secs(2));
+                                guard.last_probe_at = Some(Instant::now() + gentle);
+                            }
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::AlreadyWarm) => {
+                            guard.seen_urls.insert(url_key.clone());
+                            guard.stats.already_warm_count += 1;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::RateLimited { cooldown }) => {
+                            guard.stats.rate_limited_count += 1;
+                            guard.cooldown_until = Some(Instant::now() + cooldown);
+                            drop(guard);
+                            worker_guard.finish_url(&url_key);
+                            break;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::AuthRequired) => {
+                            is_auth_required = true;
+                        }
+                        Ok(crate::http_transfer::BurstPrewarmOutcome::Cancelled)
+                        | Ok(crate::http_transfer::BurstPrewarmOutcome::Skipped(_))
+                        | Err(_) => {}
+                    }
+                }
+                worker_guard.finish_url(&url_key);
+                if is_auth_required && matches!(runtime_auth, Some(TransferAuth::Basic { .. })) {
+                    session_gate.invalidate();
+                    break;
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11416,5 +11881,263 @@ mod tests {
             Err(crate::Hdf5RangeTransferError::WorkspaceInvalid)
         ));
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    fn build_burst_prewarm_work_for_test(task_id: &str, item_id: &str, href: &str) -> DownloadWork {
+        let item = insar_core::SnapshotItem {
+            item_id: item_id.to_owned(),
+            provider_id: "asf.catalog".to_owned(),
+            display_name: format!("{item_id}.tiff"),
+            acquisition_datetime: Some("2020-06-04T02:23:12Z".to_owned()),
+            footprint_geojson: None,
+            metadata: serde_json::json!({
+                "dataset": "SLC-BURST",
+                "official_href": href,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            payload: serde_json::json!({
+                "burst_asset": true,
+                "asset_role": "primary",
+                "download_url": href,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            asset_access: None,
+            execution_policy: Some(insar_core::AssetExecutionPolicy {
+                authority: insar_core::AssetExecutionAuthority::ResolverAuthoritative,
+                policy_id: "asf.sentinel-1.burst.asset.v1".to_owned(),
+                collection_profile_id: None,
+            }),
+        };
+        let mut task = burst_worker_task(std::slice::from_ref(&item), &std::env::temp_dir());
+        task.task_id = task_id.to_owned();
+        DownloadWork { task, item }
+    }
+
+    #[test]
+    fn burst_prewarm_worker_guard_reclaims_inflight_workers_and_urls_on_panic_and_cancels_task_token(
+    ) {
+        let worker =
+            ProductionDownloadWorker::new(TransferOptions::default()).expect("production worker");
+        {
+            let mut guard = worker.burst_prewarm.state.lock().unwrap();
+            guard.pacing = Duration::from_millis(1);
+            guard.allow_loopback_for_test = true;
+            guard.test_panic_on_url_substring = Some("item-1.tiff".to_owned());
+        }
+        let url_a = format!("http://{}/item-1.tiff", "127.0.0.1:9");
+        let url_b = format!("http://{}/item-2.tiff", "127.0.0.1:9");
+        let queue = vec![
+            build_burst_prewarm_work_for_test("task-panic", "item-1", &url_a),
+            build_burst_prewarm_work_for_test("task-panic", "item-2", &url_b),
+        ];
+        worker.dispatch_burst_lookahead("task-panic", &queue);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (workers, inflight_len, seen_len) = {
+                let guard = worker
+                    .burst_prewarm
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.inflight_workers,
+                    guard.inflight_urls.len(),
+                    guard.seen_urls.len(),
+                )
+            };
+            if workers == 0 && inflight_len == 0 {
+                assert_eq!(seen_len, 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "panicked prewarm worker leaked inflight_workers={workers} or inflight_urls={inflight_len}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_tokens
+            .contains_key("task-panic"));
+        worker.cancel_task_lookahead("task-panic");
+        assert!(!worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .task_tokens
+            .contains_key("task-panic"));
+    }
+
+    #[test]
+    fn burst_prewarm_coordinator_basic_auth_and_urs_302_do_not_pollute_seen_urls_or_already_warm() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let redirect_to_urs = Arc::new(AtomicBool::new(true));
+        let burst_hits = Arc::new(AtomicUsize::new(0));
+        let saw_cookie = Arc::new(AtomicBool::new(false));
+        let leaked_basic = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let redirect_srv = Arc::clone(&redirect_to_urs);
+        let hits_srv = Arc::clone(&burst_hits);
+        let cookie_srv = Arc::clone(&saw_cookie);
+        let leaked_srv = Arc::clone(&leaked_basic);
+        let stop_srv = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                let req_line = &lines[0];
+                let mut out = reader.into_inner();
+                if req_line.starts_with("POST /token ") {
+                    let body = br#"{"access_token":"fixture-edl-token"}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = out.write_all(hdr.as_bytes());
+                    let _ = out.write_all(body);
+                } else if req_line.starts_with("GET /authorize ") {
+                    let _ = out.write_all(
+                        b"HTTP/1.1 200 OK\r\nSet-Cookie: asf-urs=fixture-session; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if req_line.starts_with("GET /burst-item.tiff ") {
+                    for h in &lines[1..] {
+                        let lower = h.to_ascii_lowercase();
+                        if lower.contains("cookie: asf-urs=fixture-session") {
+                            cookie_srv.store(true, Ordering::Release);
+                        }
+                        if lower.starts_with("authorization: basic") {
+                            leaked_srv.store(true, Ordering::Release);
+                        }
+                    }
+                    hits_srv.fetch_add(1, Ordering::AcqRel);
+                    if redirect_srv.load(Ordering::Acquire) {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: https://urs.earthdata.nasa.gov/oauth/authorize?splash=false&client_id=BO_n7nTIlMljdvU6kRRB3g&response_type=code&redirect_uri=https://auth.asf.alaska.edu/login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = out.flush();
+            }
+        });
+
+        let worker = ProductionDownloadWorker::new(TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(3),
+            chunk_size: 64 * 1024,
+            max_accepted_polls: 2,
+            accepted_poll_timeout: Duration::from_secs(2),
+        })
+        .expect("production worker");
+        let endpoints = crate::BurstAuthEndpoints::new(
+            format!("http://{addr}/token"),
+            format!("http://{addr}/authorize"),
+            format!("http://{addr}/"),
+        )
+        .expect("endpoints");
+        {
+            let mut guard = worker.burst_prewarm.state.lock().unwrap();
+            guard.pacing = Duration::from_millis(2);
+            guard.allow_loopback_for_test = true;
+            guard.test_burst_endpoints = Some(endpoints);
+            guard.test_auth_factory = Some(Arc::new(|| {
+                Some(TransferAuth::basic("fixture-user", "fixture-pass").unwrap())
+            }));
+        }
+
+        let item_url = format!("http://{addr}/burst-item.tiff");
+        let queue = vec![build_burst_prewarm_work_for_test(
+            "task-basic-urs",
+            "item-urs",
+            &item_url,
+        )];
+
+        // Pass 1: 302 -> URS login must NOT mark AlreadyWarm and must NOT insert into seen_urls.
+        worker.dispatch_burst_lookahead("task-basic-urs", &queue);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while burst_hits.load(Ordering::Acquire) < 1
+            || worker.burst_prewarm.state.lock().unwrap().inflight_workers > 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for URS 302 prewarm"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_cookie.load(Ordering::Acquire));
+        assert!(!leaked_basic.load(Ordering::Acquire));
+        {
+            let guard = worker.burst_prewarm.state.lock().unwrap();
+            assert_eq!(guard.stats.already_warm_count, 0);
+            assert_eq!(guard.stats.triggered_count, 0);
+            assert!(
+                !guard.seen_urls.contains(&item_url),
+                "302 -> URS must never pollute seen_urls"
+            );
+        }
+
+        // Pass 2: once session works (202 Accepted), the unpolluted URL is retried and marked warm/triggered.
+        redirect_to_urs.store(false, Ordering::Release);
+        worker.dispatch_burst_lookahead("task-basic-urs", &queue);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while worker.burst_prewarm_stats().triggered_count < 1 {
+            assert!(
+                Instant::now() < deadline2,
+                "timed out waiting for retry after AuthRequired"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker
+            .burst_prewarm
+            .state
+            .lock()
+            .unwrap()
+            .seen_urls
+            .contains(&item_url));
+
+        worker.cancel_task_lookahead("task-basic-urs");
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
     }
 }

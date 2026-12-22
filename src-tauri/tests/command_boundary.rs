@@ -254,3 +254,30 @@ fn external_urls_use_the_registered_native_os_opener() {
     assert!(shell.contains("mod external_url;"));
     assert!(shell.contains("commands::application_open_external_url"));
 }
+
+#[test]
+fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity() {
+    let raw_conf = include_str!("../tauri.conf.json");
+    let config: serde_json::Value =
+        serde_json::from_str(raw_conf).expect("tauri.conf.json must remain strict RFC 8259 JSON");
+    assert_eq!(config["productName"], "EOStage");
+    assert_eq!(config["identifier"], "org.eostage.desktop");
+    // Keep bundle.publisher unset so NSIS MANUFACTURER stays stable across v0.1.2+ upgrades
+    // (`Software\eostage\EOStage`) and avoids empty `_?=` uninstall directory arguments.
+    assert!(
+        config["bundle"].get("publisher").is_none(),
+        "bundle.publisher must stay aligned with identifier-derived manufacturer for upgrade continuity"
+    );
+    let nsis = &config["bundle"]["windows"]["nsis"];
+    assert_eq!(nsis["installMode"], "currentUser");
+    assert_eq!(nsis["displayLanguageSelector"], false);
+    assert_eq!(nsis["compression"], "lzma");
+    assert_eq!(nsis["installerHooks"], "windows/nsis-hooks.nsh");
+    let langs = nsis["languages"].as_array().expect("nsis.languages array");
+    assert!(langs.iter().any(|v| v.as_str() == Some("SimpChinese")));
+    assert!(langs.iter().any(|v| v.as_str() == Some("English")));
+
+    let hooks = include_str!("../windows/nsis-hooks.nsh");
+    assert!(hooks.contains("!macro NSIS_HOOK_PREINSTALL"));
+    assert!(hooks.contains("!macroend"));
+}

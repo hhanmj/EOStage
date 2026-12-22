@@ -13,6 +13,7 @@ import { useI18n } from "@/i18n";
 import { ModalOverlay } from "@/components/ui/ModalOverlay";
 import { StableButtonLabel } from "@/components/ui/button";
 import { openExternalUrl } from "@/lib/bridge";
+import type { AgentVerifiedWebSource } from "@/shell/api/agentStreamLogic";
 import {
   cleanCopyableMarkdown,
   splitInlineThink,
@@ -27,6 +28,7 @@ export interface AgentMarkdownRendererProps {
   className?: string;
   compact?: boolean;
   streaming?: boolean;
+  webSources?: readonly AgentVerifiedWebSource[];
 }
 
 type TableAlignment = "left" | "center" | "right";
@@ -49,7 +51,8 @@ type InlineNode =
   | { type: "math_block"; latex: string }
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
-  | { type: "link"; label: InlineNode[]; href: string };
+  | { type: "link"; label: InlineNode[]; href: string }
+  | { type: "citation_ref"; sourceId: string; rawLabel: string };
 
 const LATEX_SYMBOLS: Record<string, string> = {
   // Lowercase Greek
@@ -1321,7 +1324,7 @@ function parseInlineNodes(text: string): InlineNode[] {
       }
     }
 
-    // Safe Markdown link: [label](https://...)
+    // Safe Markdown link: [label](https://...) or inline citation badge [S1]
     if (text[i] === "[") {
       const closeBracket = text.indexOf("]", i + 1);
       if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
@@ -1339,6 +1342,18 @@ function parseInlineNodes(text: string): InlineNode[] {
             i = closeParen + 1;
             continue;
           }
+        }
+      } else if (closeBracket !== -1 && closeBracket - i <= 6) {
+        const inner = text.slice(i + 1, closeBracket).trim();
+        if (/^[Ss]\d{1,3}$/.test(inner)) {
+          flushPlain();
+          nodes.push({
+            type: "citation_ref",
+            sourceId: inner.toUpperCase(),
+            rawLabel: text.slice(i, closeBracket + 1),
+          });
+          i = closeBracket + 1;
+          continue;
         }
       }
     }
@@ -1380,7 +1395,11 @@ function parseInlineNodes(text: string): InlineNode[] {
   return nodes;
 }
 
-function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): React.ReactNode {
+function renderInlineNodes(
+  nodes: InlineNode[],
+  keyPrefix: string,
+  sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>
+): React.ReactNode {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
     switch (node.type) {
@@ -1405,13 +1424,13 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): React.ReactN
       case "bold":
         return (
           <strong key={key} className="font-semibold text-sp-text">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, sourceMap)}
           </strong>
         );
       case "italic":
         return (
           <em key={key} className="italic text-sp-text">
-            {renderInlineNodes(node.children, key)}
+            {renderInlineNodes(node.children, key, sourceMap)}
           </em>
         );
       case "link":
@@ -1429,9 +1448,31 @@ function renderInlineNodes(nodes: InlineNode[], keyPrefix: string): React.ReactN
             }}
             className="text-sp-accent underline underline-offset-2 hover:text-sp-accent-strong"
           >
-            {renderInlineNodes(node.label, key)}
+            {renderInlineNodes(node.label, key, sourceMap)}
           </a>
         );
+      case "citation_ref": {
+        const matched = sourceMap?.get(node.sourceId);
+        if (!matched) {
+          return <React.Fragment key={key}>{node.rawLabel}</React.Fragment>;
+        }
+        return (
+          <button
+            key={key}
+            type="button"
+            data-testid={`inline-web-citation-${matched.source_id}`}
+            title={`${matched.title || matched.domain} — ${matched.url}`}
+            onClick={() => {
+              if (/^https?:\/\//i.test(matched.url)) {
+                void openExternalUrl(matched.url);
+              }
+            }}
+            className="mx-0.5 inline-flex items-center rounded-full border border-sp-line bg-sp-surface-muted px-1.5 py-0 font-mono text-xs font-semibold text-sp-text-secondary hover:border-sp-accent hover:text-sp-text transition-colors cursor-pointer align-baseline"
+          >
+            {node.rawLabel}
+          </button>
+        );
+      }
     }
   });
 }
@@ -1605,12 +1646,14 @@ function MarkdownTableContent({
   rows,
   keyPrefix,
   relaxed = false,
+  sourceMap,
 }: {
   headers: string[];
   alignments: TableAlignment[];
   rows: string[][];
   keyPrefix: string;
   relaxed?: boolean;
+  sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
 }) {
   return (
     <table className={cn("w-full border-collapse", relaxed ? "text-sm" : "text-xs")}>
@@ -1628,7 +1671,7 @@ function MarkdownTableContent({
                   align === "left" && "text-left"
                 )}
               >
-                {renderInlineNodes(parseInlineNodes(header), `${keyPrefix}-th-${hIdx}`)}
+                {renderInlineNodes(parseInlineNodes(header), `${keyPrefix}-th-${hIdx}`, sourceMap)}
               </th>
             );
           })}
@@ -1657,7 +1700,7 @@ function MarkdownTableContent({
                     align === "left" && "text-left"
                   )}
                 >
-                  {renderInlineNodes(parseInlineNodes(cell), `${keyPrefix}-td-${rIdx}-${cIdx}`)}
+                  {renderInlineNodes(parseInlineNodes(cell), `${keyPrefix}-td-${rIdx}-${cIdx}`, sourceMap)}
                 </td>
               );
             })}
@@ -1673,11 +1716,13 @@ function MarkdownTableView({
   alignments,
   rows,
   keyPrefix,
+  sourceMap,
 }: {
   headers: string[];
   alignments: TableAlignment[];
   rows: string[][];
   keyPrefix: string;
+  sourceMap?: ReadonlyMap<string, AgentVerifiedWebSource>;
 }) {
   const [copiedMd, setCopiedMd] = useState(false);
   const [downloadedCsv, setDownloadedCsv] = useState(false);
@@ -1789,6 +1834,7 @@ function MarkdownTableView({
           alignments={alignments}
           rows={rows}
           keyPrefix={keyPrefix}
+          sourceMap={sourceMap}
         />
       </div>
       {expanded && (
@@ -1818,6 +1864,7 @@ function MarkdownTableView({
                 rows={rows}
                 keyPrefix={`${keyPrefix}-modal`}
                 relaxed
+                sourceMap={sourceMap}
               />
             </div>
           </div>
@@ -1832,8 +1879,19 @@ export function AgentMarkdownRenderer({
   className,
   compact = false,
   streaming = false,
+  webSources,
 }: AgentMarkdownRendererProps) {
   const { answerMarkdown } = splitInlineThink(content);
+  const sourceMap = React.useMemo(() => {
+    if (!webSources || webSources.length === 0) return undefined;
+    const map = new Map<string, AgentVerifiedWebSource>();
+    for (const src of webSources) {
+      if (src.source_id) {
+        map.set(src.source_id.toUpperCase(), src);
+      }
+    }
+    return map;
+  }, [webSources]);
 
   if (!answerMarkdown || answerMarkdown.trim().length === 0) {
     return null;
@@ -1856,7 +1914,7 @@ export function AgentMarkdownRenderer({
         const key = `md-b-${bIdx}`;
         switch (block.type) {
           case "heading": {
-            const children = renderInlineNodes(parseInlineNodes(block.text), key);
+            const children = renderInlineNodes(parseInlineNodes(block.text), key, sourceMap);
             if (block.level === 1) {
               return (
                 <h2 key={key} className="text-base font-semibold text-sp-text tracking-tight pt-1">
@@ -1892,7 +1950,7 @@ export function AgentMarkdownRenderer({
               >
                 {block.lines.map((ln, lIdx) => (
                   <div key={`${key}-q-${lIdx}`}>
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`)}
+                    {renderInlineNodes(parseInlineNodes(ln), `${key}-q-${lIdx}`, sourceMap)}
                   </div>
                 ))}
               </blockquote>
@@ -1903,7 +1961,7 @@ export function AgentMarkdownRenderer({
               <ul key={key} className="list-disc pl-5 space-y-1 m-0">
                 {block.items.map((item, iIdx) => (
                   <li key={`${key}-li-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`)}
+                    {renderInlineNodes(parseInlineNodes(item), `${key}-li-${iIdx}`, sourceMap)}
                   </li>
                 ))}
               </ul>
@@ -1914,7 +1972,7 @@ export function AgentMarkdownRenderer({
               <ol key={key} start={block.start} className="list-decimal pl-5 space-y-1 m-0">
                 {block.items.map((item, iIdx) => (
                   <li key={`${key}-oli-${iIdx}`} className="text-sp-text">
-                    {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`)}
+                    {renderInlineNodes(parseInlineNodes(item), `${key}-oli-${iIdx}`, sourceMap)}
                   </li>
                 ))}
               </ol>
@@ -1928,6 +1986,7 @@ export function AgentMarkdownRenderer({
                 alignments={block.alignments}
                 rows={block.rows}
                 keyPrefix={key}
+                sourceMap={sourceMap}
               />
             );
 
@@ -1940,7 +1999,7 @@ export function AgentMarkdownRenderer({
                 {block.lines.map((ln, lIdx) => (
                   <React.Fragment key={`${key}-p-${lIdx}`}>
                     {lIdx > 0 && "\n"}
-                    {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`)}
+                    {renderInlineNodes(parseInlineNodes(ln), `${key}-p-${lIdx}`, sourceMap)}
                   </React.Fragment>
                 ))}
                 {trailingCaretInParagraph && bIdx === blocks.length - 1 && (

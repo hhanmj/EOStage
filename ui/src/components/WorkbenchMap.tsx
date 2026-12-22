@@ -2082,7 +2082,7 @@ function WorkbenchMapComponent({
           try {
             for (const targetPath of gisPaths) {
               const inspected = await inspectLocalGisFile(targetPath, { renderPreview: true });
-              const pushed = pushLocalGisResultToMapLayer(inspected);
+              const pushed = pushLocalGisResultToMapLayer(inspected, mapWorkspaceId);
               if (!pushed.ok) {
                 errors.push(pushed.error);
               }
@@ -2500,10 +2500,14 @@ function WorkbenchMapComponent({
     if (!canEditAoi) setEditingVertices(false);
   }, [canEditAoi]);
   const effectiveGeodataOverlay = localGeodataRasterOverlay ?? geodataRasterOverlay ?? null;
+  const getWorkspaceGeeSnapshot = useCallback(
+    () => getGeeLayerStoreSnapshot(mapWorkspaceId),
+    [mapWorkspaceId],
+  );
   const geeLayerSnap = useSyncExternalStore(
     subscribeGeeLayerStore,
-    getGeeLayerStoreSnapshot,
-    getGeeLayerStoreSnapshot,
+    getWorkspaceGeeSnapshot,
+    getWorkspaceGeeSnapshot,
   );
   // PR2 unified WebGL scissor swipe + MapLibre GEE layers work in both 2D and 3D.
   const hasGlobeGeeConflict = false;
@@ -2566,14 +2570,14 @@ function WorkbenchMapComponent({
       };
     }
     return {
-      enabled: mapWorkspaceId === "manual",
+      enabled: true,
       layers,
       groupHidden: {
         overlay: !gisWorkspace.groupVisible.overlay,
         vector: !gisWorkspace.groupVisible.vector,
       },
     };
-  }, [gisWorkspace, gisRenderZIndexById, mapWorkspaceId]);
+  }, [gisWorkspace, gisRenderZIndexById]);
 
   const [gisFocusRequest, setGisFocusRequest] = useState<{ bbox: Bbox; nonce: number } | null>(null);
   const handleGisFocusBounds = useCallback((bbox: Bbox) => {
@@ -2642,31 +2646,31 @@ function WorkbenchMapComponent({
   ].filter((request): request is { bbox: Bbox; nonce: number } => request !== null));
 
   const handleGisToggleGeeLayer = useCallback((geeLayerId: string, visible: boolean) => {
-    updateGeeMapLayer(geeLayerId, { visible });
-  }, []);
+    updateGeeMapLayer(geeLayerId, { visible }, mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisOpacityGeeLayer = useCallback((geeLayerId: string, opacity: number) => {
-    updateGeeMapLayer(geeLayerId, { opacity });
-  }, []);
+    updateGeeMapLayer(geeLayerId, { opacity }, mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisPinGeeLayer = useCallback((geeLayerId: string, pinned: boolean) => {
-    updateGeeMapLayer(geeLayerId, { pinned });
-  }, []);
+    updateGeeMapLayer(geeLayerId, { pinned }, mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisRemoveGeeLayer = useCallback((geeLayerId: string) => {
-    removeGeeMapLayer(geeLayerId);
-  }, []);
+    removeGeeMapLayer(geeLayerId, mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisClearUnpinnedGeeLayers = useCallback(() => {
-    clearUnpinnedGeeMapLayers();
-  }, []);
+    clearUnpinnedGeeMapLayers(mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisSwipeGeeChange = useCallback((patch: {
     enabled: boolean;
     leftLayerId: string | null;
     rightLayerId: string | null;
     positionPct: number;
   }) => {
-    setGeeSwipeState(patch);
-  }, []);
+    setGeeSwipeState(patch, mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const handleGisZoomGeeBbox = useCallback((bbox: Bbox) => {
-    zoomToGeeBbox([bbox.west, bbox.south, bbox.east, bbox.north]);
-  }, []);
+    zoomToGeeBbox([bbox.west, bbox.south, bbox.east, bbox.north], mapWorkspaceId);
+  }, [mapWorkspaceId]);
   const renderedGeodataOverlayBbox = useMemo(() => {
     const rawBbox = effectiveGeodataOverlay?.bbox ?? null;
     if (!isValidBbox(rawBbox)) return null;
@@ -2782,11 +2786,9 @@ function WorkbenchMapComponent({
         });
       }
     }
-    // Strict Manual vs Agent isolation: cloud GEE layers stay in Manual Workbench,
-    // while local GIS overlays (local_raster / local_vector) remain available in Agent Map.
+    // Strict per-workspace isolation: `geeLayerSnap` is scoped by `mapWorkspaceId`
+    // (`"manual"` vs `"agent:${sessionId}"`), so each workspace renders only its own GEE/GIS layers.
     for (const geeLayer of geeLayerSnap.layers) {
-      const isLocalGis = geeLayer.sourceKind === "local_raster" || geeLayer.sourceKind === "local_vector";
-      if (mapWorkspaceId !== "manual" && !isLocalGis) continue;
       const isVector = Boolean(geeLayer.vectorGeoJson);
         inputs.push({
           id: `gee:${geeLayer.id}`,
@@ -3912,11 +3914,14 @@ function WorkbenchMapComponent({
         });
       } else if (layer.kind === "preview" && layer.source.bbox) {
         storeOverlayIds.add(layer.id);
+        const matchingPinned = pinnedPreviews?.find((entry) => `preview:${entry.identity}` === layer.id);
         images.push({
           id: layer.id,
           bbox: layer.source.bbox,
           url: layer.source.imageUrl ?? undefined,
           tileUrlTemplate: layer.source.tileUrlTemplate ?? undefined,
+          maxZoom: layer.source.tileUrlTemplate ? 15 : undefined,
+          attribution: matchingPinned?.tileLayer?.attribution,
           opacity: layer.opacity,
         });
       } else if (layer.kind === "dem_geodata" && layer.id === "geodata:active" && hasGeodataOverlayAvailable && effectiveGeodataOverlay?.bbox) {
@@ -3938,7 +3943,7 @@ function WorkbenchMapComponent({
         if (storeOverlayIds.has(storeId)) continue;
         if (!gisEffectiveVisible(storeId)) continue;
         images.push({
-          id: `preview-${entry.identity}`,
+          id: storeId,
           bbox: entry.bbox,
           url: entry.tileLayer ? null : entry.url,
           tileUrlTemplate: entry.tileLayer?.urlTemplate,
@@ -4402,6 +4407,13 @@ function WorkbenchMapComponent({
             setBaseTileRuntime((rt) => baseTileOnTileerror(rt));
           }
         }}
+        onImageOverlayError={(overlayId) => {
+          if (!onPinnedPreviewError || !pinnedPreviews?.length) return;
+          const matched = pinnedPreviews.find((entry) => `preview:${entry.identity}` === overlayId);
+          if (matched) {
+            onPinnedPreviewError(matched.sceneId);
+          }
+        }}
         terrainEnabled={terrainEnabled}
         placeLabelMode={effectivePlaceLabelMode}
         drawMode={editingVertices ? "edit" : drawMode}
@@ -4447,6 +4459,7 @@ function WorkbenchMapComponent({
 
       {!hasGlobeGeeConflict && (
       <GeeLayerStackHud
+        workspaceId={mapWorkspaceId}
         swipeLeftLayer={swipeLeftLayer}
         swipeRightLayer={swipeRightLayer}
         swipePosition={swipePosition}
@@ -5074,7 +5087,7 @@ function WorkbenchMapComponent({
         >
           <GisLayerManagerPanel
             workspaceId={mapWorkspaceId}
-            swipeSupported={mapWorkspaceId === "manual"}
+            swipeSupported={true}
             footerSummary={{
               basemapLabel: MAP_LAYERS[effectiveLayerKey]?.label ?? effectiveLayerKey,
               labelsLabel: t(

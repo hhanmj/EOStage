@@ -130,11 +130,12 @@ fn bhoonidhi_download_url(url: &Url) -> bool {
 impl ResolvedHostPolicy {
     pub(crate) fn allows_response_url(self, url: &Url) -> bool {
         #[cfg(test)]
-        if matches!(
-            self,
-            Self::LoopbackFixture | Self::EarthdataBurstLoopbackFixture
-        ) {
+        if matches!(self, Self::LoopbackFixture) {
             return loopback_fixture_url(url);
+        }
+        #[cfg(test)]
+        if matches!(self, Self::EarthdataBurstLoopbackFixture) {
+            return loopback_fixture_url(url) || loopback_s3_presigned_fixture_url(url);
         }
         if url.scheme() != "https"
             || !url.username().is_empty()
@@ -218,10 +219,11 @@ impl ResolvedHostPolicy {
     pub(crate) fn allows_redirect(self, _initial: &Url, candidate: &Url) -> bool {
         #[cfg(test)]
         if matches!(self, Self::EarthdataBurstLoopbackFixture) {
-            return self.allows_response_url(candidate)
+            let same_loopback_origin = loopback_fixture_url(candidate)
                 && _initial.scheme() == candidate.scheme()
                 && _initial.host_str() == candidate.host_str()
                 && _initial.port_or_known_default() == candidate.port_or_known_default();
+            return same_loopback_origin || loopback_s3_presigned_fixture_url(candidate);
         }
         self.allows_response_url(candidate)
     }
@@ -634,6 +636,25 @@ fn loopback_fixture_url(url: &Url) -> bool {
             .is_some_and(|host| host.is_loopback())
 }
 
+#[cfg(test)]
+fn loopback_s3_presigned_fixture_url(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url
+            .host_str()
+            .and_then(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            })
+            .is_some_and(|host| host.is_loopback())
+        && url
+            .query_pairs()
+            .any(|(k, v)| k == "X-Amz-Signature" && !v.is_empty())
+}
+
 impl fmt::Debug for SecretValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("[REDACTED]")
@@ -897,7 +918,7 @@ impl ResolvedAsset {
         self.apply_non_authorization_access(builder.bearer_auth(token))
     }
 
-    fn apply_non_authorization_access(
+    pub(crate) fn apply_non_authorization_access(
         &self,
         mut builder: reqwest::blocking::RequestBuilder,
     ) -> reqwest::blocking::RequestBuilder {

@@ -12,7 +12,11 @@ import {
   recordSubsetSizeEstimate,
 } from "../../lib/subsetSizeEstimateRegistry.ts";
 import { STALE_SPEED_IDLE_MS } from "../../shell/api/taskCardLogic.ts";
-import { DownloadTaskRow } from "./DownloadTaskRow";
+import {
+  DownloadTaskRow,
+  getDownloadTaskRowSceneCacheSnapshot,
+  resetDownloadTaskRowSceneCache,
+} from "./DownloadTaskRow";
 import { I18nProvider } from "../../i18n";
 import {
   clearTestDesktopShellBridge,
@@ -23,6 +27,7 @@ import { createBrowserFixtureDesktopShellBridge } from "../../lib/desktopShellBr
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
+  resetDownloadTaskRowSceneCache();
   setCurrentLocale("zh-CN");
 });
 
@@ -1772,4 +1777,412 @@ test("TaskDetailView uses effectiveTaskPage so rejected old page never overrides
     assert.ok(body.includes("网络实收4.0 MB") || body.includes("4.0 MB"), `expected newer 4.0 MB network bytes, got: ${body}`);
     assert.ok(body.includes("共 3") && body.includes("(3)"), `expected newer total count 3, got: ${body}`);
   });
+});
+
+test("DownloadTaskRow anti-flash scene cache: uncached initial expand shows lightweight loading (zero 暂无分景明细 flash), and collapse/re-expand + page switch render cached rows on frame 0 with silent background refresh", async () => {
+  let holdFetch = true;
+  let releaseFetch: (() => void) | null = null;
+  let scene0Bytes = 10 * 1024 * 1024;
+  let currentRev = 1;
+  let taskPageCalls = 0;
+
+  const makeScenePage = (rev: number, bytes0: number) => ({
+    task_id: "anti-flash-cache-task",
+    revision: rev,
+    page_index: 0,
+    page_size: 100,
+    total_count: 2,
+    source_total_bytes: 200 * 1024 * 1024,
+    network_bytes_received: bytes0,
+    items: [
+      {
+        ordinal: 0,
+        item: {
+          item_id: "af-item-0",
+          provider_id: "asf.catalog",
+          display_name: "S1A_IW_SLC_CACHE_SCENE_001",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { dataset: "SLC" },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: bytes0 >= 100 * 1024 * 1024 ? ("completed" as const) : ("active" as const),
+        bytes_completed: bytes0,
+        total_bytes: 100 * 1024 * 1024,
+        source_total_bytes: 100 * 1024 * 1024,
+        bytes_per_second: 5 * 1024 * 1024,
+        attempt: 1,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+      {
+        ordinal: 1,
+        item: {
+          item_id: "af-item-1",
+          provider_id: "asf.catalog",
+          display_name: "S1A_IW_SLC_CACHE_SCENE_002",
+          acquisition_datetime: null,
+          footprint_geojson: null,
+          metadata: { dataset: "SLC" },
+          payload: {},
+          asset_access: null,
+          execution_policy: null,
+        },
+        checked: true,
+        status: "queued" as const,
+        bytes_completed: 0,
+        total_bytes: 100 * 1024 * 1024,
+        source_total_bytes: 100 * 1024 * 1024,
+        bytes_per_second: 0,
+        attempt: 0,
+        destination: null,
+        failure: null,
+        finished_at: null,
+        retryable: false,
+        local_reuse: null,
+        orbit_recheck: null,
+      },
+    ],
+  });
+
+  const fixtureBridge = createBrowserFixtureDesktopShellBridge();
+  const sharedBridge = {
+    ...fixtureBridge,
+    kind: "tauri" as const,
+    application: {
+      ...fixtureBridge.application,
+      taskPage: async (req: { expected_revision?: number }) => {
+        taskPageCalls += 1;
+        if (holdFetch) {
+          await new Promise<void>((resolve) => {
+            releaseFetch = resolve;
+          });
+        }
+        return {
+          ok: true,
+          page: makeScenePage(req.expected_revision ?? currentRev, scene0Bytes),
+        };
+      },
+    } as never,
+  };
+  registerTestDesktopShellBridge(sharedBridge);
+
+  const baseTask: ApplicationTask = {
+    task_id: "anti-flash-cache-task",
+    revision: 1,
+    category: "scene_download",
+    name: "Sentinel-1 防闪烁缓存验证",
+    provider: "ASF",
+    dataset: "SLC",
+    status: "running",
+    done_bytes: scene0Bytes,
+    total_bytes: 200 * 1024 * 1024,
+    items_count: 2,
+    completed_items_count: 0,
+    failed_items_count: 0,
+    output_dir: "fixture-output",
+    card_summary: {
+      schema_version: 1,
+      single_scene_name: null,
+      is_nisar_subset: false,
+      nisar_bands: { values: [], total_unique_count: 0 },
+      nisar_bands_complete: false,
+      nisar_product_types: { values: [], total_unique_count: 0 },
+      nisar_product_types_complete: false,
+      is_burst_task: false,
+      nisar_frequencies: { values: [], total_unique_count: 0 },
+      nisar_polarizations: { values: [], total_unique_count: 0 },
+      orbit_directions: { values: [], total_unique_count: 0 },
+      relative_orbits: { values: [], total_unique_count: 0 },
+      nisar_subset: null,
+      sar_modes: { values: ["IW"], total_unique_count: 1 },
+      sar_subswaths: { values: [], total_unique_count: 0 },
+      sar_polarizations: { values: ["VV"], total_unique_count: 1 },
+      optical_platforms: { values: [], total_unique_count: 0 },
+      optical_bands: { values: [], total_unique_count: 0 },
+      optical_has_full_product: false,
+      optical_is_band_delivery: false,
+      dem_resolutions: { values: [], total_unique_count: 0 },
+      dem_vertical_datum: null,
+      dem_formats: { values: [], total_unique_count: 0 },
+      dem_deliverables: null,
+      atmo_variables: { values: [], total_unique_count: 0 },
+      atmo_utc_times: { values: [], total_unique_count: 0 },
+      atmo_formats: { values: [], total_unique_count: 0 },
+      atmo_date_count: 0,
+      stitch_outcome: null,
+    },
+  };
+
+  // 1. Cold mount + first expand while uncached: renders lightweight loading state, NEVER "暂无分景明细"
+  const view1 = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  assert.equal(taskPageCalls, 0);
+  fireEvent.click(view1.getByRole("button", { name: /展开分景|展开/ }));
+  assert.ok(view1.queryByTestId("scene-page-initial-loading") !== null);
+  assert.equal(view1.queryByText("暂无分景明细"), null);
+  await waitFor(() => {
+    assert.equal(taskPageCalls, 1);
+  });
+
+  await act(async () => {
+    holdFetch = false;
+    releaseFetch?.();
+  });
+  await waitFor(() => {
+    const text = view1.container.textContent ?? "";
+    assert.ok(text.includes("S1A_IW_SLC_CACHE_SCENE_001"));
+    assert.ok(text.includes("S1A_IW_SLC_CACHE_SCENE_002"));
+    assert.ok(text.includes("10.0 MB / 100.0 MB"));
+  });
+  assert.equal(getDownloadTaskRowSceneCacheSnapshot("anti-flash-cache-task")?.items.length, 2);
+
+  // 2. Collapse -> advance telemetry at same revision -> hold refresh -> re-expand:
+  //    frame 0 synchronously renders cached 10.0 MB rows (0 flash, 0 "暂无分景明细"), then silently updates to 55.0 MB.
+  fireEvent.click(view1.getByRole("button", { name: /收起分景|收起/ }));
+  assert.equal((view1.container.textContent ?? "").includes("S1A_IW_SLC_CACHE_SCENE_001"), false);
+
+  holdFetch = true;
+  releaseFetch = null;
+  scene0Bytes = 55 * 1024 * 1024;
+  fireEvent.click(view1.getByRole("button", { name: /展开分景|展开/ }));
+
+  // Synchronous frame-0 assertion before pending taskPage resolves:
+  assert.ok((view1.container.textContent ?? "").includes("S1A_IW_SLC_CACHE_SCENE_001"));
+  assert.ok((view1.container.textContent ?? "").includes("S1A_IW_SLC_CACHE_SCENE_002"));
+  assert.ok((view1.container.textContent ?? "").includes("10.0 MB / 100.0 MB"));
+  assert.equal(view1.queryByText("暂无分景明细"), null);
+  assert.equal(view1.queryByTestId("scene-page-initial-loading"), null);
+
+  await waitFor(() => {
+    assert.ok(releaseFetch !== null);
+  });
+  await act(async () => {
+    holdFetch = false;
+    releaseFetch?.();
+  });
+  await waitFor(() => {
+    assert.ok((view1.container.textContent ?? "").includes("55.0 MB / 100.0 MB"));
+  });
+
+  // 3. Simulate switching pages (unmount Download Center -> revision advances to 2 & 100.0 MB -> remount -> expand):
+  //    frame 0 renders cached 55.0 MB rows synchronously, then silently refreshes to 100.0 MB completed!
+  view1.unmount();
+  holdFetch = true;
+  releaseFetch = null;
+  currentRev = 2;
+  scene0Bytes = 100 * 1024 * 1024;
+
+  const view2 = render(
+    <I18nProvider>
+      <DownloadTaskRow task={{ ...baseTask, revision: 2, done_bytes: scene0Bytes, completed_items_count: 1 }} />
+    </I18nProvider>,
+  );
+  fireEvent.click(view2.getByRole("button", { name: /展开分景|展开/ }));
+
+  // Synchronous frame-0 assertion on remounted card:
+  assert.ok((view2.container.textContent ?? "").includes("S1A_IW_SLC_CACHE_SCENE_001"));
+  assert.ok((view2.container.textContent ?? "").includes("55.0 MB / 100.0 MB"));
+  assert.equal(view2.queryByText("暂无分景明细"), null);
+  assert.equal(view2.queryByTestId("scene-page-initial-loading"), null);
+
+  await waitFor(() => {
+    assert.ok(releaseFetch !== null);
+  });
+  await act(async () => {
+    holdFetch = false;
+    releaseFetch?.();
+  });
+  await waitFor(() => {
+    assert.ok((view2.container.textContent ?? "").includes("100.0 MB"));
+    assert.ok((view2.container.textContent ?? "").includes("已完成"));
+  });
+  view2.unmount();
+
+  // 4. Bridge/profile isolation: registering a distinct bridge scope must NOT leak cached scene items,
+  //    and once an uncached empty page genuinely settles with 0 items, it renders "暂无分景明细".
+  let releaseEmptyFetch: (() => void) | null = null;
+  const isolatedBridge = createBrowserFixtureDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...isolatedBridge,
+    kind: "tauri",
+    application: {
+      ...isolatedBridge.application,
+      taskPage: async (req: { expected_revision?: number }) => {
+        await new Promise<void>((resolve) => {
+          releaseEmptyFetch = resolve;
+        });
+        return {
+          ok: true,
+          page: {
+            task_id: "anti-flash-cache-task",
+            revision: req.expected_revision ?? 1,
+            page_index: 0,
+            page_size: 100,
+            total_count: 0,
+            source_total_bytes: 0,
+            network_bytes_received: 0,
+            items: [],
+          },
+        };
+      },
+    } as never,
+  });
+  assert.equal(getDownloadTaskRowSceneCacheSnapshot("anti-flash-cache-task"), null);
+  const isolatedView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={baseTask} />
+    </I18nProvider>,
+  );
+  fireEvent.click(isolatedView.getByRole("button", { name: /展开分景|展开/ }));
+  assert.equal((isolatedView.container.textContent ?? "").includes("S1A_IW_SLC_CACHE_SCENE_001"), false);
+  assert.ok(isolatedView.queryByTestId("scene-page-initial-loading") !== null);
+  assert.equal(isolatedView.queryByText("暂无分景明细"), null);
+
+  await waitFor(() => {
+    assert.ok(releaseEmptyFetch !== null);
+  });
+  await act(async () => {
+    releaseEmptyFetch?.();
+  });
+  await waitFor(() => {
+    assert.equal(isolatedView.queryByTestId("scene-page-initial-loading"), null);
+    assert.ok(isolatedView.queryByText("暂无分景明细") !== null);
+  });
+});
+
+test("DownloadTaskRow renders real total size instead of 总量未知 for running multi-scene ASF SLC-BURST tasks with unmeasured XML sidecars, while NISAR pre-plan subset keeps planning copy", () => {
+  const burstTask: ApplicationTask = {
+    task_id: "burst-612-live-card",
+    revision: 2,
+    category: "scene_download",
+    name: "Sentinel-1 · Burst L1 · 612 景",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    status: "running",
+    done_bytes: 949_591_244, // 905.6 MB
+    total_bytes: null,
+    source_total_bytes: 87_617_332_838, // 81.6 GB
+    bytes_per_second: 52_428_800,
+    speed_formatted: "50.0 MB/s",
+    items_count: 1224,
+    items_unit: "files",
+    completed_items_count: 12,
+    scene_items: [
+      {
+        item_id: "ASF::SLC-BURST::S1_001::ASSET::tiff",
+        scene_id: "S1_001_IW2_VV.tiff",
+        status: "completed",
+        done_bytes: 158_230_118,
+        total_bytes: 158_230_118,
+        source_total_bytes: 158_230_118,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_001::ASSET::xml",
+        scene_id: "S1_001_IW2_VV.xml",
+        status: "queued",
+        done_bytes: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_002::ASSET::tiff",
+        scene_id: "S1_002_IW2_VV.tiff",
+        status: "running",
+        done_bytes: 75_000_000,
+        total_bytes: 158_230_118,
+        source_total_bytes: 158_230_118,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_002::ASSET::xml",
+        scene_id: "S1_002_IW2_VV.xml",
+        status: "queued",
+        done_bytes: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        is_burst_asset: true,
+      },
+    ],
+    card_summary: {
+      schema_version: 1,
+      is_burst_task: true,
+      burst_logical_count: 612,
+      burst_completed_count: 6,
+      single_scene_name: null,
+      nisar_band: null,
+      nisar_product_types: { values: [], total_unique_count: 0 },
+      nisar_polarizations: { values: [], total_unique_count: 0 },
+      nisar_frequencies: { values: [], total_unique_count: 0 },
+      nisar_orbit_pass: null,
+      nisar_track_frame: null,
+      nisar_is_subset: false,
+      subset_mode: null,
+      subset_bbox: null,
+      stitch_mode: null,
+      stitch_outcome: null,
+      dem_output_datum: null,
+      dem_output_format: null,
+    },
+  };
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={burstTask} />
+    </I18nProvider>,
+  );
+  const burstCardText = burstView.container.textContent ?? "";
+  assert.equal(
+    burstCardText.includes("总量未知"),
+    false,
+    `Running Burst card must not render 总量未知: ${burstCardText}`,
+  );
+  assert.ok(
+    burstCardText.includes("905.6 MB / 81.6 GB"),
+    `Expected running Burst card to render 905.6 MB / 81.6 GB, got: ${burstCardText}`,
+  );
+  burstView.unmount();
+
+  const nisarPrePlanTask: ApplicationTask = {
+    task_id: "nisar-subset-preplan-card",
+    revision: 1,
+    category: "scene_download",
+    name: "NISAR L-SAR GCOV 在线裁剪",
+    provider: "ASF",
+    source_provider_id: "asf.nisar",
+    task_type: "nisar_subset",
+    dataset: "nisar_hdf5_subset",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    items_count: 1,
+    completed_items_count: 0,
+    scene_ids: ["NISAR_L2_PR_GCOV_001_077_A_012_2005_DHDH_A_20261020T010203.h5"],
+  };
+  const nisarView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={nisarPrePlanTask} />
+    </I18nProvider>,
+  );
+  const nisarText = nisarView.container.textContent ?? "";
+  assert.equal(
+    nisarText.includes("35.4 GB"),
+    false,
+    `NISAR pre-plan subset card must never leak full-scene source_total_bytes: ${nisarText}`,
+  );
+  nisarView.unmount();
 });

@@ -1692,6 +1692,45 @@ impl UnifiedApplication for DesktopGeeAgentService {
         };
         Some(Ok(trace_safe))
     }
+
+    fn application_call_extension_tool_cancellable(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Result<Value, ErrorClass>> {
+        if cancel_flag.load(std::sync::atomic::Ordering::Acquire) {
+            return Some(Ok(json!({
+                "ok": false,
+                "tool_id": tool_id,
+                "error": "AGENT_TOOL_CANCELLED",
+                "code": "AGENT_TOOL_CANCELLED",
+                "message_zh": "当前工具执行已取消。",
+            })));
+        }
+        if tool_id == "open_geodata_query" {
+            let Some(app_data_dir) = self.inner.data_root() else {
+                return Some(Err(ErrorClass::Internal));
+            };
+            if !is_plugin_active(Some(&app_data_dir), "eostage-open-geodata-plugin") {
+                return Some(Ok(json!({
+                    "ok": false,
+                    "tool_id": tool_id,
+                    "error": "AGENT_PLUGIN_DISABLED",
+                    "message": "开放地学直连检索模块尚未安装或已停用，请在「插件与技能 -> 功能模块」中安装并启用 eostage-open-geodata-plugin 后重试。",
+                })));
+            }
+            return Some(Ok(self.execute_open_geodata_query_extension_with_cancel(
+                &app_data_dir,
+                input,
+                Some(std::sync::Arc::clone(cancel_flag)),
+            )));
+        }
+        crate::geodata_tools::with_geodata_cancel_scope(
+            Some(std::sync::Arc::clone(cancel_flag)),
+            || self.application_call_extension_tool(tool_id, input),
+        )
+    }
 }
 
 const BUILTIN_SKILLS_MANIFEST_JSON: &str = include_str!("../../ui/public/skills/manifest.json");
@@ -3762,6 +3801,15 @@ impl DesktopGeeAgentService {
     }
 
     fn execute_open_geodata_query_extension(&self, app_data_dir: &Path, input: &Value) -> Value {
+        self.execute_open_geodata_query_extension_with_cancel(app_data_dir, input, None)
+    }
+
+    fn execute_open_geodata_query_extension_with_cancel(
+        &self,
+        app_data_dir: &Path,
+        input: &Value,
+        cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Value {
         let mut req: crate::geodata_tools::OpenGeodataQueryRequest =
             match serde_json::from_value(input.clone()) {
                 Ok(parsed) => parsed,
@@ -3879,7 +3927,11 @@ impl DesktopGeeAgentService {
             }
         }
         let started = std::time::Instant::now();
-        match crate::geodata_tools::execute_open_geodata_query(app_data_dir, &req) {
+        match crate::geodata_tools::execute_open_geodata_query_with_cancel(
+            app_data_dir,
+            &req,
+            cancel_flag,
+        ) {
             Ok(mut val) => {
                 if wants_download {
                     crate::geodata_tools::maybe_record_geodata_download_task_on_service(
@@ -5947,7 +5999,9 @@ impl DesktopModels {
                 }
             }
         }
-        let client = model_client(&self.application, timeout)?;
+        let watchdog = timeout.min(Duration::from_secs(180));
+        let client =
+            model_client(&self.application, timeout)?.with_stream_watchdogs(watchdog, watchdog);
         if let Ok(mut guard) = self.client_cache.lock() {
             *guard = Some((key.0, key.1, key.2, client.clone()));
         }

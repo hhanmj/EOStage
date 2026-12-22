@@ -842,6 +842,87 @@ impl TaskStore {
         })
     }
 
+    /// Open a dedicated SQLite WAL read-only connection to an already-migrated
+    /// live Store file so concurrent UI read queries (`task_overview`,
+    /// `resolve_task_output_directory`, task/event/history pages) never block
+    /// on the single writer mutex during active transfers.
+    pub fn open_wal_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+            Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+                return Err(StoreError::Empty)
+            }
+            Ok(_) => return Err(StoreError::Missing),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StoreError::Missing)
+            }
+            Err(error) => return Err(StoreError::Filesystem(error)),
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "query_only", "ON")
+                .map_err(StoreError::from)
+        })?;
+        retry_while_busy(|| {
+            connection
+                .pragma_update(None, "foreign_keys", "ON")
+                .map_err(StoreError::from)
+        })?;
+        let current_version: i64 = retry_while_busy(|| {
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(StoreError::from)
+        })?;
+        if current_version != STORE_SCHEMA_VERSION {
+            return Err(StoreError::invalid(
+                "WAL read-only connection requires the active Store schema version",
+            ));
+        }
+        Ok(Self {
+            connection,
+            read_only: true,
+            seal_read_batch_cursor: std::sync::Mutex::new(0),
+            seal_blob_decode_count: std::sync::Mutex::new(0),
+            snapshot_header_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            snapshot_parse_count: std::sync::Mutex::new(0),
+        })
+    }
+
+    /// Attempt to open a companion WAL read-only `TaskStore` targeting the same
+    /// on-disk SQLite file as `self`. Returns `None` for `:memory:` stores,
+    /// verification-only read-only handles (which forbid `-wal`/`-shm`
+    /// sidecars), or non-WAL journals so callers cleanly fall back to the
+    /// primary handle.
+    pub fn try_open_wal_reader(&self) -> Option<Self> {
+        if self.read_only {
+            return None;
+        }
+        let raw_path = self.connection.path()?;
+        if raw_path.is_empty()
+            || raw_path == ":memory:"
+            || raw_path.starts_with("file::memory:")
+            || raw_path.contains("mode=memory")
+        {
+            return None;
+        }
+        let journal_mode: String = retry_while_busy(|| {
+            self.connection
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .map_err(StoreError::from)
+        })
+        .ok()?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return None;
+        }
+        Self::open_wal_read_only(Path::new(raw_path)).ok()
+    }
+
     fn open_internal(path: &Path, allow_create: bool) -> Result<Self, StoreError> {
         if !allow_create {
             match fs::metadata(path) {
@@ -981,6 +1062,55 @@ impl TaskStore {
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         Ok(names)
+    }
+
+    /// Whether the underlying SQLite connection is currently in autocommit mode
+    /// (i.e. no explicit transaction is open on this connection).
+    pub fn is_autocommit(&self) -> bool {
+        self.connection.is_autocommit()
+    }
+
+    /// Execute `operation` inside a single SQLite `BEGIN DEFERRED` snapshot so
+    /// multi-query read projections (such as `task_overview` combining active
+    /// queue, archived history, failure summaries, and pause reasons) observe
+    /// one atomic point-in-time WAL read mark. An RAII drop guard rolls back any
+    /// unfinished transaction on error or unwind so a WAL read mark can never
+    /// leak open.
+    pub fn with_read_transaction<T>(
+        &self,
+        operation: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        if !self.connection.is_autocommit() {
+            return operation(self);
+        }
+        struct ReadTransactionGuard<'a> {
+            connection: &'a Connection,
+            finished: bool,
+        }
+        impl Drop for ReadTransactionGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished && !self.connection.is_autocommit() {
+                    let _ = self.connection.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(StoreError::from)
+        })?;
+        let mut guard = ReadTransactionGuard {
+            connection: &self.connection,
+            finished: false,
+        };
+        let output = operation(self)?;
+        retry_while_busy(|| {
+            self.connection
+                .execute_batch("COMMIT")
+                .map_err(StoreError::from)
+        })?;
+        guard.finished = true;
+        Ok(output)
     }
 }
 

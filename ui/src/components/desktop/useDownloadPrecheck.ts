@@ -79,17 +79,17 @@ export function useDownloadPrecheck({
       setPrecheckLoading(false);
       return;
     }
-    const checkItems = buildCheckItems(activeConfirmIds);
-    if (!activeConfirmBatchId && !activeConfirmAllMatching && checkItems.length === 0) {
-      lastCheckedTargetDirRef.current = effectiveDir;
-      setPrecheckResult(null);
-      setPrecheckLoading(false);
-      return;
-    }
     setPrecheckResult(null);
     setPrecheckLoading(true);
     const runScan = () => {
       if (cancelled || gen !== genRef.current) return;
+      const checkItems = buildCheckItems(activeConfirmIds);
+      if (!activeConfirmBatchId && !activeConfirmAllMatching && checkItems.length === 0) {
+        lastCheckedTargetDirRef.current = effectiveDir;
+        setPrecheckResult(null);
+        setPrecheckLoading(false);
+        return;
+      }
       lastCheckedTargetDirRef.current = effectiveDir;
       checkExisting(checkItems, effectiveDir, {
         searchBatchId: activeConfirmBatchId,
@@ -111,6 +111,16 @@ export function useDownloadPrecheck({
     };
     const isInitialPrefillScan = triggerChanged || effectiveDir === activeConfirmPrefill.trim();
     if (isInitialPrefillScan) {
+      // For large 100+ scene batches, yield one task turn so the confirmation
+      // dialog paints immediately with its lightweight precheck spinner before
+      // constructing and serializing hundreds of precheck items.
+      if (activeConfirmIds.length >= 100 || activeConfirmAllMatching) {
+        const yieldTimer = setTimeout(runScan, 0);
+        return () => {
+          cancelled = true;
+          clearTimeout(yieldTimer);
+        };
+      }
       runScan();
       return () => {
         cancelled = true;

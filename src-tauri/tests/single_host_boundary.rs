@@ -661,7 +661,10 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
         commands,
         "application_create_task_from_workbench"
     ));
-    assert!(commands.contains("pub fn application_append_task_from_workbench"));
+    assert!(contains_typed_command(
+        commands,
+        "application_append_task_from_workbench"
+    ));
     assert!(!commands.contains("pub fn application_download_snapshot"));
     assert!(!commands.contains("pub fn application_service_restore"));
 
@@ -715,10 +718,7 @@ fn bounded_restore_and_page_commands_are_thin_typed_adapters() {
         "application_resume_nisar_subset_task",
         "application_start_newly_confirmed_task",
     ] {
-        let start = commands
-            .find(&format!("pub fn {command}"))
-            .expect("batch NISAR command adapter exists");
-        let body = &commands[start..commands[start..].find("\n}").unwrap() + start + 2];
+        let body = command_block(commands, command);
         assert!(body.contains("validate_application_window(&window)?"));
         assert!(body.contains("map_err(application_error)"));
         assert!(!body.contains("url"));
@@ -741,11 +741,7 @@ fn dem_command_carries_exact_aoi_identity_and_derives_windows_in_application_ser
     let commands = include_str!("../src/commands.rs");
     let application = include_str!("../src/application.rs");
 
-    let command_start = commands
-        .find("pub fn application_create_standalone_dem_task")
-        .expect("standalone DEM command exists");
-    let command = &commands
-        [command_start..commands[command_start..].find("\n}").unwrap() + command_start + 2];
+    let command = command_block(commands, "application_create_standalone_dem_task");
     assert!(command.contains("StandaloneDemAoiTaskRequest"));
     assert!(!command.contains("StandaloneDemTaskRequest"));
     assert!(application.contains("self.service.create_standalone_dem_aoi_task(request)"));
@@ -1048,4 +1044,61 @@ fn agent_commands_stay_off_the_window_thread_and_never_return_model_keys() {
         !agent.contains("reveal"),
         "a model key is never read back to the UI"
     );
+}
+
+#[test]
+fn download_and_task_commands_stay_off_the_window_thread() {
+    let commands = include_str!("../src/commands.rs");
+    for command in [
+        "application_open_download_task_output",
+        "application_plan_dem_task",
+        "application_create_dem_task",
+        "application_handoff_dem_conversion",
+        "application_resolve_dem_conversion_source",
+        "application_set_dem_source_identity",
+        "application_create_standalone_dem_task",
+        "application_import_scenes",
+        "application_match_orbits_directory",
+        "application_create_companion_orbit_task",
+        "application_create_orbit_task",
+        "application_create_standalone_orbit_task",
+        "application_create_nisar_remote_subset_task",
+        "application_prepare_nisar_subset_intent_v2",
+        "application_confirm_nisar_subset_task_v2",
+        "application_preflight_nisar_subset_batch_v2",
+        "application_prepare_nisar_subset_batch_v2",
+        "application_confirm_nisar_subset_batch_task_v2",
+        "application_append_nisar_subset_batch_task_v2",
+        "application_read_nisar_subset_append_context_v2",
+        "application_preflight_nisar_subset_append_v2",
+        "application_create_nisar_subset_successor_task_v2",
+        "application_read_nisar_archived_recovery_context_v2",
+        "application_create_nisar_archived_recovery_v2",
+        "application_resume_nisar_subset_task",
+        "application_start_newly_confirmed_task",
+        "application_append_download_task",
+        "application_append_task_from_workbench",
+        "application_append_task_from_source_batch",
+        "application_create_task_from_historical_source_batch",
+        "application_create_burst_asset_task",
+        "application_plan_s1_burst_safe",
+        "application_append_burst_asset_task",
+        "application_create_historical_burst_asset_task",
+        "application_update_download_task_view",
+        "application_archive_download_task",
+    ] {
+        let body = command_block(commands, command);
+        assert!(
+            body.starts_with(&format!("pub async fn {command}")),
+            "{command} must not block the main window thread"
+        );
+        assert!(
+            body.contains("validate_application_window(&window)?"),
+            "{command} must validate window authority"
+        );
+        assert!(
+            body.contains("tauri::async_runtime::spawn_blocking(move ||"),
+            "{command} must execute blocking store/fs/opener work on blocking pool"
+        );
+    }
 }

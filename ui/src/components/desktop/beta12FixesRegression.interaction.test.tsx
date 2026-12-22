@@ -84,11 +84,12 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
     clearTestDesktopShellBridge();
   });
 
-  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.2、0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
-    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 3);
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.2");
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.1");
-    assert.equal(RELEASE_CHANGELOG_ENTRIES[2].version, "0.1.0-beta.1");
+  await suite.test("#1 releaseChangelog 仅包含真实的 0.1.3、0.1.2、0.1.1 与 0.1.0-beta.1 版本说明，且按 问题修复 -> 新功能 -> 体验优化 渲染中英文分类", () => {
+    assert.equal(RELEASE_CHANGELOG_ENTRIES.length, 4);
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[0].version, "0.1.3");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[1].version, "0.1.2");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[2].version, "0.1.1");
+    assert.equal(RELEASE_CHANGELOG_ENTRIES[3].version, "0.1.0-beta.1");
     assert.deepEqual(RELEASE_CHANGELOG_CATEGORY_ORDER, ["fixes", "features", "improvements"]);
     assert.equal(
       RELEASE_CHANGELOG_ENTRIES.some(
@@ -118,14 +119,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       );
       const zhList = zhView.getByTestId("notification-changelog-list");
       const zhSections = Array.from(
-        zhView.getByTestId("changelog-sections-0.1.2").children,
+        zhView.getByTestId("changelog-sections-0.1.3").children,
       ) as HTMLElement[];
       assert.deepEqual(
         zhSections.map((el) => el.getAttribute("data-testid")),
         [
-          "changelog-section-0.1.2-fixes",
-          "changelog-section-0.1.2-features",
-          "changelog-section-0.1.2-improvements",
+          "changelog-section-0.1.3-fixes",
+          "changelog-section-0.1.3-features",
+          "changelog-section-0.1.3-improvements",
         ],
       );
       const zhText = zhList.textContent || "";
@@ -145,7 +146,8 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.equal(zhText.includes("0.1.1-beta.1"), false);
       assert.equal(zhText.includes("免费模型"), false);
       assert.equal(zhText.includes("HyP3"), false);
-      // Previous 0.1.1 entry and legacy 0.1.0-beta.1 flat highlights still render cleanly
+      // Previous 0.1.2 and 0.1.1 entries and legacy 0.1.0-beta.1 flat highlights still render cleanly
+      assert.ok(zhView.getByTestId("changelog-sections-0.1.2"));
       assert.ok(zhView.getByTestId("changelog-sections-0.1.1"));
       const legacyCardZh = zhView.getByTestId("changelog-entry-0.1.0-beta.1");
       assert.ok(legacyCardZh.textContent?.includes("EOStage Beta 功能概览"));
@@ -165,14 +167,14 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       );
       const enList = enView.getByTestId("notification-changelog-list");
       const enSections = Array.from(
-        enView.getByTestId("changelog-sections-0.1.2").children,
+        enView.getByTestId("changelog-sections-0.1.3").children,
       ) as HTMLElement[];
       assert.deepEqual(
         enSections.map((el) => el.getAttribute("data-testid")),
         [
-          "changelog-section-0.1.2-fixes",
-          "changelog-section-0.1.2-features",
-          "changelog-section-0.1.2-improvements",
+          "changelog-section-0.1.3-fixes",
+          "changelog-section-0.1.3-features",
+          "changelog-section-0.1.3-improvements",
         ],
       );
       const enText = enList.textContent || "";
@@ -191,6 +193,7 @@ test("Beta 0.1.0-beta.1 regression fixes (#1, #3, #4, #5, #6, #7, #10, #11)", as
       assert.equal(enText.includes("0.1.1-beta.1"), false);
       assert.equal(enText.includes("free model"), false);
       assert.equal(enText.includes("HyP3"), false);
+      assert.ok(enView.getByTestId("changelog-sections-0.1.2"));
       assert.ok(enView.getByTestId("changelog-sections-0.1.1"));
       const legacyCardEn = enView.getByTestId("changelog-entry-0.1.0-beta.1");
       assert.ok(legacyCardEn.textContent?.includes("v0.1.0-beta.1"));

@@ -301,11 +301,21 @@ export function DownloadDestinationConfirmation({
     draft,
     beginDownloadDestinationConfirmation,
   );
+  const computeDraftIdentity = (target: DownloadAcquisitionDraft): string => {
+    let hash = 2166136261;
+    for (const id of target.selectedProductIds) {
+      for (let i = 0; i < id.length; i += 1) {
+        hash ^= id.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+    }
+    return `${target.sourceBatchId}:${target.sourceBatchRevision}:${target.selectionScope}:${target.selectedProductIds.length}:${hash >>> 0}`;
+  };
   const userEditedOutputRootRef = useRef(false);
   const prevDraftPrefillRef = useRef(draft.destinationPrefill);
-  const prevDraftIdentityRef = useRef(draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(","));
+  const prevDraftIdentityRef = useRef(computeDraftIdentity(draft));
   useEffect(() => {
-    const nextIdentity = draft.sourceBatchId + ":" + String(draft.sourceBatchRevision) + ":" + draft.selectedProductIds.join(",");
+    const nextIdentity = computeDraftIdentity(draft);
     if (prevDraftIdentityRef.current !== nextIdentity) {
       prevDraftIdentityRef.current = nextIdentity;
       userEditedOutputRootRef.current = false;
@@ -326,7 +336,18 @@ export function DownloadDestinationConfirmation({
       dispatch({ type: "output_root_changed", outputRoot: draft.destinationPrefill });
       onOutputRootChange?.(draft.destinationPrefill);
     }
-  }, [draft.destinationPrefill, draft.sourceBatchId, draft.sourceBatchRevision, draft.selectedProductIds, state.status, onOutputRootChange]);
+  }, [draft, state.status, onOutputRootChange]);
+  useEffect(() => {
+    if (
+      draft.selectionScope === "all_matching" &&
+      draft.allMatchPreview &&
+      state.status !== "idle" &&
+      state.status !== "submitting" &&
+      (state.draft.allMatchPreviewLoading || state.draft.allMatchPreview !== draft.allMatchPreview)
+    ) {
+      dispatch({ type: "all_match_preview_resolved", preview: draft.allMatchPreview });
+    }
+  }, [draft.selectionScope, draft.allMatchPreview, state]);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const submittingRef = useRef(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -359,12 +380,18 @@ export function DownloadDestinationConfirmation({
     }
     return effSelectedScenes;
   }, [reconstructSafe, s1EsdAutoCompletion, effSelectedScenes]);
+  const activeDraftForDisplay = state.status !== "idle" ? state.draft : draft;
+  const allMatchPreviewLoading =
+    activeDraftForDisplay.selectionScope === "all_matching" &&
+    Boolean(activeDraftForDisplay.allMatchPreviewLoading);
+  const activeAllMatchPreview = activeDraftForDisplay.allMatchPreview ?? draft.allMatchPreview ?? null;
   const effectiveProductCount = useMemo(() => {
+    const baseCount = activeDraftForDisplay.selectedProductCount;
     if (reconstructSafe && s1EsdAutoCompletion.autoCompletedProductIds.length > 0) {
-      return draft.selectedProductCount + s1EsdAutoCompletion.autoCompletedProductIds.length;
+      return baseCount + s1EsdAutoCompletion.autoCompletedProductIds.length;
     }
-    return draft.selectedProductCount;
-  }, [reconstructSafe, s1EsdAutoCompletion.autoCompletedProductIds.length, draft.selectedProductCount]);
+    return baseCount;
+  }, [reconstructSafe, s1EsdAutoCompletion.autoCompletedProductIds.length, activeDraftForDisplay.selectedProductCount]);
 
   useEffect(() => {
     if (!showS1SafeReconstructToggle || !reconstructSafe) {
@@ -670,6 +697,7 @@ export function DownloadDestinationConfirmation({
 
   const confirmDisabled =
     busy ||
+    allMatchPreviewLoading ||
     !state.outputRoot.trim() ||
     landsatDeliveryUnavailable ||
     sentinel2DeliveryUnavailable ||
@@ -844,36 +872,45 @@ export function DownloadDestinationConfirmation({
             </span>
           </div>
           <div><span className="text-muted-foreground">{t("panels.downloadDestination.concurrency")}</span>{draft.concurrency}</div>
-          {draft.selectionScope === "all_matching" && draft.allMatchPreview && (
+          {activeDraftForDisplay.selectionScope === "all_matching" && (allMatchPreviewLoading || activeAllMatchPreview) && (
             <div data-testid="all-match-confirmation-summary" className="space-y-1 border-t border-border/60 pt-2 text-xs sm:col-span-2">
-              <div className="font-medium text-foreground">
-                {t("panels.downloadDestination.allMatchScopeNotice", {
-                  matched: draft.allMatchPreview.matched_count,
-                  admissible: draft.allMatchPreview.admissible_count,
-                })}
-              </div>
-              <div className="text-muted-foreground">
-                {t("panels.downloadDestination.allMatchAccountingDetail", {
-                  admissible: draft.allMatchPreview.admissible_count,
-                  skipped: draft.allMatchPreview.skipped_active_count,
-                  rejected: draft.allMatchPreview.rejected_count,
-                })}
-              </div>
-              <div className="text-muted-foreground">
-                <span>{t("panels.downloadDestination.allMatchEstimatedSize")}</span>
-                <span className="font-mono text-foreground">
-                  {draft.allMatchPreview.known_bytes > 0 && draft.allMatchPreview.unknown_size_count === 0
-                    ? formatByteSize(draft.allMatchPreview.known_bytes)
-                    : draft.allMatchPreview.known_bytes > 0
-                    ? t("panels.downloadDestination.allMatchKnownSizeWithUnknown", {
-                        knownSize: formatByteSize(draft.allMatchPreview.known_bytes),
-                        unknownCount: draft.allMatchPreview.unknown_size_count,
-                      })
-                    : t("panels.downloadDestination.allMatchSizeUnknown", {
-                        unknownCount: draft.allMatchPreview.unknown_size_count || draft.allMatchPreview.admissible_count,
-                      })}
-                </span>
-              </div>
+              {allMatchPreviewLoading && !activeAllMatchPreview ? (
+                <div data-testid="all-match-preview-loading" className="flex items-center gap-2 text-sp-text-secondary">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                  <span>{t("panels.downloadDestination.precheckScanning")}</span>
+                </div>
+              ) : activeAllMatchPreview ? (
+                <>
+                  <div className="font-medium text-foreground">
+                    {t("panels.downloadDestination.allMatchScopeNotice", {
+                      matched: activeAllMatchPreview.matched_count,
+                      admissible: activeAllMatchPreview.admissible_count,
+                    })}
+                  </div>
+                  <div className="text-muted-foreground">
+                    {t("panels.downloadDestination.allMatchAccountingDetail", {
+                      admissible: activeAllMatchPreview.admissible_count,
+                      skipped: activeAllMatchPreview.skipped_active_count,
+                      rejected: activeAllMatchPreview.rejected_count,
+                    })}
+                  </div>
+                  <div className="text-muted-foreground">
+                    <span>{t("panels.downloadDestination.allMatchEstimatedSize")}</span>
+                    <span className="font-mono text-foreground">
+                      {activeAllMatchPreview.known_bytes > 0 && activeAllMatchPreview.unknown_size_count === 0
+                        ? formatByteSize(activeAllMatchPreview.known_bytes)
+                        : activeAllMatchPreview.known_bytes > 0
+                        ? t("panels.downloadDestination.allMatchKnownSizeWithUnknown", {
+                            knownSize: formatByteSize(activeAllMatchPreview.known_bytes),
+                            unknownCount: activeAllMatchPreview.unknown_size_count,
+                          })
+                        : t("panels.downloadDestination.allMatchSizeUnknown", {
+                            unknownCount: activeAllMatchPreview.unknown_size_count || activeAllMatchPreview.admissible_count,
+                          })}
+                    </span>
+                  </div>
+                </>
+              ) : null}
             </div>
           )}
         </div>

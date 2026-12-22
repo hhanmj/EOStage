@@ -67,10 +67,10 @@ function normalizeCollapseTiming(val: unknown): WorkStepsCollapseTiming {
   return val === "next-input" ? "next-input" : "completion";
 }
 
-function normalizeFoldedReplies(val: unknown): WorkStepsFoldedReplies {
-  // 默认统一为「仅最终回答」(final_only)：多步工具回合默认合并展示，保持内聚。
-  // 仅当用户显式选择「全部回复」(all) 时才保留逐条展示；旧值 "final" 及未知值一并迁移为 final_only。
-  return val === "all" ? "all" : "final_only";
+function normalizeFoldedReplies(_val: unknown): WorkStepsFoldedReplies {
+  // P1 单树架构统一收敛为「仅最终回答」(final_only)：历史缓存中的 "all" / "final" 自动迁移为 final_only，
+  // 所有中间思考与工具前过渡说明一律严格收纳在 <TurnWorkProcessTree> 内部。
+  return "final_only";
 }
 
 export function getPerformanceAndUsagePrefs(): PerformanceAndUsagePrefs {
@@ -320,7 +320,6 @@ export function shouldHideIntermediateReply(
   input: FoldedReplyVisibilityInput
 ): boolean {
   if (input.stepDetailMode === "detailed") return false;
-  if (input.foldedReplies !== "final_only") return false;
   if (!input.isWorkStepsCollapsed) return false;
   return input.hasLaterAssistantReplyInTurn;
 }
@@ -331,26 +330,21 @@ export interface FoldIntermediateReplyToTraceInput {
   isFinalReply: boolean;
   /** 本回合是否存在真实工作步骤（工具调用 / 思考 / 计划卡）可折叠收纳 */
   hasProcessItem: boolean;
-  /** 用户「收起后显示的回复」偏好："all" 时显式逐条展示，不折入时间线 */
-  foldedReplies: WorkStepsFoldedReplies;
+  /** 兼容历史签名（P1 单树架构下统一收敛为折入工作过程树） */
+  foldedReplies?: WorkStepsFoldedReplies;
 }
 
 /**
- * 判断一条工具调用前的中间过渡助手正文是否应折入轮次工作过程时间线。
- * 多步工具调用回合中，模型在每次工具调用前输出的过渡句若各自成独立气泡，
- * 会各自带一份重复的 [复制][重试] 操作栏，视觉上割裂。
- * 在默认的「仅最终回答」(final_only) 策略下，只要本回合存在工作步骤，这些过渡正文一律
- * 收纳进时间线，折叠态外层仅保留唯一最终回答及其唯一操作栏；当用户显式选择「全部回复」(all)
- * 时则不折入，仍在时间线外逐条展示中间回复（但不重复挂操作栏）。
- * 单步纯文本回答（hasProcessItem=false，或该条即最终回答）不受影响。
+ * 判断一条工具调用前的中间过渡助手正文是否应折入 <TurnWorkProcessTree>。
+ * 只要本回合存在真实工作步骤（hasProcessItem=true），非最终回答的中间助手正文一律严格收纳进工作过程树内部，
+ * 外层仅展示唯一干净的最终回答及其唯一操作栏；单步纯文本回答（hasProcessItem=false）不受影响。
  */
 export function shouldFoldIntermediateReplyToTrace(
   input: FoldIntermediateReplyToTraceInput
 ): boolean {
   if (input.role !== "assistant") return false;
   if (input.isFinalReply) return false;
-  if (!input.hasProcessItem) return false;
-  return input.foldedReplies !== "all";
+  return input.hasProcessItem;
 }
 
 export interface ContextTelemetryRunSummary {

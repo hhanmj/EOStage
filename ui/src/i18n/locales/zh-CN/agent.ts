@@ -172,8 +172,11 @@ export const agent = {
   conclusion: {
     expandDetails: "展开详情",
     collapseDetails: "收起详情",
-    verifiedSources: "已核验检索来源",
+    verifiedSources: "已参考 {count} 条来源",
+    citedSourcesPill: "已参考 {count} 条来源",
     fetchedBadge: "已读全文",
+    citedBadge: "引用",
+    toggleSourcesAria: "展开或收起参考来源",
     uncited: "未引用证据",
     evidence: "依据",
     referenceCount: "（{count} 条引用）",

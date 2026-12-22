@@ -23,12 +23,28 @@ const hooks = registerHooks({
     return nextLoad(url, context);
   },
 });
-const { AccountsSettingsTab } = await import("./AccountsSettingsTab");
+const {
+  AccountsSettingsTab,
+  getAccountMonitoringTier,
+  getAccountsSettingsTabCacheSnapshot,
+  notifyAccountAuthInvalidated,
+  notifyAccountPassiveAuthOutcome,
+  prewarmAccountsMonitoringOnStartup,
+  resetAccountsSettingsTabCache,
+  setAccountsMonitoringTtlForTests,
+} = await import("./AccountsSettingsTab");
+const {
+  DesktopBhoonidhiAccountPanel,
+  DesktopCdseAccountPanel,
+  DesktopEarthdataAccountPanel,
+  DesktopUsgsAccountPanel,
+} = await import("@/components/desktop/DesktopAccountPanels");
 hooks.deregister();
 
 test.afterEach(() => {
   cleanup();
   clearTestDesktopShellBridge();
+  resetAccountsSettingsTabCache();
 });
 
 test("account-backed sources (including OpenTopography, GACOS, GEE) precede anonymous MPC and show dynamic 59-channel coverage", () => {
@@ -993,4 +1009,582 @@ test("OpenTopography, GACOS, GEE, and Tianditu cards render status feedback inli
   const tdtMsg = await view.findByTestId("network-tianditu-feedback");
   assert.equal(tdtSlot.contains(tdtMsg), true);
   assert.equal(tdtBody.children.length, tdtInitialChildren);
+});
+
+test("AccountsSettingsTab remounts with cached 已配置 badges synchronously (zero flash) and syncs cache on eostage:credentials-changed", async () => {
+  const fixture = createAccountSettingsFixture();
+  let earthdataState: "logged_in" | "credentials_missing" = "logged_in";
+  let geeReady = true;
+  let holdRefresh = false;
+  let releaseRefresh: (() => void) | null = null;
+
+  const waitIfHeld = async () => {
+    if (!holdRefresh) return;
+    await new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+  };
+
+  (fixture.bridge.application as any).unified = {
+    accountSessionStatuses: async () => {
+      await waitIfHeld();
+      return [
+        { provider: "cdse", state: "logged_in" },
+        { provider: "earthdata", state: earthdataState },
+        { provider: "bhoonidhi", state: "credentials_missing" },
+        { provider: "usgs_m2m", state: "credentials_missing" },
+        { provider: "mpc", state: "not_required" },
+        { provider: "opentopography", state: "logged_in" },
+        { provider: "gacos", state: "logged_in" },
+      ];
+    },
+  };
+  fixture.bridge.application.getNetworkSettings = async () => {
+    await waitIfHeld();
+    return {
+      ok: true,
+      proxy_enabled: false,
+      proxy_url: "",
+      cache_enabled: true,
+      cache_dir: "",
+      cache_limit_mb: 1024,
+      tianditu_token: "tdt-cached-token-01",
+      asf_ssl_verify: true,
+    };
+  };
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    await waitIfHeld();
+    if (req.dataset === "gee_account_status") {
+      return {
+        ok: true,
+        configured: geeReady,
+        gee_ready: geeReady,
+        project_id: geeReady ? "ee-cached-proj" : "",
+        auth_mode: "service_account",
+        client_email: geeReady ? "svc@ee-cached-proj.iam.gserviceaccount.com" : null,
+      };
+    }
+    return { ok: false };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const firstMount = render(<AccountsSettingsTab />);
+  await waitFor(() => {
+    const earthdataCard = firstMount.container.querySelector("#account-card-earthdata") as HTMLElement;
+    const geeCard = firstMount.container.querySelector("#account-card-gee") as HTMLElement;
+    const tdtCard = firstMount.container.querySelector("#account-card-tianditu") as HTMLElement;
+    assert.ok(within(earthdataCard).getByText("已配置"));
+    assert.ok(within(geeCard).getByText("已配置"));
+    assert.ok(within(tdtCard).getByText("已配置"));
+  });
+  firstMount.unmount();
+
+  // Hold all async refresh RPCs on remount: synchronous initial render MUST still display 已配置 (0 flash).
+  holdRefresh = true;
+  const secondMount = render(<AccountsSettingsTab />);
+  const earthdataRemount = secondMount.container.querySelector("#account-card-earthdata") as HTMLElement;
+  const cdseRemount = secondMount.container.querySelector("#account-card-cdse") as HTMLElement;
+  const geeRemount = secondMount.container.querySelector("#account-card-gee") as HTMLElement;
+  const tdtRemount = secondMount.container.querySelector("#account-card-tianditu") as HTMLElement;
+  assert.ok(within(earthdataRemount).getByText("已配置"), "Earthdata must render 已配置 synchronously on remount without flashing 未配置");
+  assert.ok(within(cdseRemount).getByText("已配置"), "CDSE must render 已配置 synchronously on remount");
+  assert.ok(within(geeRemount).getByText("已配置"), "GEE must render 已配置 synchronously on remount");
+  assert.ok(within(tdtRemount).getByText("已配置"), "Tianditu must render 已配置 synchronously on remount");
+
+  holdRefresh = false;
+  (releaseRefresh as (() => void) | null)?.();
+  secondMount.unmount();
+
+  // While unmounted, dispatching eostage:credentials-changed updates the module cache silently.
+  earthdataState = "credentials_missing";
+  geeReady = false;
+  await act(async () => {
+    window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+  });
+  await waitFor(() => {
+    const snap = getAccountsSettingsTabCacheSnapshot();
+    assert.equal(snap.statuses.earthdata?.state, "credentials_missing");
+    assert.equal(snap.geeConfigured, false);
+  });
+
+  const thirdMount = render(<AccountsSettingsTab />);
+  const earthdataAfterChange = thirdMount.container.querySelector("#account-card-earthdata") as HTMLElement;
+  const geeAfterChange = thirdMount.container.querySelector("#account-card-gee") as HTMLElement;
+  assert.ok(within(earthdataAfterChange).getByText("未配置"));
+  assert.ok(within(geeAfterChange).getByText("未配置"));
+  thirdMount.unmount();
+
+  // Explicit cache reset clears cached statuses immediately.
+  resetAccountsSettingsTabCache();
+  assert.deepEqual(getAccountsSettingsTabCacheSnapshot().statuses, {});
+});
+
+test("Platform-tier silent account monitoring: static local hydrates once, session/OAuth uses TTL + passive 401 refresh, and Bhoonidhi executes strictly 0 auto-probes across tab switches", async () => {
+  assert.equal(getAccountMonitoringTier("tianditu"), "static_local");
+  assert.equal(getAccountMonitoringTier("opentopography"), "static_local");
+  assert.equal(getAccountMonitoringTier("gacos"), "static_local");
+  assert.equal(getAccountMonitoringTier("earthdata"), "session_oauth");
+  assert.equal(getAccountMonitoringTier("cdse"), "session_oauth");
+  assert.equal(getAccountMonitoringTier("usgs_m2m"), "session_oauth");
+  assert.equal(getAccountMonitoringTier("gee"), "session_oauth");
+  assert.equal(getAccountMonitoringTier("bhoonidhi"), "strict_rate_limited");
+
+  const fixture = createAccountSettingsFixture();
+  fixture.values.set("gacos_email", "scientist@research.org");
+
+  let sessionStatusesCalls = 0;
+  let networkSettingsCalls = 0;
+  let gacosReadCalls = 0;
+  let geeStatusCalls = 0;
+  let credentialStatusCalls = 0;
+  let bhoonidhiProbeCalls = 0;
+  let earthdataState: "logged_in" | "credentials_missing" = "logged_in";
+  let geeConfiguredState = true;
+
+  const origReadForEdit = fixture.bridge.credentials!.readForEdit.bind(fixture.bridge.credentials!);
+  fixture.bridge.credentials!.readForEdit = async (field) => {
+    if (field === "gacos_email") gacosReadCalls += 1;
+    return origReadForEdit(field);
+  };
+  const origGetCredStatus = fixture.bridge.credentials!.getStatus.bind(fixture.bridge.credentials!);
+  fixture.bridge.credentials!.getStatus = async () => {
+    credentialStatusCalls += 1;
+    return origGetCredStatus();
+  };
+  fixture.bridge.credentials!.checkBhoonidhiAuth = async () => {
+    bhoonidhiProbeCalls += 1;
+    fixture.state.checks.push("bhoonidhi");
+    return { ok: true, configured: true, status: "valid", session_available: true, catalogue_verified: true };
+  };
+
+  (fixture.bridge.application as any).unified = {
+    accountSessionStatuses: async () => {
+      sessionStatusesCalls += 1;
+      return [
+        { provider: "cdse", state: "logged_in" },
+        { provider: "earthdata", state: earthdataState },
+        { provider: "bhoonidhi", state: "logged_in" },
+        { provider: "usgs_m2m", state: "logged_in" },
+        { provider: "mpc", state: "not_required" },
+        { provider: "opentopography", state: "logged_in" },
+        { provider: "gacos", state: "logged_in" },
+      ];
+    },
+  };
+  fixture.bridge.application.getNetworkSettings = async () => {
+    networkSettingsCalls += 1;
+    return {
+      ok: true,
+      proxy_enabled: false,
+      proxy_url: "",
+      cache_enabled: true,
+      cache_dir: "",
+      cache_limit_mb: 1024,
+      tianditu_token: "static-tdt-token-01",
+      asf_ssl_verify: true,
+    };
+  };
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    if (req.dataset === "gee_account_status") {
+      geeStatusCalls += 1;
+      return {
+        ok: true,
+        configured: geeConfiguredState,
+        gee_ready: geeConfiguredState,
+        project_id: geeConfiguredState ? "ee-monitor-proj" : "",
+        auth_mode: "service_account",
+        client_email: geeConfiguredState ? "bot@ee-monitor-proj.iam.gserviceaccount.com" : null,
+      };
+    }
+    return { ok: false };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  // 1. Startup prewarm hydrates static local + session caches once with 0 Bhoonidhi probes.
+  setAccountsMonitoringTtlForTests(60_000);
+  await prewarmAccountsMonitoringOnStartup();
+  assert.equal(sessionStatusesCalls, 1);
+  assert.equal(geeStatusCalls, 1);
+  assert.equal(networkSettingsCalls, 1);
+  assert.equal(gacosReadCalls, 1);
+  assert.equal(bhoonidhiProbeCalls, 0);
+
+  const renderFullTab = () =>
+    render(
+      <AccountsSettingsTab
+        cdsePanel={<DesktopCdseAccountPanel />}
+        earthdataPanel={<DesktopEarthdataAccountPanel />}
+        bhoonidhiPanel={<DesktopBhoonidhiAccountPanel />}
+        usgsPanel={<DesktopUsgsAccountPanel />}
+      />,
+    );
+
+  // 2. Switching to AccountsSettingsTab within TTL renders frame-0 cached badges with 0 status/static RPCs and 0 Bhoonidhi probes.
+  const mount1 = renderFullTab();
+  assert.ok(within(mount1.container.querySelector("#account-card-tianditu") as HTMLElement).getByText("已配置"));
+  assert.ok(within(mount1.container.querySelector("#account-card-gacos") as HTMLElement).getByText("已配置"));
+  assert.ok(within(mount1.container.querySelector("#account-card-earthdata") as HTMLElement).getByText("已配置"));
+  assert.ok(within(mount1.container.querySelector("#account-card-bhoonidhi") as HTMLElement).getByText("已配置"));
+  assert.ok(within(mount1.container.querySelector("#account-card-gee") as HTMLElement).getByText("已配置"));
+
+  // Expand Bhoonidhi panel across tab switches -> 0 checkBhoonidhiAuth auto-probes!
+  const bhoonidhiCard1 = mount1.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
+  fireEvent.click(within(bhoonidhiCard1).getByRole("button", { name: "管理" }));
+  await waitFor(() => {
+    assert.equal((mount1.getByLabelText("Bhoonidhi 用户名") as HTMLInputElement).value, "fixture-user");
+  });
+  assert.equal(sessionStatusesCalls, 1);
+  assert.equal(geeStatusCalls, 1);
+  assert.equal(networkSettingsCalls, 1);
+  assert.equal(gacosReadCalls, 1);
+  assert.equal(credentialStatusCalls, 1);
+  assert.equal(bhoonidhiProbeCalls, 0);
+  mount1.unmount();
+
+  // Remount + re-expand Bhoonidhi again within TTL: strictly 0 additional RPCs across all providers!
+  const mount2 = renderFullTab();
+  const bhoonidhiCard2 = mount2.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
+  fireEvent.click(within(bhoonidhiCard2).getByRole("button", { name: "管理" }));
+  assert.equal((mount2.getByLabelText("Bhoonidhi 用户名") as HTMLInputElement).value, "fixture-user");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(sessionStatusesCalls, 1);
+  assert.equal(geeStatusCalls, 1);
+  assert.equal(networkSettingsCalls, 1);
+  assert.equal(gacosReadCalls, 1);
+  assert.equal(credentialStatusCalls, 1);
+  assert.equal(bhoonidhiProbeCalls, 0);
+  mount2.unmount();
+
+  // 3. Session/OAuth TTL expiry refreshes session/GEE silently on next mount, while static local & Bhoonidhi stay at 0 extra probes.
+  setAccountsMonitoringTtlForTests(1);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const mount3 = renderFullTab();
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, 2);
+    assert.equal(geeStatusCalls, 2);
+  });
+  assert.equal(networkSettingsCalls, 1, "static local Tianditu must not re-fetch on session TTL expiry");
+  assert.equal(gacosReadCalls, 1, "static local GACOS email must not re-fetch on session TTL expiry");
+  assert.equal(bhoonidhiProbeCalls, 0, "Bhoonidhi must never auto-probe on TTL expiry");
+  setAccountsMonitoringTtlForTests(60_000);
+
+  // 4. Passive 401 on Earthdata triggers silent session refresh without blocking UI; passive 401 on Bhoonidhi updates passive badge with 0 network probes.
+  earthdataState = "credentials_missing";
+  await act(async () => {
+    notifyAccountAuthInvalidated("earthdata");
+  });
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, 3);
+    assert.ok(within(mount3.container.querySelector("#account-card-earthdata") as HTMLElement).getByText("未配置"));
+  });
+  assert.equal(geeStatusCalls, 2, "Earthdata passive 401 must not redundantly poll GEE");
+  assert.equal(bhoonidhiProbeCalls, 0);
+
+  await act(async () => {
+    notifyAccountAuthInvalidated("bhoonidhi");
+  });
+  assert.ok(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null);
+  assert.equal(sessionStatusesCalls, 3, "Bhoonidhi passive failure must NOT trigger background status polling");
+  assert.equal(bhoonidhiProbeCalls, 0, "Bhoonidhi passive failure must NOT trigger checkBhoonidhiAuth");
+
+  // Passive search/download success clears Bhoonidhi passive warning with 0 probes.
+  await act(async () => {
+    notifyAccountPassiveAuthOutcome("bhoonidhi", "auth_ok");
+  });
+  assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
+  assert.equal(bhoonidhiProbeCalls, 0);
+
+  // 5. Only an explicit manual click on Bhoonidhi Verify calls checkBhoonidhiAuth once.
+  const bhoonidhiCard3 = mount3.container.querySelector("#account-card-bhoonidhi") as HTMLElement;
+  fireEvent.click(within(bhoonidhiCard3).getByRole("button", { name: "管理" }));
+  const manualVerifyBtn = await waitFor(() => {
+    const btn = within(bhoonidhiCard3).getByRole("button", { name: /验证|Verify/ }) as HTMLButtonElement;
+    assert.equal(btn.disabled, false);
+    return btn;
+  });
+  fireEvent.click(manualVerifyBtn);
+  await waitFor(() => {
+    assert.equal(bhoonidhiProbeCalls, 1);
+  });
+
+  // 6. Scoped eostage:credentials-changed for another platform MUST NOT clear Bhoonidhi passive yellow warning;
+  // only accountId === "bhoonidhi" (or an unscoped global reset event) clears it.
+  await act(async () => {
+    notifyAccountAuthInvalidated("bhoonidhi");
+  });
+  assert.ok(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null);
+
+  const statusesBeforeScoped = sessionStatusesCalls;
+  await act(async () => {
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "earthdata" },
+      }),
+    );
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "gee" },
+      }),
+    );
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "tianditu" },
+      }),
+    );
+  });
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, statusesBeforeScoped + 1);
+  });
+  assert.equal(bhoonidhiProbeCalls, 1, "scoped credentials-changed on other accounts must never probe Bhoonidhi");
+  assert.ok(
+    mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null,
+    "saving credentials on earthdata/gee/tianditu must preserve Bhoonidhi passiveAuthFailed yellow badge",
+  );
+
+  // Scoped event for bhoonidhi itself clears Bhoonidhi passiveAuthFailed.
+  await act(async () => {
+    window.dispatchEvent(
+      new window.CustomEvent("eostage:credentials-changed", {
+        detail: { accountId: "bhoonidhi" },
+      }),
+    );
+  });
+  assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
+
+  // Re-flag Bhoonidhi and verify unscoped legacy eostage:credentials-changed clears all as fallback.
+  await act(async () => {
+    notifyAccountAuthInvalidated("bhoonidhi");
+  });
+  assert.ok(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi") !== null);
+  await act(async () => {
+    window.dispatchEvent(new window.Event("eostage:credentials-changed"));
+  });
+  assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
+});
+
+test("forced GEE refreshes after save/clear discard stale in-flight status responses and run a fresh post-mutation status fetch", async () => {
+  const fixture = createAccountSettingsFixture();
+  setAccountsMonitoringTtlForTests(300_000);
+
+  let backendConfigured = false;
+  let backendProjectId = "";
+  let backendAuthMode: "service_account" | "oauth_token" = "service_account";
+  let backendClientEmail: string | null = null;
+  let geeStatusCallCount = 0;
+
+  const pendingStatusResolvers: Array<() => void> = [];
+  let holdNextStatus = true;
+
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    if (req.dataset === "gee_account_status") {
+      geeStatusCallCount += 1;
+      const snapshotAtRequestStart = {
+        ok: true,
+        configured: backendConfigured,
+        gee_ready: backendConfigured,
+        has_secret: backendConfigured,
+        project_id: backendProjectId,
+        auth_mode: backendAuthMode,
+        client_email: backendClientEmail,
+      };
+      if (holdNextStatus) {
+        holdNextStatus = false;
+        await new Promise<void>((resolve) => {
+          pendingStatusResolvers.push(resolve);
+        });
+      }
+      return snapshotAtRequestStart;
+    }
+    if (req.dataset === "gee_account_save") {
+      backendConfigured = true;
+      backendProjectId = String(req.code ?? "");
+      backendAuthMode = req.keyword === "oauth_token" ? "oauth_token" : "service_account";
+      backendClientEmail =
+        backendAuthMode === "service_account"
+          ? `bot@${backendProjectId}.iam.gserviceaccount.com`
+          : null;
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        project_id: backendProjectId,
+        auth_mode: backendAuthMode,
+        client_email: backendClientEmail,
+      };
+    }
+    if (req.dataset === "gee_account_clear") {
+      backendConfigured = false;
+      backendProjectId = "";
+      backendClientEmail = null;
+      return { ok: true, configured: false };
+    }
+    if (req.dataset === "gee_quota_status") {
+      return { ok: false };
+    }
+    return { ok: true };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  // 1. Mount starts initial gee_account_status #1 (captured unconfigured snapshot) and holds it in-flight.
+  const view = render(<AccountsSettingsTab />);
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 1);
+    assert.equal(pendingStatusResolvers.length, 1);
+  });
+
+  // 2. While pre-save status #1 is still pending, user saves new GEE credentials.
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  fireEvent.click(view.getByTestId("gee-auth-mode-oauth"));
+  fireEvent.change(view.getByTestId("gee-project-id"), {
+    target: { value: "ee-post-save-winner" },
+  });
+  fireEvent.change(view.getByTestId("gee-secret-input"), {
+    target: { value: "synthetic-oauth-token-after-save" },
+  });
+  fireEvent.click(view.getByTestId("gee-account-save-btn"));
+
+  const geeCard = view.container.querySelector("#account-card-gee") as HTMLElement;
+  await waitFor(() => {
+    assert.ok(within(geeCard).getByText("已配置"));
+  });
+
+  // 3. Now let stale pre-save status #1 (configured: false) settle AFTER save completed:
+  //    stale snapshot must be discarded and a fresh post-save gee_account_status #2 must run and win.
+  await act(async () => {
+    pendingStatusResolvers.shift()?.();
+  });
+
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 2, "must issue a post-save gee_account_status request after stale in-flight settles");
+  });
+  assert.ok(within(geeCard).getByText("已配置"));
+  assert.equal((view.getByTestId("gee-project-id") as HTMLInputElement).value, "ee-post-save-winner");
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeConfigured, true);
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeProjectId, "ee-post-save-winner");
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeAuthMode, "oauth_token");
+
+  // 4. Repeat for Clear while a pre-clear status request (captured configured: true) is held in-flight!
+  holdNextStatus = true;
+  await act(async () => {
+    notifyAccountAuthInvalidated("gee");
+  });
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 3);
+    assert.equal(pendingStatusResolvers.length, 1);
+  });
+
+  fireEvent.click(view.getByTestId("gee-account-clear-btn"));
+  await waitFor(() => {
+    assert.ok(within(geeCard).getByText("未配置"));
+  });
+
+  // Stale pre-clear status #3 (configured: true) settles AFTER clear -> must not resurrect configured state;
+  // post-clear status #4 runs and confirms configured: false.
+  await act(async () => {
+    pendingStatusResolvers.shift()?.();
+  });
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 4);
+  });
+  assert.ok(within(geeCard).getByText("未配置"));
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeConfigured, false);
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeProjectId, "");
+});
+
+test("passive auth failure or status refresh for unrelated accounts preserves in-progress GEE project ID and auth mode edits", async () => {
+  const fixture = createAccountSettingsFixture();
+  let earthdataState: "logged_in" | "credentials_missing" = "logged_in";
+  let sessionStatusesCalls = 0;
+  const savedGeeRequests: Record<string, unknown>[] = [];
+
+  (fixture.bridge.application as any).unified = {
+    accountSessionStatuses: async () => {
+      sessionStatusesCalls += 1;
+      return [
+        { provider: "cdse", state: "logged_in" },
+        { provider: "earthdata", state: earthdataState },
+        { provider: "bhoonidhi", state: "credentials_missing" },
+        { provider: "usgs_m2m", state: "credentials_missing" },
+        { provider: "mpc", state: "not_required" },
+        { provider: "opentopography", state: "credentials_missing" },
+        { provider: "gacos", state: "credentials_missing" },
+      ];
+    },
+  };
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    if (req.dataset === "gee_account_status") {
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        has_secret: true,
+        project_id: "ee-persisted-old",
+        auth_mode: "service_account",
+        client_email: "old-sa@ee-persisted-old.iam.gserviceaccount.com",
+      };
+    }
+    if (req.dataset === "gee_account_save") {
+      savedGeeRequests.push(req);
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        project_id: req.code,
+        auth_mode: req.keyword,
+        client_email: null,
+      };
+    }
+    if (req.dataset === "gee_quota_status") {
+      return { ok: false };
+    }
+    return { ok: true };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<AccountsSettingsTab />);
+  const earthdataCard = view.container.querySelector("#account-card-earthdata") as HTMLElement;
+  await waitFor(() => {
+    assert.ok(within(earthdataCard).getByText("已配置"));
+  });
+
+  // Expand GEE card and verify initial persisted values hydrated.
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  const projectInput = view.getByTestId("gee-project-id") as HTMLInputElement;
+  const oauthModeBtn = view.getByTestId("gee-auth-mode-oauth");
+  const secretInput = view.getByTestId("gee-secret-input") as HTMLTextAreaElement;
+  await waitFor(() => {
+    assert.equal(projectInput.value, "ee-persisted-old");
+  });
+
+  // User edits GEE Project ID, switches Auth Mode to OAuth Token, and enters a new token.
+  fireEvent.change(projectInput, { target: { value: "ee-edited-in-progress" } });
+  fireEvent.click(oauthModeBtn);
+  fireEvent.change(secretInput, { target: { value: "synthetic-oauth-draft-token-42" } });
+  assert.equal(projectInput.value, "ee-edited-in-progress");
+  assert.ok(oauthModeBtn.className.includes("font-semibold"));
+
+  // While user is mid-edit, Earthdata experiences a passive 401 auth failure -> triggers loadStatuses(true).
+  earthdataState = "credentials_missing";
+  const statusesBefore = sessionStatusesCalls;
+  await act(async () => {
+    notifyAccountAuthInvalidated("earthdata");
+  });
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, statusesBefore + 1);
+    assert.ok(within(earthdataCard).getByText("未配置"));
+  });
+
+  // GEE dirty form edits MUST remain completely intact (not reset to ee-persisted-old / service_account).
+  assert.equal(projectInput.value, "ee-edited-in-progress");
+  assert.ok(oauthModeBtn.className.includes("font-semibold"));
+  assert.equal(secretInput.value, "synthetic-oauth-draft-token-42");
+
+  // Submitting Save sends the consistent edited project ID, auth mode, and secret.
+  fireEvent.click(view.getByTestId("gee-account-save-btn"));
+  await waitFor(() => {
+    assert.equal(savedGeeRequests.length, 1);
+  });
+  assert.equal(savedGeeRequests[0]!.code, "ee-edited-in-progress");
+  assert.equal(savedGeeRequests[0]!.keyword, "oauth_token");
+  assert.equal(savedGeeRequests[0]!.sql, "synthetic-oauth-draft-token-42");
 });

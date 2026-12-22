@@ -609,7 +609,6 @@ jobs:
 
           version = os.environ["EXPECTED_VERSION"]
           sha = os.environ["GITHUB_SHA"]
-          sums_text = Path(os.environ["COMBINED_SHA256"]).read_text(encoding="utf-8").strip()
           changelog_text = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
           has_entry = bool(re.search(rf"^## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}\s*$", changelog_text, re.MULTILINE))
 
@@ -626,25 +625,11 @@ jobs:
                   ],
                   check=True,
               )
-              base_notes = notes_path.read_text(encoding="utf-8").rstrip()
           else:
-              base_notes = (
-                  f"# EOStage {version}\n\n"
-                  f"> Draft release built from commit `{sha}`. Update release notes before publishing."
+              notes_path.write_text(
+                  f"> Draft release built from commit `{sha}`. Update release notes before publishing.\n",
+                  encoding="utf-8",
               )
-
-          win_name = Path(os.environ["WIN_EXE"]).name
-          mac_name = Path(os.environ["MAC_DMG"]).name
-          notes_path.write_text(
-              f"{base_notes}\n\n"
-              "## Checksums (SHA-256)\n\n"
-              f"- Windows (x64): `{win_name}`\n"
-              f"- macOS (Apple Silicon): `{mac_name}`\n\n"
-              "```text\n"
-              f"{sums_text}\n"
-              "```\n",
-              encoding="utf-8",
-          )
           PY
 
           python3 - <<'PY'
@@ -725,7 +710,7 @@ jobs:
               "$LATEST_MANIFEST"
             gh release edit "$TARGET_TAG" \
               --draft \
-              --title "EOStage ${EXPECTED_VERSION}" \
+              --title "EOStage v${EXPECTED_VERSION}" \
               --notes-file release-notes.md
           else
             VIEW_ERR="$(cat "$VIEW_ERR_FILE")"
@@ -737,7 +722,7 @@ jobs:
               "$TARGET_TAG"
               --draft
               --verify-tag
-              --title "EOStage ${EXPECTED_VERSION}"
+              --title "EOStage v${EXPECTED_VERSION}"
               --notes-file release-notes.md
             )
             if [[ "$EXPECTED_VERSION" == *-* ]]; then

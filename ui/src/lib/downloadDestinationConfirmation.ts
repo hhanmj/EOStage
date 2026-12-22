@@ -66,6 +66,7 @@ export type DownloadAcquisitionDraft = Readonly<{
   selectedProductCount: number;
   excludedProductIds?: readonly string[];
   allMatchPreview?: DownloadAllMatchPreview | null;
+  allMatchPreviewLoading?: boolean;
   acquisition: DownloadAcquisition;
   destinationPrefill: string;
   layout: DownloadLayout;
@@ -105,6 +106,7 @@ export type DownloadAcquisitionDraftInput = {
   selectedProductCount?: number;
   excludedProductIds?: readonly string[];
   allMatchPreview?: DownloadAllMatchPreview | null;
+  allMatchPreviewLoading?: boolean;
   acquisition: {
     kind: DownloadAcquisitionKind;
     frozenParameters: Readonly<Record<string, unknown>>;
@@ -151,6 +153,7 @@ export type DownloadDestinationConfirmationEvent =
   | Readonly<{ type: "sentinel2_band_toggled"; bandKey: string }>
   | Readonly<{ type: "hls_band_preset_changed"; preset: HlsBandPreset }>
   | Readonly<{ type: "hls_band_toggled"; bandKey: string }>
+  | Readonly<{ type: "all_match_preview_resolved"; preview: DownloadAllMatchPreview }>
   | Readonly<{
       type: "confirm";
       autoCompletedProductIds?: readonly string[];
@@ -162,9 +165,16 @@ export type DownloadDestinationConfirmationEvent =
 export const initialDownloadDestinationConfirmationState: DownloadDestinationConfirmationState =
   Object.freeze({ status: "idle" as const });
 
+const DEEP_FROZEN_OBJECTS = new WeakSet<object>();
+
 function cloneAndFreeze<T>(value: T): T {
+  if (value !== null && typeof value === "object" && DEEP_FROZEN_OBJECTS.has(value as object)) {
+    return value;
+  }
   if (Array.isArray(value)) {
-    return Object.freeze(value.map((item) => cloneAndFreeze(item))) as T;
+    const frozenArr = Object.freeze(value.map((item) => cloneAndFreeze(item)));
+    DEEP_FROZEN_OBJECTS.add(frozenArr);
+    return frozenArr as T;
   }
   if (value !== null && typeof value === "object") {
     const clone = Object.fromEntries(
@@ -173,9 +183,32 @@ function cloneAndFreeze<T>(value: T): T {
         cloneAndFreeze(item),
       ]),
     );
-    return Object.freeze(clone) as T;
+    const frozenObj = Object.freeze(clone);
+    DEEP_FROZEN_OBJECTS.add(frozenObj);
+    return frozenObj as T;
   }
   return value;
+}
+
+function freezeReadonlySceneList(scenes: readonly SceneRow[]): readonly SceneRow[] {
+  if (DEEP_FROZEN_OBJECTS.has(scenes as object)) {
+    return scenes;
+  }
+  const frozen = Object.freeze(
+    scenes.map((row) => (Object.isFrozen(row) ? row : Object.freeze({ ...row }))),
+  );
+  DEEP_FROZEN_OBJECTS.add(frozen);
+  return frozen;
+}
+
+function freezeReadonlyGeometry(
+  geometry: Record<string, unknown> | null,
+): Record<string, unknown> | null {
+  if (!geometry) return null;
+  if (DEEP_FROZEN_OBJECTS.has(geometry)) return geometry;
+  const frozen = Object.isFrozen(geometry) ? geometry : Object.freeze({ ...geometry });
+  DEEP_FROZEN_OBJECTS.add(frozen);
+  return frozen;
 }
 
 function requiredText(value: string, label: string): string {
@@ -288,6 +321,14 @@ export function createDownloadAcquisitionDraft(
     }
   }
 
+  const frozenGeometry =
+    input.frozenAoiGeometry !== undefined
+      ? freezeReadonlyGeometry(input.frozenAoiGeometry)
+      : undefined;
+  const frozenScenes =
+    input.frozenSelectedScenes !== undefined
+      ? freezeReadonlySceneList(input.frozenSelectedScenes)
+      : undefined;
   return cloneAndFreeze({
     sourceBatchId,
     sourceBatchRevision: input.sourceBatchRevision,
@@ -296,6 +337,7 @@ export function createDownloadAcquisitionDraft(
     selectedProductCount,
     ...(input.excludedProductIds ? { excludedProductIds: Array.from(new Set(input.excludedProductIds.map((item) => item.trim()).filter(Boolean))) } : {}),
     ...(input.allMatchPreview ? { allMatchPreview: input.allMatchPreview } : {}),
+    ...(input.allMatchPreviewLoading ? { allMatchPreviewLoading: true } : {}),
     acquisition: {
       kind: input.acquisition.kind,
       frozenParameters: input.acquisition.frozenParameters,
@@ -306,8 +348,8 @@ export function createDownloadAcquisitionDraft(
     concurrency: input.concurrency,
     ...(input.frozenResourceId !== undefined ? { frozenResourceId: input.frozenResourceId } : {}),
     ...(input.frozenAoiBbox !== undefined ? { frozenAoiBbox: input.frozenAoiBbox } : {}),
-    ...(input.frozenAoiGeometry !== undefined ? { frozenAoiGeometry: input.frozenAoiGeometry } : {}),
-    ...(input.frozenSelectedScenes ? { frozenSelectedScenes: input.frozenSelectedScenes } : {}),
+    ...(frozenGeometry !== undefined ? { frozenAoiGeometry: frozenGeometry } : {}),
+    ...(frozenScenes !== undefined ? { frozenSelectedScenes: frozenScenes } : {}),
   });
 }
 
@@ -491,6 +533,22 @@ export function downloadDestinationConfirmationReducer(
   }
   if (state.status === "idle") return state;
 
+  if (
+    event.type === "all_match_preview_resolved" &&
+    state.status !== "submitting" &&
+    state.draft.selectionScope === "all_matching"
+  ) {
+    return cloneAndFreeze({
+      ...state,
+      draft: {
+        ...state.draft,
+        allMatchPreview: event.preview,
+        allMatchPreviewLoading: false,
+        selectedProductCount: event.preview.admissible_count,
+      },
+      confirmedDraft: null,
+    });
+  }
   if (event.type === "begin_directory_selection" && state.status !== "submitting") {
     return Object.freeze({ ...state, status: "choosing_directory" as const, error: null });
   }
@@ -773,6 +831,9 @@ export function downloadDestinationConfirmationReducer(
     });
   }
   if (event.type === "confirm" && state.status === "reviewing") {
+    if (state.draft.selectionScope === "all_matching" && state.draft.allMatchPreviewLoading) {
+      return state;
+    }
     if (state.draft.acquisition.kind === "sentinel2") {
       const parameters = state.draft.acquisition.frozenParameters;
       const delivery = sentinel2DeliveryForm(parameters);

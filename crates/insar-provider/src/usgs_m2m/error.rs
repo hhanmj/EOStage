@@ -145,7 +145,7 @@ impl UsgsM2mError {
         self.response_shape.as_deref().map(String::as_str)
     }
 
-    pub(crate) const fn with_http_status(mut self, status: u16) -> Self {
+    pub const fn with_http_status(mut self, status: u16) -> Self {
         self.http_status = Some(status);
         self
     }
@@ -228,6 +228,27 @@ impl UsgsM2mError {
 
     pub const fn transport_message_redacted(&self) -> bool {
         self.transport_message_redacted
+    }
+
+    /// Returns true when the error represents a retryable upstream temporary
+    /// unavailability (HTTP 429/500/502/503/504, timeout, or transport failure)
+    /// rather than a permanent client/auth/configuration error.
+    pub const fn is_transient_upstream(&self) -> bool {
+        match self.code {
+            UsgsM2mErrorCode::RateLimited
+            | UsgsM2mErrorCode::TransportFailed
+            | UsgsM2mErrorCode::Timeout => true,
+            UsgsM2mErrorCode::RemoteError => {
+                matches!(self.http_status, Some(500 | 502 | 503 | 504))
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true when the upstream HTTP status denotes a non-retryable
+    /// client or missing-resource error (such as HTTP 400 or 404).
+    pub const fn is_non_retryable_client_error(&self) -> bool {
+        matches!(self.http_status, Some(400 | 404))
     }
 
     pub fn diagnostic_message(&self) -> String {

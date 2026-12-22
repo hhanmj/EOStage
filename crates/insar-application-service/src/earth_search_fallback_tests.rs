@@ -152,7 +152,13 @@ fn service(root: &TestRoot, scenario: Scenario) -> (ApplicationService, Arc<Cata
     *catalog.dispatcher.lock().unwrap() = Arc::downgrade(&dispatcher);
     // Retain real constructor observations and factory. Substitution is private
     // to this test, not an exported production admission override.
-    service.runtime.lock().unwrap().as_mut().unwrap().dispatcher = Some(dispatcher);
+    service
+        .runtime
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .dispatcher = Some(dispatcher);
     let workspace = service
         .workspace_open(&WorkspaceOpenRequest {
             request_id: "earth-workspace".to_owned(),

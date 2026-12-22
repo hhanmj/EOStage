@@ -1086,56 +1086,101 @@ pub(crate) enum ResumeProbeMode<'a> {
     },
 }
 
+struct ReadTaskOverviewSnapshot {
+    queue: Vec<StoreTaskSummary>,
+    history_page: StoreTaskHistoryPage,
+    failures: HashMap<String, insar_store::StoreTaskFailureSummary>,
+    pause_reasons: HashMap<String, TaskPauseReason>,
+}
+
+fn complete_task_overview_in_current_tx(
+    tx_reader: &insar_store::TaskStore,
+    queue: Vec<StoreTaskSummary>,
+) -> Result<ReadTaskOverviewSnapshot, insar_store::StoreError> {
+    let history_page = tx_reader.load_task_history_page(&StoreTaskHistoryPageRequest {
+        page_size: insar_store::DEFAULT_TASK_HISTORY_PAGE_SIZE,
+        after_archived_at_epoch_ms: None,
+        after_task_id: None,
+    })?;
+    let (task_ids, nisar_subset_ids) = queue
+        .iter()
+        .chain(history_page.items.iter().map(|item| &item.task))
+        .fold((Vec::new(), Vec::new()), |(mut all, mut nisar), task| {
+            all.push(task.task_id.clone());
+            if task.task_type.as_deref() == Some("nisar_subset") {
+                nisar.push(task.task_id.clone());
+            }
+            (all, nisar)
+        });
+    let failures = tx_reader.load_task_failure_summaries(&task_ids, &nisar_subset_ids)?;
+    let queue_ids = queue
+        .iter()
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
+    let pause_reasons = tx_reader.load_task_pause_reasons(&queue_ids)?;
+    Ok(ReadTaskOverviewSnapshot {
+        queue,
+        history_page,
+        failures,
+        pause_reasons,
+    })
+}
+
 impl ApplicationService {
     /// Only the new task overview performs automatic archival, over the legacy
     /// terminal archiver's set. The legacy core_restore(false) and history-page
     /// reads retain their original semantics.
     pub fn task_overview(&self) -> Result<TaskOverview, ApplicationServiceError> {
-        self.startup()?;
         // Status polling is the automatic safe-boundary retry for a saved
         // network-policy change. The apply path is a no-op unless a change is
         // pending and never switches an active transfer's route.
         self.apply_pending_network_policy();
-        let store = self.store_handle()?;
-        let mut store = store
-            .lock()
-            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
-        let initial_tasks = store.core_restore(false)?.tasks;
-        let failures = initial_tasks
-            .iter()
-            .filter(|task| auto_archive_candidate(&task.status, task.task_type.as_deref()))
-            .map(|task| (task.task_id.clone(), task.revision))
-            .collect::<Vec<_>>();
-        let had_failures = !failures.is_empty();
-        archive_failed_candidates(failures, |request| store.archive_task(request).map(|_| ()))?;
-        let queue = if had_failures {
-            store.core_restore(false)?.tasks
-        } else {
-            initial_tasks
-        };
-        let history_page = store.load_task_history_page(&StoreTaskHistoryPageRequest {
-            page_size: insar_store::DEFAULT_TASK_HISTORY_PAGE_SIZE,
-            after_archived_at_epoch_ms: None,
-            after_task_id: None,
-        })?;
-        let tasks = queue
-            .iter()
-            .chain(history_page.items.iter().map(|item| &item.task));
-        let (task_ids, nisar_subset_ids) =
-            tasks.fold((Vec::new(), Vec::new()), |(mut all, mut nisar), task| {
-                all.push(task.task_id.clone());
-                if task.task_type.as_deref() == Some("nisar_subset") {
-                    nisar.push(task.task_id.clone());
+        let read_store = self.read_store_handle()?;
+        let ReadTaskOverviewSnapshot {
+            queue,
+            history_page,
+            mut failures,
+            mut pause_reasons,
+        } = {
+            let reader = read_store
+                .lock()
+                .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+            let initial_attempt = reader.with_read_transaction(|tx_reader| {
+                let initial_tasks = tx_reader.core_restore(false)?.tasks;
+                let archive_candidates = initial_tasks
+                    .iter()
+                    .filter(|task| auto_archive_candidate(&task.status, task.task_type.as_deref()))
+                    .map(|task| (task.task_id.clone(), task.revision))
+                    .collect::<Vec<_>>();
+                if archive_candidates.is_empty() {
+                    complete_task_overview_in_current_tx(tx_reader, initial_tasks).map(Ok)
+                } else {
+                    Ok(Err(archive_candidates))
                 }
-                (all, nisar)
-            });
-        let mut failures = store.load_task_failure_summaries(&task_ids, &nisar_subset_ids)?;
-        let queue_ids = queue
-            .iter()
-            .map(|task| task.task_id.clone())
-            .collect::<Vec<_>>();
-        let mut pause_reasons = store.load_task_pause_reasons(&queue_ids)?;
-        drop(store);
+            })?;
+            match initial_attempt {
+                Ok(snapshot) => snapshot,
+                Err(archive_candidates) => {
+                    drop(reader);
+                    let writer_handle = self.store_handle()?;
+                    {
+                        let mut writer = writer_handle
+                            .lock()
+                            .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                        archive_failed_candidates(archive_candidates, |request| {
+                            writer.archive_task(request).map(|_| ())
+                        })?;
+                    }
+                    let reader = read_store
+                        .lock()
+                        .map_err(|_| ApplicationServiceError::StatePoisoned)?;
+                    reader.with_read_transaction(|tx_reader| {
+                        let queue = tx_reader.core_restore(false)?.tasks;
+                        complete_task_overview_in_current_tx(tx_reader, queue)
+                    })?
+                }
+            }
+        };
         let mut projected = serde_json::to_value(StoreTaskOverview {
             queue: &queue,
             history_page: &history_page,
@@ -1213,7 +1258,7 @@ impl ApplicationService {
     ) -> Result<TaskRef, TypedError> {
         let task = match action {
             UnifiedTaskAction::Archive => {
-                let current = self.store_handle().map_err(task_error)?;
+                let current = self.read_store_handle().map_err(task_error)?;
                 let status = current
                     .lock()
                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
@@ -1275,8 +1320,8 @@ impl ApplicationService {
                                 && other != UnifiedTaskAction::Retry
                                 && err.code() == "V3_STORE_REVISION_CONFLICT" =>
                         {
-                            let store = self.store_handle().map_err(task_error)?;
-                            let record = store
+                            let read_store = self.read_store_handle().map_err(task_error)?;
+                            let record = read_store
                                 .lock()
                                 .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
                                 .load_compact_task(&task_id)
@@ -1289,8 +1334,7 @@ impl ApplicationService {
                             if other == UnifiedTaskAction::Pause
                                 && status == TaskLifecycleStatus::Paused
                             {
-                                let store_handle = self.store_handle().map_err(task_error)?;
-                                let network_paused = store_handle
+                                let network_paused = read_store
                                     .lock()
                                     .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
                                     .load_network_paused_tasks()
@@ -1298,6 +1342,7 @@ impl ApplicationService {
                                     .remove(&task_id)
                                     .is_some();
                                 if network_paused {
+                                    let store_handle = self.store_handle().map_err(task_error)?;
                                     let mut store = store_handle
                                         .lock()
                                         .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?;
@@ -1446,11 +1491,10 @@ impl ApplicationService {
         if task_id.trim().is_empty() || item_id.trim().is_empty() {
             return Err(invalid("任务或场景标识无效"));
         }
-        self.startup().map_err(task_error)?;
         let mut current_rev_override = revision;
 
         for attempt in 0..6 {
-            let store = self.store_handle().map_err(task_error)?;
+            let store = self.read_store_handle().map_err(task_error)?;
             let (record, is_archived) = {
                 let store = store
                     .lock()
@@ -1571,18 +1615,15 @@ impl ApplicationService {
             };
 
             let outcome = if action == UnifiedTaskItemAction::Resume && runtime.task_paused {
-                self.mutate_business_store(|store| {
-                    store.resume_paused_task_items(&request)?;
-                    Ok(())
+                self.mutate_business_store_with_wake(|store| {
+                    let updated = store.resume_paused_task_items(&request)?;
+                    Ok(Some((updated.runtime.revision, updated.runtime.status)))
                 })
-                .map(|_| None)
             } else if action == UnifiedTaskItemAction::Retry && is_archived {
-                let res = self
-                    .mutate_business_store(|store| {
-                        store.retry_archived_task_items(&request)?;
-                        Ok(())
-                    })
-                    .map(|_| None);
+                let res = self.mutate_business_store_with_wake(|store| {
+                    let updated = store.retry_archived_task_items(&request)?;
+                    Ok(Some((updated.runtime.revision, updated.runtime.status)))
+                });
                 if res.is_ok() {
                     self.maybe_rearm_nisar_rslc_concat(&task_id);
                 }
@@ -1602,7 +1643,7 @@ impl ApplicationService {
                     });
                 }
                 Ok(None) => {
-                    let store = self.store_handle().map_err(task_error)?;
+                    let store = self.read_store_handle().map_err(task_error)?;
                     let updated = store
                         .lock()
                         .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
@@ -1757,8 +1798,7 @@ impl ApplicationService {
     }
 
     pub fn list_pinned_tasks(&self) -> Result<Vec<String>, ApplicationServiceError> {
-        self.startup()?;
-        let store = self.store_handle()?;
+        let store = self.read_store_handle()?;
         let store = store
             .lock()
             .map_err(|_| ApplicationServiceError::StatePoisoned)?;
@@ -2363,7 +2403,7 @@ impl ApplicationService {
     /// of the store's internal invalid-snapshot code. An unknown task is left
     /// to the retry itself.
     fn refuse_retry_without_files(&self, task_id: &str, revision: u64) -> Result<(), TypedError> {
-        let store = self.store_handle().map_err(task_error)?;
+        let store = self.read_store_handle().map_err(task_error)?;
         let task = store
             .lock()
             .map_err(|_| invalid("暂时无法读取任务记录，请稍后重试"))?
@@ -2428,7 +2468,7 @@ impl ApplicationService {
         probe: ResumeProbeMode<'_>,
     ) -> Result<Option<TaskPauseReason>, ApplicationServiceError> {
         let (output_root, recorded) = {
-            let store = self.store_handle()?;
+            let store = self.read_store_handle()?;
             let store = store
                 .lock()
                 .map_err(|_| ApplicationServiceError::StatePoisoned)?;
@@ -5139,5 +5179,614 @@ mod all_match_tests {
         .unwrap();
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wal_reader_decouples_concurrent_reads_from_held_writer_and_shutdown_releases_handles() {
+        let root = std::env::temp_dir().join(format!("wal-reader-concurrency-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        let parent = burst_parent_fixture(0);
+        let parent_id = parent.item_id.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-wal-concurrency".to_owned(),
+                    provider_id: "asf.catalog".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "WAL Concurrency AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![parent],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-wal-concurrency".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-wal-concurrency".to_owned(),
+                0,
+                vec![parent_id],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 2,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("task creation succeeds");
+
+        let reader_pool_count = app
+            .with_business_runtime(|runtime| Ok(runtime.read_stores.len()))
+            .unwrap();
+        assert!(
+            reader_pool_count >= 1,
+            "on-disk WAL store must provision dedicated WAL read-only handles"
+        );
+
+        // Hold `runtime.store.lock()` on a background thread to simulate an active
+        // download worker batch commit holding the writer mutex.
+        let writer_store = app.store_handle().unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let writer_thread = std::thread::spawn(move || {
+            let _writer_guard = writer_store.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer thread acquired store mutex");
+
+        // Run `resolve_task_output_directory` and `task_overview` concurrently while
+        // the writer mutex remains locked; both must finish promptly via WAL readers.
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_readers = Arc::clone(&app);
+        let task_id_for_readers = task_ref.task_id.clone();
+        let expected_rev = task_ref.revision;
+        let reader_thread = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let app_dir = Arc::clone(&app_for_readers);
+            let tid_dir = task_id_for_readers.clone();
+            let dir_handle = std::thread::spawn(move || {
+                app_dir
+                    .resolve_task_output_directory(&insar_store::StoreTaskOutputDirectoryRequest {
+                        task_id: tid_dir,
+                        expected_revision: expected_rev,
+                    })
+                    .expect("resolve_task_output_directory must not block on writer mutex")
+            });
+            let overview = app_for_readers
+                .task_overview()
+                .expect("task_overview must not block on writer mutex");
+            let resolved_dir = dir_handle.join().unwrap();
+            let page = app_for_readers
+                .task_page(&insar_core::StoreTaskPageRequest {
+                    task_id: task_id_for_readers.clone(),
+                    expected_revision: expected_rev,
+                    page_index: 0,
+                    page_size: 10,
+                })
+                .expect("task_page must not block on writer mutex");
+            read_done_tx
+                .send((started.elapsed(), resolved_dir, overview, page))
+                .unwrap();
+        });
+
+        let (elapsed, resolved_dir, overview, page) = read_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("WAL read queries timed out while writer mutex was held");
+        release_tx.send(()).unwrap();
+        writer_thread.join().unwrap();
+        reader_thread.join().unwrap();
+
+        assert_eq!(resolved_dir.output_root, output_root);
+        assert!(
+            overview
+                .queue
+                .iter()
+                .any(|item| item.task_id == task_ref.task_id),
+            "WAL reader overview must observe committed active task"
+        );
+        assert_eq!(page.task_id, task_ref.task_id);
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "concurrent WAL reads should return promptly under held writer mutex (took {:?})",
+            elapsed
+        );
+
+        // Shutdown must release all WAL reader + writer file handles cleanly so
+        // immediate directory removal succeeds (critical on Windows `-wal`/`-shm`).
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        fs::remove_dir_all(&root)
+            .expect("tempdir removal must succeed after shutdown releases all WAL handles");
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn task_overview_single_read_transaction_prevents_concurrent_archive_duplication_and_retry_omission(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("overview-single-read-tx-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        let mut rev_archive_race = 0_u64;
+        let mut rev_retry_race = 0_u64;
+        let out_for_setup = output_root.clone();
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-overview-tx".to_owned(),
+                    provider_id: "asf.sentinel1".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "Overview Snapshot AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![
+                        candidate_item(0, "ASCENDING", Some(1024), false),
+                        candidate_item(1, "ASCENDING", Some(1024), false),
+                    ],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-overview-tx".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+
+            let created_a = store.create_task(&StoreCreateTaskRequest {
+                task_id: "task-archive-race".to_owned(),
+                batch_id: "batch-overview-tx".to_owned(),
+                selected_item_ids: vec!["product-0".to_owned()],
+                checked_item_ids: vec!["product-0".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_for_setup.clone(),
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-21T00:00:01Z".to_owned(),
+            })?;
+            let cancelled_a = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "task-archive-race".to_owned(),
+                expected_revision: created_a.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-archive-race-init".to_owned(),
+                occurred_at: "2026-12-21T00:00:02Z".to_owned(),
+            })?;
+            rev_archive_race = cancelled_a.runtime.revision;
+
+            let created_b = store.create_task(&StoreCreateTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                batch_id: "batch-overview-tx".to_owned(),
+                selected_item_ids: vec!["product-1".to_owned()],
+                checked_item_ids: vec!["product-1".to_owned()],
+                page_index: 0,
+                page_size: 25,
+                output_root: out_for_setup,
+                layout: DownloadLayout::Direct,
+                concurrency: 1,
+                created_at: "2026-12-21T00:00:01Z".to_owned(),
+            })?;
+            let cancelled_b = store.update_task(&StoreUpdateTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                expected_revision: created_b.runtime.revision,
+                command: StoreTaskCommand {
+                    kind: TaskStateCommandKind::CancelTask,
+                    item_ids: Vec::new(),
+                },
+                event_id: "cancel-retry-race-init".to_owned(),
+                occurred_at: "2026-12-21T00:00:02Z".to_owned(),
+            })?;
+            store.archive_task(&StoreArchiveTaskRequest {
+                task_id: "task-retry-race".to_owned(),
+                expected_revision: cancelled_b.runtime.revision,
+                archived_at: "2026-12-21T00:00:03Z".to_owned(),
+            })?;
+            rev_retry_race = cancelled_b.runtime.revision;
+            Ok(())
+        })
+        .unwrap();
+
+        // 1. Deterministic WAL interleaving proof: commit concurrent archive + retry
+        // right between `core_restore(false)` and `load_task_history_page(...)`.
+        let read_store = app.read_store_handle().unwrap();
+        let writer_store = app.store_handle().unwrap();
+        assert!(
+            !Arc::ptr_eq(&read_store, &writer_store),
+            "expected dedicated WAL read-only handle"
+        );
+        {
+            let reader = read_store.lock().unwrap();
+            assert!(reader.is_autocommit());
+            let snapshot = reader
+                .with_read_transaction(|tx_reader| {
+                    assert!(!tx_reader.is_autocommit());
+                    let queue = tx_reader.core_restore(false)?.tasks;
+                    assert_eq!(
+                        queue.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+                        vec!["task-archive-race"]
+                    );
+
+                    // Writer commits archive on `task-archive-race` AND archived-item retry on
+                    // `task-retry-race` while `tx_reader` holds its pinned WAL snapshot.
+                    {
+                        let mut writer = writer_store.lock().unwrap();
+                        writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-archive-race".to_owned(),
+                            expected_revision: rev_archive_race,
+                            archived_at: "2026-12-21T00:00:04Z".to_owned(),
+                        })?;
+                        let retried =
+                            writer.retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: rev_retry_race,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-1".to_owned()],
+                                },
+                                event_id: "retry-race-mid-tx".to_owned(),
+                                occurred_at: "2026-12-21T00:00:05Z".to_owned(),
+                            })?;
+                        let recancelled = writer.update_task(&StoreUpdateTaskRequest {
+                            task_id: "task-retry-race".to_owned(),
+                            expected_revision: retried.runtime.revision,
+                            command: StoreTaskCommand {
+                                kind: TaskStateCommandKind::CancelTask,
+                                item_ids: Vec::new(),
+                            },
+                            event_id: "recancel-race-mid-tx".to_owned(),
+                            occurred_at: "2026-12-21T00:00:06Z".to_owned(),
+                        })?;
+                        rev_retry_race = recancelled.runtime.revision;
+                    }
+
+                    complete_task_overview_in_current_tx(tx_reader, queue)
+                })
+                .expect("single read transaction succeeds");
+            assert!(
+                reader.is_autocommit(),
+                "with_read_transaction must close the SQLite read transaction before returning"
+            );
+
+            let queue_ids: Vec<&str> = snapshot.queue.iter().map(|t| t.task_id.as_str()).collect();
+            let history_ids: Vec<&str> = snapshot
+                .history_page
+                .items
+                .iter()
+                .map(|item| item.task.task_id.as_str())
+                .collect();
+            assert_eq!(
+                queue_ids,
+                vec!["task-archive-race"],
+                "concurrent archive must not remove or duplicate active queue snapshot"
+            );
+            assert_eq!(
+                history_ids,
+                vec!["task-retry-race"],
+                "concurrent archive must not duplicate into history and concurrent retry must not omit from history"
+            );
+
+            // Verify error path rolls back cleanly and never leaks an open WAL read transaction.
+            let rollback_err = reader
+                .with_read_transaction::<()>(|tx_reader| {
+                    let _ = tx_reader.core_restore(false)?;
+                    assert!(!tx_reader.is_autocommit());
+                    Err(insar_store::StoreError::NotFound)
+                })
+                .unwrap_err();
+            assert!(matches!(rollback_err, insar_store::StoreError::NotFound));
+            assert!(
+                reader.is_autocommit(),
+                "RAII rollback guard must end read transaction on error"
+            );
+        }
+
+        // 2. End-to-end concurrent `app.task_overview()` verification while writer cycles
+        // both tasks between archived history and active queue.
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_flag = Arc::clone(&writer_done);
+        let writer_store_bg = Arc::clone(&writer_store);
+        let mut rev_a = rev_archive_race;
+        let mut rev_b = rev_retry_race;
+        let churn_thread = std::thread::spawn(move || {
+            for step in 0..30_u64 {
+                {
+                    let mut writer = writer_store_bg.lock().unwrap();
+                    if let Ok(Some(record_a)) = writer.load_compact_task("task-archive-race") {
+                        rev_a = record_a.runtime.revision;
+                    }
+                    if writer.is_task_archived("task-archive-race").unwrap() {
+                        let retried = writer
+                            .retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-archive-race".to_owned(),
+                                expected_revision: rev_a,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-0".to_owned()],
+                                },
+                                event_id: format!("churn-retry-a-{step}"),
+                                occurred_at: "2026-12-21T00:01:00Z".to_owned(),
+                            })
+                            .unwrap();
+                        let cancelled = writer
+                            .update_task(&StoreUpdateTaskRequest {
+                                task_id: "task-archive-race".to_owned(),
+                                expected_revision: retried.runtime.revision,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::CancelTask,
+                                    item_ids: Vec::new(),
+                                },
+                                event_id: format!("churn-cancel-a-{step}"),
+                                occurred_at: "2026-12-21T00:01:01Z".to_owned(),
+                            })
+                            .unwrap();
+                        rev_a = cancelled.runtime.revision;
+                    } else {
+                        let _ = writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-archive-race".to_owned(),
+                            expected_revision: rev_a,
+                            archived_at: "2026-12-21T00:01:02Z".to_owned(),
+                        });
+                    }
+
+                    if let Ok(Some(record_b)) = writer.load_compact_task("task-retry-race") {
+                        rev_b = record_b.runtime.revision;
+                    }
+                    if writer.is_task_archived("task-retry-race").unwrap() {
+                        let retried = writer
+                            .retry_archived_task_items(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: rev_b,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::RetryItems,
+                                    item_ids: vec!["product-1".to_owned()],
+                                },
+                                event_id: format!("churn-retry-b-{step}"),
+                                occurred_at: "2026-12-21T00:01:03Z".to_owned(),
+                            })
+                            .unwrap();
+                        let cancelled = writer
+                            .update_task(&StoreUpdateTaskRequest {
+                                task_id: "task-retry-race".to_owned(),
+                                expected_revision: retried.runtime.revision,
+                                command: StoreTaskCommand {
+                                    kind: TaskStateCommandKind::CancelTask,
+                                    item_ids: Vec::new(),
+                                },
+                                event_id: format!("churn-cancel-b-{step}"),
+                                occurred_at: "2026-12-21T00:01:04Z".to_owned(),
+                            })
+                            .unwrap();
+                        rev_b = cancelled.runtime.revision;
+                    } else {
+                        let _ = writer.archive_task(&StoreArchiveTaskRequest {
+                            task_id: "task-retry-race".to_owned(),
+                            expected_revision: rev_b,
+                            archived_at: "2026-12-21T00:01:05Z".to_owned(),
+                        });
+                    }
+                }
+                std::thread::yield_now();
+            }
+            writer_done_flag.store(true, Ordering::Release);
+        });
+
+        let expected_all = BTreeSet::from(["task-archive-race", "task-retry-race"]);
+        let mut observed_snapshots = 0_usize;
+        while !writer_done.load(Ordering::Acquire) || observed_snapshots < 10 {
+            let overview = app
+                .task_overview()
+                .expect("task_overview succeeds under churn");
+            let queue_set: BTreeSet<&str> =
+                overview.queue.iter().map(|t| t.task_id.as_str()).collect();
+            let history_set: BTreeSet<&str> = overview
+                .history_page
+                .items
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect();
+            assert!(
+                queue_set.is_disjoint(&history_set),
+                "task appeared in both queue and history simultaneously: queue={queue_set:?} history={history_set:?}"
+            );
+            let combined: BTreeSet<&str> = queue_set.union(&history_set).copied().collect();
+            assert_eq!(
+                combined, expected_all,
+                "task omitted during concurrent archive/retry: queue={queue_set:?} history={history_set:?}"
+            );
+            observed_snapshots += 1;
+            if writer_done.load(Ordering::Acquire) && observed_snapshots >= 10 {
+                break;
+            }
+        }
+        churn_thread.join().unwrap();
+
+        app.shutdown().expect("shutdown succeeds");
+        drop((read_store, writer_store, app));
+        fs::remove_dir_all(&root).expect("tempdir removal succeeds");
+    }
+
+    #[test]
+    fn parked_business_mutation_waiting_on_writer_does_not_block_concurrent_wal_readers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root =
+            std::env::temp_dir().join(format!("rwlock-runtime-writer-wait-{}", Uuid::new_v4()));
+        let output_root = root.join("downloads");
+        fs::create_dir_all(&output_root).unwrap();
+        let db_path = root.join("tasks.sqlite3");
+        let app = Arc::new(test_service(&db_path));
+
+        app.mutate_business_store(|store| {
+            store.save_search_batch(&StoreSearchBatchRequest {
+                batch: FrozenSearchBatch {
+                    schema_version: 1,
+                    batch_id: "batch-rwlock-concurrency".to_owned(),
+                    provider_id: "asf.sentinel1".to_owned(),
+                    created_at: "2026-12-21T00:00:00Z".to_owned(),
+                    aoi_name: "RwLock Concurrency AOI".to_owned(),
+                    aoi_geojson: None,
+                    query: Map::new(),
+                    search_stats: None,
+                    candidates: vec![candidate_item(0, "ASCENDING", Some(1024), false)],
+                },
+                workbench: SearchWorkbenchState {
+                    batch_id: "batch-rwlock-concurrency".to_owned(),
+                    checked_item_ids: Vec::new(),
+                    page_index: 0,
+                    page_size: 25,
+                    revision: 0,
+                },
+                activate_workbench: true,
+            })?;
+            Ok(())
+        })
+        .unwrap();
+
+        let task_ref = app
+            .create_task_with_preflight(
+                "batch-rwlock-concurrency".to_owned(),
+                0,
+                vec!["product-0".to_owned()],
+                UnifiedCreateTaskOptions {
+                    reacquire_requested: false,
+                    reconstruct_safe: false,
+                    enforce_esd_min_bursts: false,
+                    output_root: output_root.clone(),
+                    layout: DownloadLayout::Direct,
+                    concurrency: 1,
+                    include_precise_orbit: Some(false),
+                },
+                &AllowPreflight,
+            )
+            .expect("task creation succeeds");
+
+        // Thread 1: acquire and hold `runtime.store.lock()` (simulating an active download DB write).
+        let writer_store = app.store_handle().unwrap();
+        let (writer_locked_tx, writer_locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_writer_tx, release_writer_rx) = std::sync::mpsc::sync_channel(1);
+        let thread_1 = std::thread::spawn(move || {
+            let _writer_guard = writer_store.lock().unwrap();
+            writer_locked_tx.send(()).unwrap();
+            release_writer_rx.recv().unwrap();
+        });
+        writer_locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 1 acquired writer store.lock()");
+
+        // Thread 2: invoke a real business mutation (`task_action` -> `with_business_runtime`)
+        // that acquires `self.runtime.read()` and parks waiting on `runtime.store.lock()`.
+        let mutation_done = Arc::new(AtomicBool::new(false));
+        let mutation_done_for_t2 = Arc::clone(&mutation_done);
+        let (mutation_entering_tx, mutation_entering_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_t2 = Arc::clone(&app);
+        let task_id_for_t2 = task_ref.task_id.clone();
+        let rev_for_t2 = task_ref.revision;
+        let thread_2 = std::thread::spawn(move || {
+            mutation_entering_tx.send(()).unwrap();
+            let res = app_for_t2.task_action(task_id_for_t2, rev_for_t2, UnifiedTaskAction::Pause);
+            mutation_done_for_t2.store(true, Ordering::Release);
+            res
+        });
+        mutation_entering_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Thread 2 entered business mutation");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !mutation_done.load(Ordering::Acquire),
+            "Thread 2 must remain parked waiting on writer store.lock()"
+        );
+
+        // Thread 3: call `task_overview()` and `resolve_task_output_directory()` via
+        // `read_store_handle()` while Thread 1 holds `store.lock()` AND Thread 2 is parked
+        // inside `with_business_runtime`.
+        let (reads_done_tx, reads_done_rx) = std::sync::mpsc::sync_channel(1);
+        let app_for_t3 = Arc::clone(&app);
+        let task_id_for_t3 = task_ref.task_id.clone();
+        let thread_3 = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let overview = app_for_t3
+                .task_overview()
+                .expect("task_overview must not block on parked with_business_runtime caller");
+            let observed_rev = overview
+                .queue
+                .iter()
+                .find(|item| item.task_id == task_id_for_t3)
+                .expect("active task present in overview queue")
+                .revision;
+            let resolved_dir = app_for_t3
+                .resolve_task_output_directory(&insar_store::StoreTaskOutputDirectoryRequest {
+                    task_id: task_id_for_t3,
+                    expected_revision: observed_rev,
+                })
+                .expect(
+                    "resolve_task_output_directory must not block on parked with_business_runtime caller",
+                );
+            reads_done_tx
+                .send((started.elapsed(), overview, resolved_dir))
+                .unwrap();
+        });
+
+        let (elapsed, overview, resolved_dir) = reads_done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("WAL reader calls timed out while Thread 2 waited on writer store.lock()");
+        assert!(
+            !mutation_done.load(Ordering::Acquire),
+            "Thread 3 finished while Thread 2 was still parked on store.lock()"
+        );
+        assert!(elapsed < Duration::from_secs(1));
+        assert_eq!(resolved_dir.output_root, output_root);
+        assert!(overview
+            .queue
+            .iter()
+            .any(|item| item.task_id == task_ref.task_id));
+
+        // Release Thread 1 -> Thread 2 completes cleanly -> shutdown releases all handles.
+        release_writer_tx.send(()).unwrap();
+        thread_1.join().unwrap();
+        thread_3.join().unwrap();
+        let paused_ref = thread_2
+            .join()
+            .unwrap()
+            .expect("parked task_action(Pause) completes cleanly once writer releases");
+        assert_eq!(paused_ref.status, TaskLifecycleStatus::Paused);
+
+        app.shutdown().expect("shutdown succeeds");
+        drop(app);
+        fs::remove_dir_all(&root)
+            .expect("tempdir removal must succeed after shutdown releases all WAL handles");
+        assert!(!root.exists());
     }
 }

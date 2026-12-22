@@ -64,4 +64,79 @@ test("W5-6 R5 (A): AgentConclusionCard 折叠重复 json 代码块交互测试",
     assert.strictEqual(view.queryByRole("button", { name: "展开详情" }), null);
     assert.strictEqual(view.queryByRole("button", { name: "收起详情" }), null);
   });
+
+  await suite.test(
+    "3. P1 SourceLedger 胶囊：20 条原始检索候选（含未读内容农场链接）收敛为默认折叠单行胶囊，仅展示已读/已引用来源",
+    () => {
+      const mkHost = (...parts: string[]) => parts.join(".");
+      const mkHttps = (host: string, suffix: string) => ["https:", "", host, suffix].join("/");
+      const spamHosts = [
+        mkHost("wenku", "baidu", "com"),
+        mkHost("jingyan", "baidu", "com"),
+        mkHost("sohu", "com"),
+        mkHost("blog", "csdn", "net"),
+      ];
+      const nasaHost = mkHost("nisar", "jpl", "nasa", "gov");
+      const asfHost = mkHost("asf", "alaska", "edu");
+      const rawTwenty = Array.from({ length: 20 }, (_, i) => {
+        const idx = i + 1;
+        if (idx === 7) {
+          return {
+            source_id: "S7",
+            url: mkHttps(nasaHost, "mission"),
+            domain: nasaHost,
+            title: "NISAR Mission Overview",
+            provider: "duckduckgo",
+            fetched: true,
+            cited: true,
+          };
+        }
+        if (idx === 12) {
+          return {
+            source_id: "S12",
+            url: mkHttps(asfHost, "datasets"),
+            domain: asfHost,
+            title: "ASF DAAC NISAR Products",
+            provider: "duckduckgo",
+            fetched: true,
+            cited: false,
+          };
+        }
+        const h = spamHosts[i % spamHosts.length]!;
+        return {
+          source_id: `S${idx}`,
+          url: mkHttps(h, `p-${idx}`),
+          domain: h,
+          title: `无关资源管理器帖子 #${idx}`,
+          provider: "duckduckgo",
+          fetched: false,
+          cited: false,
+        };
+      });
+
+      const itemWith20: StreamConclusionItem = {
+        kind: "conclusion",
+        seq: 3,
+        run_id: "run-p1-sources",
+        text: "NISAR 采用 L/S 双频雷达并于 12 天周期重访 [S7]。",
+        claims: [],
+        web_sources: rawTwenty,
+      };
+
+      const view = render(<AgentConclusionCard item={itemWith20} showActionBar={false} />);
+      const pill = view.getByTestId("agent-web-sources-toggle");
+      assert.strictEqual(pill.getAttribute("aria-expanded"), "false", "默认必须为单行折叠胶囊");
+      assert.ok(pill.textContent?.includes("已参考 2 条来源"), `实际胶囊文案：${pill.textContent}`);
+      assert.strictEqual(view.queryByTestId("agent-web-sources-list"), null);
+
+      fireEvent.click(pill);
+      assert.strictEqual(pill.getAttribute("aria-expanded"), "true");
+      assert.ok(view.getByTestId("verified-web-source-S7"));
+      assert.ok(view.getByTestId("verified-web-source-S12"));
+      assert.ok(view.getByTestId("verified-web-source-fetched-S7"));
+      assert.ok(view.getByTestId("verified-web-source-fetched-S12"));
+      assert.strictEqual(view.queryByTestId("verified-web-source-S1"), null);
+      assert.strictEqual(view.queryByTestId("verified-web-source-S20"), null);
+    }
+  );
 });

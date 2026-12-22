@@ -167,6 +167,9 @@ export interface DownloadTaskItem {
 /** 「打开目录」交给上层的任务引用：上层按任务保存目录命令打开（不传本机路径）。 */
 export type TaskOutputRef = { task_id: string; revision: number };
 
+/** Threshold (ms) after which a still-spinning `preparing` card exposes a manual dismiss escape hatch. */
+export const PREPARATION_MANUAL_DISMISS_AFTER_MS = 15_000;
+
 export interface DesktopPendingDownloadPreparation {
   id: string;
   title: string;
@@ -175,10 +178,262 @@ export interface DesktopPendingDownloadPreparation {
   phase?: "preparing" | "committing";
   outputRoot: string;
   status: "preparing" | "failed";
+  createdAtMs?: number;
+  createdTaskId?: string | null;
+  sourceBatchId?: string | null;
+  baselineTaskIds?: readonly string[];
+  resourceId?: string | null;
   error?: string | null;
   onRetry?: () => void | Promise<void>;
   actionAccountId?: AccountId | null;
   actionLabel?: string | null;
+}
+
+function normalizePreparationOutputDir(raw: string | null | undefined): string {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .replace(/\\+/g, "/")
+    .replace(/\/+$/, "");
+  return /^[a-zA-Z]:(\/|$)/.test(cleaned) ? cleaned.toLowerCase() : cleaned;
+}
+
+function extractDatasetFamilies(tokens: ReadonlyArray<string | null | undefined>): Set<string> {
+  const joined = tokens
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join(" ")
+    .toLowerCase();
+  const families = new Set<string>();
+  if (!joined) return families;
+  if (/sentinel[-_\s]?2|\bs2[ab]?\b/.test(joined)) families.add("sentinel2");
+  if (/sentinel[-_\s]?1|\bs1[abcd]?\b|slc[-_\s]?burst/.test(joined)) families.add("sentinel1");
+  if (/worldcover/.test(joined)) families.add("worldcover");
+  if (/landsat/.test(joined)) families.add("landsat");
+  if (/\bhls\b/.test(joined)) families.add("hls");
+  if (/nisar/.test(joined)) families.add("nisar");
+  if (/alos|palsar/.test(joined)) families.add("alos");
+  if (/jrc|gsw|surface[-_\s]?water/.test(joined)) families.add("jrc");
+  if (/modis/.test(joined)) families.add("modis");
+  if (/sentinel[-_\s]?5p|\bs5p\b/.test(joined)) families.add("sentinel5p");
+  if (/era5/.test(joined)) families.add("era5");
+  if (/overture/.test(joined)) families.add("overture");
+  if (/noaa/.test(joined)) families.add("noaa");
+  if (/declass|corona/.test(joined)) families.add("usgs_declass");
+  if (/bhoonidhi|eos[-_\s]?04|resourcesat|irs[-_\s]?1a/.test(joined)) families.add("bhoonidhi");
+  if (/opera/.test(joined)) families.add("opera");
+  if (/\bgem\b|active[-_\s]?fault/.test(joined)) families.add("gem");
+  if (/\bgee\b|earth[-_\s]?engine/.test(joined)) families.add("gee");
+  if (/xyz|wayback/.test(joined)) families.add("xyz");
+  if (/\bdem\b|cop30|glo[-_\s]?30|srtm/.test(joined)) families.add("dem");
+  if (/orbit|poeorb|resorb/.test(joined)) families.add("orbit");
+  if (/gacos/.test(joined)) families.add("gacos");
+  if (/licsar|comet/.test(joined)) families.add("licsar");
+  if (/seasat/.test(joined)) families.add("seasat");
+  if (/terrasar/.test(joined)) families.add("terrasar");
+  return families;
+}
+
+function resolveTaskBatchId(task: ApplicationTask): string {
+  const direct = typeof task.batch_id === "string" ? task.batch_id.trim() : "";
+  if (direct) return direct;
+  const legacy = (task as { source_batch_id?: unknown }).source_batch_id;
+  return typeof legacy === "string" ? legacy.trim() : "";
+}
+
+function findReconcilableTaskId(
+  prep: DesktopPendingDownloadPreparation,
+  tasks: readonly ApplicationTask[],
+  claimedTaskIds?: ReadonlySet<string>,
+): string | null {
+  if (prep.status !== "preparing" || tasks.length === 0) return null;
+  const hasBaselineSnapshot = Array.isArray(prep.baselineTaskIds);
+  const baselineSet =
+    hasBaselineSnapshot && prep.baselineTaskIds && prep.baselineTaskIds.length > 0
+      ? new Set(prep.baselineTaskIds)
+      : null;
+
+  const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+  if (explicitTaskId) {
+    const matched = tasks.find(
+      (task) =>
+        task.task_id === explicitTaskId &&
+        !baselineSet?.has(task.task_id) &&
+        !claimedTaskIds?.has(task.task_id),
+    );
+    return matched ? matched.task_id : null;
+  }
+
+  const createdAtMs =
+    typeof prep.createdAtMs === "number" && Number.isFinite(prep.createdAtMs)
+      ? prep.createdAtMs
+      : null;
+  if (createdAtMs === null) return null;
+
+  const prepDir = normalizePreparationOutputDir(prep.outputRoot);
+  const prepBatchId = typeof prep.sourceBatchId === "string" ? prep.sourceBatchId.trim() : "";
+  const prepFamilies = extractDatasetFamilies([prep.resourceId, prep.title]);
+  if (!prepDir || prepFamilies.size === 0) return null;
+
+  for (const task of tasks) {
+    if (baselineSet?.has(task.task_id) || claimedTaskIds?.has(task.task_id)) {
+      continue;
+    }
+    if (prepBatchId) {
+      const taskBatchId = resolveTaskBatchId(task);
+      if (taskBatchId !== prepBatchId) {
+        continue;
+      }
+    }
+    const rawTaskTs = task.created_at || "";
+    const taskTsMs = rawTaskTs ? Date.parse(rawTaskTs) : NaN;
+    if (!Number.isFinite(taskTsMs)) {
+      continue;
+    }
+    const hasSubsecondPrecision = /T\d{2}:\d{2}:\d{2}\.\d+/.test(rawTaskTs);
+    const minAllowedTaskTsMs =
+      !hasSubsecondPrecision && hasBaselineSnapshot
+        ? Math.floor(createdAtMs / 1_000) * 1_000
+        : createdAtMs;
+    if (taskTsMs < minAllowedTaskTsMs) {
+      continue;
+    }
+    const taskDir = normalizePreparationOutputDir(taskOutputDir(task));
+    if (!taskDir || prepDir !== taskDir) {
+      continue;
+    }
+    const taskFamilies = extractDatasetFamilies([
+      task.dataset,
+      task.name,
+      task.provider,
+      task.source_provider_id,
+      task.task_type,
+    ]);
+    for (const fam of prepFamilies) {
+      if (taskFamilies.has(fam)) {
+        return task.task_id;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns true when an active `preparing` placeholder card corresponds to a real
+ * task already present in `tasks` (either in the active queue or archived history).
+ * Failed preparation cards (`status === "failed"`) are never auto-dismissed.
+ */
+export function shouldReconcilePendingPreparation(
+  prep: DesktopPendingDownloadPreparation,
+  tasks: readonly ApplicationTask[],
+): boolean {
+  return findReconcilableTaskId(prep, tasks) !== null;
+}
+
+/**
+ * Reconciles active `preparing` placeholder cards against `tasks` with 1-to-1
+ * task claiming so a single newly arrived task can never clear multiple
+ * concurrent preparation cards targeting the same `(outputRoot, dataset)`.
+ *
+ * Idempotent across repeated calls with unchanged `tasks`: every newly claimed
+ * task ID is merged into surviving `preparing` cards' `baselineTaskIds`, and
+ * optional `externallyClaimedTaskIds` are excluded from claiming.
+ */
+export function reconcilePendingPreparations(
+  preparations: readonly DesktopPendingDownloadPreparation[],
+  tasks: readonly ApplicationTask[],
+  externallyClaimedTaskIds?: ReadonlySet<string>,
+): DesktopPendingDownloadPreparation[] {
+  if (preparations.length === 0 || tasks.length === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+  const preparingItems = preparations.filter((item) => item.status === "preparing");
+  if (preparingItems.length === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+
+  const claimedTaskIds = new Set<string>(externallyClaimedTaskIds ?? []);
+  const newlyClaimedTaskIds: string[] = [];
+  const reconciledPrepIds = new Set<string>();
+
+  for (const prep of preparingItems) {
+    const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+    if (!explicitTaskId) continue;
+    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+    if (matchedTaskId) {
+      claimedTaskIds.add(matchedTaskId);
+      newlyClaimedTaskIds.push(matchedTaskId);
+      reconciledPrepIds.add(prep.id);
+    }
+  }
+
+  const heuristicItems = preparingItems
+    .filter((prep) => {
+      const explicitTaskId = typeof prep.createdTaskId === "string" ? prep.createdTaskId.trim() : "";
+      return !explicitTaskId && !reconciledPrepIds.has(prep.id);
+    })
+    .slice()
+    .sort(
+      (a, b) =>
+        (a.createdAtMs ?? Number.POSITIVE_INFINITY) - (b.createdAtMs ?? Number.POSITIVE_INFINITY),
+    );
+
+  for (const prep of heuristicItems) {
+    const matchedTaskId = findReconcilableTaskId(prep, tasks, claimedTaskIds);
+    if (matchedTaskId) {
+      claimedTaskIds.add(matchedTaskId);
+      newlyClaimedTaskIds.push(matchedTaskId);
+      reconciledPrepIds.add(prep.id);
+    }
+  }
+
+  if (reconciledPrepIds.size === 0) {
+    return preparations as DesktopPendingDownloadPreparation[];
+  }
+
+  return preparations
+    .filter((item) => !reconciledPrepIds.has(item.id))
+    .map((item) => {
+      if (item.status !== "preparing" || newlyClaimedTaskIds.length === 0) {
+        return item;
+      }
+      const existingBaseline = Array.isArray(item.baselineTaskIds) ? item.baselineTaskIds : [];
+      const additions = newlyClaimedTaskIds.filter((id) => !existingBaseline.includes(id));
+      if (additions.length === 0) {
+        return item;
+      }
+      return {
+        ...item,
+        baselineTaskIds: [...existingBaseline, ...additions],
+      };
+    });
+}
+
+/**
+ * Marks a pending download preparation as `"failed"` and upserts it back into
+ * `prev` if it was no longer present, ensuring error details and `Retry` are
+ * never silently lost.
+ */
+export function upsertFailedPendingPreparation(
+  prev: readonly DesktopPendingDownloadPreparation[],
+  fallback: DesktopPendingDownloadPreparation,
+  patch: {
+    error: string;
+    actionAccountId?: AccountId | null;
+    actionLabel?: string | null;
+  },
+): DesktopPendingDownloadPreparation[] {
+  const applyPatch = (
+    base: DesktopPendingDownloadPreparation,
+  ): DesktopPendingDownloadPreparation => ({
+    ...base,
+    status: "failed",
+    error: patch.error,
+    ...(patch.actionAccountId ? { actionAccountId: patch.actionAccountId } : {}),
+    ...(patch.actionLabel ? { actionLabel: patch.actionLabel } : {}),
+  });
+  if (prev.some((item) => item.id === fallback.id)) {
+    return prev.map((item) => (item.id === fallback.id ? applyPatch(item) : item));
+  }
+  return [applyPatch(fallback), ...prev];
 }
 
 export interface DesktopDownloadDrawerProps {
@@ -259,6 +514,16 @@ export function DesktopDownloadDrawer({
   const [selectedTaskDetail, setSelectedTaskDetail] = useState<ApplicationTask | null>(null);
   const retryingPreparationIdsRef = useRef(new Set<string>());
   const [retryingPreparationIds, setRetryingPreparationIds] = useState<Set<string>>(new Set());
+  const [prepNowMs, setPrepNowMs] = useState<number>(() => Date.now());
+  const hasPreparingCards = pendingPreparations.some((item) => item.status === "preparing");
+  useEffect(() => {
+    if (!(isPage || open) || !hasPreparingCards) return;
+    setPrepNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setPrepNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isPage, open, hasPreparingCards]);
 
   // 对话框状态
   const [fallbackConfirmTask, setFallbackConfirmTask] = useState<ApplicationTask | null>(null);
@@ -1167,9 +1432,25 @@ export function DesktopDownloadDrawer({
                             </span>
                           </div>
                           {prep.status === "preparing" ? (
-                            <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-1 text-xs font-semibold text-sp-text shrink-0 whitespace-nowrap">
-                              {t("mapWorkbench.desktop.creatingTaskGeneric")}
-                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="rounded-full border border-sp-line bg-sp-surface px-2 py-1 text-xs font-semibold text-sp-text shrink-0 whitespace-nowrap">
+                                {t("mapWorkbench.desktop.creatingTaskGeneric")}
+                              </span>
+                              {onDismissPreparation &&
+                                typeof prep.createdAtMs === "number" &&
+                                prepNowMs - prep.createdAtMs >= PREPARATION_MANUAL_DISMISS_AFTER_MS && (
+                                  <button
+                                    type="button"
+                                    data-testid="prep-preparing-dismiss-btn"
+                                    aria-label={t("mapWorkbench.results.close")}
+                                    title={t("mapWorkbench.results.close")}
+                                    onClick={() => onDismissPreparation(prep.id)}
+                                    className="rounded-sp-sm p-1 text-sp-text-muted hover:bg-sp-hover hover:text-sp-text"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                            </div>
                           ) : (
                             <div className="flex items-center gap-1 shrink-0">
                               {prep.onRetry && (

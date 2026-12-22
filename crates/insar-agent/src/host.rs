@@ -192,6 +192,17 @@ pub trait UnifiedApplication: Send {
     ) -> Option<Result<Value, ErrorClass>> {
         None
     }
+    /// Dispatch a desktop-owned extension tool with a cooperative cancellation flag.
+    /// Defaults to forwarding to `application_call_extension_tool`.
+    fn application_call_extension_tool_cancellable(
+        &self,
+        tool_id: &str,
+        input: &Value,
+        cancel_flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Result<Value, ErrorClass>> {
+        let _ = cancel_flag;
+        self.application_call_extension_tool(tool_id, input)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

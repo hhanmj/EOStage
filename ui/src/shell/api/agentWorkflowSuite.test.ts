@@ -92,7 +92,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.ok(SETTINGS_CATEGORIES.some((c) => c.key === "usage_stats" && c.group === "data"));
   });
 
-  await suite.test("1.2 PerformanceOnlyPrefs 与 WorkStepsPrefs 支持互不干扰的独立读写与订阅", () => {
+  await suite.test("1.2 PerformanceOnlyPrefs 与 WorkStepsPrefs 支持互不干扰的独立读写与订阅（含历史 all 自动迁移为单树 final_only）", () => {
     setPerformanceOnlyPrefs({ hudMode: "minimal" });
     setWorkStepsPrefs({
       stepDetailMode: "concise",
@@ -104,7 +104,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
     assert.deepEqual(getWorkStepsPrefs(), {
       stepDetailMode: "concise",
       collapseTiming: "completion",
-      foldedReplies: "all",
+      foldedReplies: "final_only",
     });
 
     let workStepsNotifyCount = 0;
@@ -211,14 +211,14 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
         isWorkStepsCollapsed: true,
         hasLaterAssistantReplyInTurn: true,
       }),
-      false
+      true
     );
   });
 
   await suite.test(
-    "1.2c 中间过渡回复折入时间线策略 (shouldFoldIntermediateReplyToTrace)",
+    "1.2c 中间过渡回复折入单树策略 (shouldFoldIntermediateReplyToTrace)",
     () => {
-      // 默认「仅最终回答」(final_only)：非最终助手正文 + 存在工作步骤 → 折入时间线（不再孤立成气泡）
+      // 只要存在工作步骤 (hasProcessItem=true)，非最终助手正文一律严格折入 <TurnWorkProcessTree>
       assert.equal(
         shouldFoldIntermediateReplyToTrace({
           role: "assistant",
@@ -228,7 +228,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
         }),
         true
       );
-      // 用户显式选择「全部回复」(all)：不折入，仍逐条展示中间回复（设置真实生效）
+      // 即使历史遗留传入 "all"，也必须严格归入单树，禁止逃逸到外层平铺
       assert.equal(
         shouldFoldIntermediateReplyToTrace({
           role: "assistant",
@@ -236,7 +236,7 @@ test("1. 设置三分组（基础设置 / Agent 功能 / 数据与统计）、�
           hasProcessItem: true,
           foldedReplies: "all",
         }),
-        false
+        true
       );
       // 单步纯文本：无工作步骤，不折入
       assert.equal(

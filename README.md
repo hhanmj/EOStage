@@ -237,14 +237,22 @@ If you use EOStage in your research, please cite [CITATION.cff](CITATION.cff):
 @software{han2026eostage,
   author  = {Han, Mengjia},
   title   = {EOStage},
-  version = {0.1.2},
+  version = {0.1.3},
   year    = {2026},
   url     = {https://github.com/hhanmj/EOStage},
   license = {GPL-3.0-or-later}
 }
 ```
 
-## Contributing & License
+## Contributing, Contributors & License
 
-- **Contributing:** Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. External contributions follow DCO 1.1 (`Signed-off-by`).
+We warmly welcome [bug reports](https://github.com/hhanmj/EOStage/issues/new?template=bug_report.yml), [feature ideas](https://github.com/hhanmj/EOStage/issues/new?template=feature_request.yml), [new data source proposals](https://github.com/hhanmj/EOStage/issues/new?template=research_proposal.yml), and pull requests!
+
+- **How to Contribute:** Read [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) before opening a PR. External contributions follow DCO 1.1 (`Signed-off-by`).
+- **Contributor Recognition:** Well-structured, practical PRs merged into `main` preserve Git author attribution, featuring eligible contributors in [GitHub Contributors](https://github.com/hhanmj/EOStage/graphs/contributors) and on the wall below.
+
+<a href="https://github.com/hhanmj/EOStage/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=hhanmj/EOStage" alt="EOStage Contributors" />
+</a>
+
 - **License:** Free software under **GPL-3.0-or-later** — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
