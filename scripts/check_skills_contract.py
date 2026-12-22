@@ -5,13 +5,21 @@ Stdlib-only Python 3 script (zero third-party packages, zero network calls).
 Validates:
 1. Open Agent Skills frontmatter keys (`name`, `description <= 1024`, `license`,
    `compatibility <= 500`, `allowed-tools`, nested `metadata`), supporting
-   single-line, quoted, and multi-line YAML block scalars (`|`, `>`, `|-`, `>-`).
-2. `SKILL.md` progressive disclosure line budget (<= 500 lines) and clean
-   directory layout (`references/`, `scripts/`, `assets/`).
+   single-line, quoted, inline lists, and multi-line YAML block scalars
+   (`|`, `>`, `|-`, `>-`); rejects duplicate keys.
+2. `SKILL.md` progressive disclosure line budget (<= 500 lines), an explicit
+   directory layout whitelist (`SKILL.md`, `LICENSE*`, `NOTICE`, `references/`,
+   `scripts/`, `assets/`, `agents/`, `eval-viewer/`), and zero symlinks.
 3. Localized card metadata across `zh-CN` / `en` / `ja` with zero CJK leaks in
-   English fields (`ui/public/skills/manifest.json` + `ui/src/lib/pluginsLocale.ts`).
+   English fields (`ui/public/skills/manifest.json` + `ui/src/lib/pluginsLocale.ts`),
+   fail-closed baseline skill count, and exact two-way disk/manifest id equality.
 4. Static `ast.parse` security & portability guard for bundled Python scripts:
-   - Rejects `eval`, `exec`, `os.system`, `os.popen`, and `subprocess.*(..., shell=True)`
+   - Rejects `eval`, `exec`, `compile`, `__import__`, `os.system`, `os.popen`,
+     `os.exec*` / `os.spawn*`, `pty.spawn`, `subprocess.getoutput` /
+     `getstatusoutput`, and any `subprocess.*(..., shell=<non-literal False>)`
+   - Rejects dynamic dispatch indirection (`getattr` onto banned callables,
+     banned callables used as first-class values, non-constant `import_module`)
+   - Rejects `ctypes` / `pickle` / `marshal` / `shelve` imports
    - Rejects stdlib module name shadowing (`sys.stdlib_module_names`)
    - Rejects personal/machine absolute paths
    - Rejects unsafe Windows CP1252 console encoding pitfalls in `print` / stdout writes
@@ -23,6 +31,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -51,8 +60,95 @@ MAX_SKILL_MD_LINES = 500
 SKILL_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-]?\d*|\d*[+-]?)$")
 CJK_RE = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]")
+PYTHON_SHEBANG_RE = re.compile(r"^#!.*\bpython[0-9.]*\b")
 
-SUBPROCESS_CALL_NAMES = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+# Fail-closed baseline: the repository ships 29 bundled skills. A sparse checkout,
+# path refactor or accidental deletion must never turn the gate green with fewer.
+MIN_BUILTIN_SKILL_COUNT = 29
+
+PYTHON_SCRIPT_SUFFIXES = frozenset({".py", ".pyw"})
+IGNORED_SKILL_DIR_NAMES = frozenset({"__pycache__"})
+IGNORED_SKILL_FILE_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+# Explicit layout whitelist for bundled skill directories.
+ALLOWED_ROOT_FILES = frozenset(
+    {
+        "SKILL.md",
+        "LICENSE",
+        "LICENSE.txt",
+        "LICENSE.md",
+        "NOTICE",
+        "plugin.json",
+        "skill.json",
+    }
+)
+ALLOWED_SUBDIR_EXTENSIONS: dict[str, frozenset[str]] = {
+    "references": frozenset({".md", ".txt"}),
+    "scripts": frozenset({".py", ".pyw"}),
+    "assets": frozenset(
+        {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".pdf", ".json", ".html"}
+    ),
+    "agents": frozenset({".md", ".yaml", ".yml", ".json"}),
+    "eval-viewer": frozenset({".html", ".py", ".md", ".css", ".js", ".json", ".svg"}),
+}
+HOST_SCRIPT_SUFFIXES = frozenset(
+    {
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".ps1",
+        ".psm1",
+        ".bat",
+        ".cmd",
+        ".vbs",
+        ".exe",
+        ".dll",
+        ".so",
+        ".dylib",
+        ".jar",
+        ".msi",
+    }
+)
+
+SUBPROCESS_SHELL_FNS = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+SUBPROCESS_SHELL_ALWAYS_FNS = frozenset({"getoutput", "getstatusoutput"})
+BANNED_BUILTIN_CALLABLES = frozenset({"eval", "exec", "compile", "__import__"})
+BANNED_OS_ATTRS = frozenset(
+    {
+        "system",
+        "popen",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "fork",
+        "forkpty",
+        "startfile",
+        "posix_spawn",
+        "posix_spawnp",
+    }
+)
+BANNED_PTY_ATTRS = frozenset({"spawn", "fork", "openpty"})
+BANNED_MODULES = frozenset({"ctypes", "pickle", "_pickle", "cPickle", "marshal", "shelve"})
+BANNED_ATTR_NAMES = (
+    BANNED_BUILTIN_CALLABLES
+    | BANNED_OS_ATTRS
+    | SUBPROCESS_SHELL_ALWAYS_FNS
+    | frozenset({"import_module"})
+)
 
 PERSONAL_ABS_PATH_PREFIXES = (
     "/" + "Users/",
@@ -74,12 +170,14 @@ def parse_yaml_frontmatter(markdown: str) -> tuple[dict[str, Any] | None, list[s
     errors: list[str] = []
     text = markdown.lstrip("\ufeff")
     lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
+    if not lines or lines[0].rstrip() != "---":
         return None, ["SKILL.md must begin with a YAML frontmatter '---' delimiter"]
 
+    # The closing delimiter must start at column 0: a `---` line indented inside a
+    # YAML block scalar is content, not the frontmatter terminator.
     end_idx: int | None = None
     for idx in range(1, len(lines)):
-        if lines[idx].strip() == "---":
+        if lines[idx].rstrip() == "---":
             end_idx = idx
             break
     if end_idx is None:
@@ -106,6 +204,28 @@ def parse_yaml_frontmatter(markdown: str) -> tuple[dict[str, Any] | None, list[s
         key, raw_val = raw_line.split(":", 1)
         key = key.strip()
         val = raw_val.strip()
+
+        if key in data:
+            errors.append(f"Duplicate frontmatter key '{key}' at line {i + 2}")
+
+        if val.startswith("[") and val.endswith("]"):
+            inner = val[1:-1].strip()
+            if not inner:
+                data[key] = []
+            else:
+                items: list[str] = []
+                for part in inner.split(","):
+                    item = _strip_yaml_quotes(part)
+                    if item:
+                        items.append(item)
+                data[key] = items
+            i += 1
+            continue
+        if val.startswith("[") or val.startswith("{"):
+            errors.append(f"Malformed inline YAML value for '{key}' at line {i + 2}: {val!r}")
+            data[key] = val
+            i += 1
+            continue
 
         block_match = BLOCK_SCALAR_RE.match(val)
         if block_match:
@@ -251,12 +371,34 @@ def validate_skill_directory(skill_dir: Path) -> list[str]:
     return errors
 
 
-def _has_utf8_console_guard(source: str) -> bool:
-    return (
-        "reconfigure(" in source
-        or "TextIOWrapper(" in source
-        or "PYTHONUTF8" in source
-    )
+def _has_utf8_console_guard(tree: ast.AST) -> bool:
+    """AST-level detection of an explicit UTF-8 console reconfiguration.
+
+    Comment or docstring mentions of `PYTHONUTF8` must not satisfy the guard, so
+    only an actual `reconfigure()` / `TextIOWrapper()` call or a `PYTHONUTF8`
+    environment key counts.
+    """
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Attribute) and fn.attr in {"reconfigure", "TextIOWrapper"}:
+                return True
+            if isinstance(fn, ast.Name) and fn.id == "TextIOWrapper":
+                return True
+            if isinstance(fn, ast.Attribute) and fn.attr == "setdefault":
+                if any(
+                    isinstance(arg, ast.Constant) and arg.value == "PYTHONUTF8"
+                    for arg in node.args
+                ):
+                    return True
+        elif isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Constant) and node.slice.value == "PYTHONUTF8":
+                return True
+        elif isinstance(node, ast.Dict):
+            for key in node.keys:
+                if isinstance(key, ast.Constant) and key.value == "PYTHONUTF8":
+                    return True
+    return False
 
 
 def _node_contains_non_ascii_literal(node: ast.AST) -> bool:
@@ -267,8 +409,38 @@ def _node_contains_non_ascii_literal(node: ast.AST) -> bool:
     return False
 
 
-def _is_true_constant(node: ast.AST) -> bool:
-    return isinstance(node, ast.Constant) and node.value is True
+def _constant_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _subprocess_shell_violation(node: ast.Call) -> str | None:
+    """Return a violation label when a subprocess call may run through a shell.
+
+    Only a literal `shell=False` (or omitting `shell` entirely) is accepted; any
+    other value, and `**kwargs` unpacking (which may carry `shell`), rejects.
+    """
+    for kw in node.keywords:
+        if kw.arg is None:
+            return "**kwargs"
+        if kw.arg != "shell":
+            continue
+        value = kw.value
+        if isinstance(value, ast.Constant) and value.value is False:
+            continue
+        if isinstance(value, ast.Constant) and value.value is True:
+            return "shell=True"
+        return "shell=<dynamic>"
+    return None
+
+
+BUILTIN_CALLABLE_ERROR = {
+    "eval": "forbidden dynamic execution call",
+    "exec": "forbidden dynamic execution call",
+    "compile": "forbidden dynamic compilation call",
+    "__import__": "forbidden dynamic import call",
+}
 
 
 def validate_python_script_ast(script_path: Path, display_name: str) -> list[str]:
@@ -277,7 +449,12 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
 
     stem = script_path.stem
-    if stem != "__init__" and not stem.startswith("test_") and stem in stdlib_names:
+    lowered_stem = stem.lower()
+    if (
+        lowered_stem != "__init__"
+        and not lowered_stem.startswith("test_")
+        and lowered_stem in stdlib_names
+    ):
         errors.append(
             f"{display_name}: filename '{script_path.name}' shadows Python stdlib module '{stem}'"
         )
@@ -301,68 +478,192 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
 
     os_aliases: set[str] = {"os"}
     subprocess_aliases: set[str] = {"subprocess"}
+    pty_aliases: set[str] = {"pty"}
+    importlib_aliases: set[str] = {"importlib"}
+    builtins_aliases: set[str] = {"builtins"}
+    direct_banned_builtins: dict[str, str] = {}
     direct_forbidden_os: set[str] = set()
     direct_subprocess_fns: set[str] = set()
+    direct_subprocess_always: set[str] = set()
+    direct_forbidden_pty: set[str] = set()
+    direct_import_module: set[str] = set()
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                bound = alias.asname or alias.name
-                if alias.name == "os":
+                top = alias.name.split(".")[0]
+                if top in BANNED_MODULES:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: forbidden module import '{alias.name}'"
+                    )
+                    continue
+                bound = alias.asname or top
+                if top == "os":
                     os_aliases.add(bound)
-                elif alias.name == "subprocess":
+                elif top == "subprocess":
                     subprocess_aliases.add(bound)
+                elif top == "pty":
+                    pty_aliases.add(bound)
+                elif top == "importlib":
+                    importlib_aliases.add(bound)
+                elif top == "builtins":
+                    builtins_aliases.add(bound)
         elif isinstance(node, ast.ImportFrom):
-            if node.module == "os":
-                for alias in node.names:
-                    if alias.name in {"system", "popen"}:
-                        direct_forbidden_os.add(alias.asname or alias.name)
-            elif node.module == "subprocess":
-                for alias in node.names:
-                    if alias.name in SUBPROCESS_CALL_NAMES:
-                        direct_subprocess_fns.add(alias.asname or alias.name)
+            module = node.module or ""
+            top = module.split(".")[0]
+            if top in BANNED_MODULES:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden module import 'from {module} import ...'"
+                )
+                continue
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if module == "os":
+                    if alias.name in BANNED_OS_ATTRS:
+                        direct_forbidden_os.add(bound)
+                elif module == "subprocess":
+                    if alias.name in SUBPROCESS_SHELL_FNS:
+                        direct_subprocess_fns.add(bound)
+                    elif alias.name in SUBPROCESS_SHELL_ALWAYS_FNS:
+                        direct_subprocess_always.add(bound)
+                elif module == "pty":
+                    if alias.name in BANNED_PTY_ATTRS:
+                        direct_forbidden_pty.add(bound)
+                elif module == "importlib":
+                    if alias.name == "import_module":
+                        direct_import_module.add(bound)
+                    elif alias.name == "__import__":
+                        direct_banned_builtins[bound] = alias.name
+                elif module == "builtins":
+                    if alias.name in BANNED_BUILTIN_CALLABLES:
+                        direct_banned_builtins[bound] = alias.name
 
-    has_utf8_guard = _has_utf8_console_guard(source)
+    has_utf8_guard = _has_utf8_console_guard(tree)
 
+    def _banned_value_target(node: ast.AST) -> str | None:
+        """Name the banned callable a non-call node refers to, if any."""
+        if isinstance(node, ast.Name):
+            if (
+                node.id in BANNED_BUILTIN_CALLABLES
+                or node.id in direct_banned_builtins
+                or node.id in direct_forbidden_os
+                or node.id in direct_subprocess_always
+                or node.id in direct_forbidden_pty
+            ):
+                return node.id
+            return None
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owner = node.value.id
+            if owner in os_aliases and node.attr in BANNED_OS_ATTRS:
+                return f"{owner}.{node.attr}"
+            if owner in subprocess_aliases and node.attr in SUBPROCESS_SHELL_ALWAYS_FNS:
+                return f"{owner}.{node.attr}"
+            if owner in pty_aliases and node.attr in BANNED_PTY_ATTRS:
+                return f"{owner}.{node.attr}"
+            if owner in builtins_aliases and node.attr in BANNED_BUILTIN_CALLABLES:
+                return f"{owner}.{node.attr}"
+            if owner in importlib_aliases and node.attr == "__import__":
+                return f"{owner}.{node.attr}"
+        return None
+
+    call_func_nodes: set[int] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
+        call_func_nodes.add(id(node.func))
         fn = node.func
+
+        is_getattr_call = (
+            isinstance(fn, ast.Name) and fn.id == "getattr"
+        ) or (
+            isinstance(fn, ast.Attribute)
+            and fn.attr == "getattr"
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id in builtins_aliases
+        )
+        if is_getattr_call:
+            attr_node = (
+                node.args[1]
+                if len(node.args) >= 2
+                else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            )
+            attr_name = _constant_str(attr_node)
+            if attr_name is None:
+                errors.append(
+                    f"{display_name}:{node.lineno}: dynamic getattr attribute name is not allowed"
+                )
+            elif attr_name in BANNED_ATTR_NAMES:
+                errors.append(
+                    f"{display_name}:{node.lineno}: getattr indirection to banned callable '{attr_name}'"
+                )
+
         if isinstance(fn, ast.Name):
-            if fn.id in {"eval", "exec"}:
-                errors.append(f"{display_name}:{node.lineno}: forbidden dynamic execution call '{fn.id}()'")
+            builtin_name = (
+                fn.id if fn.id in BANNED_BUILTIN_CALLABLES else direct_banned_builtins.get(fn.id)
+            )
+            if builtin_name is not None:
+                errors.append(
+                    f"{display_name}:{node.lineno}: {BUILTIN_CALLABLE_ERROR[builtin_name]} '{fn.id}()'"
+                )
             elif fn.id in direct_forbidden_os:
                 errors.append(f"{display_name}:{node.lineno}: forbidden OS shell call '{fn.id}()'")
+            elif fn.id in direct_subprocess_always:
+                errors.append(
+                    f"{display_name}:{node.lineno}: forbidden subprocess shell call '{fn.id}()'"
+                )
+            elif fn.id in direct_forbidden_pty:
+                errors.append(f"{display_name}:{node.lineno}: forbidden pty call '{fn.id}()'")
             elif fn.id in direct_subprocess_fns:
-                for kw in node.keywords:
-                    if kw.arg == "shell" and _is_true_constant(kw.value):
-                        errors.append(
-                            f"{display_name}:{node.lineno}: unsafe subprocess call '{fn.id}(..., shell=True)'"
-                        )
+                violation = _subprocess_shell_violation(node)
+                if violation is not None:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: unsafe subprocess call '{fn.id}(..., {violation})'"
+                    )
+            elif fn.id in direct_import_module:
+                arg0 = _constant_str(node.args[0] if node.args else None)
+                kw_name = _constant_str(
+                    next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                )
+                if arg0 is None and kw_name is None:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: dynamic import call '{fn.id}()' requires a constant module name"
+                    )
             elif fn.id == "print" and not has_utf8_guard:
                 if any(_node_contains_non_ascii_literal(arg) for arg in node.args):
                     errors.append(
                         f"{display_name}:{node.lineno}: non-ASCII literal in print() risks Windows CP1252 UnicodeEncodeError"
                     )
         elif isinstance(fn, ast.Attribute):
-            if (
-                isinstance(fn.value, ast.Name)
-                and fn.value.id in os_aliases
-                and fn.attr in {"system", "popen"}
-            ):
+            owner = fn.value.id if isinstance(fn.value, ast.Name) else None
+            if owner in os_aliases and fn.attr in BANNED_OS_ATTRS:
+                errors.append(f"{display_name}:{node.lineno}: forbidden call '{owner}.{fn.attr}()'")
+            elif owner in subprocess_aliases and fn.attr in SUBPROCESS_SHELL_ALWAYS_FNS:
+                errors.append(f"{display_name}:{node.lineno}: forbidden call '{owner}.{fn.attr}()'")
+            elif owner in subprocess_aliases and fn.attr in SUBPROCESS_SHELL_FNS:
+                violation = _subprocess_shell_violation(node)
+                if violation is not None:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: unsafe '{owner}.{fn.attr}(..., {violation})'"
+                    )
+            elif owner in pty_aliases and fn.attr in BANNED_PTY_ATTRS:
+                errors.append(f"{display_name}:{node.lineno}: forbidden call '{owner}.{fn.attr}()'")
+            elif owner in builtins_aliases and fn.attr in BANNED_BUILTIN_CALLABLES:
                 errors.append(
-                    f"{display_name}:{node.lineno}: forbidden call '{fn.value.id}.{fn.attr}()'"
+                    f"{display_name}:{node.lineno}: {BUILTIN_CALLABLE_ERROR[fn.attr]} '{owner}.{fn.attr}()'"
                 )
-            elif (
-                isinstance(fn.value, ast.Name)
-                and fn.value.id in subprocess_aliases
-                and fn.attr in SUBPROCESS_CALL_NAMES
-            ):
-                for kw in node.keywords:
-                    if kw.arg == "shell" and _is_true_constant(kw.value):
-                        errors.append(
-                            f"{display_name}:{node.lineno}: unsafe '{fn.value.id}.{fn.attr}(..., shell=True)'"
-                        )
+            elif owner in importlib_aliases and fn.attr == "__import__":
+                errors.append(
+                    f"{display_name}:{node.lineno}: {BUILTIN_CALLABLE_ERROR['__import__']} '{owner}.{fn.attr}()'"
+                )
+            elif owner in importlib_aliases and fn.attr == "import_module":
+                arg0 = _constant_str(node.args[0] if node.args else None)
+                kw_name = _constant_str(
+                    next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                )
+                if arg0 is None and kw_name is None:
+                    errors.append(
+                        f"{display_name}:{node.lineno}: dynamic import call '{owner}.{fn.attr}()' requires a constant module name"
+                    )
             elif (
                 fn.attr == "write"
                 and isinstance(fn.value, ast.Attribute)
@@ -374,29 +675,129 @@ def validate_python_script_ast(script_path: Path, display_name: str) -> list[str
                         f"{display_name}:{node.lineno}: non-ASCII literal in stdout/stderr write risks Windows CP1252 UnicodeEncodeError"
                     )
 
+    for node in ast.walk(tree):
+        if id(node) in call_func_nodes:
+            continue
+        target = _banned_value_target(node)
+        if target is not None:
+            errors.append(
+                f"{display_name}:{node.lineno}: forbidden reference to '{target}' as a value "
+                "(dynamic dispatch indirection)"
+            )
+
     return errors
 
 
+def _iter_skill_entries(skill_dir: Path) -> tuple[list[Path], list[Path]]:
+    """Walk a skill directory without following symlinks.
+
+    Returns (relative file paths, relative symlink paths); hidden entries,
+    `__pycache__` directories and Python bytecode are excluded like build.rs does.
+    """
+    files: list[Path] = []
+    symlinks: list[Path] = []
+    for root, dirs, filenames in os.walk(skill_dir, followlinks=False):
+        root_path = Path(root)
+        for name in list(dirs):
+            candidate = root_path / name
+            rel = candidate.relative_to(skill_dir)
+            if candidate.is_symlink():
+                symlinks.append(rel)
+                dirs.remove(name)
+                continue
+            if name.startswith(".") or name in IGNORED_SKILL_DIR_NAMES:
+                dirs.remove(name)
+        for name in filenames:
+            candidate = root_path / name
+            rel = candidate.relative_to(skill_dir)
+            if candidate.is_symlink():
+                symlinks.append(rel)
+                continue
+            if name.startswith(".") or candidate.suffix.lower() in IGNORED_SKILL_FILE_SUFFIXES:
+                continue
+            files.append(rel)
+    files.sort()
+    symlinks.sort()
+    return files, symlinks
+
+
+def _python_shebang(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            first_line = handle.readline(200)
+    except OSError:
+        return False
+    return bool(PYTHON_SHEBANG_RE.match(first_line.decode("utf-8", errors="replace")))
+
+
+def collect_skill_entries(skill_dir: Path) -> tuple[list[Path], list[str]]:
+    """Return (Python script rel paths, layout errors) for one skill directory."""
+    slug = skill_dir.name
+    errors: list[str] = []
+    python_scripts: list[Path] = []
+    files, symlinks = _iter_skill_entries(skill_dir)
+
+    for rel in symlinks:
+        errors.append(f"{slug}: symbolic links are not allowed in bundled skills: {rel.as_posix()}")
+
+    for rel in files:
+        path = skill_dir / rel
+        suffix = path.suffix.lower()
+        is_python = suffix in PYTHON_SCRIPT_SUFFIXES
+        python_shebang = (not is_python) and suffix == "" and _python_shebang(path)
+        if is_python or python_shebang:
+            python_scripts.append(rel)
+
+        parts = rel.parts
+        if len(parts) == 1:
+            if rel.name not in ALLOWED_ROOT_FILES:
+                errors.append(f"{slug}: unauthorized skill file layout: {rel.as_posix()}")
+            continue
+        top = parts[0]
+        allowed_exts = ALLOWED_SUBDIR_EXTENSIONS.get(top)
+        if allowed_exts is None:
+            errors.append(
+                f"{slug}: unauthorized skill directory '{top}/': {rel.as_posix()}"
+            )
+            continue
+        if suffix in allowed_exts:
+            continue
+        if top == "scripts" and python_shebang:
+            continue
+        if suffix in HOST_SCRIPT_SUFFIXES:
+            errors.append(
+                f"{slug}: unauthorized host script type '{suffix}': {rel.as_posix()}"
+            )
+        else:
+            errors.append(
+                f"{slug}: unauthorized file type for '{top}/': {rel.as_posix()}"
+            )
+
+    return python_scripts, errors
+
+
 def validate_skill_python_scripts(skill_dir: Path) -> list[str]:
-    """Validate all Python scripts in a skill directory and verify matching tests."""
+    """Validate skill layout and all Python scripts, verifying matching tests."""
     errors: list[str] = []
     slug = skill_dir.name
-    all_py = sorted(
-        p
-        for p in skill_dir.rglob("*.py")
-        if "__pycache__" not in p.parts
-    )
-    if not all_py:
+    python_scripts, layout_errors = collect_skill_entries(skill_dir)
+    errors.extend(layout_errors)
+    if not python_scripts:
         return errors
 
     helper_scripts: list[Path] = []
     test_scripts: list[Path] = []
-    for py_file in all_py:
-        rel = py_file.relative_to(skill_dir).as_posix()
-        errors.extend(validate_python_script_ast(py_file, f"{slug}/{rel}"))
-        if py_file.name == "__init__.py":
+    for rel in python_scripts:
+        py_file = skill_dir / rel
+        errors.extend(validate_python_script_ast(py_file, f"{slug}/{rel.as_posix()}"))
+        lowered_name = py_file.name.lower()
+        if lowered_name == "__init__.py":
             continue
-        if py_file.name.startswith("test_") or py_file.name.endswith("_test.py") or "tests" in py_file.parts:
+        if (
+            lowered_name.startswith("test_")
+            or lowered_name.endswith("_test.py")
+            or "tests" in (part.lower() for part in rel.parts)
+        ):
             test_scripts.append(py_file)
         else:
             helper_scripts.append(py_file)
@@ -420,17 +821,24 @@ def _extract_ja_skill_names(locale_source: str) -> dict[str, str]:
         return {}
     body = locale_source[brace_start + 1 : brace_end]
     result: dict[str, str] = {}
-    pair_re = re.compile(r'^\s*(?:"([^"]+)"|([a-zA-Z0-9_-]+))\s*:\s*"([^"]*)"\s*,?\s*$')
+    pair_re = re.compile(
+        r"^\s*(?:\"([^\"]+)\"|'([^']+)'|([a-zA-Z0-9_-]+))\s*:\s*(?:\"([^\"]*)\"|'([^']*)'|`([^`]*)`)\s*,?\s*$"
+    )
     for line in body.splitlines():
         m = pair_re.match(line)
         if m:
-            key = m.group(1) or m.group(2)
-            result[key] = m.group(3)
+            key = m.group(1) or m.group(2) or m.group(3)
+            value = m.group(4) or m.group(5) or m.group(6) or ""
+            result[key] = value
     return result
 
 
 def _extract_en_plugin_blocks(locale_source: str) -> list[tuple[int, str]]:
-    """Extract string literals inside `en: { ... }` blocks of BUNDLED_PLUGIN_LOCALIZATION."""
+    """Extract string literals inside `en: { ... }` blocks of BUNDLED_PLUGIN_LOCALIZATION.
+
+    Scans character by character so braces or quotes inside string literals never
+    shift the block depth, and single-quoted / template literals are covered too.
+    """
     marker = "export const BUNDLED_PLUGIN_LOCALIZATION"
     start = locale_source.find(marker)
     if start < 0:
@@ -441,19 +849,62 @@ def _extract_en_plugin_blocks(locale_source: str) -> list[tuple[int, str]]:
     findings: list[tuple[int, str]] = []
     in_en = False
     depth = 0
-    for offset, line in enumerate(section.splitlines()):
-        stripped = line.strip()
-        if not in_en and re.match(r"^en\s*:\s*\{", stripped):
-            in_en = True
-            depth = line.count("{") - line.count("}")
+    en_start_re = re.compile(r"(?<![A-Za-z0-9_$])en\s*:\s*\{")
+    i = 0
+    n = len(section)
+    while i < n:
+        ch = section[i]
+        if not in_en:
+            if ch == "e":
+                block_match = en_start_re.match(section, i)
+                if block_match:
+                    in_en = True
+                    depth = 1
+                    i = block_match.end()
+                    continue
+            if ch in "\"'`":
+                i = _skip_ts_string(section, i)
+                continue
+            i += 1
             continue
-        if in_en:
-            for m in re.finditer(r'"([^"]*)"', line):
-                findings.append((base_line + offset, m.group(1)))
-            depth += line.count("{") - line.count("}")
+        if ch in "\"'`":
+            content, next_index = _read_ts_string(section, i)
+            line_no = base_line + section.count("\n", 0, i)
+            findings.append((line_no, content))
+            i = next_index
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
             if depth <= 0:
                 in_en = False
+        i += 1
     return findings
+
+
+def _read_ts_string(text: str, start: int) -> tuple[str, int]:
+    """Read a JS string/template literal starting at `start`; return (body, next index)."""
+    quote = text[start]
+    out: list[str] = []
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == quote:
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return "".join(out), n
+
+
+def _skip_ts_string(text: str, start: int) -> int:
+    _, next_index = _read_ts_string(text, start)
+    return next_index
 
 
 def _validate_manifest_file_entries(
@@ -504,7 +955,17 @@ def validate_localized_metadata(
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     skills_list = manifest.get("skills", [])
-    by_id = {entry.get("id"): entry for entry in skills_list if isinstance(entry, dict)}
+    by_id = {
+        entry.get("id"): entry
+        for entry in skills_list
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+    }
+
+    # Fail-closed two-way id equality: manifest entries with no directory on disk.
+    for orphan_id in sorted(set(by_id) - set(skill_dirs)):
+        errors.append(
+            f"manifest.json: skill '{orphan_id}' has no bundled directory under {skills_root}"
+        )
 
     for slug in skill_dirs:
         entry = by_id.get(slug)
@@ -555,6 +1016,11 @@ def run_contract_validation(
 
     skill_dirs = sorted(p for p in skills_root.iterdir() if p.is_dir())
     errors: list[str] = []
+    if len(skill_dirs) < MIN_BUILTIN_SKILL_COUNT:
+        errors.append(
+            f"skills root has {len(skill_dirs)} skill director{'y' if len(skill_dirs) == 1 else 'ies'} "
+            f"(fail-closed baseline requires >= {MIN_BUILTIN_SKILL_COUNT}): {skills_root}"
+        )
     for skill_dir in skill_dirs:
         errors.extend(validate_skill_directory(skill_dir))
 

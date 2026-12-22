@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ def _write_skill(
     root: Path,
     slug: str,
     skill_md: str,
-    extra_files: dict[str, str] | None = None,
+    extra_files: dict[str, str | bytes] | None = None,
 ) -> Path:
     skill_dir = root / slug
     skill_dir.mkdir(parents=True, exist_ok=True)
@@ -29,8 +30,14 @@ def _write_skill(
     for rel, content in (extra_files or {}).items():
         target = skill_dir / rel
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
     return skill_dir
+
+
+SIMPLE_SKILL_MD = "---\nname: {slug}\ndescription: Sample skill.\n---\n\n# Sample\n"
 
 
 class CheckSkillsContractTests(unittest.TestCase):
@@ -248,6 +255,302 @@ class CheckSkillsContractTests(unittest.TestCase):
             files_meta, total_bytes = sync.collect_disk_files(skill_dir)
             self.assertEqual([f["path"] for f in files_meta], ["SKILL.md", "scripts/run.py"])
             self.assertEqual(total_bytes, sum(f["sizeBytes"] for f in files_meta))
+
+    def _script_errors(self, source: str, rel: str = "scripts/a.py") -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(
+                Path(tmp),
+                "geo-demo",
+                SIMPLE_SKILL_MD.format(slug="geo-demo"),
+                extra_files={rel: source, "scripts/test_a.py": "print('ok')\n"},
+            )
+            return validator.validate_skill_directory(skill_dir)
+
+    def test_ast_guard_blocks_shell_keyword_variants_alias_and_subprocess_helpers(self) -> None:
+        cases = {
+            "shell=flag": ("import subprocess\nflag = True\nsubprocess.run('ls', shell=flag)\n", "shell=<dynamic>"),
+            "shell=0": ("import subprocess\nsubprocess.run('ls', shell=0)\n", "shell=<dynamic>"),
+            "kwargs": ("import subprocess\nkw = {}\nsubprocess.run('ls', **kw)\n", "**kwargs"),
+            "module alias": ("import subprocess as sp\nsp.run('ls', shell=True)\n", "'sp.run(..., shell=True)'"),
+            "getoutput": ("import subprocess\nsubprocess.getoutput('ls')\n", "forbidden call 'subprocess.getoutput()'"),
+            "getstatusoutput": (
+                "from subprocess import getstatusoutput as gs\ngs('ls')\n",
+                "forbidden subprocess shell call 'gs()'",
+            ),
+        }
+        for label, (source, needle) in cases.items():
+            with self.subTest(label=label):
+                joined = "\n".join(self._script_errors(source))
+                self.assertIn(needle, joined)
+
+        safe = (
+            "import subprocess\n"
+            "subprocess.run(['ls'], shell=False, capture_output=True, text=True)\n"
+            "subprocess.Popen(['ls'], stdout=subprocess.PIPE)\n"
+        )
+        self.assertEqual(self._script_errors(safe), [])
+
+    def test_ast_guard_blocks_dynamic_execution_indirection_and_banned_modules(self) -> None:
+        cases = {
+            "compile": ("compile('1', '<x>', 'eval')\n", "forbidden dynamic compilation call 'compile()'"),
+            "__import__": ("__import__('os')\n", "forbidden dynamic import call '__import__()'"),
+            "eval value": ("f = eval\nf('1+1')\n", "forbidden reference to 'eval' as a value"),
+            "os.system value": (
+                "import os\nfn = os.system\nfn('ls')\n",
+                "forbidden reference to 'os.system' as a value",
+            ),
+            "os.popen value": (
+                "import os as o\nfn = o.popen\n",
+                "forbidden reference to 'o.popen' as a value",
+            ),
+            "os.exec": ("import os\nos.execv('/bin/ls', ['ls'])\n", "forbidden call 'os.execv()'"),
+            "os.spawn": (
+                "from os import spawnv as sp\nsp(0, '/bin/ls', ['ls'])\n",
+                "forbidden OS shell call 'sp()'",
+            ),
+            "pty.spawn": ("import pty\npty.spawn(['ls'])\n", "forbidden call 'pty.spawn()'"),
+            "getattr banned": (
+                "import os\nf = getattr(os, 'system')\n",
+                "getattr indirection to banned callable 'system'",
+            ),
+            "getattr dynamic": (
+                "import os\nname = 'system'\nf = getattr(os, name)\n",
+                "dynamic getattr attribute name is not allowed",
+            ),
+            "dynamic import_module": (
+                "import importlib\nname = 'json'\nm = importlib.import_module(name)\n",
+                "dynamic import call 'importlib.import_module()' requires a constant module name",
+            ),
+            "ctypes": ("import ctypes\n", "forbidden module import 'ctypes'"),
+            "pickle": ("import pickle\npickle.loads(b'')\n", "forbidden module import 'pickle'"),
+            "marshal": ("from marshal import loads\n", "forbidden module import 'from marshal import ...'"),
+            "shelve": ("import shelve\n", "forbidden module import 'shelve'"),
+        }
+        for label, (source, needle) in cases.items():
+            with self.subTest(label=label):
+                joined = "\n".join(self._script_errors(source))
+                self.assertIn(needle, joined)
+
+        legitimate = (
+            "import importlib\n"
+            "import os\n"
+            "catalog = importlib.import_module('os')\n"
+            "step = getattr(catalog, 'environ', None)\n"
+            "tty = getattr(catalog, 'path')\n"
+        )
+        self.assertEqual(self._script_errors(legitimate), [])
+
+    def test_console_guard_requires_real_ast_reconfiguration(self) -> None:
+        comment_only = (
+            "# PYTHONUTF8=1 and sys.stdout.reconfigure(...) are only mentioned here\n"
+            "print('Status: \\u2705 ok')\n"
+        )
+        joined = "\n".join(self._script_errors(comment_only))
+        self.assertIn("Windows CP1252 UnicodeEncodeError", joined)
+
+        stderr_write = "import sys\nsys.stderr.write('Status: \\u2705 ok')\n"
+        joined = "\n".join(self._script_errors(stderr_write))
+        self.assertIn("stdout/stderr write risks Windows CP1252", joined)
+
+        real_guard = (
+            "import sys\n"
+            "sys.stdout.reconfigure(encoding='utf-8')\n"
+            "sys.stderr.reconfigure(encoding='utf-8')\n"
+            "print('Status: \\u2705 ok')\n"
+            "sys.stderr.write('Status: \\u2705 ok')\n"
+        )
+        self.assertEqual(self._script_errors(real_guard), [])
+
+    def test_non_utf8_and_syntax_error_scripts_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(
+                Path(tmp),
+                "geo-demo",
+                SIMPLE_SKILL_MD.format(slug="geo-demo"),
+                extra_files={
+                    "scripts/binary_tool.py": b"print('\xff\xfe')\n",
+                    "scripts/test_a.py": "print('ok')\n",
+                },
+            )
+            joined = "\n".join(validator.validate_skill_directory(skill_dir))
+            self.assertIn("file is not valid UTF-8", joined)
+
+        joined = "\n".join(self._script_errors("def broken(:\n"))
+        self.assertIn("Python syntax error", joined)
+
+    def test_layout_rejects_symlinks_host_scripts_and_unknown_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_dir = _write_skill(
+                root,
+                "geo-demo",
+                SIMPLE_SKILL_MD.format(slug="geo-demo"),
+                extra_files={
+                    "scripts/run.sh": "#!/bin/sh\necho hi\n",
+                    "scripts/run.ps1": "Write-Host hi\n",
+                    "scripts/run.bat": "@echo off\n",
+                    "scripts/extensionless": "hello\n",
+                    "scripts/test_a.py": "print('ok')\n",
+                    "docs/readme.md": "# docs\n",
+                    "notes.txt": "notes\n",
+                },
+            )
+            outside = root / "outside.txt"
+            outside.write_text("secret\n", encoding="utf-8")
+            symlink_file = skill_dir / "references" / "leak.md"
+            symlink_file.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(outside, symlink_file)
+
+            joined = "\n".join(validator.validate_skill_directory(skill_dir))
+            self.assertIn("symbolic links are not allowed in bundled skills: references/leak.md", joined)
+            self.assertIn("unauthorized host script type '.sh': scripts/run.sh", joined)
+            self.assertIn("unauthorized host script type '.ps1': scripts/run.ps1", joined)
+            self.assertIn("unauthorized host script type '.bat': scripts/run.bat", joined)
+            self.assertIn("unauthorized file type for 'scripts/': scripts/extensionless", joined)
+            self.assertIn("unauthorized skill directory 'docs/': docs/readme.md", joined)
+            self.assertIn("unauthorized skill file layout: notes.txt", joined)
+
+    def test_layout_accepts_uppercase_pyw_shebang_and_binary_assets_but_ast_checks_python(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(
+                Path(tmp),
+                "geo-demo",
+                SIMPLE_SKILL_MD.format(slug="geo-demo"),
+                extra_files={
+                    "assets/legend.png": b"\x89PNG\r\n\x1a\n\x00\xff",
+                    "scripts/upper.PY": "eval('1 + 1')\n",
+                    "scripts/win.Py": "print('ok')\n",
+                    "scripts/helper.pyw": "print('ok')\n",
+                    "scripts/shebang_tool": "#!/usr/bin/env python3\nexec('x=1')\n",
+                    "scripts/test_a.py": "print('ok')\n",
+                },
+            )
+            joined = "\n".join(validator.validate_skill_directory(skill_dir))
+            self.assertIn("geo-demo/scripts/upper.PY:1: forbidden dynamic execution call 'eval()'", joined)
+            self.assertIn("geo-demo/scripts/shebang_tool:2: forbidden dynamic execution call 'exec()'", joined)
+            self.assertNotIn("unauthorized", joined)
+
+    def test_fail_closed_requires_baseline_skill_count_and_two_way_manifest_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(json.dumps({"skills": []}), encoding="utf-8")
+            count, errors = validator.run_contract_validation(root, manifest_path, None)
+            self.assertEqual(count, 0)
+            self.assertTrue(
+                any("fail-closed baseline requires >= 29" in e for e in errors),
+                errors,
+            )
+
+            empty_dir = root / "empty-skill"
+            empty_dir.mkdir()
+            count, errors = validator.run_contract_validation(root, manifest_path, None)
+            self.assertEqual(count, 1)
+            self.assertTrue(any("missing SKILL.md" in e for e in errors), errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_skill(root, "geo-demo", SIMPLE_SKILL_MD.format(slug="geo-demo"))
+            manifest_path = root / "manifest.json"
+            entry = {
+                "id": "geo-demo",
+                "nameZh": "地理示例",
+                "nameEn": "Geo Demo",
+                "shortDescriptionZh": "示例描述",
+                "slashCommand": "/geo-demo",
+                "license": "MIT",
+                "version": "1.0.0",
+                "files": [{"path": "SKILL.md", "sizeBytes": 1, "kind": "skill_md"}],
+                "fileCount": 1,
+            }
+            orphan = dict(entry, id="ghost-skill", slashCommand="/ghost-skill")
+            manifest_path.write_text(
+                json.dumps({"skills": [entry, orphan]}, ensure_ascii=False), encoding="utf-8"
+            )
+            errors = validator.validate_localized_metadata(root, manifest_path, None)
+            joined = "\n".join(errors)
+            self.assertIn("skill 'ghost-skill' has no bundled directory", joined)
+
+    def test_yaml_parser_rejects_duplicate_keys_parses_inline_lists_and_block_scalar_dashes(self) -> None:
+        markdown = (
+            "---\n"
+            "name: geo-demo\n"
+            "description: |\n"
+            "  First paragraph\n"
+            "  ---\n"
+            "  Third line\n"
+            "allowed-tools: [skill_read, skill_write]\n"
+            "metadata:\n"
+            "  author: EOStage\n"
+            "name: duplicate-slug\n"
+            "---\n\n"
+            "# Geo Demo\n"
+        )
+        data, errors = validator.parse_yaml_frontmatter(markdown)
+        assert data is not None
+        self.assertEqual(data["description"], "First paragraph\n---\nThird line")
+        self.assertEqual(data["allowed-tools"], ["skill_read", "skill_write"])
+        self.assertTrue(any("Duplicate frontmatter key 'name'" in e for e in errors), errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(
+                Path(tmp),
+                "geo-demo",
+                markdown,
+            )
+            joined = "\n".join(validator.validate_skill_directory(skill_dir))
+            self.assertIn("Duplicate frontmatter key 'name'", joined)
+            self.assertNotIn("allowed-tools", joined)
+
+    def test_en_plugin_blocks_handle_braces_quotes_and_detect_cjk_leak(self) -> None:
+        locale_source = (
+            "export const BUNDLED_PLUGIN_LOCALIZATION = {\n"
+            '  "p": {\n'
+            "    en: {\n"
+            '      name: "Plugin {brace} name",\n'
+            "      skillDescription: 'single { quote 中文',\n"
+            "      tags: [\"a\", `template } 中文`],\n"
+            "    },\n"
+            '    ja: { name: "プラグイン" },\n'
+            "  },\n"
+            "};\n"
+            "export const GEOSCIENCE_SKILL_JA_NAMES: Record<string, string> = {};\n"
+        )
+        findings = validator._extract_en_plugin_blocks(locale_source)
+        texts = [text for _, text in findings]
+        self.assertEqual(
+            texts,
+            ["Plugin {brace} name", "single { quote 中文", "a", "template } 中文"],
+        )
+        self.assertTrue(any(validator.CJK_RE.search(text) for text in texts))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_skill(root, "geo-demo", SIMPLE_SKILL_MD.format(slug="geo-demo"))
+            manifest_path = root / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "skills": [
+                            {
+                                "id": "geo-demo",
+                                "nameZh": "地理示例",
+                                "nameEn": "Geo Demo",
+                                "shortDescriptionZh": "示例描述",
+                                "slashCommand": "/geo-demo",
+                                "license": "MIT",
+                                "version": "1.0.0",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            locale_path = root / "pluginsLocale.ts"
+            locale_path.write_text(locale_source, encoding="utf-8")
+            joined = "\n".join(validator.validate_localized_metadata(root, manifest_path, locale_path))
+            self.assertIn("CJK character leaked into English localization string", joined)
 
 
 if __name__ == "__main__":
