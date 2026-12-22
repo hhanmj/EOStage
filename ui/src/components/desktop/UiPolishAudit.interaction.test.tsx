@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React, { useState } from "react";
 import { render, cleanup, fireEvent } from "../../test-utils/render-harness";
+import { waitFor } from "@testing-library/react";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -164,7 +165,10 @@ test("UI Polish Audit - 6 大交互细节核验与端到端测试套件", async 
     fireEvent.click(workflowBtn);
     const pairItem = getByTestId("skill-picker-item-radar-satellite-analysis");
     fireEvent.click(pairItem);
-    assert.equal(textValue.includes("Radar & SAR Satellite Analysis"), true);
+    // SKILL.md 正文按需懒加载，注入后回调值从占位提示词切换为权威正文
+    await waitFor(() => {
+      assert.equal(textValue.includes("Radar & SAR Satellite Analysis"), true);
+    });
 
     // 2) 点击插件与技能：弹出真实技能选择器并注入技能提示词
     fireEvent.click(attachBtn);
@@ -172,7 +176,9 @@ test("UI Polish Audit - 6 大交互细节核验与端到端测试套件", async 
     fireEvent.click(skillsBtn);
     const coreItem = getByTestId("skill-picker-item-dem-datum-conversion");
     fireEvent.click(coreItem);
-    assert.equal(textValue.includes("DEM Vertical Datum Conversion"), true);
+    await waitFor(() => {
+      assert.equal(textValue.includes("DEM Vertical Datum Conversion"), true);
+    });
   });
 
   // 2. 权限菜单：气泡风格，三档选项，无冗余配置
