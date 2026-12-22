@@ -669,7 +669,7 @@ fn authorize_step_rejects_an_approved_search_for_an_async_product() {
         ExecutionError::Guardrail(rejection) => {
             assert_eq!(rejection.code, "SYNC_SEARCH_ASYNC_PRODUCT");
             assert_eq!(rejection.tool_id, "search_start");
-            assert_eq!(rejection.suggested_tool_id, "propose_plan");
+            assert_eq!(rejection.suggested_tool_id, "manual_workflow");
             assert_eq!(
                 rejection.violated_scenario,
                 "requesting async-delivery products such as GACOS or HyP3"
@@ -689,34 +689,60 @@ fn authorize_step_rejects_an_approved_search_for_an_async_product() {
 #[test]
 fn authorize_extension_step_rejects_remote_paths() {
     let remote = concat!("https", "://", "tiles.invalid/dem.tif");
-    let input = json!({
-        "toolchain": "conda",
-        "action": "run_algorithm",
-        "algorithm": "raster_inspect",
-        "input_paths": [remote]
-    });
-    let (_root, mut store, _writer) = setup("guardrail-authorize-external");
-    approved_plan_for(
-        &mut store,
-        "gis_external_execute",
-        &input,
-        "plan-guardrail-external",
-    );
-    let error = insar_agent::executor::authorize_extension_step(
-        &mut store,
-        "plan-guardrail-external",
-        0,
-        "2026-10-23T09:02:00Z",
-        "gis_external_execute",
-        &input,
-    )
-    .expect_err("remote input paths must be rejected for an extension tool");
-    match error {
-        ExecutionError::Guardrail(rejection) => {
-            assert_eq!(rejection.code, "LOCAL_INSPECT_REMOTE_URL");
-            assert_eq!(rejection.tool_id, "gis_external_execute");
-            assert_eq!(rejection.suggested_tool_id, "external_plugin");
+    for (label, input) in [
+        (
+            "input_paths",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "raster_inspect",
+                "input_paths": [remote]
+            }),
+        ),
+        (
+            "conda params.input",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "hdf5_inspect",
+                "params": {"input": remote}
+            }),
+        ),
+        (
+            "qgis LAYERS",
+            json!({
+                "toolchain": "qgis",
+                "action": "run_algorithm",
+                "algorithm": "native:clip",
+                "params": {"LAYERS": [remote], "INPUT": remote}
+            }),
+        ),
+    ] {
+        let (_root, mut store, _writer) = setup("guardrail-authorize-external");
+        approved_plan_for(
+            &mut store,
+            "gis_external_execute",
+            &input,
+            "plan-guardrail-external",
+        );
+        let error = match insar_agent::executor::authorize_extension_step(
+            &mut store,
+            "plan-guardrail-external",
+            0,
+            "2026-10-23T09:02:00Z",
+            "gis_external_execute",
+            &input,
+        ) {
+            Ok(()) => panic!("{label}: remote input must be rejected for an extension tool"),
+            Err(error) => error,
+        };
+        match error {
+            ExecutionError::Guardrail(rejection) => {
+                assert_eq!(rejection.code, "LOCAL_INSPECT_REMOTE_URL", "{label}");
+                assert_eq!(rejection.tool_id, "gis_external_execute", "{label}");
+                assert_eq!(rejection.suggested_tool_id, "external_plugin", "{label}");
+            }
+            other => panic!("{label}: unexpected error: {other:?}"),
         }
-        other => panic!("unexpected error: {other:?}"),
     }
 }

@@ -479,7 +479,7 @@ impl GuardrailRejection {
                 "请改用 Sentinel-1 IW SLC 数据源，或去掉 burst 相关过滤条件。".to_owned()
             }
             CODE_SYNC_SEARCH_ASYNC_PRODUCT => format!(
-                "请改用 {} 提交计划级请求，不要再用 {} 查询异步交付产品。",
+                "异步交付产品没有同步目录检索或冻结批次，请按 {} 的说明改走手动流程，不要再用 {} 查询。",
                 self.suggested_tool_id, self.tool_id
             ),
             CODE_LOCAL_INSPECT_REMOTE_URL => format!(
@@ -548,29 +548,108 @@ const ASYNC_DELIVERY_KEYWORDS: &[&str] = &[
     "era5",
 ];
 
-/// Keys that name a filesystem location. Matched case-insensitively after
-/// `-` is folded to `_`, so `Directory`, `input-paths` and `INPUT_PATH` all hit.
-const LOCAL_PATH_FIELD_KEYS: &[&str] = &[
+/// Keys that name a filesystem location or an opaque tool input. External GIS
+/// bridges read `params.input` / `params.data` and QGIS or ArcPy fields such
+/// as `INPUT` / `LAYERS`, and local MCP connectors forward arbitrary argument
+/// names, so the match is a case-folded exact-or-suffix rule rather than a
+/// short allowlist. `-`, `.` and spaces fold to `_` first, so `Directory`,
+/// `input-paths`, `params.DATA` and `LAYERS` all hit.
+const LOCATION_FILE_KEYS: &[&str] = &[
     "path",
-    "file_path",
+    "paths",
+    "file",
+    "files",
     "filepath",
+    "file_path",
+    "filename",
+    "filenames",
+    "input",
+    "inputs",
     "input_path",
     "input_paths",
     "local_path",
     "local_paths",
+    "directory",
+    "directories",
+    "dir",
+    "folder",
+    "folders",
+    "workdir",
+    "work_dir",
+    "cwd",
     "source",
     "sources",
     "secondary_source",
-    "directory",
-    "dir",
     "target",
+    "targets",
     "target_path",
     "target_paths",
+    "data",
+    "dataset",
+    "datasets",
+    "layer",
+    "layers",
+    "raster",
+    "rasters",
+    "vector",
+    "vectors",
+    "cog",
+    "cogs",
 ];
 
-/// Keys that name a URL. Only tools declared as local-inspection tools are
-/// checked on these; an MCP tool may legitimately take its own `url` argument.
-const URL_FIELD_KEYS: &[&str] = &["url", "uri", "urls", "uris"];
+const LOCATION_FILE_SUFFIXES: &[&str] = &[
+    "_path",
+    "_paths",
+    "_file",
+    "_files",
+    "_filename",
+    "_filenames",
+    "_dir",
+    "_directory",
+    "_folder",
+    "_folders",
+    "_input",
+    "_inputs",
+    "_source",
+    "_sources",
+    "_target",
+    "_targets",
+    "_data",
+    "_layer",
+    "_layers",
+    "_raster",
+    "_rasters",
+    "_vector",
+    "_vectors",
+    "_cog",
+];
+
+/// Keys that name a URL. Dynamic `mcp__*` connectors are checked on these too:
+/// a local stdio connector that takes `url` or `uri` would otherwise be fed a
+/// remote file by the model.
+const LOCATION_URL_KEYS: &[&str] = &[
+    "url",
+    "urls",
+    "uri",
+    "uris",
+    "href",
+    "link",
+    "links",
+    "endpoint",
+    "endpoints",
+];
+
+const LOCATION_URL_SUFFIXES: &[&str] = &[
+    "_url",
+    "_urls",
+    "_uri",
+    "_uris",
+    "_href",
+    "_link",
+    "_links",
+    "_endpoint",
+    "_endpoints",
+];
 
 const REMOTE_SCHEME_PREFIXES: &[&str] = &[
     "http://", "https://", "ftp://", "s3://", "gs://", "az://", "abfs://", "abfss://", "wasb://",
@@ -886,44 +965,65 @@ pub fn check_sync_search_async_product(tool_id: &str, input: &Value) -> Option<G
     })
 }
 
-fn key_matches(key: &str, keys: &[&str]) -> bool {
+fn key_names_location(key: &str) -> bool {
     let normalized = normalize_key(key);
-    keys.iter().any(|candidate| normalized == *candidate)
+    LOCATION_FILE_KEYS.contains(&normalized.as_str())
+        || LOCATION_URL_KEYS.contains(&normalized.as_str())
+        || LOCATION_FILE_SUFFIXES
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
+        || LOCATION_URL_SUFFIXES
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
 }
 
-/// Finds a remote or cloud URL under a path/URL-named field of any depth.
-fn find_remote_url_in_fields(value: &Value, keys: &[&str]) -> Option<String> {
+/// Finds a remote or cloud URL under any location-named field, at any depth.
+fn find_remote_url_in_fields(value: &Value) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (key, item) in map {
-                if key_matches(key, keys) {
+                if key_names_location(key) {
                     let mut strings = Vec::new();
                     collect_strings(item, &mut strings);
                     if let Some(url) = strings.into_iter().find(|s| looks_remote_url(s)) {
                         return Some(url.trim().to_owned());
                     }
                 }
-                if let Some(found) = find_remote_url_in_fields(item, keys) {
+                if let Some(found) = find_remote_url_in_fields(item) {
                     return Some(found);
                 }
             }
             None
         }
-        Value::Array(items) => items
-            .iter()
-            .find_map(|item| find_remote_url_in_fields(item, keys)),
+        Value::Array(items) => items.iter().find_map(find_remote_url_in_fields),
         _ => None,
     }
 }
 
-/// Keys a local-inspection tool is checked on. Dynamic `mcp__*` connectors are
-/// checked on path-named fields only, so their own `url` arguments still work.
-fn local_inspect_field_keys(tool_id: &str) -> Vec<&'static str> {
-    let mut keys = LOCAL_PATH_FIELD_KEYS.to_vec();
-    if !tool_id.starts_with("mcp__") {
-        keys.extend_from_slice(URL_FIELD_KEYS);
+/// Finds any string scalar that is itself a remote location, whatever its key
+/// is named: opaque external-GIS parameter lists and unkeyed connector
+/// arguments are checked the same way as named path fields.
+fn find_bare_remote_url(value: &Value) -> Option<String> {
+    let mut strings = Vec::new();
+    collect_strings(value, &mut strings);
+    strings
+        .into_iter()
+        .find(|text| looks_remote_url(text))
+        .map(|text| text.trim().to_owned())
+}
+
+/// Tools whose only raster input is the file the host extracted from the user
+/// message. Only these may read the user text for a remote URL when the host
+/// extracted no local file.
+fn consumes_host_message_file(tool_id: &str, input: &Value) -> bool {
+    match tool_id {
+        "local_raster_inspect" => true,
+        "geo_vector_prepare" => input
+            .get("source_ref")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("message_file")),
+        _ => false,
     }
-    keys
 }
 
 fn find_remote_url_for_tool(
@@ -931,8 +1031,10 @@ fn find_remote_url_for_tool(
     input: &Value,
     context: &GuardrailContext<'_>,
 ) -> Option<String> {
-    let keys = local_inspect_field_keys(tool_id);
-    if let Some(found) = find_remote_url_in_fields(input, &keys) {
+    if let Some(found) = find_remote_url_in_fields(input) {
+        return Some(found);
+    }
+    if let Some(found) = find_bare_remote_url(input) {
         return Some(found);
     }
     if let Some(file) = context.message_file {
@@ -946,7 +1048,11 @@ fn find_remote_url_for_tool(
             return Some(dir.trim().to_owned());
         }
     }
-    if context.message_file.is_none() {
+    // The user text is a fallback only for a tool that implicitly consumes the
+    // host-extracted message file and carries no explicit local path: a message
+    // that mentions any reference URL must not reject a legitimate local
+    // directory, GIS or connector call.
+    if context.message_file.is_none() && consumes_host_message_file(tool_id, input) {
         if let Some(url) = first_remote_url_in_text(context.user_text) {
             return Some(url);
         }
@@ -1053,9 +1159,10 @@ mod tests {
             .expect("sync search for GACOS must be rejected");
         assert_eq!(rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT);
         assert_eq!(rejection.tool_id, "search_start");
-        // create_task needs a frozen batch, so async products redirect to the
-        // tool that submits a plan-level request instead.
-        assert_eq!(rejection.suggested_tool_id, "propose_plan");
+        // search_start is only ever proposed inside propose_plan and create_task
+        // needs a frozen batch, so async products redirect to the manual
+        // desktop workflow both boundaries already name.
+        assert_eq!(rejection.suggested_tool_id, "manual_workflow");
         assert!(rejection.user_message.contains("gacos-tropospheric-delay"));
 
         let hyp3_input = json!({
@@ -1065,7 +1172,7 @@ mod tests {
         let hyp3_rejection = evaluate_pre_execution_guardrails("search_start", &hyp3_input)
             .expect("sync search for HyP3 must be rejected");
         assert_eq!(hyp3_rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT);
-        assert_eq!(hyp3_rejection.suggested_tool_id, "propose_plan");
+        assert_eq!(hyp3_rejection.suggested_tool_id, "manual_workflow");
 
         // Async task creation for GACOS must pass through.
         assert!(
@@ -1111,7 +1218,7 @@ mod tests {
             let rejection = evaluate_pre_execution_guardrails("search_start", &input)
                 .unwrap_or_else(|| panic!("{label}: must be rejected"));
             assert_eq!(rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT, "{label}");
-            assert_eq!(rejection.suggested_tool_id, "propose_plan", "{label}");
+            assert_eq!(rejection.suggested_tool_id, "manual_workflow", "{label}");
             assert_eq!(
                 rejection.violated_scenario,
                 "requesting async-delivery products such as GACOS or HyP3",
@@ -1261,6 +1368,26 @@ mod tests {
                 json!({"path": https}),
             ),
             (
+                "mcp url argument",
+                "mcp__local_gis__raster_inspect",
+                json!({"url": https}),
+            ),
+            (
+                "mcp uri argument",
+                "mcp__local_gis__raster_inspect",
+                json!({"Uri": https}),
+            ),
+            (
+                "mcp file argument",
+                "mcp__local_gis__raster_inspect",
+                json!({"file": https}),
+            ),
+            (
+                "mcp input argument",
+                "mcp__local_gis__raster_inspect",
+                json!({"input": https}),
+            ),
+            (
                 "nested object field",
                 "gis_local_process",
                 json!({"params": {"sources": [https]}}),
@@ -1279,13 +1406,194 @@ mod tests {
         )
         .expect("remote URL with query must be rejected");
         assert!(!redacted.user_message.contains("private-sig"));
+    }
 
-        // A connector's own `url` argument is its business, not a local path.
-        assert!(evaluate_pre_execution_guardrails(
-            "mcp__remote__search",
-            &json!({"url": "https://api.invalid/v1/search"})
+    /// Issue #113 R2 P1-1: external GIS bridges read `params.input` /
+    /// `params.data` and QGIS or ArcPy `INPUT` / `LAYERS` fields, and local
+    /// stdio MCP connectors forward arbitrary argument names, so the guard also
+    /// covers those opaque inputs and unkeyed string lists.
+    #[test]
+    fn local_inspect_guard_covers_external_gis_params_and_unkeyed_arguments() {
+        let https = concat!("https", "://", "tiles.invalid/dem.tif");
+        for (label, tool_id, input) in [
+            (
+                "conda params.input",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "conda",
+                    "action": "run_algorithm",
+                    "algorithm": "raster_inspect",
+                    "params": {"input": https}
+                }),
+            ),
+            (
+                "rustgis params.data",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "rustgis",
+                    "action": "run_algorithm",
+                    "algorithm": "raster_inspect",
+                    "params": {"Data": https}
+                }),
+            ),
+            (
+                "qgis INPUT",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "algorithm": "native:clip",
+                    "params": {"INPUT": https}
+                }),
+            ),
+            (
+                "qgis LAYERS",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "algorithm": "native:buffer",
+                    "params": {"LAYERS": [https]}
+                }),
+            ),
+            (
+                "arcpy layer input path",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "arcgis_pro",
+                    "action": "run_algorithm",
+                    "algorithm": "Clip_analysis",
+                    "params": {"in_features": https}
+                }),
+            ),
+            (
+                "unkeyed argument list",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "conda",
+                    "action": "run_algorithm",
+                    "algorithm": "raster_inspect",
+                    "params": ["-input", https]
+                }),
+            ),
+            (
+                "vsicurl in params.input",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "conda",
+                    "action": "run_algorithm",
+                    "algorithm": "hdf5_inspect",
+                    "params": {"input": "/vsicurl/https://tiles.invalid/dem.tif"}
+                }),
+            ),
+            (
+                "mcp bare remote string",
+                "mcp__local_gis__raster_inspect",
+                json!({"target": https}),
+            ),
+        ] {
+            let rejection = evaluate_pre_execution_guardrails(tool_id, &input)
+                .unwrap_or_else(|| panic!("{label}: must be rejected"));
+            assert_eq!(rejection.code, CODE_LOCAL_INSPECT_REMOTE_URL, "{label}");
+        }
+
+        // Genuine local parameters of the same tools still pass.
+        for (label, tool_id, input) in [
+            (
+                "conda local params.input",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "conda",
+                    "action": "run_algorithm",
+                    "algorithm": "raster_inspect",
+                    "params": {"input": "/data/dem.tif"}
+                }),
+            ),
+            (
+                "qgis local INPUT",
+                "gis_external_execute",
+                json!({
+                    "toolchain": "qgis",
+                    "action": "run_algorithm",
+                    "algorithm": "native:clip",
+                    "params": {"INPUT": "/data/dem.tif", "OUTPUT": "/data/out.tif"}
+                }),
+            ),
+            (
+                "connector prose mention",
+                "mcp__remote__search",
+                json!({"query": "papers about InSAR at https://example.org/docs"}),
+            ),
+        ] {
+            assert!(
+                evaluate_pre_execution_guardrails(tool_id, &input).is_none(),
+                "{label}: must pass through"
+            );
+        }
+    }
+
+    /// Issue #113 R2 P1-2: a URL that appears only in the user's own message
+    /// text must not reject a legitimate local call; the user-text fallback
+    /// applies only to tools that implicitly consume the host-extracted file.
+    #[test]
+    fn user_text_url_fallback_only_applies_to_the_host_message_file_channel() {
+        let user_text = "参考 https://example.org/reference 做个本地目录审计";
+        let context = GuardrailContext {
+            message_file: None,
+            message_dir: None,
+            user_text,
+        };
+        for (label, tool_id, input) in [
+            (
+                "local directory scan",
+                "scan_local_directory",
+                json!({"directory": "/data/local-scenes"}),
+            ),
+            (
+                "local gis process",
+                "gis_local_process",
+                json!({"domain": "raster", "operation": "clip", "sources": ["/data/a.tif"], "output_filename": "out.tif"}),
+            ),
+            (
+                "external gis local run",
+                "gis_external_execute",
+                json!({"toolchain": "conda", "action": "run_algorithm", "algorithm": "raster_inspect", "input_paths": ["/data/a.tif"]}),
+            ),
+            (
+                "connector search",
+                "mcp__remote__search",
+                json!({"query": "InSAR reference"}),
+            ),
+            (
+                "geo_vector_prepare with an explicit local artifact",
+                "geo_vector_prepare",
+                json!({"gis_output_name": "scene.tif"}),
+            ),
+        ] {
+            assert!(
+                evaluate_pre_execution_guardrails_with_context(tool_id, &input, &context).is_none(),
+                "{label}: a reference URL in the message must not reject this call"
+            );
+        }
+
+        // The tool that only reads the host-extracted file still rejects.
+        let rejection = evaluate_pre_execution_guardrails_with_context(
+            "local_raster_inspect",
+            &json!({}),
+            &context,
         )
-        .is_none());
+        .expect("local_raster_inspect with a user-named URL must be rejected");
+        assert_eq!(rejection.code, CODE_LOCAL_INSPECT_REMOTE_URL);
+
+        let vector_prepare = evaluate_pre_execution_guardrails_with_context(
+            "geo_vector_prepare",
+            &json!({"source_ref": "message_file"}),
+            &context,
+        )
+        .expect(
+            "geo_vector_prepare source_ref=message_file with a user-named URL must be rejected",
+        );
+        assert_eq!(vector_prepare.code, CODE_LOCAL_INSPECT_REMOTE_URL);
     }
 
     #[test]

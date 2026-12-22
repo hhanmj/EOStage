@@ -157,5 +157,5 @@ does not model transit. GTFS feeds must come from the user.
 
 ## Boundaries
 
-- **Auth prerequisites**: Downloading OSM road networks requires an OSM or Overpass access token; local graph analysis needs no credentials.
+- **Auth prerequisites**: No credentials are required: OSM road networks are fetched from public OSM and Overpass services through OSMnx without an access token; local graph analysis needs none.
 - **Out of scope**: Do not use for Euclidean buffer proxies of accessibility, for satellite image analysis, or for multi-criteria suitability scoring.

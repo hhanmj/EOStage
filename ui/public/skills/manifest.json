@@ -27,7 +27,7 @@
         "这两景 Sentinel-2 一景是 2021 年、一景是 2023 年（跨 Baseline 04.00），能直接相减吗？"
       ],
       "fileCount": 5,
-      "totalBytes": 16542,
+      "totalBytes": 16599,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -36,7 +36,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 10739,
+          "sizeBytes": 10796,
           "kind": "skill_md"
         },
         {
@@ -338,11 +338,11 @@
         "对 Sentinel-1 GRD VV/VH 分贝栅格做时空平均前，为什么必须先转换为线性功率？"
       ],
       "fileCount": 3,
-      "totalBytes": 11470,
+      "totalBytes": 11558,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 6752,
+          "sizeBytes": 6840,
           "kind": "skill_md"
         },
         {
@@ -578,7 +578,7 @@
         "使用 OSMnx 提取当前研究区路网并计算各居民点到最近避难场所的行车时间"
       ],
       "fileCount": 3,
-      "totalBytes": 10851,
+      "totalBytes": 10905,
       "files": [
         {
           "path": "LICENSE.txt",
@@ -587,7 +587,7 @@
         },
         {
           "path": "SKILL.md",
-          "sizeBytes": 9020,
+          "sizeBytes": 9074,
           "kind": "skill_md"
         },
         {
@@ -1186,11 +1186,11 @@
         "如何利用冰川外部稳定基岩剔除多期 DEM 之间随坡向变化的水平偏移？"
       ],
       "fileCount": 2,
-      "totalBytes": 3148,
+      "totalBytes": 3186,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 1808,
+          "sizeBytes": 1846,
           "kind": "skill_md"
         },
         {
@@ -1223,11 +1223,11 @@
         "将 CLCD 不透水面地类叠加 MintPy 沉降速率图识别高暴露建成区"
       ],
       "fileCount": 2,
-      "totalBytes": 3285,
+      "totalBytes": 3354,
       "files": [
         {
           "path": "SKILL.md",
-          "sizeBytes": 2020,
+          "sizeBytes": 2089,
           "kind": "skill_md"
         },
         {

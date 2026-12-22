@@ -71,5 +71,5 @@ Every pairing or data-preparation response MUST conclude with:
 
 ## Boundaries
 
-- **Auth prerequisites**: Catalog searches and downloads require provider credentials (Copernicus CDSE, NASA Earthdata, ASF, ALOS-2 or AW3D providers); the planning guidance itself needs none.
+- **Auth prerequisites**: The planning guidance needs no credentials; searching or downloading scenes from authenticated providers (Copernicus CDSE, NASA Earthdata, ASF, ALOS-2 or AW3D) uses the provider credentials configured in desktop settings, while public catalogs need none.
 - **Out of scope**: Do not use for optical-only land-cover classification, for tuning phase-unwrapping solvers, or for synchronous catalog searches of plan-only products such as GACOS or ERA5.

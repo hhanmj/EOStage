@@ -456,8 +456,22 @@ fn boundary_scenarios_are_unique_by_code_and_never_self_redirect() {
     let async_search =
         insar_agent::catalog::boundary_scenario("search_start", "SYNC_SEARCH_ASYNC_PRODUCT")
             .expect("search_start declares the async-product scenario");
-    assert_eq!(async_search.redirect_to, "propose_plan");
+    // Both search_start and propose_plan name the manual desktop workflow:
+    // create_task needs a frozen batch and propose_plan cannot order plan-only
+    // products, so neither is a valid redirect target.
+    assert_eq!(async_search.redirect_to, "manual_workflow");
     assert_ne!(async_search.redirect_to, "create_task");
+    assert_ne!(async_search.redirect_to, "propose_plan");
+    let propose_plan_async =
+        insar_agent::catalog::boundary_scenario("propose_plan", "SYNC_SEARCH_ASYNC_PRODUCT");
+    let propose_plan_manual = insar_agent::catalog::capability_boundaries("propose_plan")
+        .expect("propose_plan declares boundaries")
+        .not_supported
+        .into_iter()
+        .find(|entry| entry.redirect_to == "manual_workflow")
+        .expect("propose_plan redirects async orders to the manual workflow");
+    assert!(propose_plan_async.is_none());
+    assert!(propose_plan_manual.scenario.contains("async-delivery"));
     assert!(insar_agent::catalog::boundary_scenario(
         "search_start",
         "NON_SENTINEL1_BURST_OPERATION"

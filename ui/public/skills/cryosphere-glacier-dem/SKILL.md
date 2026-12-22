@@ -17,5 +17,5 @@ description: "Glacier surface elevation change, 3D DEM coregistration, and geode
 
 ## Boundaries
 
-- **Auth prerequisites**: No credentials are required for local xDEM processing; downloading Copernicus DEM, NASADEM or GEM-15 tiles needs the provider credentials configured in desktop settings.
+- **Auth prerequisites**: No credentials are required for local xDEM processing or for DEM tiles on public mirrors; Earthdata-hosted tiles use the NASA Earthdata credentials configured in desktop settings when a source asks for them.
 - **Out of scope**: Do not use for InSAR phase unwrapping, glacier velocity tracking, or terrain and hydrological routing.

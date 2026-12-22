@@ -185,5 +185,5 @@ flood mapping and continuous monitoring.
 
 ## Boundaries
 
-- **Auth prerequisites**: Catalog searches for Sentinel, Landsat or STAC assets require the provider credentials configured in desktop settings; local raster analysis needs none.
+- **Auth prerequisites**: No credentials are required for public STAC, Planetary Computer or ASF CMR catalog searches; downloading restricted scenes or using authenticated providers needs the credentials configured in desktop settings.
 - **Out of scope**: Do not use for deep-learning segmentation (use geo-deep-learning), for deformation time series, or for scenes whose processing level or radiometric baseline is unverified.

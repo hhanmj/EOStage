@@ -25,5 +25,5 @@ description: "Long-term 30m land cover transition matrix and hazard exposure ana
 
 ## Boundaries
 
-- **Auth prerequisites**: Downloading the WHU CLCD product needs the download credentials of its provider; local CLCD or WorldCover rasters and InSAR fields need none.
+- **Auth prerequisites**: No credentials are required: the WHU CLCD product is published on a public Zenodo record and the desktop CLCD tooling downloads it without any login; local CLCD or WorldCover rasters and InSAR fields need none.
 - **Out of scope**: Do not use for sub-annual crop monitoring, for classifying new imagery, or for attributing land-cover change to deformation without independent evidence.

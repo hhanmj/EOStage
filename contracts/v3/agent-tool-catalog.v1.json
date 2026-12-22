@@ -653,8 +653,8 @@
     "not_supported": [
      {
       "scenario": "requesting async-delivery products such as GACOS or HyP3",
-      "redirect_to": "propose_plan",
-      "reason": "Async-delivery products are plan- or import-only and have no frozen search batch; submit a plan-level request instead of a synchronous catalog search",
+      "redirect_to": "manual_workflow",
+      "reason": "Async-delivery products are plan- or import-only with no frozen search batch; order them through the desktop workflow instead of a synchronous catalog search",
       "code": "SYNC_SEARCH_ASYNC_PRODUCT"
      },
      {

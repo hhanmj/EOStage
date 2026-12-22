@@ -18336,7 +18336,7 @@ fn propose_plan_search_start_for_async_product_is_refused_before_approval() {
         "{result}"
     );
     assert_eq!(
-        result["guardrail"]["suggested_tool_id"], "propose_plan",
+        result["guardrail"]["suggested_tool_id"], "manual_workflow",
         "{result}"
     );
     assert_eq!(
@@ -18351,7 +18351,7 @@ fn propose_plan_search_start_for_async_product_is_refused_before_approval() {
     assert_eq!(recorded[0]["code"], "SYNC_SEARCH_ASYNC_PRODUCT");
     assert_eq!(recorded[0]["step"], json!(0));
     assert_eq!(recorded[0]["tool_id"], "search_start");
-    assert_eq!(recorded[0]["suggested_tool_id"], "propose_plan");
+    assert_eq!(recorded[0]["suggested_tool_id"], "manual_workflow");
     assert_eq!(plan_refused_events(&f, &run_id).len(), 1);
     let events = f.host.stream_poll(&f.session, 0).unwrap().events;
     assert!(!events
@@ -18536,4 +18536,179 @@ fn runtime_tool_boundaries_cover_extension_host_and_mcp_tools() {
     let described =
         insar_agent::catalog::runtime_llm_description("mcp__demo__anything", "connector tool");
     assert!(described.contains("DO NOT USE FOR: "), "{described}");
+}
+
+/// Issue #113 R2 P1-1: `gis_external_execute` bridges read `params.input` /
+/// `params.data` / QGIS `INPUT` / `LAYERS`, and local MCP connectors forward
+/// arbitrary argument names. A remote URL in those channels is rejected in
+/// propose_plan and again by authorize_extension_step, even when the URL never
+/// appeared in the user's own message.
+#[test]
+fn propose_plan_gis_external_execute_with_remote_params_is_refused_before_approval() {
+    for (label, tool_id, step_input, tool_name) in [
+        (
+            "conda params.input",
+            "gis_external_execute",
+            json!({
+                "toolchain": "conda",
+                "action": "run_algorithm",
+                "algorithm": "raster_inspect",
+                "params": {"input": concat!("https", "://", "tiles.invalid/dem.tif")}
+            }),
+            "gis_external_execute",
+        ),
+        (
+            "qgis LAYERS",
+            "gis_external_execute",
+            json!({
+                "toolchain": "qgis",
+                "action": "run_algorithm",
+                "algorithm": "native:buffer",
+                "params": {"LAYERS": [concat!("https", "://", "tiles.invalid/dem.tif")]}
+            }),
+            "gis_external_execute",
+        ),
+        (
+            "mcp connector url",
+            "mcp__local_gis__raster_inspect",
+            json!({"url": concat!("https", "://", "tiles.invalid/dem.tif")}),
+            "mcp__local_gis__raster_inspect",
+        ),
+    ] {
+        let f = fixture("guardrail-plan-ext-remote", vec![]);
+        *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+            name: tool_name.into(),
+            description: "extension".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let plan = json!({"steps": [{
+            "tool_id": tool_id,
+            "label_zh": "外部工具链检视",
+            "input": step_input
+        }]});
+        f.replay.turns.lock().unwrap().extend([
+            tool_turn("p1", "propose_plan", plan),
+            text_turn(json!({"text": "远程地址不能传给本地工具链。", "claims": []})),
+        ]);
+        let run_id = f
+            .host
+            .send(
+                &f.session,
+                "帮我用工具链检视这个影像",
+                SendContext::default(),
+            )
+            .unwrap();
+        f.wait_for("conclusion");
+
+        let result = last_tool_result(&f);
+        assert_eq!(result["error"], "plan_refused", "{label}: {result}");
+        assert_eq!(result["reason"], "guardrail_rejected", "{label}: {result}");
+        assert_eq!(
+            result["guardrail"]["code"], "LOCAL_INSPECT_REMOTE_URL",
+            "{label}: {result}"
+        );
+        assert_eq!(result["tool_id"], tool_id, "{label}: {result}");
+        assert!(f.fake.extension_calls.lock().unwrap().is_empty(), "{label}");
+        let recorded = guardrail_rejection_events(&f, &run_id);
+        assert_eq!(recorded.len(), 1, "{label}: {recorded:?}");
+        assert_eq!(recorded[0]["code"], "LOCAL_INSPECT_REMOTE_URL", "{label}");
+        let events = f.host.stream_poll(&f.session, 0).unwrap().events;
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "plan_card" || event.kind == "confirm_card"),
+            "{label}: no approval card may be shown"
+        );
+    }
+}
+
+/// Issue #113 R2 P1-1: a direct `mcp__*` call that hands a remote URL to a
+/// local connector is stopped before the extension dispatch.
+#[test]
+fn direct_mcp_call_with_remote_url_is_rejected_before_extension_dispatch() {
+    let f = fixture("guardrail-direct-mcp-url", vec![]);
+    *f.fake.extension_tools.lock().unwrap() = vec![ToolDescription {
+        name: "mcp__local_gis__raster_inspect".into(),
+        description: "connector".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "mcp__local_gis__raster_inspect",
+            json!({"url": concat!("https", "://", "tiles.invalid/dem.tif")}),
+        ),
+        text_turn(json!({"text": "连接器只能读取本机文件。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(&f.session, "检视这个远程影像", SendContext::default())
+        .unwrap();
+    f.wait_for("conclusion");
+    let result = last_tool_result(&f);
+    assert_eq!(result["code"], "LOCAL_INSPECT_REMOTE_URL", "{result}");
+    assert_eq!(result["reason"], "guardrail_rejected", "{result}");
+    assert!(
+        f.fake.extension_calls.lock().unwrap().is_empty(),
+        "the connector must never be called for a rejected remote URL"
+    );
+    assert_eq!(guardrail_rejection_events(&f, &run_id).len(), 1);
+}
+
+/// Issue #113 R2 P1-2: a reference URL in the user's own message must not
+/// reject a legitimate local directory scan; the user-text fallback is only for
+/// the tool that implicitly reads the host-extracted message file.
+#[test]
+fn user_message_reference_url_does_not_reject_a_local_scan() {
+    let f = fixture("guardrail-user-text-scope", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        tool_turn(
+            "g1",
+            "scan_local_directory",
+            json!({"directory": "/data/local-scenes"}),
+        ),
+        tool_turn("g2", "local_raster_inspect", json!({})),
+        text_turn(json!({"text": "目录里没有文件，远程影像不能本地检视。", "claims": []})),
+    ]);
+    let run_id = f
+        .host
+        .send(
+            &f.session,
+            "参考 https://example.org/reference 审计一下本机目录",
+            SendContext::default(),
+        )
+        .unwrap();
+    f.wait_for("conclusion");
+
+    assert_eq!(
+        f.fake.directory_scans.lock().unwrap().len(),
+        1,
+        "a local directory scan must reach the service even when the message mentions a URL"
+    );
+    let seen = f.replay.seen.lock().unwrap();
+    let results: Vec<Value> = seen
+        .last()
+        .unwrap()
+        .iter()
+        .filter(|message| message.role == "tool")
+        .map(|message| {
+            let wrapped: Value = serde_json::from_str(&message.content).unwrap();
+            wrapped["result"].clone()
+        })
+        .collect();
+    assert!(
+        results.iter().any(|result| result["ok"] == json!(true)),
+        "the left scan must be a normal result: {results:?}"
+    );
+    let local_inspect = results
+        .iter()
+        .find(|result| result["tool_id"] == "local_raster_inspect")
+        .expect("local_raster_inspect result");
+    assert_eq!(
+        local_inspect["code"], "LOCAL_INSPECT_REMOTE_URL",
+        "local_raster_inspect still rejects a user-named remote raster: {local_inspect}"
+    );
+    let recorded = guardrail_rejection_events(&f, &run_id);
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0]["tool_id"], "local_raster_inspect");
 }
