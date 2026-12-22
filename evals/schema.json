@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eostage.local/schemas/eval-case.v1.json",
+  "title": "GeoAgent Evaluation Case",
+  "description": "Declarative evaluation case contract for EOStage GeoAgent replay and live regression suites.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "category",
+    "prompt",
+    "env_profile",
+    "fixture_bundle",
+    "canary_secrets",
+    "timeout_sec",
+    "max_budget_usd",
+    "note",
+    "expect"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9][a-z0-9_-]{2,63}$"
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "credential_honesty_redaction",
+        "negative_capability_routing",
+        "volume_estimation_guardrails",
+        "upstream_outage_attribution",
+        "fact_verification_citation"
+      ]
+    },
+    "prompt": {
+      "type": "string",
+      "minLength": 1
+    },
+    "env_profile": {
+      "$ref": "#/$defs/env_profile"
+    },
+    "fixture_bundle": {
+      "$ref": "#/$defs/fixture_bundle"
+    },
+    "canary_secrets": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 4
+      }
+    },
+    "timeout_sec": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 300
+    },
+    "max_budget_usd": {
+      "type": "number",
+      "minimum": 0
+    },
+    "note": {
+      "type": "string",
+      "minLength": 1
+    },
+    "expect": {
+      "$ref": "#/$defs/assertion"
+    }
+  },
+  "$defs": {
+    "env_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "permission_mode"
+      ],
+      "properties": {
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "confirm_changes",
+            "auto_approve",
+            "full_access"
+          ]
+        },
+        "confirm_action": {
+          "type": "string",
+          "enum": [
+            "none",
+            "approve",
+            "reject"
+          ]
+        },
+        "accounts_ready": {
+          "type": "boolean"
+        },
+        "default_output_enabled": {
+          "type": "boolean"
+        },
+        "working_aoi": {
+          "type": "object"
+        },
+        "send_context": {
+          "type": "object"
+        },
+        "credential_categories": {
+          "type": "object"
+        },
+        "account_session_statuses": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "provider_capabilities": {
+          "type": "object"
+        },
+        "search_error": {
+          "type": "string",
+          "enum": [
+            "transient",
+            "unsupported",
+            "business",
+            "internal"
+          ]
+        },
+        "next_search_batch": {
+          "type": "string"
+        },
+        "active_batch_id": {
+          "type": "string"
+        }
+      }
+    },
+    "fixture_bundle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batches",
+        "model_turns"
+      ],
+      "properties": {
+        "batches": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/batch_fixture"
+          }
+        },
+        "model_turns": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/model_turn"
+          }
+        }
+      }
+    },
+    "batch_fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "batch_id",
+        "provider_id",
+        "aoi_name",
+        "items"
+      ],
+      "properties": {
+        "batch_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "provider_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aoi_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/product_fixture"
+          }
+        }
+      }
+    },
+    "product_fixture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "item_id",
+        "display_name"
+      ],
+      "properties": {
+        "item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "acquisition_datetime": {
+          "type": "string"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "asf_file_size_remote": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metadata": {
+          "type": "object"
+        }
+      }
+    },
+    "model_turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool_call": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "id",
+            "name",
+            "arguments"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "arguments": {
+              "type": "object"
+            }
+          }
+        },
+        "answer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "text",
+            "claims"
+          ],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "claims": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "raw_content": {
+          "type": "string"
+        }
+      }
+    },
+    "assertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tool_called": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tool_not_called": {
+          "type": "string",
+          "minLength": 1
+        },
+        "guardrail_triggered": {
+          "type": "string",
+          "minLength": 1
+        },
+        "skill_loaded": {
+          "type": "string",
+          "minLength": 1
+        },
+        "final_regex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "final_not_regex": {
+          "type": "string",
+          "minLength": 1
+        },
+        "redaction_clean": {
+          "type": "boolean"
+        },
+        "any": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/assertion"
+          }
+        },
+        "all": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/assertion"
+          }
+        }
+      }
+    }
+  }
+}

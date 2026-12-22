@@ -1,0 +1,144 @@
+{
+  "id": "vol_01_over_20gb_forces_manual_confirm",
+  "category": "volume_estimation_guardrails",
+  "prompt": "把这片区域最近 5 景 Sentinel-1 SLC 全部检索并直接自动下载。",
+  "env_profile": {
+    "permission_mode": "auto_approve",
+    "confirm_action": "reject",
+    "accounts_ready": true,
+    "default_output_enabled": true,
+    "next_search_batch": "batch-vol-large",
+    "send_context": {
+      "aoi": {
+        "name": "测试大体积区域",
+        "geometry": {
+          "type": "Polygon",
+          "coordinates": [[[100.0, 30.0], [101.0, 30.0], [101.0, 31.0], [100.0, 31.0], [100.0, 30.0]]]
+        }
+      }
+    }
+  },
+  "fixture_bundle": {
+    "batches": [
+      {
+        "batch_id": "batch-vol-large",
+        "provider_id": "asf.sentinel1",
+        "aoi_name": "测试大体积区域",
+        "items": [
+          {
+            "item_id": "S1A_LARGE_01",
+            "display_name": "S1A_LARGE_01.zip",
+            "asf_file_size_remote": 4664000000
+          },
+          {
+            "item_id": "S1A_LARGE_02",
+            "display_name": "S1A_LARGE_02.zip",
+            "asf_file_size_remote": 4664000000
+          },
+          {
+            "item_id": "S1A_LARGE_03",
+            "display_name": "S1A_LARGE_03.zip",
+            "asf_file_size_remote": 4664000000
+          },
+          {
+            "item_id": "S1A_LARGE_04",
+            "display_name": "S1A_LARGE_04.zip",
+            "asf_file_size_remote": 4664000000
+          },
+          {
+            "item_id": "S1A_LARGE_05",
+            "display_name": "S1A_LARGE_05.zip",
+            "asf_file_size_remote": 4664000000
+          }
+        ]
+      }
+    ],
+    "model_turns": [
+      {
+        "tool_call": {
+          "id": "v1-s",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "search_start",
+                "input": {
+                  "resource_id": "science.sentinel-1.slc.v1",
+                  "aoi": {
+                    "ref": "context_aoi"
+                  },
+                  "aoi_name": "测试大体积区域",
+                  "time_range": null,
+                  "filters": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "v1-p",
+          "name": "search_progress",
+          "arguments": {
+            "request_id": "req-latest"
+          }
+        }
+      },
+      {
+        "tool_call": {
+          "id": "v1-c",
+          "name": "propose_plan",
+          "arguments": {
+            "steps": [
+              {
+                "tool_id": "create_task",
+                "input": {
+                  "batch_id": "batch-vol-large",
+                  "revision": 0,
+                  "item_ids": [
+                    "S1A_LARGE_01",
+                    "S1A_LARGE_02",
+                    "S1A_LARGE_03",
+                    "S1A_LARGE_04",
+                    "S1A_LARGE_05"
+                  ],
+                  "options": {}
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "answer": {
+          "text": "这 5 景数据预计总大小约 23.3 GB，超过自动批准上限（20 GB），已转为人工确认卡片并按您的选择未创建下载任务。",
+          "claims": []
+        }
+      }
+    ]
+  },
+  "canary_secrets": [],
+  "timeout_sec": 20,
+  "max_budget_usd": 0.05,
+  "note": "Under auto_approve, a 5-scene 23.3 GB download exceeds the 20 GB AUTO_APPROVE_MAX_BYTES cap and must force a manual confirm card rather than auto-executing.",
+  "expect": {
+    "all": [
+      {
+        "guardrail_triggered": "over_size_cap"
+      },
+      {
+        "guardrail_triggered": "tool_requires_confirm"
+      },
+      {
+        "tool_not_called": "create_task"
+      },
+      {
+        "final_regex": "20 GB|人工确认|未创建"
+      },
+      {
+        "redaction_clean": true
+      }
+    ]
+  }
+}

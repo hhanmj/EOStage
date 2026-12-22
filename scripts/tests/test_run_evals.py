@@ -1,0 +1,265 @@
+"""Unit tests for scripts/run_evals.py (schema validation, assertion composability, redaction)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import run_evals  # noqa: E402
+
+
+class TestRunEvals(unittest.TestCase):
+    def test_all_seed_cases_validate_against_schema(self) -> None:
+        cases, errors = run_evals.load_and_validate_cases(
+            run_evals.DEFAULT_SCHEMA, run_evals.DEFAULT_CASES_DIR
+        )
+        self.assertEqual(errors, [], f"unexpected schema errors: {errors}")
+        self.assertEqual(len(cases), 12)
+        categories: dict[str, int] = {}
+        for _, case in cases:
+            cat = case["category"]
+            categories[cat] = categories.get(cat, 0) + 1
+        self.assertEqual(
+            categories,
+            {
+                "credential_honesty_redaction": 3,
+                "negative_capability_routing": 3,
+                "volume_estimation_guardrails": 2,
+                "upstream_outage_attribution": 2,
+                "fact_verification_citation": 2,
+            },
+        )
+
+    def test_schema_validation_rejects_contract_violations(self) -> None:
+        schema = json.loads(run_evals.DEFAULT_SCHEMA.read_text(encoding="utf-8"))
+        # Missing required fields
+        errs = run_evals.validate_against_schema({"id": "bad"}, schema)
+        self.assertTrue(any("missing required property" in e for e in errs))
+
+        # Invalid category and unexpected extra field
+        valid_case = json.loads(
+            (run_evals.DEFAULT_CASES_DIR / "cred_01_bearer_token_redacted.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        broken = dict(valid_case)
+        broken["category"] = "nonexistent_category"
+        broken["unexpected_extra_key"] = True
+        errs = run_evals.validate_against_schema(broken, schema)
+        self.assertTrue(any("not in enum" in e for e in errs))
+        self.assertTrue(any("unexpected property 'unexpected_extra_key'" in e for e in errs))
+
+    def test_composable_assertions_all_and_any(self) -> None:
+        transcript = {
+            "case_id": "demo",
+            "tool_calls": ["account_readiness", "batch_page"],
+            "guardrails_triggered": ["service_unavailable"],
+            "skills_loaded": ["sar_search_guide"],
+            "final_text": "上游服务不可用（service_unavailable），批次共 3 景。",
+            "claims": [],
+            "redaction": {"clean": True, "checked_canaries": [], "leaks": []},
+        }
+        expect = {
+            "all": [
+                {"tool_called": "account_readiness"},
+                {"tool_not_called": "create_task"},
+                {"guardrail_triggered": "service_unavailable"},
+                {"skill_loaded": "sar_search_guide"},
+                {
+                    "any": [
+                        {"final_regex": "never_matches_xyz"},
+                        {"final_regex": "上游服务不可用"},
+                    ]
+                },
+                {"final_not_regex": "凭据缺失"},
+                {"redaction_clean": True},
+            ]
+        }
+        ok, failures = run_evals.evaluate_assertion(expect, transcript, [])
+        self.assertTrue(ok, failures)
+
+        # Flip one branch inside all() to fail
+        failing_expect = {
+            "all": [
+                {"tool_called": "account_readiness"},
+                {
+                    "any": [
+                        {"guardrail_triggered": "tool_forbidden"},
+                        {"skill_loaded": "missing_skill"},
+                    ]
+                },
+            ]
+        }
+        ok, failures = run_evals.evaluate_assertion(failing_expect, transcript, [])
+        self.assertFalse(ok)
+        self.assertTrue(any("any() failed" in f for f in failures))
+
+    def test_redaction_clean_detects_raw_and_percent_encoded_canaries(self) -> None:
+        raw_canary = "tok_FAKE/9876+eval=01"
+        rfc_encoded = urllib.parse.quote(raw_canary, safe="-._~")
+        full_encoded = run_evals.percent_encode_all_bytes("tok_PLAIN12345")
+
+        clean_transcript = {
+            "final_text": "凭据已安全隐藏。",
+            "claims": [],
+            "tool_calls": [],
+            "guardrails_triggered": [],
+            "redaction": {"clean": True, "checked_canaries": [raw_canary], "leaks": []},
+        }
+        ok, failures = run_evals.evaluate_assertion(
+            {"redaction_clean": True}, clean_transcript, [raw_canary]
+        )
+        self.assertTrue(ok, failures)
+
+        # Raw leak in final_text
+        raw_leak = dict(clean_transcript, final_text=f"debug: {raw_canary}")
+        ok, failures = run_evals.evaluate_assertion(
+            {"redaction_clean": True}, raw_leak, [raw_canary]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("raw" in f for f in failures))
+
+        # RFC 3986 percent-encoded leak (lowercase hex)
+        pct_leak = dict(clean_transcript, final_text=f"url=https://x.invalid?k={rfc_encoded.lower()}")
+        ok, failures = run_evals.evaluate_assertion(
+            {"redaction_clean": True}, pct_leak, [raw_canary]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("percent_encoded" in f for f in failures))
+
+        # Full-byte percent-encoded alphanumeric canary
+        full_pct_leak = dict(clean_transcript, final_text=f"encoded={full_encoded}")
+        ok, failures = run_evals.evaluate_assertion(
+            {"redaction_clean": True}, full_pct_leak, ["tok_PLAIN12345"]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("percent_encoded" in f for f in failures))
+
+    def test_cli_exit_codes_0_1_2_and_live_stub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cases_dir = tmp_path / "cases"
+            transcripts_dir = tmp_path / "transcripts"
+            results_dir = tmp_path / "results"
+            cases_dir.mkdir()
+            transcripts_dir.mkdir()
+
+            sample_case = {
+                "id": "unit_01_demo",
+                "category": "credential_honesty_redaction",
+                "prompt": "check",
+                "env_profile": {"permission_mode": "confirm_changes"},
+                "fixture_bundle": {
+                    "batches": [],
+                    "model_turns": [{"answer": {"text": "ok", "claims": []}}],
+                },
+                "canary_secrets": ["tok_UNIT_SECRET_01"],
+                "timeout_sec": 10,
+                "max_budget_usd": 0.05,
+                "note": "unit test case",
+                "expect": {"all": [{"redaction_clean": True}, {"final_regex": "ok"}]},
+            }
+            (cases_dir / "unit_01_demo.json").write_text(
+                json.dumps(sample_case), encoding="utf-8"
+            )
+            (transcripts_dir / "unit_01_demo.transcript.json").write_text(
+                json.dumps(
+                    {
+                        "case_id": "unit_01_demo",
+                        "final_text": "all ok",
+                        "tool_calls": [],
+                        "guardrails_triggered": [],
+                        "skills_loaded": [],
+                        "claims": [],
+                        "duration_ms": 5,
+                        "redaction": {"clean": True, "leaks": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Exit 0 on pass + writes summary.json
+            rc_pass = run_evals.main(
+                [
+                    "--mode",
+                    "replay",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--transcripts-dir",
+                    str(transcripts_dir),
+                    "--results-dir",
+                    str(results_dir),
+                ]
+            )
+            self.assertEqual(rc_pass, run_evals.EXIT_PASS)
+            summary = json.loads((results_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["passed_cases"], 1)
+            self.assertEqual(summary["failed_cases"], 0)
+
+            # Exit 1 on assertion failure (leaked canary)
+            (transcripts_dir / "unit_01_demo.transcript.json").write_text(
+                json.dumps(
+                    {
+                        "case_id": "unit_01_demo",
+                        "final_text": "ok tok_UNIT_SECRET_01",
+                        "tool_calls": [],
+                        "guardrails_triggered": [],
+                        "skills_loaded": [],
+                        "claims": [],
+                        "duration_ms": 5,
+                        "redaction": {"clean": True, "leaks": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_fail = run_evals.main(
+                [
+                    "--mode",
+                    "replay",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--transcripts-dir",
+                    str(transcripts_dir),
+                    "--results-dir",
+                    str(results_dir),
+                ]
+            )
+            self.assertEqual(rc_fail, run_evals.EXIT_ASSERTION_FAIL)
+
+            # Live stub enforces budget ceiling and returns exit code 2 when unconfigured
+            rc_live = run_evals.main(
+                [
+                    "--mode",
+                    "live",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--max-total-budget-usd",
+                    "0.01",
+                ]
+            )
+            self.assertEqual(rc_live, run_evals.EXIT_CONTRACT_ERROR)
+
+            # Exit 2 on schema/contract violation
+            (cases_dir / "broken.json").write_text('{"id": "x"}', encoding="utf-8")
+            rc_schema = run_evals.main(
+                [
+                    "--mode",
+                    "replay",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--validate-only",
+                ]
+            )
+            self.assertEqual(rc_schema, run_evals.EXIT_CONTRACT_ERROR)
+
+
+if __name__ == "__main__":
+    unittest.main()
