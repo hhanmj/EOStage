@@ -300,8 +300,8 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "如何利用 ECMWF .index 文件的 byte-range 机制只下载 500 hPa 位势高度场而不下载整个 GRIB2 文件？",
       "获取当前 AOI 中心坐标点的未来 5 天逐 6 小时降水与风速站点预报序列"
     ],
-    "fileCount": 12,
-    "totalBytes": 98911,
+    "fileCount": 10,
+    "totalBytes": 85822,
     "files": [
       {
         "path": "LICENSE",
@@ -332,16 +332,6 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
         "path": "references/fields.md",
         "sizeBytes": 4534,
         "kind": "reference"
-      },
-      {
-        "path": "scripts/__pycache__/ecmwf_status.cpython-313.pyc",
-        "sizeBytes": 9375,
-        "kind": "script"
-      },
-      {
-        "path": "scripts/__pycache__/test_ecmwf_scripts.cpython-313.pyc",
-        "sizeBytes": 3714,
-        "kind": "script"
       },
       {
         "path": "scripts/ecmwf_status.py",
@@ -914,8 +904,8 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       "检查一个本地地球科学技能目录的 SKILL.md YAML 头、references 拆分与触发描述是否符合规范",
       "如何为一个新编写的地学处理技能设计带黄金标准对照的评测用例 (evals)？"
     ],
-    "fileCount": 22,
-    "totalBytes": 232517,
+    "fileCount": 19,
+    "totalBytes": 226705,
     "files": [
       {
         "path": "LICENSE.txt",
@@ -965,21 +955,6 @@ export const GEOSCIENCE_SKILL_PACKAGES: readonly GeoscienceSkillPackage[] = [
       {
         "path": "scripts/__init__.py",
         "sizeBytes": 0,
-        "kind": "script"
-      },
-      {
-        "path": "scripts/__pycache__/__init__.cpython-313.pyc",
-        "sizeBytes": 230,
-        "kind": "script"
-      },
-      {
-        "path": "scripts/__pycache__/test_skill_creator_scripts.cpython-313.pyc",
-        "sizeBytes": 2945,
-        "kind": "script"
-      },
-      {
-        "path": "scripts/__pycache__/utils.cpython-313.pyc",
-        "sizeBytes": 2637,
         "kind": "script"
       },
       {

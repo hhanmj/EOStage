@@ -2100,10 +2100,13 @@ fn collect_relative_skill_files(base_dir: &Path) -> Vec<String> {
             }
             if p.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') {
+                if !name.starts_with('.') && name != "__pycache__" {
                     walk(base, &p, out);
                 }
             } else if p.is_file() {
+                if matches!(p.extension().and_then(|s| s.to_str()), Some("pyc" | "pyo")) {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(base) {
                     let s = rel.to_string_lossy().replace('\\', "/");
                     if s != "skill.json" {
@@ -10577,6 +10580,36 @@ data: [DONE]
         );
         assert_eq!(batch["ok"], true, "{batch}");
         assert_eq!(batch["files"].as_array().unwrap().len(), 2, "{batch}");
+    }
+
+    #[test]
+    fn skill_file_collection_skips_python_bytecode_caches() {
+        for (skill_id, rel, _) in EMBEDDED_BUILTIN_SKILLS {
+            assert!(
+                !rel.contains("__pycache__") && !rel.ends_with(".pyc") && !rel.ends_with(".pyo"),
+                "embedded builtin skill leaks python bytecode cache: {skill_id}/{rel}"
+            );
+        }
+
+        let base =
+            std::env::temp_dir().join(format!("eostage-skill-cache-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts/__pycache__")).unwrap();
+        std::fs::write(base.join("SKILL.md"), "# skill\n").unwrap();
+        std::fs::write(base.join("scripts/run.py"), "print('ok')\n").unwrap();
+        std::fs::write(
+            base.join("scripts/__pycache__/run.cpython-313.pyc"),
+            [0xff_u8, 0xfe, 0x00],
+        )
+        .unwrap();
+        std::fs::write(base.join("scripts/stale.pyc"), [0xff_u8, 0xfe]).unwrap();
+
+        let files = collect_relative_skill_files(&base);
+        assert_eq!(
+            files,
+            vec!["SKILL.md".to_owned(), "scripts/run.py".to_owned()]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

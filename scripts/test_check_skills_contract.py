@@ -14,6 +14,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_skills_contract as validator  # noqa: E402
+import sync_builtin_skills_catalog as sync  # noqa: E402
 
 
 def _write_skill(
@@ -176,6 +177,77 @@ class CheckSkillsContractTests(unittest.TestCase):
             joined = "\n".join(errors)
             self.assertIn("CJK character leaked into English field 'nameEn'", joined)
             self.assertIn("missing Japanese (ja) localized title", joined)
+
+    def test_manifest_file_entries_reject_bytecode_cache_missing_files_and_count_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_skill(
+                root,
+                "geo-sample",
+                "---\nname: geo-sample\ndescription: Sample skill.\n---\n\n# Geo Sample\n",
+                extra_files={"scripts/run.py": "print('ok')\n"},
+            )
+            manifest_path = root / "manifest.json"
+
+            def _errors(files: list[dict[str, object]], file_count: int | None = None) -> list[str]:
+                entry: dict[str, object] = {
+                    "id": "geo-sample",
+                    "nameZh": "地理示例",
+                    "nameEn": "Geo Sample",
+                    "shortDescriptionZh": "示例描述",
+                    "slashCommand": "/geo-sample",
+                    "license": "MIT",
+                    "version": "1.0.0",
+                    "files": files,
+                }
+                if file_count is not None:
+                    entry["fileCount"] = file_count
+                manifest_path.write_text(
+                    json.dumps({"skills": [entry]}, ensure_ascii=False), encoding="utf-8"
+                )
+                return validator.validate_localized_metadata(root, manifest_path, None)
+
+            real_files: list[dict[str, object]] = [
+                {"path": "SKILL.md", "sizeBytes": 1, "kind": "skill_md"},
+                {"path": "scripts/run.py", "sizeBytes": 13, "kind": "script"},
+            ]
+            self.assertEqual(_errors(real_files, file_count=2), [])
+
+            cache_file = root / "geo-sample" / "scripts" / "__pycache__" / "run.cpython-313.pyc"
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(b"\xf3\r\r\n")
+            cache_entry: dict[str, object] = {
+                "path": "scripts/__pycache__/run.cpython-313.pyc",
+                "sizeBytes": 4,
+                "kind": "script",
+            }
+            joined = "\n".join(_errors([*real_files, cache_entry], file_count=3))
+            self.assertIn("Python bytecode cache must not be listed", joined)
+
+            stale_entry: dict[str, object] = {
+                "path": "scripts/missing.py",
+                "sizeBytes": 1,
+                "kind": "script",
+            }
+            joined = "\n".join(_errors([*real_files, stale_entry], file_count=7))
+            self.assertIn("listed file does not exist on disk", joined)
+            self.assertIn("'fileCount' (7) does not match listed files (3)", joined)
+
+    def test_catalog_sync_skips_python_bytecode_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_dir = _write_skill(
+                Path(tmp),
+                "geo-sample",
+                "---\nname: geo-sample\ndescription: Sample skill.\n---\n\n# Geo Sample\n",
+                extra_files={
+                    "scripts/run.py": "print('ok')\n",
+                    "scripts/stale.pyc": "binary",
+                    "scripts/__pycache__/run.cpython-313.pyc": "binary",
+                },
+            )
+            files_meta, total_bytes = sync.collect_disk_files(skill_dir)
+            self.assertEqual([f["path"] for f in files_meta], ["SKILL.md", "scripts/run.py"])
+            self.assertEqual(total_bytes, sum(f["sizeBytes"] for f in files_meta))
 
 
 if __name__ == "__main__":

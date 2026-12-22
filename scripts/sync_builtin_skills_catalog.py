@@ -311,6 +311,8 @@ def collect_disk_files(skill_dir: Path) -> tuple[list[dict], int]:
     for p in sorted(skill_dir.rglob("*")):
         if not p.is_file() or p.name.startswith("."):
             continue
+        if "__pycache__" in p.parts or p.suffix in {".pyc", ".pyo"}:
+            continue
         rel = p.relative_to(skill_dir).as_posix()
         size_bytes = p.stat().st_size
         total_bytes += size_bytes

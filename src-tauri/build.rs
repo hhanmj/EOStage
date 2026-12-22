@@ -11,13 +11,16 @@ fn collect_skill_files(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
         let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if name.starts_with('.') {
+        if name.starts_with('.') || name == "__pycache__" {
             continue;
         }
         if p.is_dir() {
             println!("cargo:rerun-if-changed={}", p.display());
             collect_skill_files(base, &p, out);
         } else if p.is_file() {
+            if matches!(p.extension().and_then(|s| s.to_str()), Some("pyc" | "pyo")) {
+                continue;
+            }
             println!("cargo:rerun-if-changed={}", p.display());
             if let Ok(rel) = p.strip_prefix(base) {
                 out.push(rel.to_path_buf());

@@ -456,6 +456,40 @@ def _extract_en_plugin_blocks(locale_source: str) -> list[tuple[int, str]]:
     return findings
 
 
+def _validate_manifest_file_entries(
+    skills_root: Path,
+    slug: str,
+    entry: dict[str, Any],
+) -> list[str]:
+    """Verify manifest file entries exist on disk and never list Python bytecode caches."""
+    errors: list[str] = []
+    manifest_files = entry.get("files") or []
+    if not isinstance(manifest_files, list):
+        return [f"manifest.json:{slug}: 'files' must be a list"]
+
+    for fmeta in manifest_files:
+        rel = fmeta.get("path") if isinstance(fmeta, dict) else None
+        if not isinstance(rel, str) or not rel:
+            errors.append(f"manifest.json:{slug}: file entry missing string 'path': {fmeta!r}")
+            continue
+        if "__pycache__" in Path(rel).parts or rel.endswith((".pyc", ".pyo")):
+            errors.append(
+                f"manifest.json:{slug}: Python bytecode cache must not be listed as a bundled file: {rel!r}"
+            )
+            continue
+        if not (skills_root / slug / rel).is_file():
+            errors.append(f"manifest.json:{slug}: listed file does not exist on disk: {rel!r}")
+
+    declared_count = entry.get("fileCount")
+    if isinstance(declared_count, int) and declared_count != len(manifest_files):
+        errors.append(
+            f"manifest.json:{slug}: 'fileCount' ({declared_count}) does not match "
+            f"listed files ({len(manifest_files)})"
+        )
+
+    return errors
+
+
 def validate_localized_metadata(
     skills_root: Path,
     manifest_path: Path,
@@ -490,6 +524,7 @@ def validate_localized_metadata(
                 errors.append(
                     f"manifest.json:{slug}: CJK character leaked into English field '{en_field}': {val!r}"
                 )
+        errors.extend(_validate_manifest_file_entries(skills_root, slug, entry))
 
     if locale_file_path is not None and locale_file_path.is_file():
         locale_src = locale_file_path.read_text(encoding="utf-8")
