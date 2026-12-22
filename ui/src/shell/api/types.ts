@@ -124,9 +124,11 @@ export interface AccountStatus {
 // 网络与代理配置
 export type GlobalProxyMode = "direct" | "system" | "manual";
 export type SourceProxyOverride = "follow_global" | "system" | "direct" | "manual";
+export type NetworkScenePreset = "smart_split" | "all_system" | "all_direct";
 export type SourceChannelId =
   | "gee"
   | "bhoonidhi"
+  | "public_data"
   | "earthdata"
   | "cdse"
   | "usgs_m2m"

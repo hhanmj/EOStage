@@ -615,6 +615,35 @@ fn cleanup_native_dem_window_staging(staging_root: &Path, inputs: &[PathBuf]) ->
     })
 }
 
+fn resolve_dem_channel_from_payload(
+    payload: &serde_json::Value,
+) -> insar_core::NetworkSourceChannel {
+    let provider = payload
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let dataset = payload
+        .get("dataset")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if provider == "GEM15_PUBLIC" || provider == "GEE" || dataset.starts_with("GEM15") {
+        insar_core::NetworkSourceChannel::Gee
+    } else if provider == "FABDEM_PUBLIC" || dataset.starts_with("FABDEM") {
+        insar_core::NetworkSourceChannel::PublicData
+    } else if matches!(
+        provider.as_str(),
+        "EARTHDATA" | "LPDAAC" | "ASF" | "NISAR_DEM_ASF"
+    ) {
+        insar_core::NetworkSourceChannel::Earthdata
+    } else {
+        insar_core::NetworkSourceChannel::Dem
+    }
+}
+
 fn current_dem_proxy_policy(
     store_path: Option<&Path>,
     payload: &serde_json::Value,
@@ -626,12 +655,9 @@ fn current_dem_proxy_policy(
     {
         return None;
     }
+    let channel = resolve_dem_channel_from_payload(payload);
     store_path.map(|path| {
-        insar_application_service::read_channel_proxy_policy_for_store_path(
-            path,
-            insar_core::NetworkSourceChannel::Dem,
-        )
-        .route()
+        insar_application_service::read_channel_proxy_policy_for_store_path(path, channel).route()
     })
 }
 
@@ -18911,5 +18937,37 @@ mod extension_hub_and_component_install_tests {
             )
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dem_payload_channel_routes_gem15_to_gee_and_fabdem_to_public_data() {
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "GEM15_PUBLIC",
+                "dataset": "GEM15_DTM"
+            })),
+            insar_core::NetworkSourceChannel::Gee
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "FABDEM_PUBLIC",
+                "dataset": "FABDEM"
+            })),
+            insar_core::NetworkSourceChannel::PublicData
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "OPENTOPOGRAPHY",
+                "dataset": "COP30"
+            })),
+            insar_core::NetworkSourceChannel::Dem
+        );
+        assert_eq!(
+            super::resolve_dem_channel_from_payload(&serde_json::json!({
+                "provider": "EARTHDATA",
+                "dataset": "NASADEM"
+            })),
+            insar_core::NetworkSourceChannel::Earthdata
+        );
     }
 }

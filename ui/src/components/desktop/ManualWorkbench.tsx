@@ -22,12 +22,14 @@ import {
   Scissors,
   Layers,
   Clock,
+  Globe,
   RefreshCw,
   ChevronsDownUp,
   ChevronsUpDown,
   MessageSquarePlus,
 } from "lucide-react";
 import { EmptyState } from "@/components/ui/EmptyState";
+import { useNetworkProxyRetry } from "@/hooks/useNetworkProxyRetry";
 import { EmptyStateIcon, EmptyStateWireframe } from "@/components/ui/EmptyStateVisuals";
 import { StableButtonLabel } from "@/components/ui/button";
 import { isNisarRslcProduct } from "@/lib/nisarSubset";
@@ -581,6 +583,43 @@ export function ManualWorkbench({
     activeSourceView?.last_error,
     searchError,
   );
+  const combinedSearchFailureMessage = useMemo(
+    () =>
+      [
+        localizedSourceFailureReason,
+        searchError,
+        activeSourceView?.last_error?.message_zh ?? null,
+        inlineToolResult && !inlineToolResult.ok ? inlineToolResult.message : null,
+      ]
+        .filter((part): part is string => typeof part === "string" && part.trim().length > 0)
+        .join(" "),
+    [localizedSourceFailureReason, searchError, activeSourceView?.last_error, inlineToolResult],
+  );
+  const searchFailureCodes = useMemo(
+    () => (activeSourceView?.last_error?.code ? [activeSourceView.last_error.code] : null),
+    [activeSourceView?.last_error],
+  );
+  const {
+    canSwitchToSystemProxyAndRetry,
+    switchingProxy: switchingSearchProxy,
+    switchToSystemProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled:
+      !isSearching &&
+      !searching &&
+      Boolean(
+        searchError ||
+          activeSourceView?.last_error ||
+          (inlineToolResult && !inlineToolResult.ok),
+      ),
+    context: {
+      resourceId: activeSourceView?.resource_id || activeResourceId,
+      demSource: demSource ?? null,
+      errorText: combinedSearchFailureMessage,
+    },
+    codes: searchFailureCodes,
+    message: combinedSearchFailureMessage,
+  });
   const totalCount = resultTotalCount ?? scenes.length;
   const counts = deliveryCounts(batchDelivery, totalCount);
   const hasMoreResults = scenes.length < totalCount;
@@ -1701,6 +1740,12 @@ export function ManualWorkbench({
         searching={searching}
         searchError={searchError}
         onTriggerSearch={handleWrappedTriggerSearch}
+        onSwitchChannelToSystemProxyAndRetry={
+          canSwitchToSystemProxyAndRetry
+            ? () => void switchToSystemProxyAndRetry(handleWrappedTriggerSearch)
+            : undefined
+        }
+        switchingChannelProxy={switchingSearchProxy}
         onCancelSearch={onCancelSearch}
         cancellingSearch={cancellingSearch}
         activeSourceView={activeSourceView}
@@ -2556,6 +2601,18 @@ export function ManualWorkbench({
               <span className="whitespace-nowrap font-mono text-xs text-sp-warning-text/80">
                 {t("mapWorkbench.results.continueBrowsing")}
               </span>
+              {canSwitchToSystemProxyAndRetry && onTriggerSearch && (
+                <button
+                  type="button"
+                  data-testid="retained-search-switch-proxy-retry-btn"
+                  disabled={isSearching || switchingSearchProxy}
+                  onClick={() => void switchToSystemProxyAndRetry(onTriggerSearch)}
+                  className="h-6 shrink-0 whitespace-nowrap px-2 inline-flex items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  <Globe className="h-3 w-3 shrink-0" />
+                  <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+                </button>
+              )}
               {onTriggerSearch && (
                 <button
                   type="button"
@@ -2672,6 +2729,17 @@ export function ManualWorkbench({
                 onClick: onTriggerSearch,
                 loading: isSearching,
               }}
+              secondaryAction={
+                canSwitchToSystemProxyAndRetry
+                  ? {
+                      label: t("settings.network.switchChannelToSystemProxyAndRetry"),
+                      icon: <Globe aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />,
+                      onClick: () => void switchToSystemProxyAndRetry(onTriggerSearch),
+                      disabled: isSearching || switchingSearchProxy,
+                      testId: "search-switch-proxy-retry-btn",
+                    }
+                  : undefined
+              }
             />
           </div>
         ) : counts.headline === 0 && !isSearching ? (

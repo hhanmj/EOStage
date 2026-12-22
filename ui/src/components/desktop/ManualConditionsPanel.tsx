@@ -753,6 +753,8 @@ export interface ManualConditionsPanelProps {
   searching: boolean;
   searchError?: string | null;
   onTriggerSearch: () => void;
+  onSwitchChannelToSystemProxyAndRetry?: () => void;
+  switchingChannelProxy?: boolean;
   onCancelSearch?: () => void;
   cancellingSearch?: boolean;
   activeSourceView?: SourceView | null;
@@ -950,6 +952,8 @@ export function ManualConditionsPanel({
   searching,
   searchError,
   onTriggerSearch,
+  onSwitchChannelToSystemProxyAndRetry,
+  switchingChannelProxy = false,
   onCancelSearch,
   cancellingSearch = false,
   activeSourceView,
@@ -6415,8 +6419,19 @@ export function ManualConditionsPanel({
       <div className="p-2.5 border-t border-sp-line bg-[#fafafa] dark:bg-[#141416] flex flex-col gap-2 shrink-0">
         {/* SAR 模式显示检索错误 (Item 1) */}
         {scientificMode === "sar" && searchError && (
-          <div className="text-xs text-sp-danger-text leading-tight px-1 break-words">
-            {searchError}
+          <div className="flex flex-col items-start gap-1 px-1 text-xs text-sp-danger-text leading-tight break-words">
+            <span>{searchError}</span>
+            {onSwitchChannelToSystemProxyAndRetry && (
+              <button
+                type="button"
+                data-testid="conditions-switch-proxy-retry-btn"
+                disabled={searching || switchingChannelProxy}
+                onClick={onSwitchChannelToSystemProxyAndRetry}
+                className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+              >
+                <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+              </button>
+            )}
           </div>
         )}
 
@@ -6424,25 +6439,42 @@ export function ManualConditionsPanel({
         {inlineToolResult && (
           <div
             className={cn(
-              "flex items-center justify-between gap-1 px-2 py-1 rounded-sp-sm text-xs leading-snug ring-1",
+              "flex flex-col gap-1 px-2 py-1 rounded-sp-sm text-xs leading-snug ring-1",
               inlineToolResult.ok
                 ? "bg-sp-surface text-sp-success-text ring-sp-line"
                 : "bg-sp-danger-bg text-sp-danger-text ring-sp-line"
             )}
           >
-            <span className="truncate flex-1" title={inlineToolResult.message}>
-              {inlineToolResult.message}
-            </span>
-            {onDismissToolResult && (
-              <button
-                type="button"
-                onClick={onDismissToolResult}
-                aria-label={t("mapWorkbench.conditions.dismissNotice")}
-                className="h-4 w-4 shrink-0 inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text rounded-sp-sm cursor-pointer"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            )}
+            <div className="flex items-center justify-between gap-1">
+              <span className="truncate flex-1" title={inlineToolResult.message}>
+                {inlineToolResult.message}
+              </span>
+              {onDismissToolResult && (
+                <button
+                  type="button"
+                  onClick={onDismissToolResult}
+                  aria-label={t("mapWorkbench.conditions.dismissNotice")}
+                  className="h-4 w-4 shrink-0 inline-flex items-center justify-center text-sp-text-muted hover:text-sp-text rounded-sp-sm cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+            {!inlineToolResult.ok &&
+              !(scientificMode === "sar" && searchError) &&
+              onSwitchChannelToSystemProxyAndRetry && (
+                <div>
+                  <button
+                    type="button"
+                    data-testid="tool-switch-proxy-retry-btn"
+                    disabled={searching || switchingChannelProxy}
+                    onClick={onSwitchChannelToSystemProxyAndRetry}
+                    className="inline-flex h-7 items-center gap-1 rounded-sp-sm border border-sp-line bg-sp-surface px-2 text-[13px] font-semibold text-sp-text hover:bg-sp-hover disabled:opacity-50 cursor-pointer"
+                  >
+                    <span>{t("settings.network.switchChannelToSystemProxyAndRetry")}</span>
+                  </button>
+                </div>
+              )}
           </div>
         )}
 

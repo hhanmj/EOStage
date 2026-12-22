@@ -3820,19 +3820,43 @@ export async function deleteDownloadArchiveItem(
 }
 
 let lastKnownNetworkSettings: NetworkSettings | null = null;
+const networkSettingsListeners = new Set<(settings: NetworkSettings | null) => void>();
 
 /** Last successful backend read/save, used for synchronous stale-while-revalidate hydration. */
 export function getLastKnownNetworkSettings(): NetworkSettings | null {
   return lastKnownNetworkSettings;
 }
 
+export function subscribeNetworkSettingsChanges(
+  listener: (settings: NetworkSettings | null) => void,
+): () => void {
+  networkSettingsListeners.add(listener);
+  return () => {
+    networkSettingsListeners.delete(listener);
+  };
+}
+
 /** Test isolation only; production cache lifetime follows the module/application lifetime. */
 export function clearLastKnownNetworkSettingsForTests(): void {
   lastKnownNetworkSettings = null;
+  for (const listener of networkSettingsListeners) {
+    try {
+      listener(null);
+    } catch {
+      // Ignore test listener failures.
+    }
+  }
 }
 
 function rememberNetworkSettings(settings: NetworkSettings): NetworkSettings {
   lastKnownNetworkSettings = settings;
+  for (const listener of networkSettingsListeners) {
+    try {
+      listener(settings);
+    } catch {
+      // Ignore listener errors so persistence never fails.
+    }
+  }
   return settings;
 }
 
@@ -3897,6 +3921,53 @@ export async function saveNetworkSettings(
   return rememberNetworkSettings(mockNetworkSettings);
 }
 
+/**
+ * Atomically switches one remote-sensing channel's override to `"system"`
+ * through the serialized network settings mutation queue without disturbing
+ * global mode, manual proxy URL, tokens, cache root, or any other channel.
+ */
+export async function switchChannelToSystemProxy(
+  channelId: string,
+): Promise<{ ok: true; settings: NetworkSettings } | ApiError> {
+  return enqueueNetworkSettingsMutation(async () => {
+    const fresh = await getNetworkSettings();
+    if (!fresh.ok) return fresh;
+    const inferredMode:
+      | "direct"
+      | "system"
+      | "manual" =
+      fresh.global_mode === "direct" ||
+      fresh.global_mode === "system" ||
+      fresh.global_mode === "manual"
+        ? fresh.global_mode
+        : !fresh.proxy_enabled
+          ? "direct"
+          : fresh.proxy_url && fresh.proxy_url.trim()
+            ? "manual"
+            : "system";
+    const nextOverrides: Record<
+      string,
+      "follow_global" | "direct" | "system" | "manual"
+    > = {
+      ...(fresh.source_overrides ?? {}),
+      [channelId]: "system",
+    };
+    const saved = await saveNetworkSettings({
+      proxy_enabled: inferredMode !== "direct",
+      proxy_url: fresh.proxy_url ?? "",
+      global_mode: inferredMode,
+      source_overrides: nextOverrides,
+      cache_enabled: fresh.cache_enabled,
+      cache_dir: fresh.cache_dir,
+      cache_limit_mb: fresh.cache_limit_mb,
+      tianditu_token: fresh.tianditu_token,
+      asf_ssl_verify: fresh.asf_ssl_verify,
+    });
+    if (!saved.ok) return saved;
+    return { ok: true, settings: saved };
+  });
+}
+
 export type ProviderConnectivityOutcome = {
   ok: true;
   results: {
@@ -3936,6 +4007,7 @@ export async function probeProviderConnectivity(): Promise<
     { id: "gee", site: "https://earthengine.google.com/" },
     { id: "gacos", site: "http://www.gacos.net/" },
     { id: "comet_licsar", site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/" },
+    { id: "public_data", site: "https://" + "huggingface.co/" },
   ];
   return {
     ok: true,

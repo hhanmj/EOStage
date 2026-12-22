@@ -5846,40 +5846,49 @@ fn proxy_policy_from_network_settings(
 /// The default channel (or, without one, the first with a saved key) drives
 /// new runs. A refused reasoning switch is written back to that channel
 /// (W3o), so later runs send none.
+fn resolve_ai_model_proxy_mode(
+    settings: &insar_application_service::ApplicationNetworkSettings,
+) -> insar_core::ResolvedProxyPolicy {
+    use insar_application_service::NetworkProxyMode;
+    match settings.proxy_mode() {
+        NetworkProxyMode::Manual => {
+            insar_core::ResolvedProxyPolicy::Manual(settings.proxy_url.trim().to_owned())
+        }
+        NetworkProxyMode::Auto | NetworkProxyMode::Direct => {
+            insar_core::resolve_ai_model_proxy(settings)
+        }
+    }
+}
+
 fn network_proxy_cache_key(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<(String, String, u64), ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let mode = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => "auto".to_owned(),
-        NetworkProxyMode::Direct => "direct".to_owned(),
-        NetworkProxyMode::Manual => "manual".to_owned(),
+    let (mode, url) = match resolve_ai_model_proxy_mode(&settings) {
+        insar_core::ResolvedProxyPolicy::System => ("system".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Direct => ("direct".to_owned(), String::new()),
+        insar_core::ResolvedProxyPolicy::Manual(url) => ("manual".to_owned(), url),
     };
-    Ok((
-        mode,
-        settings.proxy_url.trim().to_owned(),
-        timeout.as_secs(),
-    ))
+    Ok((mode, url, timeout.as_secs()))
 }
 
 fn model_client(
     application: &AgentApplication,
     timeout: Duration,
 ) -> Result<ModelClient, ModelError> {
-    use insar_application_service::NetworkProxyMode;
     let settings = application
         .0
         .get_network_settings()
         .map_err(|_| ModelError::new(insar_agent_model::ErrorKind::Parameter, None))?;
-    let proxy = match settings.proxy_mode() {
-        NetworkProxyMode::Auto => ModelProxy::System,
-        NetworkProxyMode::Direct => ModelProxy::Direct,
-        NetworkProxyMode::Manual => ModelProxy::Manual(settings.proxy_url.trim()),
+    let resolved = resolve_ai_model_proxy_mode(&settings);
+    let proxy = match &resolved {
+        insar_core::ResolvedProxyPolicy::System => ModelProxy::System,
+        insar_core::ResolvedProxyPolicy::Direct => ModelProxy::Direct,
+        insar_core::ResolvedProxyPolicy::Manual(url) => ModelProxy::Manual(url.as_str()),
     };
     ModelClient::with_proxy(timeout, proxy)
 }
@@ -10554,6 +10563,21 @@ data: [DONE]
             proxy_policy_from_network_settings(&manual),
             ProxyPolicy::Manual(_)
         ));
+
+        // AI model provider channels stay on System proxy under remote-sensing Direct
+        // defaults (Smart Split & All Direct) and honor explicit Manual proxy.
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&direct),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&auto),
+            insar_core::ResolvedProxyPolicy::System
+        );
+        assert_eq!(
+            resolve_ai_model_proxy_mode(&manual),
+            insar_core::ResolvedProxyPolicy::Manual("http://127.0.0.1:7890".to_owned())
+        );
     }
 
     #[test]

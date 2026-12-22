@@ -28,6 +28,7 @@ import type {
 } from "../../shell/api/types.ts";
 import { formatBytes } from "../../shell/api/rowProjection.ts";
 import { useDelayedFlag, useTaskEta } from "../../hooks/useLoadingPrimitives.ts";
+import { useNetworkProxyRetry } from "../../hooks/useNetworkProxyRetry.ts";
 import { isFixtureBackend } from "../../shell/api/fixture.ts";
 import { openOutputDirectory } from "../../shell/api/index.ts";
 import {
@@ -463,6 +464,55 @@ export function DownloadTaskRow({
   } | null>(null);
   const [scenePageRetryVersion, setScenePageRetryVersion] = useState(0);
   const [expandRevalidateSeq, setExpandRevalidateSeq] = useState(0);
+
+  const failedTaskProxyContext = useMemo(() => {
+    if (task.status !== "failed") {
+      return { visibleError: "", rawErrorText: "", codes: [] as string[] };
+    }
+    const directError = task.error
+      ? typeof task.error === "string"
+        ? task.error.trim()
+        : task.error.message_zh?.trim() || ""
+      : "";
+    const firstFailureCode = task.failure?.codes?.[0] ?? null;
+    const summaryError =
+      task.failure?.message_zh?.trim() ||
+      (firstFailureCode ? explainErrorCode(firstFailureCode) || firstFailureCode : "") ||
+      (typeof task.failed_items_count === "number" && task.failed_items_count > 0
+        ? t("downloads.row.failedItemsSummary", { count: task.failed_items_count })
+        : "");
+    const rawCombined = directError || summaryError;
+    const visibleError =
+      stripInternalDiagnosticSuffix(rawCombined) || rawCombined;
+    const codes: string[] = [];
+    if (typeof task.error === "object" && task.error?.code) {
+      codes.push(task.error.code);
+    }
+    if (Array.isArray(task.failure?.codes)) {
+      for (const c of task.failure.codes) {
+        if (c && !codes.includes(c)) codes.push(c);
+      }
+    }
+    return { visibleError, rawErrorText: rawCombined, codes };
+  }, [task.status, task.error, task.failure, task.failed_items_count, t]);
+
+  const {
+    canSwitchToSystemProxyAndRetry,
+    switchingProxy: switchingTaskProxy,
+    switchToSystemProxyAndRetry,
+  } = useNetworkProxyRetry({
+    enabled:
+      task.status === "failed" &&
+      Boolean(onRetry) &&
+      Boolean(failedTaskProxyContext.visibleError || failedTaskProxyContext.codes.length > 0),
+    context: {
+      providerId: task.source_provider_id || task.provider || null,
+      datasetId: task.dataset || task.name || null,
+      errorText: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+    },
+    codes: failedTaskProxyContext.codes,
+    message: failedTaskProxyContext.rawErrorText || failedTaskProxyContext.visibleError,
+  });
   const handledExpandRevalidateSeqRef = useRef(0);
   const [settledExpandedPageKey, setSettledExpandedPageKey] = useState<string | null>(() => {
     const cached = getCachedTaskScenePage(task.task_id);
@@ -2012,6 +2062,20 @@ export function DownloadTaskRow({
                 <span className="min-w-0 truncate" title={visibleError}>
                   {visibleError}
                 </span>
+                {canSwitchToSystemProxyAndRetry && onRetry && (
+                  <button
+                    type="button"
+                    data-testid="task-switch-proxy-retry-btn"
+                    disabled={switchingTaskProxy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void switchToSystemProxyAndRetry(() => runAction(onRetry));
+                    }}
+                    className="shrink-0 font-semibold text-sp-accent underline hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                  >
+                    {t("settings.network.switchChannelToSystemProxyAndRetry")}
+                  </button>
+                )}
                 {missingRuntimeComponents.length > 0 && onInstallRuntimeComponents && (
                   <button
                     type="button"
