@@ -12,7 +12,7 @@ def normalise_version(value: str) -> str:
     version = value.strip()
     if version.startswith("refs/tags/"):
         version = version.removeprefix("refs/tags/")
-    if version.startswith("v"):
+    if version.startswith(("v", "V")):
         version = version[1:]
     return version
 
@@ -32,19 +32,47 @@ def extract_entry(text: str, version: str) -> tuple[str, str, str]:
     body = text[start:end].strip()
     if not body:
         raise SystemExit(f"CHANGELOG.md entry for version {version} is empty.")
+    if re.search(r"^## ", body, re.MULTILINE) or (
+        re.search(r"^### 概要\s*$", body, re.MULTILINE)
+        and re.search(r"^### Summary\s*$", body, re.MULTILINE)
+    ):
+        released = re.search(
+            r"^## \[([vV]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\] - \d{4}-\d{2}-\d{2}\s*$",
+            text[end:],
+            re.MULTILINE,
+        )
+        previous = normalise_version(released.group(1)) if released else None
+        body = bilingual_notes(body, version, previous)
     return version, match.group("date"), body
 
 
-def build_release_notes(version: str, date: str, body: str) -> str:
-    return (
-        f"# EOStage {version}\n\n"
-        "## 更新日志\n\n"
-        f"[{version}] - {date}\n\n"
-        f"{body}\n\n"
-        "## 下载说明\n\n"
-        "- `EOStage-*.exe`：全量单文件版，直接双击运行。\n"
-        "- 发行包不包含账号、Token、下载历史、缓存、本机测试目录或私有数据。\n"
-    )
+SECTIONS = [
+    "## 概要", "## 问题修复", "## 新功能", "## 体验优化",
+    "---",
+    "## Summary", "## Bug Fixes", "## New Features", "## Improvements",
+]
+FOOTER = "[完整变更 / Full Changelog](https://github.com/hhanmj/EOStage/compare/"
+
+
+def bilingual_notes(body: str, version: str, previous: str | None) -> str:
+    lines = body.splitlines()
+    if not any(line.startswith("## ") for line in lines):
+        lines = [line[1:] if line.startswith("### ") and line[1:].rstrip() in SECTIONS else line
+                 for line in lines]
+        body = "\n".join(lines)
+    markers = [line.rstrip() for line in lines if line.startswith("## ") or line.rstrip() == "---"]
+    if markers != SECTIONS:
+        raise SystemExit(f"Invalid bilingual headings or divider for {version}. See docs/release.md.")
+
+    links = [line for line in lines if "Full Changelog" in line or "/compare/" in line]
+    if links:
+        pattern = rf"{re.escape(FOOTER)}v[\w.-]+\.\.\.v{re.escape(version)}\)"
+        if links != [lines[-1]] or not re.fullmatch(pattern, lines[-1]):
+            raise SystemExit(f"Expected one final Full Changelog link for {version}.")
+        return body
+    if not previous:
+        raise SystemExit(f"Missing previous version for {version}. Provide a Full Changelog link.")
+    return f"{body}\n\n{FOOTER}v{previous}...v{version})"
 
 
 def main() -> int:
@@ -62,8 +90,8 @@ def main() -> int:
     changelog = Path(args.changelog)
     output = Path(args.output)
     text = changelog.read_text(encoding="utf-8")
-    release_version, date, body = extract_entry(text, version)
-    notes = build_release_notes(release_version, date, body)
+    _, _, body = extract_entry(text, version)
+    notes = body + "\n"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(notes, encoding="utf-8")
     return 0
