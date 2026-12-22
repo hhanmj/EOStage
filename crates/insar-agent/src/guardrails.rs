@@ -37,8 +37,16 @@ pub fn strip_volatile_fields(value: &Value) -> Value {
 }
 
 pub fn is_sentinel1_resource(resource_id: &str) -> bool {
-    let lower = resource_id.trim().to_ascii_lowercase();
-    lower.starts_with("sentinel-1") || lower.starts_with("s1_") || lower.contains("sentinel-1")
+    // Tolerate `-`/`_`/`.` separator variants and case: `sentinel-1`, `sentinel_1`,
+    // `sentinel1`, `s1_slc`, `science.sentinel-1.standard.v1`.
+    let normalized = resource_id
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' ', '/'], "-");
+    normalized.contains("sentinel-1")
+        || normalized.contains("sentinel1")
+        || normalized.starts_with("s1-")
+        || normalized.starts_with("s1.")
 }
 
 /// Returns true when `[west, south, east, north]` lies inside a major
@@ -432,11 +440,12 @@ fn is_completed_zero_result_progress(summary: &Value) -> bool {
 }
 
 pub const CODE_NON_SENTINEL1_BURST_OP: &str = "NON_SENTINEL1_BURST_OPERATION";
-pub const CODE_SYNC_SEARCH_ASYNC_PRODUCT: &str = "SYNC_SEARCH_FOR_ASYNC_PRODUCT";
+pub const CODE_SYNC_SEARCH_ASYNC_PRODUCT: &str = "SYNC_SEARCH_ASYNC_PRODUCT";
 pub const CODE_LOCAL_INSPECT_REMOTE_URL: &str = "LOCAL_INSPECT_REMOTE_URL";
 
 /// Structured pre-execution rejection returned when a tool invocation violates
-/// a declared capability boundary.
+/// a declared capability boundary. The scenario text and redirect target come
+/// from the catalog declaration the guardrail enforces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailRejection {
     pub code: String,
@@ -446,32 +455,262 @@ pub struct GuardrailRejection {
     pub user_message: String,
 }
 
-const SYNC_SEARCH_TOOLS: &[&str] = &["search_start"];
-const LOCAL_INSPECT_TOOLS: &[&str] = &["local_raster_inspect", "scan_local_directory"];
+impl GuardrailRejection {
+    /// One plain Chinese sentence for the user.
+    pub fn message_zh(&self) -> String {
+        match self.code.as_str() {
+            CODE_NON_SENTINEL1_BURST_OP => {
+                "这个数据源不支持 Sentinel-1 突发（burst）级别操作。".to_owned()
+            }
+            CODE_SYNC_SEARCH_ASYNC_PRODUCT => {
+                "这个产品是异步按需交付的，不能用同步目录检索查询。".to_owned()
+            }
+            CODE_LOCAL_INSPECT_REMOTE_URL => {
+                "本地检视工具只能读取本机文件，不能读取远程地址或云存储桶。".to_owned()
+            }
+            _ => "这次调用违反了工具声明的能力边界，已拒绝执行。".to_owned(),
+        }
+    }
+
+    /// How the model can correct the call.
+    pub fn hint_zh(&self) -> String {
+        match self.code.as_str() {
+            CODE_NON_SENTINEL1_BURST_OP => {
+                "请改用 Sentinel-1 IW SLC 数据源，或去掉 burst 相关过滤条件。".to_owned()
+            }
+            CODE_SYNC_SEARCH_ASYNC_PRODUCT => format!(
+                "请改用 {} 提交计划级请求，不要再用 {} 查询异步交付产品。",
+                self.suggested_tool_id, self.tool_id
+            ),
+            CODE_LOCAL_INSPECT_REMOTE_URL => format!(
+                "远程地址或云存储桶请改用 {}（GDAL vsicurl 流式读取插件）；本地工具只接受本机路径。",
+                self.suggested_tool_id
+            ),
+            _ => format!("请改用 {}。", self.suggested_tool_id),
+        }
+    }
+
+    /// The structured tool result the model receives.
+    pub fn result(&self) -> Value {
+        json!({
+            "ok": false,
+            "error": "tool_denied",
+            "code": self.code,
+            "reason": "guardrail_rejected",
+            "tool_id": self.tool_id,
+            "violated_scenario": self.violated_scenario,
+            "suggested_tool_id": self.suggested_tool_id,
+            "user_message": self.user_message,
+            "message_zh": self.message_zh(),
+            "hint_zh": self.hint_zh(),
+        })
+    }
+
+    /// The `guardrail_rejection` run-record event payload.
+    pub fn event(&self) -> Value {
+        json!({
+            "reason": "guardrail_rejected",
+            "code": self.code,
+            "tool_id": self.tool_id,
+            "violated_scenario": self.violated_scenario,
+            "suggested_tool_id": self.suggested_tool_id,
+            "user_message": self.user_message,
+        })
+    }
+}
+
+/// Host inputs that never appear in the model-facing tool arguments but still
+/// reach the tool: the raster file the host extracted from the user message,
+/// the directory placeholder it owns, and the user's own text.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GuardrailContext<'a> {
+    pub message_file: Option<&'a std::path::Path>,
+    pub message_dir: Option<&'a str>,
+    pub user_text: &'a str,
+}
+
+/// Resource ids declared in `contracts/v3/resource-registry.v1.json` with a
+/// `plan` capability and no `search` capability: they are plan-/import-only, so
+/// a synchronous catalog search can never serve them. A test keeps this list in
+/// step with the registry contract.
+pub const PLAN_ONLY_RESOURCE_IDS: &[&str] =
+    &["atmospheric.gacos.ztd.v1", "atmospheric.era5.reanalysis.v1"];
+
 const ASYNC_DELIVERY_KEYWORDS: &[&str] = &[
     "gacos",
     "hyp3",
     "asf_hyp3",
-    "asf-hyp3",
     "insar_gamma",
     "rtc_gamma",
     "autorift",
     "on_demand",
-    "on-demand",
     "async_delivery",
+    "era5",
 ];
-const REMOTE_URL_FIELD_KEYS: &[&str] = &[
+
+/// Keys that name a filesystem location. Matched case-insensitively after
+/// `-` is folded to `_`, so `Directory`, `input-paths` and `INPUT_PATH` all hit.
+const LOCAL_PATH_FIELD_KEYS: &[&str] = &[
     "path",
     "file_path",
+    "filepath",
+    "input_path",
+    "input_paths",
+    "local_path",
+    "local_paths",
     "source",
+    "sources",
     "secondary_source",
     "directory",
     "dir",
-    "input_path",
     "target",
-    "url",
-    "uri",
+    "target_path",
+    "target_paths",
 ];
+
+/// Keys that name a URL. Only tools declared as local-inspection tools are
+/// checked on these; an MCP tool may legitimately take its own `url` argument.
+const URL_FIELD_KEYS: &[&str] = &["url", "uri", "urls", "uris"];
+
+const REMOTE_SCHEME_PREFIXES: &[&str] = &[
+    "http://", "https://", "ftp://", "s3://", "gs://", "az://", "abfs://", "abfss://", "wasb://",
+    "oss://", "cos://",
+];
+
+const REMOTE_VSI_MARKERS: &[&str] = &[
+    "/vsicurl/",
+    "/vsicurl_streaming/",
+    "/vsicurl?",
+    "/vsis3/",
+    "/vsigs/",
+    "/vsioss/",
+    "/vsiswift/",
+    "/vsiaz/",
+    "/vsiadls/",
+    "/vsihdfs/",
+    "/vsioss/",
+];
+
+fn normalize_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' ', '/', '\\'], "_")
+}
+
+fn normalize_key(key: &str) -> String {
+    key.trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' ', '.'], "_")
+}
+
+/// Every string scalar inside `value`, recursing through arrays and objects.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                collect_strings(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// True when `text` names a remote or cloud-hosted asset that a local tool
+/// must never open directly.
+pub fn looks_remote_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if REMOTE_SCHEME_PREFIXES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return true;
+    }
+    if lower.starts_with("/vsicurl") {
+        return true;
+    }
+    REMOTE_VSI_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// A remote location as it may be quoted back: scheme and host only. Paths,
+/// query strings and userinfo never leave the host, which also keeps the
+/// string safe for the run record and outbound message fence.
+fn remote_url_label(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(index) = lower.find("://") {
+        let scheme = &lower[..index];
+        let rest = &trimmed[index + 3..];
+        let authority = rest
+            .split(['/', '?', '#', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        if !host.is_empty() {
+            return format!("{scheme}://{host}");
+        }
+        return format!("{scheme} remote location");
+    }
+    let lower = lower.as_str();
+    if lower.contains("vsicurl") {
+        "GDAL vsicurl remote path".to_owned()
+    } else if lower.contains("vsis3") {
+        "GDAL vsis3 cloud bucket path".to_owned()
+    } else if lower.contains("vsigs") {
+        "GDAL vsigs cloud bucket path".to_owned()
+    } else if lower.contains("vsiswift") {
+        "GDAL vsiswift cloud bucket path".to_owned()
+    } else if lower.contains("vsiaz") || lower.contains("vsiadls") {
+        "GDAL vsiaz cloud bucket path".to_owned()
+    } else {
+        "remote path".to_owned()
+    }
+}
+
+fn first_remote_url_in_text(text: &str) -> Option<String> {
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+            )
+    }) {
+        let candidate = token.trim_end_matches(['.', ')', ']', ',', ';']);
+        if looks_remote_url(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn first_string_at(value: &Value, pointers: &[&str]) -> String {
+    for pointer in pointers {
+        if let Some(node) = value.pointer(pointer) {
+            let mut strings = Vec::new();
+            collect_strings(node, &mut strings);
+            if let Some(found) = strings
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .find(|s| !s.is_empty())
+            {
+                return found;
+            }
+        }
+    }
+    String::new()
+}
 
 fn input_requests_burst_operation(input: &Value) -> bool {
     let direct_burst_pointers = [
@@ -509,32 +748,34 @@ fn input_requests_burst_operation(input: &Value) -> bool {
     {
         return true;
     }
-    for pointer in [
+    // `operation`, `mode`, `product_type` and `processing_levels` may arrive as
+    // a bare string or as an array of strings (normalize_optical_filters turns
+    // some scalars into arrays), with `-` or `_` separators.
+    let burst_text_pointers = [
         "/operation",
         "/mode",
         "/product_type",
+        "/product_type_id",
         "/filters/product_type",
-    ] {
-        if let Some(text) = input.pointer(pointer).and_then(Value::as_str) {
-            if text.to_ascii_lowercase().contains("burst") {
-                return true;
-            }
-        }
-    }
-    for pointer in [
+        "/filters/product_type_id",
+        "/filters/sar/product_type",
+        "/sar/product_type",
+        "/processing_levels",
         "/filters/processing_levels",
         "/filters/sar/processing_levels",
         "/sar/processing_levels",
-        "/processing_levels",
-    ] {
-        if let Some(levels) = input.pointer(pointer).and_then(Value::as_array) {
-            if levels
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|level| level.trim().to_ascii_lowercase().contains("burst"))
-            {
-                return true;
-            }
+    ];
+    for pointer in burst_text_pointers {
+        let Some(node) = input.pointer(pointer) else {
+            continue;
+        };
+        let mut strings = Vec::new();
+        collect_strings(node, &mut strings);
+        if strings
+            .iter()
+            .any(|text| normalize_token(text).contains("burst"))
+        {
+            return true;
         }
     }
     false
@@ -545,40 +786,76 @@ pub fn check_sentinel1_burst_resource(tool_id: &str, input: &Value) -> Option<Gu
     if !input_requests_burst_operation(input) {
         return None;
     }
-    let resource_id = input
-        .get("resource_id")
-        .or_else(|| input.pointer("/filters/resource_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if resource_id.is_empty() || is_sentinel1_resource(resource_id) {
+    let resource_id = first_string_at(
+        input,
+        &["/resource_id", "/filters/resource_id", "/sar/resource_id"],
+    );
+    if resource_id.is_empty() || is_sentinel1_resource(&resource_id) {
         return None;
     }
+    let entry = crate::catalog::boundary_scenario(tool_id, CODE_NON_SENTINEL1_BURST_OP)?;
+    let reason = entry
+        .reason
+        .as_deref()
+        .unwrap_or(entry.scenario.as_str())
+        .trim()
+        .to_owned();
     Some(GuardrailRejection {
         code: CODE_NON_SENTINEL1_BURST_OP.to_owned(),
         tool_id: tool_id.to_owned(),
-        violated_scenario:
-            "running Sentinel-1 burst-only operations on non-Sentinel-1 resources".to_owned(),
-        suggested_tool_id: "unsupported".to_owned(),
-        user_message: format!(
-            "Resource '{resource_id}' does not support Sentinel-1 burst-only operations. Use a Sentinel-1 IW SLC resource or omit burst-specific filters."
-        ),
+        violated_scenario: entry.scenario.trim().to_owned(),
+        suggested_tool_id: entry.redirect_to.trim().to_owned(),
+        user_message: format!("Resource '{resource_id}' cannot be used here: {reason}."),
     })
 }
 
+/// The first product value that is delivered asynchronously (or plan-only).
 fn is_async_delivery_product(input: &Value) -> Option<String> {
-    for pointer in [
+    const PRODUCT_POINTERS: &[&str] = &[
         "/resource_id",
         "/provider",
         "/provider_id",
         "/product_type",
-        "/filters/product_type",
+        "/product_type_id",
+        "/dataset",
+        "/collection",
         "/delivery_mode",
-    ] {
-        if let Some(raw) = input.pointer(pointer).and_then(Value::as_str) {
+        "/processing_levels",
+        "/requested_processing_level",
+        "/filters/product_type",
+        "/filters/product_type_id",
+        "/filters/dataset",
+        "/filters/collection",
+        "/filters/processing_levels",
+        "/filters/requested_processing_level",
+        "/filters/sar/product_type",
+        "/filters/sar/processing_levels",
+        "/sar/product_type",
+        "/sar/processing_levels",
+    ];
+    for pointer in PRODUCT_POINTERS {
+        let Some(node) = input.pointer(pointer) else {
+            continue;
+        };
+        let mut strings = Vec::new();
+        collect_strings(node, &mut strings);
+        for raw in strings {
             let trimmed = raw.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            if ASYNC_DELIVERY_KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_token(trimmed);
+            let dotted = trimmed.trim().to_ascii_lowercase();
+            if PLAN_ONLY_RESOURCE_IDS.iter().any(|id| {
+                let id = id.trim().to_ascii_lowercase();
+                dotted == id || dotted.starts_with(&format!("{id}_")) || dotted.contains(&id)
+            }) {
+                return Some(trimmed.to_owned());
+            }
+            if ASYNC_DELIVERY_KEYWORDS
+                .iter()
+                .any(|keyword| normalized.contains(keyword))
+            {
                 return Some(trimmed.to_owned());
             }
         }
@@ -586,76 +863,148 @@ fn is_async_delivery_product(input: &Value) -> Option<String> {
     None
 }
 
-/// Rejects synchronous catalog search tools invoked for async-delivery products.
+/// Rejects synchronous catalog search tools invoked for async-delivery or
+/// plan-only products. Only tools that declare this boundary are checked.
 pub fn check_sync_search_async_product(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
-    if !SYNC_SEARCH_TOOLS.contains(&tool_id) {
-        return None;
-    }
     let product = is_async_delivery_product(input)?;
+    let entry = crate::catalog::boundary_scenario(tool_id, CODE_SYNC_SEARCH_ASYNC_PRODUCT)?;
+    let reason = entry
+        .reason
+        .as_deref()
+        .unwrap_or(entry.scenario.as_str())
+        .trim()
+        .to_owned();
+    let suggested = entry.redirect_to.trim().to_owned();
     Some(GuardrailRejection {
         code: CODE_SYNC_SEARCH_ASYNC_PRODUCT.to_owned(),
         tool_id: tool_id.to_owned(),
-        violated_scenario: "requesting async-delivery products such as GACOS or HyP3".to_owned(),
-        suggested_tool_id: "create_task".to_owned(),
+        violated_scenario: entry.scenario.trim().to_owned(),
+        suggested_tool_id: suggested.clone(),
         user_message: format!(
-            "Product '{product}' uses asynchronous on-demand delivery and cannot be queried via synchronous catalog search '{tool_id}'. Submit an asynchronous task workflow via 'create_task' instead."
+            "Product '{product}' cannot be requested through synchronous search '{tool_id}': {reason}. Use '{suggested}' instead."
         ),
     })
 }
 
-fn find_remote_http_url(value: &Value) -> Option<String> {
+fn key_matches(key: &str, keys: &[&str]) -> bool {
+    let normalized = normalize_key(key);
+    keys.iter().any(|candidate| normalized == *candidate)
+}
+
+/// Finds a remote or cloud URL under a path/URL-named field of any depth.
+fn find_remote_url_in_fields(value: &Value, keys: &[&str]) -> Option<String> {
     match value {
         Value::Object(map) => {
             for (key, item) in map {
-                if REMOTE_URL_FIELD_KEYS.contains(&key.as_str()) {
-                    if let Some(s) = item.as_str() {
-                        let trimmed = s.trim();
-                        let lower = trimmed.to_ascii_lowercase();
-                        if lower.starts_with("http://")
-                            || lower.starts_with("https://")
-                            || lower.starts_with("/vsicurl/http://")
-                            || lower.starts_with("/vsicurl/https://")
-                        {
-                            return Some(trimmed.to_owned());
-                        }
+                if key_matches(key, keys) {
+                    let mut strings = Vec::new();
+                    collect_strings(item, &mut strings);
+                    if let Some(url) = strings.into_iter().find(|s| looks_remote_url(s)) {
+                        return Some(url.trim().to_owned());
                     }
                 }
-                if let Some(found) = find_remote_http_url(item) {
+                if let Some(found) = find_remote_url_in_fields(item, keys) {
                     return Some(found);
                 }
             }
             None
         }
-        Value::Array(items) => items.iter().find_map(find_remote_http_url),
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| find_remote_url_in_fields(item, keys)),
         _ => None,
     }
 }
 
-/// Rejects local inspection tools invoked with remote `http(s)://` URLs.
-pub fn check_local_inspect_remote_url(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
-    if !LOCAL_INSPECT_TOOLS.contains(&tool_id) {
-        return None;
+/// Keys a local-inspection tool is checked on. Dynamic `mcp__*` connectors are
+/// checked on path-named fields only, so their own `url` arguments still work.
+fn local_inspect_field_keys(tool_id: &str) -> Vec<&'static str> {
+    let mut keys = LOCAL_PATH_FIELD_KEYS.to_vec();
+    if !tool_id.starts_with("mcp__") {
+        keys.extend_from_slice(URL_FIELD_KEYS);
     }
-    let url = find_remote_http_url(input)?;
+    keys
+}
+
+fn find_remote_url_for_tool(
+    tool_id: &str,
+    input: &Value,
+    context: &GuardrailContext<'_>,
+) -> Option<String> {
+    let keys = local_inspect_field_keys(tool_id);
+    if let Some(found) = find_remote_url_in_fields(input, &keys) {
+        return Some(found);
+    }
+    if let Some(file) = context.message_file {
+        let text = file.to_string_lossy();
+        if looks_remote_url(&text) {
+            return Some(text.into_owned());
+        }
+    }
+    if let Some(dir) = context.message_dir {
+        if looks_remote_url(dir) {
+            return Some(dir.trim().to_owned());
+        }
+    }
+    if context.message_file.is_none() {
+        if let Some(url) = first_remote_url_in_text(context.user_text) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Rejects local inspection tools invoked with remote `http(s)://`, cloud
+/// bucket or GDAL `/vsicurl` / `/vsis3` paths.
+pub fn check_local_inspect_remote_url(tool_id: &str, input: &Value) -> Option<GuardrailRejection> {
+    check_local_inspect_remote_url_with_context(tool_id, input, &GuardrailContext::default())
+}
+
+pub fn check_local_inspect_remote_url_with_context(
+    tool_id: &str,
+    input: &Value,
+    context: &GuardrailContext<'_>,
+) -> Option<GuardrailRejection> {
+    let entry = crate::catalog::boundary_scenario(tool_id, CODE_LOCAL_INSPECT_REMOTE_URL)?;
+    let url = find_remote_url_for_tool(tool_id, input, context)?;
+    let reason = entry
+        .reason
+        .as_deref()
+        .unwrap_or(entry.scenario.as_str())
+        .trim()
+        .to_owned();
+    let suggested = entry.redirect_to.trim().to_owned();
     Some(GuardrailRejection {
         code: CODE_LOCAL_INSPECT_REMOTE_URL.to_owned(),
         tool_id: tool_id.to_owned(),
-        violated_scenario: "inspecting remote HTTP or HTTPS raster URLs".to_owned(),
-        suggested_tool_id: "external_plugin".to_owned(),
+        violated_scenario: entry.scenario.trim().to_owned(),
+        suggested_tool_id: suggested.clone(),
         user_message: format!(
-            "Local inspection tool '{tool_id}' accepts local filesystem paths only and cannot read remote URL '{url}'. Use the GDAL /vsicurl/ streaming plugin instead."
+            "Tool '{tool_id}' cannot open remote location '{}': {reason}. Use '{suggested}' instead.",
+            remote_url_label(&url)
         ),
     })
 }
 
-/// Evaluates all high-frequency pre-execution boundary guardrails for a tool call.
+/// Evaluates every declared pre-execution boundary guardrail for a tool call,
+/// without host-only context.
 pub fn evaluate_pre_execution_guardrails(
     tool_id: &str,
     input: &Value,
 ) -> Option<GuardrailRejection> {
+    evaluate_pre_execution_guardrails_with_context(tool_id, input, &GuardrailContext::default())
+}
+
+/// Evaluates every declared pre-execution boundary guardrail for a tool call.
+/// A tool that declares no boundary with a guardrail code is never rejected.
+pub fn evaluate_pre_execution_guardrails_with_context(
+    tool_id: &str,
+    input: &Value,
+    context: &GuardrailContext<'_>,
+) -> Option<GuardrailRejection> {
     check_sentinel1_burst_resource(tool_id, input)
         .or_else(|| check_sync_search_async_product(tool_id, input))
-        .or_else(|| check_local_inspect_remote_url(tool_id, input))
+        .or_else(|| check_local_inspect_remote_url_with_context(tool_id, input, context))
 }
 
 #[cfg(test)]
@@ -704,7 +1053,9 @@ mod tests {
             .expect("sync search for GACOS must be rejected");
         assert_eq!(rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT);
         assert_eq!(rejection.tool_id, "search_start");
-        assert_eq!(rejection.suggested_tool_id, "create_task");
+        // create_task needs a frozen batch, so async products redirect to the
+        // tool that submits a plan-level request instead.
+        assert_eq!(rejection.suggested_tool_id, "propose_plan");
         assert!(rejection.user_message.contains("gacos-tropospheric-delay"));
 
         let hyp3_input = json!({
@@ -714,7 +1065,7 @@ mod tests {
         let hyp3_rejection = evaluate_pre_execution_guardrails("search_start", &hyp3_input)
             .expect("sync search for HyP3 must be rejected");
         assert_eq!(hyp3_rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT);
-        assert_eq!(hyp3_rejection.suggested_tool_id, "create_task");
+        assert_eq!(hyp3_rejection.suggested_tool_id, "propose_plan");
 
         // Async task creation for GACOS must pass through.
         assert!(
@@ -730,6 +1081,77 @@ mod tests {
     }
 
     #[test]
+    fn async_product_guardrail_normalizes_arrays_separators_and_plan_only_resources() {
+        for (label, input) in [
+            (
+                "registry plan-only GACOS",
+                json!({"resource_id": "atmospheric.gacos.ztd.v1"}),
+            ),
+            (
+                "registry plan-only ERA5",
+                json!({"resource_id": "atmospheric.era5.reanalysis.v1"}),
+            ),
+            (
+                "hyphen separator",
+                json!({"resource_id": "asf-hyp3-insar-gamma"}),
+            ),
+            (
+                "array processing_levels",
+                json!({
+                    "resource_id": "sentinel-1-slc",
+                    "filters": {"processing_levels": ["RTC-GAMMA"]}
+                }),
+            ),
+            (
+                "array product_type",
+                json!({"product_type": ["async-delivery"]}),
+            ),
+            ("nested dataset", json!({"filters": {"dataset": ["gacos"]}})),
+        ] {
+            let rejection = evaluate_pre_execution_guardrails("search_start", &input)
+                .unwrap_or_else(|| panic!("{label}: must be rejected"));
+            assert_eq!(rejection.code, CODE_SYNC_SEARCH_ASYNC_PRODUCT, "{label}");
+            assert_eq!(rejection.suggested_tool_id, "propose_plan", "{label}");
+            assert_eq!(
+                rejection.violated_scenario,
+                "requesting async-delivery products such as GACOS or HyP3",
+                "{label}: scenario text must come from the catalog declaration"
+            );
+        }
+
+        // Tools that declare no such boundary are never rejected by this check.
+        let sync_only = json!({"resource_id": "atmospheric.gacos.ztd.v1"});
+        assert!(evaluate_pre_execution_guardrails("service_readiness", &sync_only).is_none());
+    }
+
+    #[test]
+    fn burst_guardrail_accepts_array_product_types_and_separator_variants() {
+        for (label, resource_id) in [
+            ("hyphen variant", "sentinel_1_slc"),
+            ("plain variant", "SENTINEL1-SLC"),
+            ("prefixed variant", "science.sentinel-1.standard.v1"),
+            ("s1 prefix", "s1_slc"),
+        ] {
+            let input = json!({
+                "resource_id": resource_id,
+                "product_type": ["SLC-BURST"],
+                "filters": {"subswath": "IW2"}
+            });
+            assert!(
+                evaluate_pre_execution_guardrails("search_start", &input).is_none(),
+                "{label}: Sentinel-1 variant must pass through"
+            );
+        }
+        let array_product_type = json!({
+            "resource_id": ["science.alos-2.palsar-2.scansar-l1.1.v1"],
+            "filters": {"product_type": ["SLC-BURST"]}
+        });
+        let rejection = evaluate_pre_execution_guardrails("search_start", &array_product_type)
+            .expect("array product_type on non-Sentinel-1 must be rejected");
+        assert_eq!(rejection.code, CODE_NON_SENTINEL1_BURST_OP);
+    }
+
+    #[test]
     fn rejects_local_inspection_tools_given_remote_http_urls() {
         let remote_cog = concat!("https", "://", "tiles.invalid/dem_cog.tif");
         let remote_raster = json!({
@@ -740,7 +1162,16 @@ mod tests {
         assert_eq!(rejection.code, CODE_LOCAL_INSPECT_REMOTE_URL);
         assert_eq!(rejection.tool_id, "local_raster_inspect");
         assert_eq!(rejection.suggested_tool_id, "external_plugin");
-        assert!(rejection.user_message.contains(remote_cog));
+        assert!(
+            rejection.user_message.contains("https://tiles.invalid"),
+            "{}: the origin names the rejected remote host",
+            rejection.user_message
+        );
+        assert!(
+            !rejection.user_message.contains("dem_cog.tif"),
+            "{}: the path never leaves the host",
+            rejection.user_message
+        );
 
         let remote_archive = concat!("http", "://", "archive.invalid/scenes/");
         let remote_dir = json!({
@@ -767,6 +1198,156 @@ mod tests {
             evaluate_pre_execution_guardrails("scan_local_directory", &local_dir).is_none(),
             "local directory placeholder must pass through"
         );
+    }
+
+    #[test]
+    fn local_inspect_remote_url_guard_covers_arrays_cloud_schemes_extensions_and_mcp() {
+        let https = concat!("https", "://", "tiles.invalid/dem.tif");
+        let https_with_query = format!("{https}?token=private-sig");
+        for (label, tool_id, input) in [
+            (
+                "string array under sources",
+                "gis_local_process",
+                json!({"sources": [https]}),
+            ),
+            (
+                "string array under input_paths",
+                "gis_external_execute",
+                json!({"toolchain": "conda", "algorithm": "raster_inspect", "input_paths": [https]}),
+            ),
+            (
+                "case-insensitive key",
+                "scan_local_directory",
+                json!({"Directory": https}),
+            ),
+            (
+                "uppercase URL key",
+                "local_raster_inspect",
+                json!({"URL": https}),
+            ),
+            (
+                "vsicurl streaming",
+                "gis_local_process",
+                json!({"sources": ["/vsicurl_streaming/https://tiles.invalid/dem.tif"]}),
+            ),
+            (
+                "vsicurl query form",
+                "local_raster_inspect",
+                json!({"path": "/vsicurl?url=https%3A%2F%2Ftiles.invalid%2Fdem.tif"}),
+            ),
+            (
+                "vsis3",
+                "gis_local_process",
+                json!({"input_path": "/vsis3/bucket/key.tif"}),
+            ),
+            (
+                "s3 scheme",
+                "gis_external_execute",
+                json!({"input_paths": ["s3://bucket/key.tif"]}),
+            ),
+            (
+                "gs scheme",
+                "scan_local_directory",
+                json!({"directory": "gs://bucket/prefix/"}),
+            ),
+            (
+                "ftp scheme",
+                "gis_local_process",
+                json!({"sources": ["ftp://archive.invalid/scene.tif"]}),
+            ),
+            (
+                "mcp path argument",
+                "mcp__local_gis__raster_inspect",
+                json!({"path": https}),
+            ),
+            (
+                "nested object field",
+                "gis_local_process",
+                json!({"params": {"sources": [https]}}),
+            ),
+        ] {
+            let rejection = evaluate_pre_execution_guardrails(tool_id, &input)
+                .unwrap_or_else(|| panic!("{label}: must be rejected"));
+            assert_eq!(rejection.code, CODE_LOCAL_INSPECT_REMOTE_URL, "{label}");
+            assert_eq!(rejection.suggested_tool_id, "external_plugin", "{label}");
+        }
+
+        // A query string is never quoted back into the model-visible reason.
+        let redacted = evaluate_pre_execution_guardrails(
+            "local_raster_inspect",
+            &json!({"path": https_with_query}),
+        )
+        .expect("remote URL with query must be rejected");
+        assert!(!redacted.user_message.contains("private-sig"));
+
+        // A connector's own `url` argument is its business, not a local path.
+        assert!(evaluate_pre_execution_guardrails(
+            "mcp__remote__search",
+            &json!({"url": "https://api.invalid/v1/search"})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn local_inspect_guard_uses_the_host_extracted_message_channel() {
+        let remote = concat!("https", "://", "tiles.invalid/scene.tif");
+        let remote = format!("{remote}?sig=private");
+        let user_text = format!("inspect {remote}");
+        let rejection = evaluate_pre_execution_guardrails_with_context(
+            "local_raster_inspect",
+            &json!({}),
+            &GuardrailContext {
+                message_file: None,
+                message_dir: None,
+                user_text: &user_text,
+            },
+        )
+        .expect("a user-named remote raster must be rejected through the host channel");
+        assert_eq!(rejection.code, CODE_LOCAL_INSPECT_REMOTE_URL);
+        assert!(!rejection.user_message.contains("private"));
+
+        let local = std::path::PathBuf::from("/data/local.tif");
+        assert!(evaluate_pre_execution_guardrails_with_context(
+            "local_raster_inspect",
+            &json!({}),
+            &GuardrailContext {
+                message_file: Some(&local),
+                message_dir: None,
+                user_text: "inspect /data/local.tif",
+            },
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn plan_only_catalog_constant_matches_the_resource_registry_contract() {
+        let registry: Value = serde_json::from_str(include_str!(
+            "../../../contracts/v3/resource-registry.v1.json"
+        ))
+        .expect("resource registry contract parses");
+        let mut derived: Vec<String> = Vec::new();
+        for resource in registry["resources"].as_array().expect("resources array") {
+            let common = &resource["common"];
+            let Some(id) = common["resource_id"].as_str() else {
+                continue;
+            };
+            let kinds: Vec<&str> = common["capabilities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|capability| capability["kind"].as_str())
+                .collect();
+            if kinds.contains(&"plan") && !kinds.contains(&"search") {
+                derived.push(id.to_owned());
+            }
+        }
+        derived.sort();
+        let mut declared: Vec<String> = PLAN_ONLY_RESOURCE_IDS
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        declared.sort();
+        assert_eq!(declared, derived);
     }
 
     #[test]

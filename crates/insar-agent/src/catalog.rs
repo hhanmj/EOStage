@@ -9,12 +9,25 @@ mod generated {
 
 pub const CAPABILITY_EXECUTION_MODES: &[&str] = generated::CAPABILITY_EXECUTION_MODES;
 pub const RESERVED_REDIRECT_TARGETS: &[&str] = generated::RESERVED_REDIRECT_TARGETS;
+/// Tools the host exposes beside the command catalog (host-synthesized tools,
+/// desktop extension tools, and the dynamic `mcp__*` connectors).
+pub const RUNTIME_TOOL_IDS: &[&str] = generated::RUNTIME_TOOL_IDS;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Catalog {
     pub schema_version: u32,
     pub catalog_id: String,
     pub tools: Vec<Tool>,
+    pub runtime_tools: Vec<RuntimeTool>,
+    pub remote_mcp_default_boundaries: CapabilityBoundaries,
+}
+
+/// A tool with no command row in the catalog that the host still offers the
+/// model; it declares only its negative capability boundaries.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RuntimeTool {
+    pub tool_id: String,
+    pub capability_boundaries: CapabilityBoundaries,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -32,6 +45,11 @@ pub struct NotSupportedScenario {
     pub redirect_to: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Machine-readable scenario code a runtime guardrail enforces. The
+    /// guardrail reads its scenario text and redirect target from here, so the
+    /// declaration stays the single source of truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -69,8 +87,14 @@ impl Tool {
 }
 
 pub fn assemble_tool_description(tool: &Tool) -> String {
-    let mut assembled = tool.description.trim().to_owned();
-    for entry in &tool.capability_boundaries.not_supported {
+    append_boundaries(tool.description.trim(), &tool.capability_boundaries)
+}
+
+/// Appends the `DO NOT USE FOR: <scenario> -> use <redirect_to>` clauses of a
+/// declared boundary set to a base description.
+pub fn append_boundaries(base: &str, boundaries: &CapabilityBoundaries) -> String {
+    let mut assembled = base.trim().to_owned();
+    for entry in &boundaries.not_supported {
         let scenario = entry.scenario.trim();
         let redirect_to = entry.redirect_to.trim();
         if !scenario.is_empty() && !redirect_to.is_empty() {
@@ -81,6 +105,47 @@ pub fn assemble_tool_description(tool: &Tool) -> String {
         }
     }
     assembled
+}
+
+/// Declared capability boundaries of any model-facing tool: a catalog tool,
+/// a runtime tool (host-synthesized or desktop extension), or the default
+/// policy for a dynamic `mcp__*` connector tool.
+pub fn capability_boundaries(tool_id: &str) -> Option<CapabilityBoundaries> {
+    let catalog = catalog();
+    if let Some(tool) = catalog.tools.into_iter().find(|t| t.tool_id == tool_id) {
+        return Some(tool.capability_boundaries);
+    }
+    if let Some(tool) = catalog
+        .runtime_tools
+        .into_iter()
+        .find(|t| t.tool_id == tool_id)
+    {
+        return Some(tool.capability_boundaries);
+    }
+    if tool_id.starts_with("mcp__") {
+        return Some(catalog.remote_mcp_default_boundaries);
+    }
+    None
+}
+
+/// The boundary entry a runtime guardrail enforces, by its scenario code.
+/// `None` means the tool declares no such boundary and the guardrail stays
+/// silent for it.
+pub fn boundary_scenario(tool_id: &str, code: &str) -> Option<NotSupportedScenario> {
+    capability_boundaries(tool_id)?
+        .not_supported
+        .into_iter()
+        .find(|entry| entry.code.as_deref() == Some(code))
+}
+
+/// Description of a runtime/extension tool with its declared negative
+/// boundaries appended, so the model sees what the registration comment would
+/// otherwise hide. `mcp__*` tools use the default remote MCP policy.
+pub fn runtime_llm_description(tool_id: &str, base_description: &str) -> String {
+    match capability_boundaries(tool_id) {
+        Some(boundaries) => append_boundaries(base_description, &boundaries),
+        None => base_description.trim().to_owned(),
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -195,46 +260,55 @@ pub fn validate(catalog: &Catalog) -> Result<(), CatalogError> {
         {
             return Err(CatalogError::Invalid("credential projection".into()));
         }
-        for cred_key in &tool.capability_boundaries.requires_credentials {
-            if cred_key.is_empty()
-                || cred_key.trim() != cred_key
-                || cred_key.contains('=')
-                || cred_key.contains(':')
-                || cred_key.chars().any(char::is_whitespace)
-            {
-                return Err(CatalogError::Invalid(format!(
-                    "{}: invalid credential key '{}'",
-                    tool.tool_id, cred_key
-                )));
-            }
+    }
+    let runtime_ids: HashSet<&str> = catalog
+        .runtime_tools
+        .iter()
+        .map(|tool| tool.tool_id.as_str())
+        .collect();
+    if runtime_ids.len() != catalog.runtime_tools.len() {
+        return Err(CatalogError::Invalid("duplicate runtime tool".into()));
+    }
+    // Catalog tools' boundaries are checked once every tool id is known.
+    for tool in &catalog.tools {
+        if !validate_boundaries(
+            tool.tool_id.as_str(),
+            &tool.capability_boundaries,
+            &seen,
+            &runtime_ids,
+        ) {
+            return Err(CatalogError::Invalid(tool.tool_id.clone()));
         }
     }
-    for tool in &catalog.tools {
-        for entry in &tool.capability_boundaries.not_supported {
-            if entry.scenario.trim().is_empty() || entry.redirect_to.trim().is_empty() {
-                return Err(CatalogError::Invalid(format!(
-                    "{}: empty capability boundary entry",
-                    tool.tool_id
-                )));
-            }
-            if let Some(reason) = &entry.reason {
-                if reason.trim().is_empty() {
-                    return Err(CatalogError::Invalid(format!(
-                        "{}: empty capability boundary reason",
-                        tool.tool_id
-                    )));
-                }
-            }
-            let target = entry.redirect_to.as_str();
-            let valid_target = (seen.contains(target) && target != tool.tool_id.as_str())
-                || RESERVED_REDIRECT_TARGETS.contains(&target);
-            if !valid_target {
-                return Err(CatalogError::Invalid(format!(
-                    "{}: invalid redirect_to '{}'",
-                    tool.tool_id, target
-                )));
-            }
+    for tool in &catalog.runtime_tools {
+        if seen.contains(tool.tool_id.as_str())
+            || !valid_tool_id(&tool.tool_id)
+            || !validate_boundaries(
+                &tool.tool_id,
+                &tool.capability_boundaries,
+                &seen,
+                &runtime_ids,
+            )
+        {
+            return Err(CatalogError::Invalid(tool.tool_id.clone()));
         }
+    }
+    if !validate_boundaries(
+        "remote_mcp_default_boundaries",
+        &catalog.remote_mcp_default_boundaries,
+        &seen,
+        &runtime_ids,
+    ) {
+        return Err(CatalogError::Invalid(
+            "remote_mcp_default_boundaries".into(),
+        ));
+    }
+    let mut known_runtime: Vec<&str> = runtime_ids.into_iter().collect();
+    known_runtime.sort_unstable();
+    let mut generated_runtime: Vec<&str> = generated::RUNTIME_TOOL_IDS.to_vec();
+    generated_runtime.sort_unstable();
+    if known_runtime != generated_runtime {
+        return Err(CatalogError::Invalid("generated binding drift".into()));
     }
     if seen.len() != generated::TOOL_IDS.len()
         || !generated::TOOL_IDS.iter().all(|id| seen.contains(*id))
@@ -242,6 +316,74 @@ pub fn validate(catalog: &Catalog) -> Result<(), CatalogError> {
         return Err(CatalogError::Invalid("generated binding drift".into()));
     }
     Ok(())
+}
+
+fn valid_tool_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A credential token is a lowercase snake_case key; anything else (for
+/// example `cdse=secret`) would smuggle a value into a status field.
+fn valid_credential_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Validates one boundary set against the known catalog and runtime tools.
+/// A redirect must name a real tool or a reserved keyword, and a tool may
+/// never redirect to itself (that is a model guidance loop).
+fn validate_boundaries(
+    tool_id: &str,
+    boundaries: &CapabilityBoundaries,
+    catalog_ids: &HashSet<&str>,
+    runtime_ids: &HashSet<&str>,
+) -> bool {
+    if !CAPABILITY_EXECUTION_MODES.iter().any(|mode| {
+        serde_json::to_value(boundaries.execution_mode)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .is_some_and(|value| value == *mode)
+    }) {
+        return false;
+    }
+    if boundaries
+        .requires_credentials
+        .iter()
+        .any(|key| !valid_credential_token(key))
+    {
+        return false;
+    }
+    let mut codes: HashSet<&str> = HashSet::new();
+    for entry in &boundaries.not_supported {
+        if entry.scenario.trim().is_empty() || entry.redirect_to.trim().is_empty() {
+            return false;
+        }
+        if let Some(reason) = &entry.reason {
+            if reason.trim().is_empty() {
+                return false;
+            }
+        }
+        let target = entry.redirect_to.as_str();
+        if target == tool_id
+            || !(catalog_ids.contains(target)
+                || runtime_ids.contains(target)
+                || RESERVED_REDIRECT_TARGETS.contains(&target))
+        {
+            return false;
+        }
+        if let Some(code) = &entry.code {
+            let mut chars = code.chars();
+            let shape_ok = chars.next().is_some_and(|c| c.is_ascii_uppercase())
+                && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if !shape_ok || !codes.insert(code.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub fn resolve(id: &str) -> Result<Tool, CatalogError> {

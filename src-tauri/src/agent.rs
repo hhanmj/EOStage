@@ -1246,6 +1246,13 @@ impl UnifiedApplication for DesktopGeeAgentService {
                 }
             }
         }
+        // Declared negative capability boundaries travel with the description
+        // the model reads. Dynamic `mcp__*` connectors have no catalog row and
+        // get the default remote MCP boundary policy applied at registration.
+        for td in &mut tools {
+            td.description =
+                insar_agent::catalog::runtime_llm_description(&td.name, &td.description);
+        }
         tools
     }
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {

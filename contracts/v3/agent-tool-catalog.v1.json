@@ -653,13 +653,15 @@
     "not_supported": [
      {
       "scenario": "requesting async-delivery products such as GACOS or HyP3",
-      "redirect_to": "create_task",
-      "reason": "Async-delivery products require an async order workflow rather than synchronous catalog search"
+      "redirect_to": "propose_plan",
+      "reason": "Async-delivery products are plan- or import-only and have no frozen search batch; submit a plan-level request instead of a synchronous catalog search",
+      "code": "SYNC_SEARCH_ASYNC_PRODUCT"
      },
      {
       "scenario": "running Sentinel-1 burst-only operations on non-Sentinel-1 resources",
       "redirect_to": "unsupported",
-      "reason": "Burst-only extraction applies exclusively to Sentinel-1 IW SLC resources"
+      "reason": "Burst-only extraction applies exclusively to Sentinel-1 IW SLC resources",
+      "code": "NON_SENTINEL1_BURST_OPERATION"
      },
      {
       "scenario": "cloud raster computation or Earth Engine script execution",
@@ -855,7 +857,8 @@
      {
       "scenario": "inspecting remote HTTP or HTTPS raster URLs",
       "redirect_to": "external_plugin",
-      "reason": "Use the GDAL /vsicurl/ streaming plugin for remote COG or STAC URLs"
+      "reason": "Use the GDAL vsicurl streaming plugin for remote COG or STAC URLs",
+      "code": "LOCAL_INSPECT_REMOTE_URL"
      },
      {
       "scenario": "auditing a local folder of multiple files",
@@ -992,7 +995,8 @@
      {
       "scenario": "inspecting remote HTTP or HTTPS URLs or cloud buckets",
       "redirect_to": "external_plugin",
-      "reason": "scan_local_directory inspects local filesystem folders only"
+      "reason": "scan_local_directory inspects local filesystem folders only",
+      "code": "LOCAL_INSPECT_REMOTE_URL"
      },
      {
       "scenario": "reading geospatial raster band metadata or CRS",
@@ -1142,5 +1146,469 @@
     ]
    }
   }
- ]
+ ],
+ "runtime_tools": [
+  {
+   "tool_id": "propose_plan",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running a tool call immediately without desktop approval",
+      "redirect_to": "unsupported",
+      "reason": "propose_plan only freezes a plan; approval decides whether any step executes"
+     },
+     {
+      "scenario": "requesting async-delivery products such as GACOS or HyP3",
+      "redirect_to": "manual_workflow",
+      "reason": "Async-delivery orders are user-mediated desktop workflows, not agent tools"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "ask_user_question",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running a tool or starting a search while waiting for an answer",
+      "redirect_to": "unsupported",
+      "reason": "ask_user_question pauses the turn until the user submits an answer"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "map_workspace_action",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "changing the working area geometry or searching provider catalogs",
+      "redirect_to": "working_aoi_set",
+      "reason": "map_workspace_action only synchronizes the visible map and workbench view state"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "goal_manifest",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating or starting a download task from a checklist item",
+      "redirect_to": "create_task"
+     },
+     {
+      "scenario": "deleting downloaded files or resetting the local store",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_catalog_search",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "inspecting a local raster file on this computer",
+      "redirect_to": "local_raster_inspect"
+     },
+     {
+      "scenario": "computing an index or exporting imagery from an Earth Engine collection",
+      "redirect_to": "gee_cloud_analyze"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_dataset_advisor",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "searching provider scene catalogs for a specific area and date range",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "downloading imagery to local disk",
+      "redirect_to": "gee_chunked_download"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_export_preflight",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "downloading imagery or writing GeoTIFF files to local disk",
+      "redirect_to": "gee_chunked_download"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_check_availability",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "downloading imagery or writing GeoTIFF files to local disk",
+      "redirect_to": "gee_chunked_download"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_cloud_analyze",
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing analysis results into the authorized export folder",
+      "redirect_to": "export_local_table",
+      "reason": "gee_cloud_analyze renders previews and summaries only"
+     },
+     {
+      "scenario": "running a user-authored Python Earth Engine script",
+      "redirect_to": "gee_script_inspect"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_chunked_download",
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating a download task from a frozen search batch",
+      "redirect_to": "create_task"
+     },
+     {
+      "scenario": "searching provider scene catalogs for an area",
+      "redirect_to": "search_start"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_script_inspect",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "executing arbitrary local Python or shell scripts outside Google Earth Engine",
+      "redirect_to": "unsupported",
+      "reason": "gee_script_inspect audits Earth Engine API scripts only and never runs local interpreters"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gee_quota_status",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "increasing or resetting the Earth Engine compute quota",
+      "redirect_to": "manual_workflow",
+      "reason": "Quota tiers and Cloud Billing are managed in the user's Google Cloud project"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "toolset_activate",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "running a tool instead of unlocking its toolset",
+      "redirect_to": "unsupported",
+      "reason": "toolset_activate only unlocks tool schemas for later steps"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gis_toolchains_status",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "processing rasters or vectors with the detected toolchains",
+      "redirect_to": "gis_local_process"
+     },
+     {
+      "scenario": "installing or configuring external GIS toolchains",
+      "redirect_to": "manual_workflow"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gis_local_process",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "inspecting remote HTTP or HTTPS URLs or cloud buckets",
+      "redirect_to": "external_plugin",
+      "reason": "gis_local_process runs the bundled GDAL/PROJ engine on local filesystem paths only",
+      "code": "LOCAL_INSPECT_REMOTE_URL"
+     },
+     {
+      "scenario": "launching external GIS applications or Conda environments",
+      "redirect_to": "gis_external_execute"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "gis_external_execute",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "inspecting remote HTTP or HTTPS URLs or cloud buckets",
+      "redirect_to": "external_plugin",
+      "reason": "gis_external_execute forwards local filesystem paths to external toolchains only",
+      "code": "LOCAL_INSPECT_REMOTE_URL"
+     },
+     {
+      "scenario": "writing outside the controlled gis_outputs folder",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "geo_vector_prepare",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "converting pixel annotations into georeferenced vector geometry",
+      "redirect_to": "geo_vector_vectorize"
+     },
+     {
+      "scenario": "reading a remote HTTP or HTTPS imagery URL",
+      "redirect_to": "external_plugin",
+      "reason": "geo_vector_prepare opens local rasters or GEE artifacts already on disk",
+      "code": "LOCAL_INSPECT_REMOTE_URL"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "geo_vector_inspect_tile",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "reading an arbitrary local image path outside a prepared job",
+      "redirect_to": "unsupported",
+      "reason": "geo_vector_inspect_tile only returns tiles of a prepared geo_vector_prepare job"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "geo_vector_vectorize",
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "exporting tabular CSV or XLSX spreadsheets",
+      "redirect_to": "export_local_table"
+     },
+     {
+      "scenario": "running without a matched geo_vector_prepare revision",
+      "redirect_to": "geo_vector_prepare"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "skill_read",
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "reading arbitrary files outside the installed skill folders",
+      "redirect_to": "unsupported",
+      "reason": "skill_read resolves only relative paths inside built-in, custom and plugin skills"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "nisar_subset_preflight",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating a NISAR AOI subset download task",
+      "redirect_to": "nisar_create_subset_task"
+     },
+     {
+      "scenario": "searching NISAR scenes for an area",
+      "redirect_to": "search_start"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "nisar_create_subset_task",
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating a plain download task from a frozen search batch",
+      "redirect_to": "create_task"
+     },
+     {
+      "scenario": "downloading a full NISAR granule without an AOI subset",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "global_disaster_search",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "downloading disaster imagery to local disk",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "changing the working area of interest",
+      "redirect_to": "working_aoi_set"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "aoi_validate_boundary",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "binding the validated boundary as the working area",
+      "redirect_to": "working_aoi_set"
+     },
+     {
+      "scenario": "searching administrative codes by place name",
+      "redirect_to": "admin_boundary_search"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "open_geodata_query",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "searching satellite scenes for an area",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "writing query results to an arbitrary local path",
+      "redirect_to": "export_local_table"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "web_search",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "searching satellite scene catalogs for an area",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "downloading files from the web to local disk",
+      "redirect_to": "unsupported",
+      "reason": "web_search returns sanitized text results only"
+     }
+    ]
+   }
+  },
+  {
+   "tool_id": "web_fetch",
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "reading local files on this computer",
+      "redirect_to": "local_raster_inspect",
+      "reason": "web_fetch only retrieves public http or https pages through the SSRF guard"
+     },
+     {
+      "scenario": "fetching private, loopback or intranet addresses",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
+  }
+ ],
+ "remote_mcp_default_boundaries": {
+  "execution_mode": "remote_mcp",
+  "requires_credentials": [],
+  "not_supported": [
+   {
+    "scenario": "passing remote HTTP or HTTPS URLs or cloud bucket paths to an external MCP tool",
+    "redirect_to": "external_plugin",
+    "reason": "External MCP tools receive local filesystem paths only; use the GDAL vsicurl streaming plugin for remote assets",
+    "code": "LOCAL_INSPECT_REMOTE_URL"
+   },
+   {
+    "scenario": "changing provider credentials or account sessions",
+    "redirect_to": "manual_workflow",
+    "reason": "Credentials and account sessions are managed in desktop settings"
+   },
+   {
+    "scenario": "submitting a multi-step workspace plan",
+    "redirect_to": "propose_plan"
+   }
+  ]
+ }
 }

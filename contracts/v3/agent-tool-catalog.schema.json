@@ -4,11 +4,13 @@
   "title": "EOStage Agent tool catalog v1",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "catalog_id", "tools"],
+  "required": ["schema_version", "catalog_id", "tools", "runtime_tools", "remote_mcp_default_boundaries"],
   "properties": {
     "schema_version": {"const": 1},
     "catalog_id": {"const": "eostage.agent-tools.v1"},
-    "tools": {"type": "array", "minItems": 7, "items": {"$ref": "#/$defs/tool"}}
+    "tools": {"type": "array", "minItems": 7, "items": {"$ref": "#/$defs/tool"}},
+    "runtime_tools": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/runtimeTool"}},
+    "remote_mcp_default_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
   },
   "$defs": {
     "tool": {
@@ -35,6 +37,14 @@
         "capability_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
       }
     },
+    "runtimeTool": {
+      "type": "object", "additionalProperties": false,
+      "required": ["tool_id", "capability_boundaries"],
+      "properties": {
+        "tool_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "capability_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
+      }
+    },
     "manualEntry": {"type": "object", "additionalProperties": false, "required": ["enabled", "label_key"], "properties": {"enabled": {"type": "boolean"}, "label_key": {"type": ["string", "null"]}}},
     "mcpAnnotations": {"type": "object", "additionalProperties": false, "required": ["readOnly", "destructive", "idempotent", "openWorld"], "properties": {"readOnly": {"type": "boolean"}, "destructive": {"type": "boolean"}, "idempotent": {"type": "boolean"}, "openWorld": {"type": "boolean"}}},
     "capabilityBoundaries": {
@@ -43,7 +53,7 @@
       "required": ["execution_mode", "requires_credentials", "not_supported"],
       "properties": {
         "execution_mode": {"enum": ["sync_read", "async_job", "local_inspect", "remote_mcp"]},
-        "requires_credentials": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "requires_credentials": {"type": "array", "items": {"type": "string", "minLength": 1, "pattern": "^[a-z][a-z0-9_]*$"}},
         "not_supported": {"type": "array", "items": {"$ref": "#/$defs/notSupportedScenario"}}
       }
     },
@@ -54,7 +64,8 @@
       "properties": {
         "scenario": {"type": "string", "minLength": 1},
         "redirect_to": {"type": "string", "minLength": 1},
-        "reason": {"type": "string", "minLength": 1}
+        "reason": {"type": "string", "minLength": 1},
+        "code": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"}
       }
     }
   }
