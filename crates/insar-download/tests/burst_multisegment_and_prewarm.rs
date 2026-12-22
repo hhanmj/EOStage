@@ -216,10 +216,14 @@ fn bounded_burst_lookahead_prewarm_coordinator_respects_window_429_circuit_break
         .collect();
 
     worker.notify_queued_lookahead("task-burst-prewarm", &queued);
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // The prewarm coordinator walks the lookahead window in one worker thread, so the two
+    // `202 Accepted` probes must both settle before the circuit breaker opens. Break only once
+    // BOTH the second trigger and the rate limit have landed, so a loaded CI scheduler cannot
+    // snapshot the stats between the first trigger and the second.
+    let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let stats = worker.burst_prewarm_stats();
-        if stats.rate_limited_count >= 1 {
+        if stats.triggered_count >= 2 && stats.rate_limited_count >= 1 {
             break;
         }
         thread::sleep(Duration::from_millis(10));
