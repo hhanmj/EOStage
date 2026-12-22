@@ -467,10 +467,12 @@ export type DesktopLocalBurstSafePlanReport = {
   discovered_pair_count: number;
   valid_burst_count: number;
   orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  /** Orphan diagnostics dropped because the report list is bounded. */
+  orphan_files_truncated?: number;
   planned_safe_count: number;
   existing_safe_count: number;
   groups: DesktopPlannedSafeGroupSummary[];
-  planning_errors: string[];
+  planning_errors: DesktopLocalBurstSafeFailedGroup[];
   source_files_preserved: boolean;
 };
 
@@ -499,8 +501,18 @@ export type DesktopReconstructedSafeDeliverable = {
 
 export type DesktopLocalBurstSafeFailedGroup = {
   group_key: string;
-  planned_safe_name?: string | null;
+  platform?: string;
+  mission_data_take_id?: number;
+  burst_count?: number;
   error: string;
+};
+
+/** One planned `.SAFE` group that was skipped because its target already exists. */
+export type DesktopLocalBurstSafeSkippedEntry = {
+  group_key: string;
+  safe_name: string;
+  existing_safe_dir: string;
+  reason: string;
 };
 
 export type DesktopLocalBurstSafeReconstructReport = {
@@ -508,8 +520,9 @@ export type DesktopLocalBurstSafeReconstructReport = {
   output_dir: string;
   discovered_pair_count: number;
   orphan_files: DesktopLocalBurstSafeOrphanFile[];
+  orphan_files_truncated?: number;
   created_safe_dirs: DesktopReconstructedSafeDeliverable[];
-  skipped_existing: DesktopPlannedSafeGroupSummary[];
+  skipped_existing: DesktopLocalBurstSafeSkippedEntry[];
   failed_groups: DesktopLocalBurstSafeFailedGroup[];
   elapsed_ms: number;
   source_files_preserved: boolean;
@@ -2171,6 +2184,10 @@ export type DesktopApplicationBridge = {
   readLocalFilePreview?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   openLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   revealLocalFile?(path: string): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
+  /** Reveal a host-verified output directory in the OS file manager. */
+  revealLocalDirectory?(
+    path: string,
+  ): Promise<DesktopNativeJsonResult | DesktopApplicationError>;
   standaloneDem?(
     request: DesktopStandaloneDemRequest,
   ): Promise<DesktopNativeJsonResult>;

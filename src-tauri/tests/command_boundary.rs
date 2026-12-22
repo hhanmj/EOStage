@@ -256,6 +256,68 @@ fn external_urls_use_the_registered_native_os_opener() {
 }
 
 #[test]
+fn local_burst_to_safe_commands_are_typed_async_and_registered() {
+    let commands = include_str!("../src/commands.rs");
+    let shell = include_str!("../src/lib.rs");
+    let local_file_actions = include_str!("../src/local_file_actions.rs");
+    for command in [
+        "application_plan_local_s1_burst_safe",
+        "application_reconstruct_local_s1_burst_safe",
+    ] {
+        assert_eq!(
+            nearest_tauri_command_attribute(commands, command),
+            "#[tauri::command]",
+            "{command} must expose the async command wrapper"
+        );
+        let function_start = commands
+            .find(&format!("pub async fn {command}"))
+            .expect("typed command exists");
+        let body = &commands[function_start..];
+        assert!(
+            body.find("validate_application_window(&window)?")
+                .is_some_and(|offset| offset < 400),
+            "{command} must validate the calling application window first"
+        );
+        assert!(
+            body.find("tauri::async_runtime::spawn_blocking")
+                .is_some_and(|offset| offset < 1_000),
+            "{command} must move Burst scanning and .SAFE assembly off the Tauri main thread"
+        );
+        assert!(
+            shell.contains(&format!("commands::{command}")),
+            "{command} must be registered in the one Tauri host"
+        );
+    }
+    // The reconstruction command records every directory it just verified so the
+    // renderer can reveal it through the host-validated folder opener.
+    let reconstruct_start = commands
+        .find("pub async fn application_reconstruct_local_s1_burst_safe")
+        .expect("reconstruct command exists");
+    let reconstruct_body = &commands[reconstruct_start..reconstruct_start + 2_400];
+    assert!(reconstruct_body.contains("VerifiedLocalOutputDirectories"));
+    assert!(reconstruct_body.contains("created_safe_dirs"));
+    // The workbench folder opener is a typed, registered command backed by a
+    // host-side directory validator, never a raw renderer-provided path.
+    assert_eq!(
+        nearest_tauri_command_attribute(commands, "application_reveal_local_directory"),
+        "#[tauri::command]"
+    );
+    assert!(commands.contains("pub async fn application_reveal_local_directory"));
+    assert!(shell.contains("commands::application_reveal_local_directory"));
+    assert!(commands.contains("validate_local_directory_action_target"));
+    assert!(local_file_actions.contains("pub fn validate_local_directory_action_target"));
+    assert!(local_file_actions.contains("pub fn reveal_local_directory"));
+    assert!(local_file_actions.contains("pub struct VerifiedLocalOutputDirectories"));
+    assert!(shell.contains("VerifiedLocalOutputDirectories::default()"));
+    // The workspace fence for the Agent tools fails closed.
+    let agent = include_str!("../src/agent.rs");
+    assert!(agent.contains("fn local_burst_safe_authorized_roots"));
+    assert!(agent.contains("fn canonicalize_existing_ancestor"));
+    assert!(agent.contains("summarize_local_burst_safe_plan_for_agent"));
+    assert!(agent.contains("summarize_local_burst_safe_reconstruct_for_agent"));
+}
+
+#[test]
 fn windows_nsis_bundle_config_preserves_release_artifact_and_upgrade_continuity() {
     let raw_conf = include_str!("../tauri.conf.json");
     let config: serde_json::Value =

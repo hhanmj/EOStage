@@ -3333,7 +3333,8 @@ pub async fn application_reconstruct_local_s1_burst_safe(
     request: insar_s1_safe::LocalBurstSafeReconstructRequest,
 ) -> Result<insar_s1_safe::LocalBurstSafeReconstructReport, ShellError> {
     validate_application_window(&window)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let app = window.app_handle().clone();
+    let report = tauri::async_runtime::spawn_blocking(move || {
         insar_s1_safe::reconstruct_local_s1_burst_safe(&request).map_err(|err| {
             ShellError::application_service_with_context(
                 "V3_LOCAL_S1_BURST_SAFE_RECONSTRUCT_FAILED",
@@ -3342,7 +3343,18 @@ pub async fn application_reconstruct_local_s1_burst_safe(
         })
     })
     .await
-    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))?
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    // Record the directories this host just verified so the renderer can reveal
+    // them through the host-validated folder opener without a broader grant.
+    if let Some(directories) =
+        app.try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+    {
+        directories.record(std::path::Path::new(&report.output_dir));
+        for created in &report.created_safe_dirs {
+            directories.record(std::path::Path::new(&created.safe_dir));
+        }
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -11754,5 +11766,45 @@ pub async fn application_reveal_local_file(
         "ok": true,
         "path": path_for_ack.to_string_lossy().to_string(),
         "directory": directory.unwrap_or_default(),
+    }))
+}
+
+/// Reveal a host-verified output directory in the operating system file manager.
+///
+/// Unlike `application_reveal_local_file` this opens a directory, so the target is
+/// validated against the output directories this host recorded after a verified
+/// local write plus the configured export roots; the renderer cannot name an
+/// arbitrary folder.
+#[tauri::command]
+pub async fn application_reveal_local_directory(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, ShellError> {
+    validate_application_window(&window)?;
+    let app = window.app_handle().clone();
+    let default_root = crate::agent::default_agent_export_root(
+        &app.state::<crate::application::ApplicationServiceState>(),
+    );
+    let approved_directories = app
+        .try_state::<crate::local_file_actions::VerifiedLocalOutputDirectories>()
+        .map(|state| state.snapshot())
+        .unwrap_or_default();
+    let resolved = crate::local_file_actions::validate_local_directory_action_target(
+        &path,
+        default_root.as_deref(),
+        &approved_directories,
+    )
+    .map_err(|e| ShellError::application_service_with_context("V3_LOCAL_FILE_ERROR", e))?;
+    let path_for_ack = resolved.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::local_file_actions::reveal_local_directory(&resolved).map_err(|error| {
+            ShellError::application_service_with_context("V3_REVEAL_LOCAL_FILE_FAILED", error)
+        })
+    })
+    .await
+    .map_err(|_| ShellError::application_service("V3_APPLICATION_UNAVAILABLE"))??;
+    Ok(serde_json::json!({
+        "ok": true,
+        "path": path_for_ack.to_string_lossy().to_string(),
     }))
 }

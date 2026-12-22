@@ -4118,6 +4118,22 @@ export async function revealLocalFile(path: string): Promise<SimpleOk> {
   return { ok: false, error: "仅桌面端支持在本机文件夹中显示文件", code: "GUI003" };
 }
 
+/**
+ * Reveal a host-verified output directory in Finder / Explorer. The host only
+ * opens directories it recorded after a verified local write (or that live
+ * inside the configured export roots), so this never opens an arbitrary folder.
+ */
+export async function revealLocalDirectory(path: string): Promise<SimpleOk> {
+  const trimmed = path.trim();
+  if (!trimmed) return { ok: false, error: "目录路径不能为空", code: "GUI003" };
+  if (isTauriDesktopHost()) {
+    const route = getDesktopShellBridge().application.revealLocalDirectory;
+    if (!route) return demProtocolError("reveal_local_directory");
+    return route(trimmed) as Promise<SimpleOk>;
+  }
+  return { ok: false, error: "仅桌面端支持打开本机输出目录", code: "GUI003" };
+}
+
 export async function minimizeNativeWindow(): Promise<SimpleOk> {
   return getDesktopShellBridge().window.minimize();
 }

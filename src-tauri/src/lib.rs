@@ -2125,7 +2125,8 @@ fn run_desktop_with_application_service(
     let mut builder = tauri::Builder::default()
         .manage(state)
         .manage(agent_state)
-        .manage(commands::SavedWindowBounds::default());
+        .manage(commands::SavedWindowBounds::default())
+        .manage(local_file_actions::VerifiedLocalOutputDirectories::default());
     if let Some(compat_worker) = compat_worker {
         builder = builder.manage(compat_worker);
     }
@@ -2481,6 +2482,7 @@ fn run_desktop_with_application_service(
             commands::application_read_local_file_preview,
             commands::application_open_local_file,
             commands::application_reveal_local_file,
+            commands::application_reveal_local_directory,
             commands::application_mapgis_inspect,
             commands::application_mapgis_convert,
             commands::application_open_geodata_query,

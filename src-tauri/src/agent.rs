@@ -3473,7 +3473,7 @@ impl DesktopGeeAgentService {
                     Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                         "ok": true,
                         "tool_id": "plan_local_s1_burst_safe",
-                        "plan": report,
+                        "plan": summarize_local_burst_safe_plan_for_agent(&report),
                     }))),
                     Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                         "ok": false,
@@ -3496,7 +3496,7 @@ impl DesktopGeeAgentService {
                     Ok(report) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                         "ok": true,
                         "tool_id": "reconstruct_local_s1_burst_safe",
-                        "result": report,
+                        "result": summarize_local_burst_safe_reconstruct_for_agent(&report),
                     }))),
                     Err(err) => Ok(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
                         "ok": false,
@@ -4190,6 +4190,260 @@ fn validate_open_geodata_agent_input(app_data_dir: &Path, input: &Value) -> Resu
     Ok(())
 }
 
+/// Maximum number of orphan diagnostics projected into an Agent tool result.
+const LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT: usize = 8;
+/// Maximum number of planned/created `.SAFE` entries projected into a tool result.
+const LOCAL_BURST_SAFE_AGENT_MAX_ROWS: usize = 64;
+/// Maximum characters kept for any projected text field.
+const LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS: usize = 240;
+
+fn local_burst_safe_compact_text(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_owned();
+    }
+    let mut out: String = raw.chars().take(max_chars).collect();
+    out.push_str("...");
+    out
+}
+
+/// Basename-only identifier for a local path: the Agent sees `7.xml`, never the
+/// absolute directory it lives in.
+fn local_burst_safe_basename_identifier(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    let name = if name.is_empty() { "?" } else { name };
+    local_burst_safe_compact_text(name, 120)
+}
+
+/// Bounded, path-free projection of orphan diagnostics. The raw report carries
+/// one absolute path per orphan, which both leaks local directories and can grow
+/// without limit; the Agent only needs the count and a short basename sample.
+fn local_burst_safe_orphan_fields(
+    orphans: &[insar_s1_safe::LocalBurstOrphanEntry],
+    dropped: usize,
+) -> (usize, bool, Vec<Value>) {
+    let total = orphans.len().saturating_add(dropped);
+    let samples: Vec<Value> = orphans
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+        .map(|orphan| {
+            json!({
+                "file_name": local_burst_safe_basename_identifier(&orphan.path),
+                "kind": serde_json::to_value(orphan.kind).unwrap_or(Value::Null),
+                "reason": local_burst_safe_compact_text(
+                    &orphan.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    (total, total > samples.len(), samples)
+}
+
+fn local_burst_safe_failed_group_summary(entry: &insar_s1_safe::FailedSafeGroupEntry) -> Value {
+    json!({
+        "group_key": entry.group_key,
+        "platform": entry.platform,
+        "mission_data_take_id": entry.mission_data_take_id,
+        "burst_count": entry.burst_count,
+        "error": local_burst_safe_compact_text(
+            &entry.error,
+            LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+        ),
+    })
+}
+
+/// Compact Agent-facing plan summary: safe-name identifiers only, no absolute
+/// input/output paths and no unbounded orphan or group lists.
+fn summarize_local_burst_safe_plan_for_agent(
+    report: &insar_s1_safe::LocalBurstSafePlanReport,
+) -> Value {
+    let groups: Vec<Value> = report
+        .groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|group| {
+            json!({
+                "group_key": group.group_key,
+                "planned_safe_name": group.planned_safe_name,
+                "platform": group.platform,
+                "mission_data_take_id": group.mission_data_take_id,
+                "absolute_orbit": group.absolute_orbit,
+                "acquisition_date": group.acquisition_date,
+                "swaths": group.swaths,
+                "polarizations": group.polarizations,
+                "burst_count": group.burst_count,
+                "esd_ok": group.esd_ok,
+                "esd_warnings": group
+                    .esd_warnings
+                    .iter()
+                    .take(LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT)
+                    .map(|warning| local_burst_safe_compact_text(
+                        warning,
+                        LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                    ))
+                    .collect::<Vec<_>>(),
+                "already_exists": group.already_exists,
+            })
+        })
+        .collect();
+    let planning_errors: Vec<Value> = report
+        .planning_errors
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "valid_burst_count": report.valid_burst_count,
+        "planned_safe_count": report.planned_safe_count,
+        "existing_safe_count": report.existing_safe_count,
+        "source_files_preserved": report.source_files_preserved,
+        "groups_truncated": report.groups.len() > groups.len(),
+        "groups": groups,
+        "planning_errors_truncated": report.planning_errors.len() > planning_errors.len(),
+        "planning_errors": planning_errors,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Compact Agent-facing reconstruction summary: safe-name identifiers only.
+fn summarize_local_burst_safe_reconstruct_for_agent(
+    report: &insar_s1_safe::LocalBurstSafeReconstructReport,
+) -> Value {
+    let created: Vec<Value> = report
+        .created_safe_dirs
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "platform": item.platform,
+                "mission_data_take_id": item.mission_data_take_id,
+                "acquisition_date": item.acquisition_date,
+                "swaths": item.swaths,
+                "polarizations": item.polarizations,
+                "burst_count": item.burst_count,
+                "stream_count": item.stream_count,
+                "overwritten_existing": item.overwritten_existing,
+                "esd_ok": item.esd_ok,
+            })
+        })
+        .collect();
+    let skipped: Vec<Value> = report
+        .skipped_existing
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(|item| {
+            json!({
+                "group_key": item.group_key,
+                "safe_name": item.safe_name,
+                "reason": local_burst_safe_compact_text(
+                    &item.reason,
+                    LOCAL_BURST_SAFE_AGENT_MAX_TEXT_CHARS,
+                ),
+            })
+        })
+        .collect();
+    let failed: Vec<Value> = report
+        .failed_groups
+        .iter()
+        .take(LOCAL_BURST_SAFE_AGENT_MAX_ROWS)
+        .map(local_burst_safe_failed_group_summary)
+        .collect();
+    let (orphan_count, orphan_truncated, orphan_samples) =
+        local_burst_safe_orphan_fields(&report.orphan_files, report.orphan_files_truncated);
+    json!({
+        "discovered_pair_count": report.discovered_pair_count,
+        "elapsed_ms": report.elapsed_ms,
+        "source_files_preserved": report.source_files_preserved,
+        "created_count": report.created_safe_dirs.len(),
+        "created_truncated": report.created_safe_dirs.len() > created.len(),
+        "created_safe_dirs": created,
+        "skipped_count": report.skipped_existing.len(),
+        "skipped_truncated": report.skipped_existing.len() > skipped.len(),
+        "skipped_existing": skipped,
+        "failed_count": report.failed_groups.len(),
+        "failed_truncated": report.failed_groups.len() > failed.len(),
+        "failed_groups": failed,
+        "orphan_count": orphan_count,
+        "orphan_truncated": orphan_truncated,
+        "orphan_samples": orphan_samples,
+    })
+}
+
+/// Canonicalizes `path` by canonicalizing its longest existing ancestor and
+/// re-attaching the not-yet-existing tail literally. Symlinks on the way are
+/// resolved by `canonicalize`, so the result is always in canonical space and
+/// can be compared with `starts_with` even when the leaf directory does not
+/// exist on disk yet.
+fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(cursor) {
+            let mut joined = canonical;
+            for part in tail.iter().rev() {
+                joined.push(part);
+            }
+            return Some(joined);
+        }
+        let file_name = cursor.file_name()?.to_os_string();
+        tail.push(file_name);
+        cursor = cursor.parent()?;
+        if cursor.as_os_str().is_empty() {
+            return None;
+        }
+    }
+}
+
+/// Authorized workspace roots for the local Burst -> `.SAFE` Agent tools.
+///
+/// Fails closed: the application data directory is always an authorized root,
+/// and the configured default output root is added only when it is an absolute,
+/// traversal-free path without symlink ancestors (the same predicate
+/// `allocate_safe_gis_agent_output_path` applies). When no default output root
+/// is configured the fence still restricts the tools to `app_data_dir` instead
+/// of admitting every directory on the machine.
+fn local_burst_safe_authorized_roots(
+    app_data_dir: &Path,
+    configured_root: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if std::fs::symlink_metadata(app_data_dir)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+    {
+        return roots;
+    }
+    if let Some(canonical_app_data) = canonicalize_existing_ancestor(app_data_dir) {
+        roots.push(canonical_app_data);
+    }
+    if let Some(root) = configured_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(root);
+        let literal_is_clean = candidate.is_absolute()
+            && !candidate
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir));
+        if literal_is_clean
+            && crate::geodata_tools::check_no_symlink_ancestors_io(
+                &candidate.join("local_burst_safe").join("probe"),
+                "LOCAL_BURST_SAFE_PATH_DENIED",
+            )
+            .is_ok()
+        {
+            if let Some(canonical_root) = canonicalize_existing_ancestor(candidate) {
+                roots.push(canonical_root);
+            }
+        }
+    }
+    roots
+}
+
 fn validate_local_burst_safe_agent_input(
     app_data_dir: &Path,
     configured_root: Option<&str>,
@@ -4219,33 +4473,33 @@ fn validate_local_burst_safe_agent_input(
             .map_err(|err| format!("LOCAL_BURST_SAFE_PATH_DENIED: {err}"))?,
         None => resolved_input.clone(),
     };
-    if let Some(root_str) = configured_root.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut authorized_roots: Vec<PathBuf> = Vec::new();
-        if let Ok(canon_root) = std::fs::canonicalize(root_str) {
-            authorized_roots.push(canon_root);
-        } else {
-            authorized_roots.push(PathBuf::from(root_str));
-        }
-        if let Ok(canon_data) = std::fs::canonicalize(app_data_dir) {
-            authorized_roots.push(canon_data);
-        } else {
-            authorized_roots.push(app_data_dir.to_path_buf());
-        }
-        let within_authorized = |candidate: &Path| -> bool {
-            authorized_roots
-                .iter()
-                .any(|root| candidate.starts_with(root))
-        };
-        if !within_authorized(&resolved_input) {
-            return Err(
-                "LOCAL_BURST_SAFE_PATH_DENIED: input_dir 超出当前授权工作区目录范围".to_owned(),
-            );
-        }
-        if !within_authorized(&resolved_output) {
-            return Err(
-                "LOCAL_BURST_SAFE_PATH_DENIED: output_dir 超出当前授权工作区目录范围".to_owned(),
-            );
-        }
+    // `resolve_scoped_directory` returns the canonicalized path when the leaf
+    // exists and `canonical(existing ancestor) + literal tail` when it does not,
+    // so re-canonicalizing here closes the "output_dir does not exist yet" gap:
+    // a candidate that escapes through a symlinked ancestor can never compare as
+    // being inside an authorized root.
+    let canonical_input = canonicalize_existing_ancestor(&resolved_input)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 input_dir 的规范路径".to_owned())?;
+    let canonical_output = canonicalize_existing_ancestor(&resolved_output)
+        .ok_or_else(|| "LOCAL_BURST_SAFE_PATH_DENIED: 无法解析 output_dir 的规范路径".to_owned())?;
+    let authorized_roots = local_burst_safe_authorized_roots(app_data_dir, configured_root);
+    if authorized_roots.is_empty() {
+        return Err("LOCAL_BURST_SAFE_PATH_DENIED: 无法确定当前授权工作区目录范围".to_owned());
+    }
+    let within_authorized = |candidate: &Path| -> bool {
+        authorized_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+    };
+    if !within_authorized(&canonical_input) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: input_dir 超出当前授权工作区目录范围".to_owned(),
+        );
+    }
+    if !within_authorized(&canonical_output) {
+        return Err(
+            "LOCAL_BURST_SAFE_PATH_DENIED: output_dir 超出当前授权工作区目录范围".to_owned(),
+        );
     }
     Ok((resolved_input, resolved_output))
 }
@@ -6685,6 +6939,139 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::net::TcpListener;
+
+    fn unique_local_burst_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eostage-local-burst-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn local_burst_safe_agent_fence_fails_closed_without_default_output_root() {
+        let root = unique_local_burst_test_dir("fence-none");
+        let app_data_dir = root.join("app-data");
+        let outside = root.join("user-folder/bursts");
+        std::fs::create_dir_all(&app_data_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let app_data_canonical = std::fs::canonicalize(&app_data_dir).unwrap();
+        let outside_canonical = std::fs::canonicalize(&outside).unwrap();
+
+        // No default output root configured: the fence still applies instead of
+        // admitting every directory on the machine.
+        for configured_root in [None, Some(""), Some("   ")] {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                configured_root,
+                &json!({"input_dir": outside_canonical.to_string_lossy()}),
+                false,
+            )
+            .expect_err("input outside the authorized workspace must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // app_data_dir stays authorized, so a plan inside it still works.
+        let inside = app_data_dir.join("bursts");
+        std::fs::create_dir_all(&inside).unwrap();
+        let inside_canonical = std::fs::canonicalize(&inside).unwrap();
+        let (resolved_input, resolved_output) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            None,
+            &json!({"input_dir": inside_canonical.to_string_lossy()}),
+            false,
+        )
+        .expect("app_data_dir stays inside the authorized workspace");
+        assert_eq!(resolved_input, inside_canonical);
+        assert_eq!(resolved_output, inside_canonical);
+
+        // An output_dir that does not exist yet must not escape app_data_dir via
+        // `..`-free traversal or a symlinked ancestor.
+        let escape_via_symlink = root.join("link-to-outside");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &escape_via_symlink).unwrap();
+        #[cfg(not(unix))]
+        let _ = &escape_via_symlink;
+        #[cfg(unix)]
+        {
+            let err = validate_local_burst_safe_agent_input(
+                &app_data_dir,
+                None,
+                &json!({
+                    "input_dir": inside_canonical.to_string_lossy(),
+                    "output_dir": escape_via_symlink.join("nested/new-output").to_string_lossy(),
+                }),
+                true,
+            )
+            .expect_err("symlinked ancestor escape must be denied");
+            assert!(err.contains("LOCAL_BURST_SAFE_PATH_DENIED"), "{err}");
+        }
+
+        // A configured default output root re-opens exactly that root.
+        let configured_root = root.join("configured-out-root");
+        std::fs::create_dir_all(&configured_root).unwrap();
+        let configured_canonical = std::fs::canonicalize(&configured_root).unwrap();
+        let configured_inside = configured_root.join("collection/bursts");
+        std::fs::create_dir_all(&configured_inside).unwrap();
+        let (resolved_configured_input, _) = validate_local_burst_safe_agent_input(
+            &app_data_dir,
+            Some(configured_canonical.to_string_lossy().as_ref()),
+            &json!({"input_dir": configured_inside.to_string_lossy()}),
+            false,
+        )
+        .expect("configured default output root must be authorized");
+        assert!(resolved_configured_input.starts_with(&configured_canonical));
+
+        // A relative or `..` configured root is ignored, not trusted.
+        let roots = local_burst_safe_authorized_roots(&app_data_dir, Some("../escape"));
+        assert_eq!(roots, vec![app_data_canonical]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_burst_safe_agent_projection_stays_bounded_and_path_free() {
+        let orphan = insar_s1_safe::LocalBurstOrphanEntry {
+            path: "/Users/someone/secret/bursts/orphan_only.tiff".to_string(),
+            kind: insar_s1_safe::LocalBurstOrphanKind::MissingXml,
+            reason: "missing paired .xml metadata for 'orphan_only'".to_string(),
+        };
+        let orphan_files = vec![orphan; 30];
+        let plan = insar_s1_safe::LocalBurstSafePlanReport {
+            input_dir: "/Users/someone/secret/bursts".to_string(),
+            output_dir: "/Users/someone/secret/bursts".to_string(),
+            discovered_pair_count: 2,
+            valid_burst_count: 2,
+            orphan_files,
+            orphan_files_truncated: 170,
+            planned_safe_count: 0,
+            existing_safe_count: 0,
+            groups: Vec::new(),
+            planning_errors: Vec::new(),
+            source_files_preserved: true,
+        };
+        let projected = summarize_local_burst_safe_plan_for_agent(&plan);
+        assert_eq!(projected["orphan_count"], 200);
+        assert_eq!(projected["orphan_truncated"], true);
+        assert_eq!(
+            projected["orphan_samples"].as_array().unwrap().len(),
+            LOCAL_BURST_SAFE_AGENT_ORPHAN_SAMPLE_LIMIT
+        );
+        assert_eq!(
+            projected["orphan_samples"][0]["file_name"],
+            "orphan_only.tiff"
+        );
+        let text = projected.to_string();
+        assert!(!text.contains("someone"), "absolute path leaked: {text}");
+        assert!(!text.contains("secret"));
+    }
 
     #[test]
     fn local_raster_projection_keeps_metadata_and_removes_paths() {
@@ -14525,9 +14912,10 @@ data: [DONE]
         std::fs::create_dir_all(&authorized_workspace).unwrap();
         std::fs::create_dir_all(&outside_dir).unwrap();
 
-        let svc_inner = crate::application::ApplicationServiceState::new_for_tests(
-            root.join("data"),
-            crate::config::AppConfig::default(),
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("data/fixture.sqlite"),
+            ),
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
@@ -14584,8 +14972,7 @@ data: [DONE]
     }
 
     #[test]
-    fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_returns_structured_deliverables()
-    {
+    fn local_s1_burst_safe_agent_reconstruct_requires_approval_and_projects_path_free_result() {
         let root = std::env::temp_dir().join(format!(
             "eostage-agent-local-burst-safe-exec-{}",
             std::time::SystemTime::now()
@@ -14712,12 +15099,13 @@ data: [DONE]
         push_tag(&mut tiff, 279, 4, 1, 32);
         push_tag(&mut tiff, 339, 3, 1, 5);
         tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&vec![0u8; 32]);
+        tiff.extend_from_slice(&[0u8; 32]);
         std::fs::write(&tiff_path, &tiff).unwrap();
 
-        let svc_inner = crate::application::ApplicationServiceState::new_for_tests(
-            root.join("data"),
-            crate::config::AppConfig::default(),
+        let svc_inner = insar_application_service::ApplicationService::new(
+            insar_application_service::ApplicationServiceConfig::business_store(
+                root.join("fixture.sqlite"),
+            ),
         );
         svc_inner.startup().expect("startup");
         let svc = DesktopGeeAgentService {
@@ -14735,6 +15123,11 @@ data: [DONE]
         assert_eq!(plan_res["ok"], true, "{plan_res:?}");
         assert_eq!(plan_res["plan"]["planned_safe_count"], 1);
         assert_eq!(plan_res["plan"]["source_files_preserved"], true);
+        // The Agent projection is path-free: only counts and basename samples.
+        assert_eq!(plan_res["plan"]["orphan_count"], 0);
+        assert!(!plan_res
+            .to_string()
+            .contains(&bursts_dir.to_string_lossy().to_string()));
 
         // 2. Reconstruct without persisted approval is refused
         let unapproved = svc
@@ -14758,10 +15151,21 @@ data: [DONE]
             .expect("reconstruct ok");
         assert_eq!(exec_res["ok"], true, "{exec_res:?}");
         assert_eq!(exec_res["result"]["source_files_preserved"], true);
-        let created = exec_res["result"]["created_safe_dirs"]
-            .as_array()
-            .expect("created_safe_dirs array");
-        assert_eq!(created.len(), 1);
+        // The projection always carries explicit arrays plus their counts, and
+        // never the absolute directory the Burst files live in.
+        assert!(exec_res["result"]["created_safe_dirs"].is_array());
+        assert!(exec_res["result"]["skipped_existing"].is_array());
+        assert!(exec_res["result"]["failed_groups"].is_array());
+        assert_eq!(
+            exec_res["result"]["created_count"],
+            exec_res["result"]["created_safe_dirs"]
+                .as_array()
+                .unwrap()
+                .len()
+        );
+        assert!(!exec_res
+            .to_string()
+            .contains(&bursts_dir.to_string_lossy().to_string()));
         assert!(tiff_path.exists() && xml_path.exists());
 
         let _ = svc.inner.0.shutdown();

@@ -21,7 +21,7 @@ pub use local_batch::{
     LocalBurstOrphanEntry, LocalBurstOrphanKind, LocalBurstSafePlanReport,
     LocalBurstSafePlanRequest, LocalBurstSafeReconstructReport, LocalBurstSafeReconstructRequest,
     PlannedSafeGroupSummary, ReconstructedSafeDeliverable, SkippedSafeEntry,
-    LOCAL_BURST_SCAN_MAX_DEPTH,
+    LOCAL_BURST_MAX_ORPHAN_ENTRIES, LOCAL_BURST_MAX_SCAN_ENTRIES, LOCAL_BURST_SCAN_MAX_DEPTH,
 };
 pub use manifest::{
     build_manifest_safe_bytes, build_map_overlay_kml_bytes, compute_product_footprint,

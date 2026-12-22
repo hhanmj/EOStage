@@ -15,11 +15,10 @@ import {
 import { useI18n } from "../../i18n";
 import type { Locale } from "../../i18n/types";
 import {
-  openLocalFile,
   pickDirectory,
   planApplicationLocalS1BurstSafe,
   reconstructApplicationLocalS1BurstSafe,
-  revealLocalFile,
+  revealLocalDirectory,
 } from "../../lib/bridge";
 import type {
   DesktopLocalBurstSafePlanReport,
@@ -46,6 +45,8 @@ type LocalBurstSafeCopy = {
   statExisting: string;
   orphanTitle: string;
   planningErrorTitle: string;
+  skippedTitle: string;
+  openOutputFallbackError: string;
   esdOk: string;
   esdWarn: string;
   alreadyExistsTag: string;
@@ -85,6 +86,8 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     statExisting: "已存在",
     orphanTitle: "发现不完整/孤立文件（已忽略，不影响有效分组）",
     planningErrorTitle: "部分分组规划告警",
+    skippedTitle: "已跳过已存在的 .SAFE",
+    openOutputFallbackError: "无法打开输出目录。",
     esdOk: "ESD 连续",
     esdWarn: "ESD 告警",
     alreadyExistsTag: "已存在",
@@ -122,6 +125,8 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     statExisting: "Existing",
     orphanTitle: "Incomplete / orphan files skipped (valid groups unaffected)",
     planningErrorTitle: "Group planning warnings",
+    skippedTitle: "Skipped existing .SAFE",
+    openOutputFallbackError: "Could not open the output folder.",
     esdOk: "ESD OK",
     esdWarn: "ESD Warn",
     alreadyExistsTag: "Exists",
@@ -159,6 +164,8 @@ const COPY: Record<Locale, LocalBurstSafeCopy> = {
     statExisting: "既存",
     orphanTitle: "不完全・単独ファイル（スキップ済み・有効グループには影響なし）",
     planningErrorTitle: "グループ計画の警告",
+    skippedTitle: "既存 .SAFE のためスキップ",
+    openOutputFallbackError: "出力フォルダを開けませんでした。",
     esdOk: "ESD 正常",
     esdWarn: "ESD 警告",
     alreadyExistsTag: "既存",
@@ -266,12 +273,16 @@ export function LocalBurstSafePanel() {
   const handleOpenOutputDir = useCallback(async () => {
     const target = result?.output_dir || plan?.output_dir || outputDir.trim() || inputDir.trim();
     if (!target) return;
+    setErrorMessage(null);
     try {
-      await openLocalFile(target);
-    } catch {
-      await revealLocalFile(target);
+      const res = await revealLocalDirectory(target);
+      if (!res.ok) {
+        setErrorMessage(res.error || C.openOutputFallbackError);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : C.openOutputFallbackError);
     }
-  }, [inputDir, outputDir, plan?.output_dir, result?.output_dir]);
+  }, [C.openOutputFallbackError, inputDir, outputDir, plan?.output_dir, result?.output_dir]);
 
   const actionableGroupCount = plan
     ? plan.groups.filter((g) => overwriteExisting || !g.already_exists).length
@@ -443,7 +454,8 @@ export function LocalBurstSafePanel() {
                 <div className="flex items-center gap-1.5 font-medium">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                   <span>
-                    {C.orphanTitle} ({plan.orphan_files.length})
+                    {C.orphanTitle} (
+                    {plan.orphan_files.length + (plan.orphan_files_truncated ?? 0)})
                   </span>
                 </div>
                 <ul className="pl-4 list-disc space-y-0.5 font-mono text-xs">
@@ -460,11 +472,14 @@ export function LocalBurstSafePanel() {
             )}
 
             {plan.planning_errors.length > 0 && (
-              <div className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text ring-1 ring-sp-danger-text/20 flex flex-col gap-1">
+              <div
+                data-testid="burst-safe-planning-errors"
+                className="rounded-sp-sm bg-sp-danger-bg px-2.5 py-2 text-xs text-sp-danger-text ring-1 ring-sp-danger-text/20 flex flex-col gap-1"
+              >
                 <div className="font-medium">{C.planningErrorTitle}</div>
                 {plan.planning_errors.slice(0, 3).map((err, idx) => (
-                  <div key={idx} className="break-words">
-                    {err}
+                  <div key={`${err.group_key}-${idx}`} className="break-words">
+                    {err.group_key}: {err.error}
                   </div>
                 ))}
               </div>
@@ -613,14 +628,41 @@ export function LocalBurstSafePanel() {
 
             {result.failed_groups.length > 0 && (
               <div className="flex flex-col gap-1">
-                {result.failed_groups.map((failed) => (
+                {result.failed_groups.map((failed, idx) => (
                   <div
-                    key={failed.group_key}
+                    key={`${failed.group_key}-${idx}`}
                     className="rounded-sp-sm bg-sp-danger-bg px-2 py-1 text-xs text-sp-danger-text break-words"
                   >
-                    {failed.planned_safe_name || failed.group_key}: {failed.error}
+                    {failed.group_key}: {failed.error}
                   </div>
                 ))}
+              </div>
+            )}
+
+            {result.skipped_existing.length > 0 && (
+              <div
+                data-testid="burst-safe-skipped-list"
+                className="flex flex-col gap-1"
+              >
+                <div className="text-xs font-medium text-sp-text-secondary">
+                  {C.skippedTitle} ({result.skipped_existing.length})
+                </div>
+                {result.skipped_existing.slice(0, 4).map((skipped, idx) => (
+                  <div
+                    key={`${skipped.safe_name}-${idx}`}
+                    className="rounded-sp-sm bg-sp-surface/90 px-2 py-1 text-xs text-sp-text-secondary ring-1 ring-sp-line/70 break-words"
+                  >
+                    <div className="font-mono truncate" title={skipped.safe_name}>
+                      {skipped.safe_name}
+                    </div>
+                    <div className="text-sp-text-muted">{skipped.reason}</div>
+                  </div>
+                ))}
+                {result.skipped_existing.length > 4 && (
+                  <div className="text-xs text-sp-text-muted">
+                    {C.moreItems.replace("{count}", String(result.skipped_existing.length - 4))}
+                  </div>
+                )}
               </div>
             )}
 

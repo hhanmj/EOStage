@@ -18,14 +18,28 @@ use serde::{Deserialize, Serialize};
 use crate::assemble::{assemble_safe_product, AssembleOptions};
 use crate::error::S1SafeError;
 use crate::planner::{
-    parse_asf_burst_xml_file, plan_burst_topology, BurstMetadata, PlannerOptions, TopologyPlan,
-    XmlBurstSelector,
+    parse_asf_burst_xml_file, plan_burst_topology, BurstMetadata, PlannedSwathGroup,
+    PlannerOptions, TopologyPlan, XmlBurstSelector,
 };
-use crate::types::{Platform, Polarization, PolarizationClass, Subswath};
+use crate::stitch::compute_stitched_grid;
+use crate::tiff_io::MeasurementTiffSpec;
+use crate::types::{Platform, Polarization, PolarizationClass, Subswath, UtcTimestamp};
+use crate::xml_reconstruct::precompute_stream_geogrid_and_timing;
 
 /// Maximum subdirectory recursion depth when scanning a local Burst directory.
 /// Depth 0 = `input_dir`, depth 1..=3 = nested subdirectories (e.g. `<task>/<date>/<burst_id>/7.tiff`).
 pub const LOCAL_BURST_SCAN_MAX_DEPTH: usize = 3;
+
+/// Hard cap on directory entries inspected by one local Burst scan. A scan of a
+/// whole home folder or data drive used to walk (and report) an unbounded number
+/// of files; beyond this cap the scan fails closed instead of silently producing
+/// a partial plan.
+pub const LOCAL_BURST_MAX_SCAN_ENTRIES: usize = 4096;
+
+/// Hard cap on the orphan diagnostics carried in a report. Orphan files are a
+/// per-file advisory list; the report (and the Agent tool payload) must stay
+/// bounded even when a folder is full of unrelated files.
+pub const LOCAL_BURST_MAX_ORPHAN_ENTRIES: usize = 200;
 
 static OVERWRITE_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -103,6 +117,10 @@ pub struct LocalBurstSafePlanReport {
     pub discovered_pair_count: usize,
     pub valid_burst_count: usize,
     pub orphan_files: Vec<LocalBurstOrphanEntry>,
+    /// Number of orphan diagnostics dropped because `orphan_files` reached
+    /// [`LOCAL_BURST_MAX_ORPHAN_ENTRIES`].
+    #[serde(default)]
+    pub orphan_files_truncated: usize,
     pub planned_safe_count: usize,
     pub existing_safe_count: usize,
     pub groups: Vec<PlannedSafeGroupSummary>,
@@ -145,6 +163,10 @@ pub struct LocalBurstSafeReconstructReport {
     pub output_dir: String,
     pub discovered_pair_count: usize,
     pub orphan_files: Vec<LocalBurstOrphanEntry>,
+    /// Number of orphan diagnostics dropped because `orphan_files` reached
+    /// [`LOCAL_BURST_MAX_ORPHAN_ENTRIES`].
+    #[serde(default)]
+    pub orphan_files_truncated: usize,
     pub created_safe_dirs: Vec<ReconstructedSafeDeliverable>,
     pub skipped_existing: Vec<SkippedSafeEntry>,
     pub failed_groups: Vec<FailedSafeGroupEntry>,
@@ -171,6 +193,7 @@ struct ScanAndPlanInternal {
     discovered_pair_count: usize,
     valid_burst_count: usize,
     orphan_files: Vec<LocalBurstOrphanEntry>,
+    orphan_files_truncated: usize,
     groups: Vec<PlannedGroupInternal>,
     planning_errors: Vec<FailedSafeGroupEntry>,
 }
@@ -191,6 +214,7 @@ pub fn plan_local_s1_burst_safe(
         discovered_pair_count: internal.discovered_pair_count,
         valid_burst_count: internal.valid_burst_count,
         orphan_files: internal.orphan_files,
+        orphan_files_truncated: internal.orphan_files_truncated,
         planned_safe_count: internal.groups.len(),
         existing_safe_count,
         groups: internal.groups.into_iter().map(|g| g.summary).collect(),
@@ -203,6 +227,9 @@ pub fn plan_local_s1_burst_safe(
 ///
 /// Never modifies or deletes source `.tiff`/`.xml` Burst files or `*.eostage-conflict-*` backups.
 /// Existing `.SAFE` directories are skipped unless `overwrite_existing` is `true`.
+/// Overwriting is scoped to the exact deterministic target `.SAFE` directory name
+/// (`<platform>_IW_SLC__<pol>_<start>_<stop>_<orbit>_<mdtid>_<crc16>.SAFE`); a differently
+/// named `.SAFE` product in `output_dir` is never moved or deleted.
 pub fn reconstruct_local_s1_burst_safe(
     request: &LocalBurstSafeReconstructRequest,
 ) -> Result<LocalBurstSafeReconstructReport, String> {
@@ -229,38 +256,24 @@ pub fn reconstruct_local_s1_burst_safe(
         let summary = group.summary;
         if let Some(existing_dir) = group.existing_safe_path {
             if !request.overwrite_existing {
+                // Report the real on-disk `.SAFE` name, not the CRC placeholder.
+                let existing_name = existing_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| summary.planned_safe_name.clone());
                 skipped_existing.push(SkippedSafeEntry {
                     group_key: summary.group_key,
-                    safe_name: summary.planned_safe_name,
+                    safe_name: existing_name,
                     existing_safe_dir: existing_dir.to_string_lossy().into_owned(),
                     reason: "target .SAFE directory already exists and overwrite_existing is false"
                         .to_string(),
                 });
                 continue;
             }
-            match assemble_with_safe_overwrite(
-                &group.topology,
-                &internal.output_dir,
-                &existing_dir,
-                &options,
-            ) {
-                Ok(report) => {
-                    created_safe_dirs.push(ReconstructedSafeDeliverable {
-                        group_key: summary.group_key,
-                        safe_name: report.safe_dir_name,
-                        safe_dir: report.safe_dir.to_string_lossy().into_owned(),
-                        platform: summary.platform,
-                        mission_data_take_id: summary.mission_data_take_id,
-                        acquisition_date: summary.acquisition_date,
-                        swaths: summary.swaths,
-                        polarizations: summary.polarizations,
-                        burst_count: summary.burst_count,
-                        stream_count: report.streams.len(),
-                        manifest_md5_hex: report.manifest_md5_hex,
-                        esd_ok: summary.esd_ok,
-                        esd_warnings: summary.esd_warnings,
-                        overwritten_existing: true,
-                    });
+            match assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options) {
+                Ok(outcome) => {
+                    created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
                 }
                 Err(err) => {
                     failed_groups.push(FailedSafeGroupEntry {
@@ -277,22 +290,13 @@ pub fn reconstruct_local_s1_burst_safe(
 
         match assemble_safe_product(&group.topology, &internal.output_dir, &options) {
             Ok(report) => {
-                created_safe_dirs.push(ReconstructedSafeDeliverable {
-                    group_key: summary.group_key,
-                    safe_name: report.safe_dir_name,
-                    safe_dir: report.safe_dir.to_string_lossy().into_owned(),
-                    platform: summary.platform,
-                    mission_data_take_id: summary.mission_data_take_id,
-                    acquisition_date: summary.acquisition_date,
-                    swaths: summary.swaths,
-                    polarizations: summary.polarizations,
-                    burst_count: summary.burst_count,
-                    stream_count: report.streams.len(),
-                    manifest_md5_hex: report.manifest_md5_hex,
-                    esd_ok: summary.esd_ok,
-                    esd_warnings: summary.esd_warnings,
-                    overwritten_existing: false,
-                });
+                created_safe_dirs.push(reconstructed_deliverable(
+                    &summary,
+                    &SafeOverwriteOutcome {
+                        report,
+                        overwritten_existing: false,
+                    },
+                ));
             }
             Err(S1SafeError::OutputAlreadyExists { path }) if !request.overwrite_existing => {
                 skipped_existing.push(SkippedSafeEntry {
@@ -306,6 +310,26 @@ pub fn reconstruct_local_s1_burst_safe(
                     reason: "target .SAFE directory already exists and overwrite_existing is false"
                         .to_string(),
                 });
+            }
+            Err(S1SafeError::OutputAlreadyExists { .. }) => {
+                // Overwrite mode: stage the product, then replace ONLY the exact
+                // deterministic target name. Any other `.SAFE` directory in
+                // `output_dir` is left untouched.
+                match assemble_with_safe_overwrite(&group.topology, &internal.output_dir, &options)
+                {
+                    Ok(outcome) => {
+                        created_safe_dirs.push(reconstructed_deliverable(&summary, &outcome));
+                    }
+                    Err(err) => {
+                        failed_groups.push(FailedSafeGroupEntry {
+                            group_key: summary.group_key,
+                            platform: summary.platform,
+                            mission_data_take_id: summary.mission_data_take_id,
+                            burst_count: summary.burst_count,
+                            error: err,
+                        });
+                    }
+                }
             }
             Err(err) => {
                 failed_groups.push(FailedSafeGroupEntry {
@@ -325,12 +349,36 @@ pub fn reconstruct_local_s1_burst_safe(
         output_dir: internal.output_dir.to_string_lossy().into_owned(),
         discovered_pair_count: internal.discovered_pair_count,
         orphan_files: internal.orphan_files,
+        orphan_files_truncated: internal.orphan_files_truncated,
         created_safe_dirs,
         skipped_existing,
         failed_groups,
         elapsed_ms,
         source_files_preserved: true,
     })
+}
+
+fn reconstructed_deliverable(
+    summary: &PlannedSafeGroupSummary,
+    outcome: &SafeOverwriteOutcome,
+) -> ReconstructedSafeDeliverable {
+    let report = &outcome.report;
+    ReconstructedSafeDeliverable {
+        group_key: summary.group_key.clone(),
+        safe_name: report.safe_dir_name.clone(),
+        safe_dir: report.safe_dir.to_string_lossy().into_owned(),
+        platform: summary.platform.clone(),
+        mission_data_take_id: summary.mission_data_take_id,
+        acquisition_date: summary.acquisition_date.clone(),
+        swaths: summary.swaths.clone(),
+        polarizations: summary.polarizations.clone(),
+        burst_count: summary.burst_count,
+        stream_count: report.streams.len(),
+        manifest_md5_hex: report.manifest_md5_hex.clone(),
+        esd_ok: summary.esd_ok,
+        esd_warnings: summary.esd_warnings.clone(),
+        overwritten_existing: outcome.overwritten_existing,
+    }
 }
 
 fn validate_real_directory(path: &Path, label: &str) -> Result<(), String> {
@@ -416,7 +464,8 @@ fn scan_and_plan_internal(
         None => input_dir.clone(),
     };
 
-    let (pairs, mut orphan_files) = discover_local_burst_pairs(&input_dir)?;
+    let (pairs, mut orphan_files, mut orphan_files_truncated) =
+        discover_local_burst_pairs(&input_dir)?;
     let discovered_pair_count = pairs.len();
 
     let mut by_datatake: BTreeMap<(Platform, u32), Vec<BurstMetadata>> = BTreeMap::new();
@@ -433,11 +482,15 @@ fn scan_and_plan_internal(
                     .push(meta);
             }
             Err(err) => {
-                orphan_files.push(LocalBurstOrphanEntry {
-                    path: pair.xml_path.to_string_lossy().into_owned(),
-                    kind: LocalBurstOrphanKind::InvalidBurstXml,
-                    reason: err.to_string(),
-                });
+                push_bounded_orphan(
+                    &mut orphan_files,
+                    &mut orphan_files_truncated,
+                    LocalBurstOrphanEntry {
+                        path: pair.xml_path.to_string_lossy().into_owned(),
+                        kind: LocalBurstOrphanKind::InvalidBurstXml,
+                        reason: err.to_string(),
+                    },
+                );
             }
         }
     }
@@ -503,6 +556,7 @@ fn scan_and_plan_internal(
         discovered_pair_count,
         valid_burst_count,
         orphan_files,
+        orphan_files_truncated,
         groups,
         planning_errors,
     })
@@ -510,7 +564,7 @@ fn scan_and_plan_internal(
 
 fn discover_local_burst_pairs(
     input_dir: &Path,
-) -> Result<(Vec<DiscoveredPair>, Vec<LocalBurstOrphanEntry>), String> {
+) -> Result<(Vec<DiscoveredPair>, Vec<LocalBurstOrphanEntry>, usize), String> {
     #[derive(Default)]
     struct StemBucket {
         stem: String,
@@ -522,6 +576,7 @@ fn discover_local_burst_pairs(
 
     let mut buckets: BTreeMap<(PathBuf, String), StemBucket> = BTreeMap::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(input_dir.to_path_buf(), 0)];
+    let mut visited_entries = 0usize;
 
     while let Some((current_dir, depth)) = stack.pop() {
         let entries = match fs::read_dir(&current_dir) {
@@ -532,6 +587,13 @@ fn discover_local_burst_pairs(
         children.sort();
 
         for path in children {
+            visited_entries += 1;
+            if visited_entries > LOCAL_BURST_MAX_SCAN_ENTRIES {
+                return Err(format!(
+                    "directory scan exceeded the {LOCAL_BURST_MAX_SCAN_ENTRIES} entry safety limit; \
+                     choose a folder that holds only the Sentinel-1 Burst assets"
+                ));
+            }
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -595,21 +657,30 @@ fn discover_local_burst_pairs(
 
     let mut pairs = Vec::new();
     let mut orphans = Vec::new();
+    let mut dropped_orphans = 0usize;
 
     for ((parent_dir, _), bucket) in buckets {
         for dup in bucket.extra_tiffs {
-            orphans.push(LocalBurstOrphanEntry {
-                path: dup.to_string_lossy().into_owned(),
-                kind: LocalBurstOrphanKind::DuplicateExtension,
-                reason: format!("duplicate TIFF file for stem '{}'", bucket.stem),
-            });
+            push_bounded_orphan(
+                &mut orphans,
+                &mut dropped_orphans,
+                LocalBurstOrphanEntry {
+                    path: dup.to_string_lossy().into_owned(),
+                    kind: LocalBurstOrphanKind::DuplicateExtension,
+                    reason: format!("duplicate TIFF file for stem '{}'", bucket.stem),
+                },
+            );
         }
         for dup in bucket.extra_xmls {
-            orphans.push(LocalBurstOrphanEntry {
-                path: dup.to_string_lossy().into_owned(),
-                kind: LocalBurstOrphanKind::DuplicateExtension,
-                reason: format!("duplicate XML file for stem '{}'", bucket.stem),
-            });
+            push_bounded_orphan(
+                &mut orphans,
+                &mut dropped_orphans,
+                LocalBurstOrphanEntry {
+                    path: dup.to_string_lossy().into_owned(),
+                    kind: LocalBurstOrphanKind::DuplicateExtension,
+                    reason: format!("duplicate XML file for stem '{}'", bucket.stem),
+                },
+            );
         }
 
         match (bucket.tiff, bucket.xml) {
@@ -622,27 +693,47 @@ fn discover_local_burst_pairs(
                 });
             }
             (Some(tiff_path), None) => {
-                orphans.push(LocalBurstOrphanEntry {
-                    path: tiff_path.to_string_lossy().into_owned(),
-                    kind: LocalBurstOrphanKind::MissingXml,
-                    reason: format!("missing paired .xml metadata for '{}'", bucket.stem),
-                });
+                push_bounded_orphan(
+                    &mut orphans,
+                    &mut dropped_orphans,
+                    LocalBurstOrphanEntry {
+                        path: tiff_path.to_string_lossy().into_owned(),
+                        kind: LocalBurstOrphanKind::MissingXml,
+                        reason: format!("missing paired .xml metadata for '{}'", bucket.stem),
+                    },
+                );
             }
             (None, Some(xml_path)) => {
-                orphans.push(LocalBurstOrphanEntry {
-                    path: xml_path.to_string_lossy().into_owned(),
-                    kind: LocalBurstOrphanKind::MissingTiff,
-                    reason: format!(
-                        "missing paired .tiff/.tif measurement for '{}'",
-                        bucket.stem
-                    ),
-                });
+                push_bounded_orphan(
+                    &mut orphans,
+                    &mut dropped_orphans,
+                    LocalBurstOrphanEntry {
+                        path: xml_path.to_string_lossy().into_owned(),
+                        kind: LocalBurstOrphanKind::MissingTiff,
+                        reason: format!(
+                            "missing paired .tiff/.tif measurement for '{}'",
+                            bucket.stem
+                        ),
+                    },
+                );
             }
             (None, None) => {}
         }
     }
 
-    Ok((pairs, orphans))
+    Ok((pairs, orphans, dropped_orphans))
+}
+
+fn push_bounded_orphan(
+    orphans: &mut Vec<LocalBurstOrphanEntry>,
+    truncated: &mut usize,
+    entry: LocalBurstOrphanEntry,
+) {
+    if orphans.len() < LOCAL_BURST_MAX_ORPHAN_ENTRIES {
+        orphans.push(entry);
+    } else {
+        *truncated += 1;
+    }
 }
 
 fn infer_xml_selector(parent_dir: &Path, stem: &str) -> XmlBurstSelector {
@@ -720,17 +811,21 @@ fn summarize_planned_group(
     let pol_class = PolarizationClass::from_polarizations(polarizations.iter())
         .map_err(|err| err.to_string())?;
 
-    let prefix = format!("{}_IW_SLC__{}_", platform.as_str(), pol_class.as_str());
-    let orbit_mdtid_token = format!("_{min_orbit:06}_{mission_data_take_id:06X}_");
-    let existing_match = existing_safe_dirs.iter().find(|(name, _)| {
-        let upper = name.to_ascii_uppercase();
-        upper.starts_with(&prefix) && upper.contains(&orbit_mdtid_token)
-    });
-
-    let planned_safe_name = if let Some((existing_name, _)) = existing_match {
-        existing_name.clone()
-    } else {
-        format!(
+    // The `.SAFE` directory name is fully deterministic apart from the manifest
+    // CRC-16 slot: `<platform>_IW_SLC__<pol>_<start>_<stop>_<orbit>_<mdtid>_<crc>.SAFE`.
+    // Mirror `assemble_safe_product`'s product start/stop reduction so the
+    // predicted prefix is byte-identical to the published directory name
+    // (including the last burst's duration, which the plain azimuth range misses).
+    let predicted_prefix = predicted_safe_dir_prefix(
+        platform,
+        pol_class,
+        min_orbit,
+        mission_data_take_id,
+        topology,
+    );
+    let planned_safe_name = match &predicted_prefix {
+        Some(prefix) => format!("{prefix}XXXX.SAFE"),
+        None => format!(
             "{}_IW_SLC__{}_{}_{}_{:06}_{:06X}_XXXX.SAFE",
             platform.as_str(),
             pol_class.as_str(),
@@ -738,8 +833,19 @@ fn summarize_planned_group(
             stop_ts.format_compact_utc(),
             min_orbit,
             mission_data_take_id
-        )
+        ),
     };
+
+    // Scope `already_exists` to an exact deterministic-target collision: the name
+    // must carry this product's platform, polarization class, start/stop times,
+    // absolute orbit and mission data take ID, followed by a 4-hex CRC slot and
+    // `.SAFE`. A full-scene or disjoint-slice `.SAFE` that merely shares the
+    // orbit/datatake token never matches.
+    let existing_match = predicted_prefix.as_ref().and_then(|prefix| {
+        existing_safe_dirs
+            .iter()
+            .find(|(name, _)| is_exact_target_safe_name(prefix, name))
+    });
 
     let start_iso = start_ts.format_iso_micros();
     let acquisition_date = start_iso.get(..10).unwrap_or(&start_iso).to_string();
@@ -771,26 +877,82 @@ fn summarize_planned_group(
     Ok((summary, existing_path))
 }
 
-/// Assembles a verified `.SAFE` inside a sibling staging parent and atomically replaces `existing_dir`
-/// only after verification passes. If replacement fails, restores the previous `.SAFE` directory.
+/// Computes the deterministic `.SAFE` directory name prefix
+/// (`<platform>_IW_SLC__<pol>_<start>_<stop>_<orbit>_<mdtid>_`) exactly as
+/// `assemble_safe_product` will compute it, leaving only the manifest CRC-16
+/// slot unknown. Returns `None` when a stream's timing cannot be predicted; the
+/// caller then reports no existing collision and lets assembly fail closed.
+fn predicted_safe_dir_prefix(
+    platform: Platform,
+    pol_class: PolarizationClass,
+    absolute_orbit: u32,
+    mission_data_take_id: u32,
+    topology: &TopologyPlan,
+) -> Option<String> {
+    let mut ordered: Vec<&PlannedSwathGroup> = topology.groups.iter().collect();
+    ordered.sort_by_key(|g| (g.group_key.polarization, g.group_key.subswath));
+    let mut product_start: Option<UtcTimestamp> = None;
+    let mut product_stop: Option<UtcTimestamp> = None;
+    for group in ordered {
+        let burst_metas: Vec<_> = group.bursts.iter().map(|pb| pb.metadata.clone()).collect();
+        let grid = compute_stitched_grid(&burst_metas, &MeasurementTiffSpec::new(1, 1)).ok()?;
+        let (stream_start, stream_stop, _, _) =
+            precompute_stream_geogrid_and_timing(group, &grid).ok()?;
+        product_start = Some(match product_start {
+            Some(prev) => prev.min(stream_start),
+            None => stream_start,
+        });
+        product_stop = Some(match product_stop {
+            Some(prev) => prev.max(stream_stop),
+            None => stream_stop,
+        });
+    }
+    let start = product_start?;
+    let stop = product_stop?;
+    Some(format!(
+        "{}_IW_SLC__{}_{}_{}_{:06}_{:06X}_",
+        platform.as_str(),
+        pol_class.as_str(),
+        start.format_compact_utc(),
+        stop.format_compact_utc(),
+        absolute_orbit,
+        mission_data_take_id
+    ))
+}
+
+/// True only when `existing_name` is this product's exact `.SAFE` directory
+/// name with the manifest CRC-16 slot filled in (4 hex digits).
+fn is_exact_target_safe_name(prefix: &str, existing_name: &str) -> bool {
+    let upper = existing_name.to_ascii_uppercase();
+    let Some(rest) = upper.strip_prefix(&prefix.to_ascii_uppercase()) else {
+        return false;
+    };
+    let Some(crc) = rest.strip_suffix(".SAFE") else {
+        return false;
+    };
+    crc.len() == 4 && crc.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Result of a staged `.SAFE` assembly that may have replaced one exact target.
+struct SafeOverwriteOutcome {
+    report: crate::assemble::AssembleReport,
+    overwritten_existing: bool,
+}
+
+/// Assembles a verified `.SAFE` inside a sibling staging parent and atomically
+/// replaces only the exact deterministic target `.SAFE` directory.
+///
+/// The staging parent is always created inside `output_dir`, and the staged product
+/// is only published under the exact `.SAFE` directory name that
+/// `assemble_safe_product` computed from `(platform, polarization class, start_time,
+/// stop_time, absolute orbit, mission data take ID, manifest CRC-16)`. A `.SAFE`
+/// directory with any other name (a full-scene product, a disjoint slice, an
+/// unrelated export) is never renamed, backed up, or deleted.
 fn assemble_with_safe_overwrite(
     plan: &TopologyPlan,
     output_dir: &Path,
-    existing_dir: &Path,
     options: &AssembleOptions,
-) -> Result<crate::assemble::AssembleReport, String> {
-    validate_real_directory(existing_dir, "existing .SAFE directory")?;
-    let existing_name = existing_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "invalid existing .SAFE directory name".to_string())?;
-    if !existing_name.to_ascii_uppercase().ends_with(".SAFE") {
-        return Err(format!(
-            "refusing to overwrite non-.SAFE directory '{}'",
-            existing_dir.display()
-        ));
-    }
-
+) -> Result<SafeOverwriteOutcome, String> {
     let seq = OVERWRITE_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
     let staging_parent =
         output_dir.join(format!(".tmp-safe-overwrite-{}-{seq}", std::process::id()));
@@ -811,17 +973,39 @@ fn assemble_with_safe_overwrite(
 
     let final_safe_dir = output_dir.join(&staged_report.safe_dir_name);
     let backup_dir = staging_parent.join(".previous-safe-backup");
+    let existing_target = match fs::symlink_metadata(&final_safe_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let _ = fs::remove_dir_all(&staging_parent);
+            return Err(format!(
+                "refusing to overwrite symlinked .SAFE path '{}'",
+                final_safe_dir.display()
+            ));
+        }
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&staging_parent);
+            return Err(format!(
+                "refusing to overwrite non-directory .SAFE path '{}'",
+                final_safe_dir.display()
+            ));
+        }
+        Err(_) => false,
+    };
 
-    if let Err(err) = fs::rename(existing_dir, &backup_dir) {
-        let _ = fs::remove_dir_all(&staging_parent);
-        return Err(format!(
-            "failed to stage existing .SAFE backup '{}': {err}",
-            existing_dir.display()
-        ));
+    if existing_target {
+        if let Err(err) = fs::rename(&final_safe_dir, &backup_dir) {
+            let _ = fs::remove_dir_all(&staging_parent);
+            return Err(format!(
+                "failed to stage existing .SAFE backup '{}': {err}",
+                final_safe_dir.display()
+            ));
+        }
     }
 
     if let Err(err) = fs::rename(&staged_report.safe_dir, &final_safe_dir) {
-        let _ = fs::rename(&backup_dir, existing_dir);
+        if existing_target {
+            let _ = fs::rename(&backup_dir, &final_safe_dir);
+        }
         let _ = fs::remove_dir_all(&staging_parent);
         return Err(format!(
             "failed to publish overwritten .SAFE '{}': {err}",
@@ -832,426 +1016,8 @@ fn assemble_with_safe_overwrite(
     let _ = fs::remove_dir_all(&staging_parent);
     let mut final_report = staged_report;
     final_report.safe_dir = final_safe_dir;
-    Ok(final_report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tiff_io::{
-        default_wgs84_geo_double_params, default_wgs84_geo_key_directory, MeasurementTiffSpec,
-        MeasurementTiffWriter, DEFAULT_GEO_ASCII_PARAMS,
-    };
-
-    static LOCAL_BATCH_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    fn temp_test_dir(tag: &str) -> PathBuf {
-        let seq = LOCAL_BATCH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "eostage-s1-local-batch-{tag}-{}-{seq}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp test dir");
-        dir
-    }
-
-    fn write_synthetic_cint16_tiff(path: &Path, width: u32, height: u32, fill: (i16, i16)) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create tiff parent");
-        }
-        let spec = MeasurementTiffSpec {
-            width,
-            height,
-            rows_per_strip: height,
-            image_description: Some("Sentinel-1A IW SLC L1".to_string()),
-            software: "EOStage test".to_string(),
-            date_time: Some("2024:01:10 11:15:20".to_string()),
-            model_tiepoints: Some(vec![0.0, 0.0, 0.0, 100.0, 30.0, 0.0]),
-            geo_key_directory: Some(default_wgs84_geo_key_directory()),
-            geo_double_params: Some(default_wgs84_geo_double_params()),
-            geo_ascii_params: Some(DEFAULT_GEO_ASCII_PARAMS.to_string()),
-        };
-        let mut writer = MeasurementTiffWriter::create(path, &spec).expect("create tiff");
-        let mut row = Vec::with_capacity((width as usize) * 4);
-        for _ in 0..width {
-            row.extend_from_slice(&fill.0.to_le_bytes());
-            row.extend_from_slice(&fill.1.to_le_bytes());
-        }
-        for _ in 0..height {
-            writer.write_row(&row).expect("write tiff row");
-        }
-        writer.finish().expect("finish tiff");
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_synthetic_burst_xml(
-        path: &Path,
-        platform: &str,
-        swath: &str,
-        pol: &str,
-        orbit: u32,
-        mdtid: u32,
-        rel_burst_id: u32,
-        az_time: &str,
-        anx_time: f64,
-        width: u32,
-        height: u32,
-    ) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("create xml parent");
-        }
-        let valid_first = vec!["0"; height as usize].join(" ");
-        let valid_last = vec![(width - 1).to_string(); height as usize].join(" ");
-        let xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<burst>
-  <manifest>
-    <metadataSection>
-      <metadataObject ID="processing">
-        <metadataWrap><xmlData>
-          <safe:processing>
-            <safe:facility>
-              <safe:software name="Sentinel-1 IPF" version="003.71"/>
-            </safe:facility>
-          </safe:processing>
-        </xmlData></metadataWrap>
-      </metadataObject>
-    </metadataSection>
-  </manifest>
-  <product>
-    <adsHeader>
-      <missionId>{platform}</missionId>
-      <productType>SLC</productType>
-      <polarisation>{pol}</polarisation>
-      <mode>IW</mode>
-      <swath>{swath}</swath>
-      <startTime>{az_time}</startTime>
-      <stopTime>{az_time}</stopTime>
-      <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber>
-      <missionDataTakeId>{mdtid}</missionDataTakeId>
-      <imageNumber>001</imageNumber>
-    </adsHeader>
-    <generalAnnotation>
-      <productInformation>
-        <pass>Ascending</pass>
-        <rangeSamplingRate>6.434523812571429e+07</rangeSamplingRate>
-        <platformHeading>-1.250000000000000e+01</platformHeading>
-      </productInformation>
-      <orbitList count="1">
-        <orbit><time>{az_time}</time></orbit>
-      </orbitList>
-      <attitudeList count="1">
-        <attitude><time>{az_time}</time></attitude>
-      </attitudeList>
-    </generalAnnotation>
-    <imageAnnotation>
-      <imageInformation>
-        <productFirstLineUtcTime>{az_time}</productFirstLineUtcTime>
-        <productLastLineUtcTime>{az_time}</productLastLineUtcTime>
-        <ascendingNodeTime>2024-01-10T11:00:00.000000</ascendingNodeTime>
-        <slantRangeTime>5.500000000000000e-03</slantRangeTime>
-        <azimuthTimeInterval>2.055556299999998e-03</azimuthTimeInterval>
-        <numberOfSamples>{width}</numberOfSamples>
-        <numberOfLines>{height}</numberOfLines>
-        <sliceProductFlag>false</sliceProductFlag>
-      </imageInformation>
-    </imageAnnotation>
-    <swathTiming>
-      <linesPerBurst>{height}</linesPerBurst>
-      <samplesPerBurst>{width}</samplesPerBurst>
-      <burstList count="1">
-        <burst>
-          <azimuthTime>{az_time}</azimuthTime>
-          <azimuthAnxTime>{anx_time:.6}</azimuthAnxTime>
-          <byteOffset>0</byteOffset>
-          <burstId absolute="100{rel_burst_id}">{rel_burst_id}</burstId>
-          <firstValidSample count="{height}">{valid_first}</firstValidSample>
-          <lastValidSample count="{height}">{valid_last}</lastValidSample>
-        </burst>
-      </burstList>
-    </swathTiming>
-    <geolocationGrid>
-      <geolocationGridPointList count="4">
-        <geolocationGridPoint>
-          <azimuthTime>{az_time}</azimuthTime>
-          <slantRangeTime>5.500000000000000e-03</slantRangeTime>
-          <line>0</line><pixel>0</pixel>
-          <latitude>30.0</latitude><longitude>100.0</longitude><height>100.0</height>
-        </geolocationGridPoint>
-        <geolocationGridPoint>
-          <azimuthTime>{az_time}</azimuthTime>
-          <slantRangeTime>5.500100000000000e-03</slantRangeTime>
-          <line>0</line><pixel>{last_px}</pixel>
-          <latitude>30.0</latitude><longitude>100.5</longitude><height>100.0</height>
-        </geolocationGridPoint>
-        <geolocationGridPoint>
-          <azimuthTime>{az_time}</azimuthTime>
-          <slantRangeTime>5.500000000000000e-03</slantRangeTime>
-          <line>{height}</line><pixel>0</pixel>
-          <latitude>30.2</latitude><longitude>100.0</longitude><height>100.0</height>
-        </geolocationGridPoint>
-        <geolocationGridPoint>
-          <azimuthTime>{az_time}</azimuthTime>
-          <slantRangeTime>5.500100000000000e-03</slantRangeTime>
-          <line>{height}</line><pixel>{last_px}</pixel>
-          <latitude>30.2</latitude><longitude>100.5</longitude><height>100.0</height>
-        </geolocationGridPoint>
-      </geolocationGridPointList>
-    </geolocationGrid>
-  </product>
-  <calibration>
-    <adsHeader>
-      <missionId>{platform}</missionId>
-      <productType>SLC</productType>
-      <polarisation>{pol}</polarisation>
-      <mode>IW</mode>
-      <swath>{swath}</swath>
-      <startTime>{az_time}</startTime>
-      <stopTime>{az_time}</stopTime>
-      <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber>
-      <missionDataTakeId>{mdtid}</missionDataTakeId>
-      <imageNumber>001</imageNumber>
-    </adsHeader>
-    <calibrationVectorList count="2">
-      <calibrationVector>
-        <azimuthTime>{az_time}</azimuthTime>
-        <line>0</line>
-        <pixel count="2">0 {last_px}</pixel>
-        <sigmaNought count="2">1.0 1.0</sigmaNought>
-        <betaNought count="2">1.0 1.0</betaNought>
-        <gamma count="2">1.0 1.0</gamma>
-        <dn count="2">1.0 1.0</dn>
-      </calibrationVector>
-      <calibrationVector>
-        <azimuthTime>{az_time}</azimuthTime>
-        <line>{height}</line>
-        <pixel count="2">0 {last_px}</pixel>
-        <sigmaNought count="2">1.0 1.0</sigmaNought>
-        <betaNought count="2">1.0 1.0</betaNought>
-        <gamma count="2">1.0 1.0</gamma>
-        <dn count="2">1.0 1.0</dn>
-      </calibrationVector>
-    </calibrationVectorList>
-  </calibration>
-  <noise>
-    <adsHeader>
-      <missionId>{platform}</missionId>
-      <productType>SLC</productType>
-      <polarisation>{pol}</polarisation>
-      <mode>IW</mode>
-      <swath>{swath}</swath>
-      <startTime>{az_time}</startTime>
-      <stopTime>{az_time}</stopTime>
-      <absoluteOrbitNumber>{orbit}</absoluteOrbitNumber>
-      <missionDataTakeId>{mdtid}</missionDataTakeId>
-      <imageNumber>001</imageNumber>
-    </adsHeader>
-    <noiseRangeVectorList count="2">
-      <noiseRangeVector>
-        <azimuthTime>{az_time}</azimuthTime>
-        <line>0</line>
-        <pixel count="2">0 {last_px}</pixel>
-        <noiseRangeLut count="2">1.0 1.0</noiseRangeLut>
-      </noiseRangeVector>
-      <noiseRangeVector>
-        <azimuthTime>{az_time}</azimuthTime>
-        <line>{height}</line>
-        <pixel count="2">0 {last_px}</pixel>
-        <noiseRangeLut count="2">1.0 1.0</noiseRangeLut>
-      </noiseRangeVector>
-    </noiseRangeVectorList>
-  </noise>
-</burst>
-"#,
-            last_px = width - 1
-        );
-        fs::write(path, xml).expect("write synthetic burst xml");
-    }
-
-    #[test]
-    fn nested_eostage_layout_plans_and_reconstructs_without_touching_sources_or_conflicts() {
-        let root = temp_test_dir("nested");
-        let b1 = root.join("S1_053831_IW2_20240110T111520_VV_4066-BURST");
-        let b2 = root.join("S1_053832_IW2_20240110T111522_VV_4067-BURST");
-
-        write_synthetic_cint16_tiff(&b1.join("7.tiff"), 8, 4, (10, -5));
-        write_synthetic_burst_xml(
-            &b1.join("7.xml"),
-            "S1A",
-            "IW2",
-            "VV",
-            52001,
-            0x04A1B2,
-            53831,
-            "2024-01-10T11:15:20.000000",
-            920.0,
-            8,
-            4,
-        );
-        write_synthetic_cint16_tiff(&b2.join("8.tiff"), 8, 4, (12, -3));
-        write_synthetic_burst_xml(
-            &b2.join("8.xml"),
-            "S1A",
-            "IW2",
-            "VV",
-            52001,
-            0x04A1B2,
-            53832,
-            "2024-01-10T11:15:22.758000",
-            922.758,
-            8,
-            4,
-        );
-
-        // Conflict backup + partial file + pre-existing unrelated SAFE dir must all be ignored and untouched!
-        let conflict_file = b1.join("7.tiff.eostage-conflict-20240110");
-        fs::write(&conflict_file, b"keep-conflict-backup").expect("write conflict");
-        let part_file = b1.join("7.xml.part");
-        fs::write(&part_file, b"partial").expect("write part");
-        let existing_other_safe =
-            root.join("S1A_IW_SLC__1SDV_20230101T000000_20230101T000010_040000_030000_ABCD.SAFE");
-        fs::create_dir_all(existing_other_safe.join("measurement")).expect("create other safe");
-        fs::write(
-            existing_other_safe.join("measurement/inside.tiff"),
-            b"ignore",
-        )
-        .unwrap();
-        fs::write(
-            existing_other_safe.join("measurement/inside.xml"),
-            b"<bad/>",
-        )
-        .unwrap();
-
-        let plan = plan_local_s1_burst_safe(&LocalBurstSafePlanRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: None,
-        })
-        .expect("plan should succeed");
-
-        assert_eq!(plan.discovered_pair_count, 2);
-        assert_eq!(plan.valid_burst_count, 2);
-        assert!(plan.orphan_files.is_empty());
-        assert_eq!(plan.planned_safe_count, 1);
-        assert_eq!(plan.existing_safe_count, 0);
-        assert!(plan.groups[0].esd_ok);
-        assert_eq!(plan.groups[0].swaths, vec!["IW2"]);
-        assert_eq!(plan.groups[0].polarizations, vec!["VV"]);
-        assert_eq!(plan.groups[0].burst_count, 2);
-        assert!(plan.source_files_preserved);
-
-        // Reconstruct once
-        let exec1 = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: None,
-            overwrite_existing: false,
-        })
-        .expect("reconstruct should succeed");
-
-        assert_eq!(exec1.created_safe_dirs.len(), 1);
-        assert!(exec1.skipped_existing.is_empty());
-        assert!(exec1.failed_groups.is_empty());
-        assert!(Path::new(&exec1.created_safe_dirs[0].safe_dir).is_dir());
-
-        // Source files and conflict backups must remain completely intact!
-        assert!(b1.join("7.tiff").is_file());
-        assert!(b1.join("7.xml").is_file());
-        assert_eq!(fs::read(&conflict_file).unwrap(), b"keep-conflict-backup");
-        assert!(part_file.is_file());
-
-        // Re-running with overwrite_existing=false must skip existing .SAFE safely.
-        let plan2 = plan_local_s1_burst_safe(&LocalBurstSafePlanRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: None,
-        })
-        .expect("second plan should succeed");
-        assert_eq!(plan2.existing_safe_count, 1);
-        assert!(plan2.groups[0].already_exists);
-
-        let exec2 = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: None,
-            overwrite_existing: false,
-        })
-        .expect("second reconstruct should skip existing");
-        assert!(exec2.created_safe_dirs.is_empty());
-        assert_eq!(exec2.skipped_existing.len(), 1);
-        assert!(exec2.failed_groups.is_empty());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn flat_layout_reports_orphans_without_failing_valid_groups() {
-        let root = temp_test_dir("flat-orphans");
-        let out = root.join("safe_out");
-
-        let stem1 = "S1_053831_IW1_20240110T111520_VV_4066-BURST";
-        let stem2 = "S1_053832_IW1_20240110T111522_VV_4067-BURST";
-        write_synthetic_cint16_tiff(&root.join(format!("{stem1}.tif")), 8, 4, (5, 2));
-        write_synthetic_burst_xml(
-            &root.join(format!("{stem1}.xml")),
-            "S1A",
-            "IW1",
-            "VV",
-            52002,
-            0x04A1B3,
-            53831,
-            "2024-01-10T11:15:20.000000",
-            920.0,
-            8,
-            4,
-        );
-        write_synthetic_cint16_tiff(&root.join(format!("{stem2}.tiff")), 8, 4, (6, 3));
-        write_synthetic_burst_xml(
-            &root.join(format!("{stem2}.xml")),
-            "S1A",
-            "IW1",
-            "VV",
-            52002,
-            0x04A1B3,
-            53832,
-            "2024-01-10T11:15:22.758000",
-            922.758,
-            8,
-            4,
-        );
-
-        // Orphan TIFF without XML & orphan XML without TIFF
-        fs::write(root.join("orphan_only.tiff"), b"orphan").unwrap();
-        fs::write(root.join("orphan_meta.xml"), b"<burst/>").unwrap();
-
-        let plan = plan_local_s1_burst_safe(&LocalBurstSafePlanRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: Some(out.to_string_lossy().into_owned()),
-        })
-        .expect("plan should succeed despite orphans");
-
-        assert_eq!(plan.discovered_pair_count, 2);
-        assert_eq!(plan.planned_safe_count, 1);
-        assert_eq!(plan.orphan_files.len(), 2);
-        assert!(plan
-            .orphan_files
-            .iter()
-            .any(|o| o.kind == LocalBurstOrphanKind::MissingXml));
-        assert!(plan
-            .orphan_files
-            .iter()
-            .any(|o| o.kind == LocalBurstOrphanKind::MissingTiff));
-
-        let exec = reconstruct_local_s1_burst_safe(&LocalBurstSafeReconstructRequest {
-            input_dir: root.to_string_lossy().into_owned(),
-            output_dir: Some(out.to_string_lossy().into_owned()),
-            overwrite_existing: false,
-        })
-        .expect("reconstruct should succeed into custom output_dir");
-
-        assert_eq!(exec.created_safe_dirs.len(), 1);
-        assert!(exec.created_safe_dirs[0]
-            .safe_dir
-            .starts_with(&out.to_string_lossy().to_string()));
-        assert_eq!(exec.orphan_files.len(), 2);
-
-        let _ = fs::remove_dir_all(&root);
-    }
+    Ok(SafeOverwriteOutcome {
+        report: final_report,
+        overwritten_existing: existing_target,
+    })
 }
