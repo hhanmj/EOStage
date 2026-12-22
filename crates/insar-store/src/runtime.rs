@@ -701,9 +701,25 @@ impl TaskStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cancel_companions = request.command.kind == TaskStateCommandKind::CancelTask
+            && !transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_events WHERE event_id = ?1)",
+                [&request.event_id],
+                |row| row.get::<_, bool>(0),
+            )?;
         let task = update_task_in_transaction(&transaction, request, &request_json)?;
+        // Only the original cancellation cascades. Replaying it after an
+        // explicit retry of the companion must not cancel that newer work.
+        let cancelled_companions = if cancel_companions {
+            crate::companion_cancel::cancel_companion_orbits(&transaction, request)?
+        } else {
+            Vec::new()
+        };
         transaction.commit()?;
         self.invalidate_snapshot_header_cache(&request.task_id);
+        for task_id in cancelled_companions {
+            self.invalidate_snapshot_header_cache(&task_id);
+        }
         Ok(task)
     }
 

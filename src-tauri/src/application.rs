@@ -6651,6 +6651,13 @@ where
             merge_runtime_component_reports(&mut report, &sec_report);
         }
     }
+    // Inspection may start at a development/CWD or portable read-only anchor.
+    // New component installs always target the canonical writable user root.
+    // Do not label the scan anchor as the installation destination.
+    report.install_root = inputs
+        .writable_user_root()
+        .map(|root| root.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Ok(report)
 }
 
@@ -17970,6 +17977,32 @@ mod extension_hub_and_component_install_tests {
         z.write_all(&serde_json::to_vec(&manifest).unwrap())
             .unwrap();
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn runtime_install_path_reports_install_destination_instead_of_cwd_scan_anchor() {
+        let base = temp_test_root("runtime-install-path");
+        let cwd = base.join("work");
+        std::fs::create_dir_all(cwd.join("packaging")).unwrap();
+        std::fs::write(cwd.join("packaging/component_manifest.v3.json"), "{}").unwrap();
+        let inputs = insar_gis::RuntimeRootInputs {
+            env_override: None,
+            executable: Some(base.join("EOStage.app/Contents/MacOS/EOStage")),
+            current_dir: Some(cwd.clone()),
+            user_root: base.join("appdata/EOStage"),
+            legacy_roots: vec![],
+        };
+        let report = inspect_runtime_components_with_probe(&inputs, |_, _| Ok(())).unwrap();
+        assert_eq!(
+            report.install_root,
+            inputs.writable_user_root().unwrap().to_string_lossy()
+        );
+        assert_ne!(report.install_root, cwd.to_string_lossy());
+        assert!(
+            !inputs.user_root.exists(),
+            "inspection must not install anything"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
