@@ -20,3 +20,7 @@ license: GPL-3.0-or-later
      - `"clip"` / `"translate"`：按 `bbox_wgs84: [west, south, east, north]` 在线窗口裁剪并输出本地压缩 GeoTIFF；
      - `"slope"` / `"aspect"` / `"hillshade"` / `"tpi"` / `"tri"` / `"roughness"`：Horn 3×3 球面米制自适应梯度法原位计算 DEM 坡度、坡向、山体阴影（可设 `azimuth_deg` / `altitude_deg` / `z_factor`）、地形位置指数（TPI）、地形起伏度（TRI）与粗糙度；
      - `"ndvi"` / `"ndwi"` / `"nbr"` / `"band_math"`：支持单文件多波段或双远程 COG 源（`source` + `secondary_source`）在线窗口对齐计算归一化指数 `(A - B) / (A + B)`。
+## Boundaries
+
+- **Auth prerequisites**: No authentication required for public AWS Open Data, Planetary Computer, or WorldPop COG URLs; private or requester-pays cloud buckets require pre-configured provider credentials outside this plugin.
+- **Out of scope**: Do not use for bulk full-scene archive downloads, asynchronous provider order queues (such as GACOS or HyP3), or inspecting non-COG archives that do not support HTTP range requests.

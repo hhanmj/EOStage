@@ -35,7 +35,18 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "checking provider account login state",
+      "redirect_to": "credential_readiness",
+      "reason": "service_readiness reports local daemon health only"
+     }
+    ]
+   }
   },
   {
    "tool_id": "capabilities_get",
@@ -70,7 +81,21 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "listing active download tasks",
+      "redirect_to": "task_overview"
+     },
+     {
+      "scenario": "starting a live scene search",
+      "redirect_to": "search_start"
+     }
+    ]
+   }
   },
   {
    "tool_id": "working_aoi_get",
@@ -104,7 +129,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "changing or clearing the working area of interest",
+      "redirect_to": "working_aoi_set"
+     }
+    ]
+   }
   },
   {
    "tool_id": "workbench_page",
@@ -140,7 +175,21 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": 100
+   "page_limit": 100,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "starting a new provider search",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "paging a specific frozen search batch with compact fields",
+      "redirect_to": "batch_page"
+     }
+    ]
+   }
   },
   {
    "tool_id": "task_page",
@@ -175,7 +224,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": 100
+   "page_limit": 100,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "pausing, resuming, retrying, or cancelling a task",
+      "redirect_to": "task_action"
+     }
+    ]
+   }
   },
   {
    "tool_id": "task_event_page",
@@ -211,7 +270,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": 100
+   "page_limit": 100,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "modifying download task state",
+      "redirect_to": "task_action"
+     }
+    ]
+   }
   },
   {
    "tool_id": "credential_readiness",
@@ -245,7 +314,18 @@
     "auth": "login",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "saving, editing, or revealing provider credentials",
+      "redirect_to": "manual_workflow",
+      "reason": "Provider credentials are managed exclusively in desktop settings"
+     }
+    ]
+   }
   },
   {
    "tool_id": "update_download_task",
@@ -281,7 +361,21 @@
     "unknown": "read_task",
     "auth": "login"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating a new download task from a search batch",
+      "redirect_to": "create_task"
+     },
+     {
+      "scenario": "permanently deleting downloaded files on disk",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
   },
   {
    "tool_id": "source_list",
@@ -316,7 +410,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "searching satellite scenes for an area",
+      "redirect_to": "search_start"
+     }
+    ]
+   }
   },
   {
    "tool_id": "account_readiness",
@@ -350,7 +454,18 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "signing into or out of provider accounts",
+      "redirect_to": "manual_workflow",
+      "reason": "Account sessions are managed in desktop settings"
+     }
+    ]
+   }
   },
   {
    "tool_id": "task_overview",
@@ -385,7 +500,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "creating or controlling download tasks",
+      "redirect_to": "create_task"
+     }
+    ]
+   }
   },
   {
    "tool_id": "batch_page",
@@ -421,7 +546,21 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": 100
+   "page_limit": 100,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "initiating a fresh provider search",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "exporting a full batch table to CSV or XLSX",
+      "redirect_to": "export_local_table"
+     }
+    ]
+   }
   },
   {
    "tool_id": "search_progress",
@@ -456,7 +595,17 @@
     "transient": "retry",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "starting a new provider search",
+      "redirect_to": "search_start"
+     }
+    ]
+   }
   },
   {
    "tool_id": "search_start",
@@ -492,7 +641,32 @@
     "auth": "login",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [
+     "cdse",
+     "earthdata",
+     "usgs",
+     "bhoonidhi"
+    ],
+    "not_supported": [
+     {
+      "scenario": "requesting async-delivery products such as GACOS or HyP3",
+      "redirect_to": "create_task",
+      "reason": "Async-delivery products require an async order workflow rather than synchronous catalog search"
+     },
+     {
+      "scenario": "running Sentinel-1 burst-only operations on non-Sentinel-1 resources",
+      "redirect_to": "unsupported",
+      "reason": "Burst-only extraction applies exclusively to Sentinel-1 IW SLC resources"
+     },
+     {
+      "scenario": "cloud raster computation or Earth Engine script execution",
+      "redirect_to": "external_plugin"
+     }
+    ]
+   }
   },
   {
    "tool_id": "create_task",
@@ -528,7 +702,28 @@
     "auth": "login",
     "invalid": "fix_input"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [
+     "cdse",
+     "earthdata",
+     "usgs",
+     "bhoonidhi",
+     "opentopography",
+     "gacos"
+    ],
+    "not_supported": [
+     {
+      "scenario": "searching candidate scenes before a frozen batch exists",
+      "redirect_to": "search_start"
+     },
+     {
+      "scenario": "pausing, resuming, or cancelling an existing task",
+      "redirect_to": "task_action"
+     }
+    ]
+   }
   },
   {
    "tool_id": "task_action",
@@ -564,7 +759,17 @@
     "unknown": "read_task",
     "auth": "login"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "permanently deleting downloaded files or resetting the local store",
+      "redirect_to": "unsupported"
+     }
+    ]
+   }
   },
   {
    "tool_id": "admin_boundary_search",
@@ -599,7 +804,17 @@
     "invalid": "fix_input",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "binding the active working area directly",
+      "redirect_to": "working_aoi_set"
+     }
+    ]
+   }
   },
   {
    "tool_id": "local_raster_inspect",
@@ -632,7 +847,22 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "inspecting remote HTTP or HTTPS raster URLs",
+      "redirect_to": "external_plugin",
+      "reason": "Use the GDAL /vsicurl/ streaming plugin for remote COG or STAC URLs"
+     },
+     {
+      "scenario": "auditing a local folder of multiple files",
+      "redirect_to": "scan_local_directory"
+     }
+    ]
+   }
   },
   {
    "tool_id": "coordinate_convert",
@@ -665,7 +895,18 @@
     "unsupported": "unsupported",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "converting GCJ02 or BD09 web map coordinates",
+      "redirect_to": "external_plugin",
+      "reason": "Use the open-geodata LBS coordinate plugin for GCJ02 or BD09 transforms"
+     }
+    ]
+   }
   },
   {
    "tool_id": "working_aoi_set",
@@ -700,7 +941,17 @@
     "invalid": "fix_input",
     "unknown": "stop"
    },
-   "page_limit": null
+   "page_limit": null,
+   "capability_boundaries": {
+    "execution_mode": "sync_read",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "looking up unknown administrative codes by place name",
+      "redirect_to": "admin_boundary_search"
+     }
+    ]
+   }
   },
   {
    "tool_id": "scan_local_directory",
@@ -733,6 +984,21 @@
     "invalid": "fix_input",
     "unsupported": "unsupported",
     "unknown": "stop"
+   },
+   "capability_boundaries": {
+    "execution_mode": "local_inspect",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "inspecting remote HTTP or HTTPS URLs or cloud buckets",
+      "redirect_to": "external_plugin",
+      "reason": "scan_local_directory inspects local filesystem folders only"
+     },
+     {
+      "scenario": "reading geospatial raster band metadata or CRS",
+      "redirect_to": "local_raster_inspect"
+     }
+    ]
    }
   },
   {
@@ -766,6 +1032,20 @@
     "invalid": "fix_input",
     "unsupported": "unsupported",
     "unknown": "stop"
+   },
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "writing free-form Markdown or plain-text reports",
+      "redirect_to": "write_local_document"
+     },
+     {
+      "scenario": "exporting geospatial vector geometry layers",
+      "redirect_to": "export_spatial_vector"
+     }
+    ]
    }
   },
   {
@@ -799,6 +1079,20 @@
     "invalid": "fix_input",
     "unsupported": "unsupported",
     "unknown": "stop"
+   },
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "exporting structured CSV or XLSX tables",
+      "redirect_to": "export_local_table"
+     },
+     {
+      "scenario": "overwriting existing files in place",
+      "redirect_to": "unsupported"
+     }
+    ]
    }
   },
   {
@@ -832,6 +1126,20 @@
     "invalid": "fix_input",
     "unsupported": "unsupported",
     "unknown": "stop"
+   },
+   "capability_boundaries": {
+    "execution_mode": "async_job",
+    "requires_credentials": [],
+    "not_supported": [
+     {
+      "scenario": "exporting tabular CSV or XLSX spreadsheets",
+      "redirect_to": "export_local_table"
+     },
+     {
+      "scenario": "converting legacy MapGIS binary vector files",
+      "redirect_to": "external_plugin"
+     }
+    ]
    }
   }
  ]

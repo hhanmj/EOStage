@@ -13,7 +13,7 @@
   "$defs": {
     "tool": {
       "type": "object", "additionalProperties": false,
-      "required": ["tool_id", "version", "description", "target_command", "input_ref", "output_ref", "effect", "confirmation", "job", "manual_entry", "deterministic", "evidence", "mcp_annotations", "idempotency", "redaction", "error_recovery", "page_limit"],
+      "required": ["tool_id", "version", "description", "target_command", "input_ref", "output_ref", "effect", "confirmation", "job", "manual_entry", "deterministic", "evidence", "mcp_annotations", "idempotency", "redaction", "error_recovery", "page_limit", "capability_boundaries"],
       "properties": {
         "tool_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
         "version": {"type": "integer", "minimum": 1},
@@ -31,10 +31,31 @@
         "idempotency": {"enum": ["none", "task_id", "event_id", "batch_id"]},
         "redaction": {"type": "array", "items": {"enum": ["credential_category", "relative_path", "strip_url_query", "geometry_reference"]}},
         "error_recovery": {"type": "object", "additionalProperties": {"enum": ["retry", "fix_input", "confirm", "login", "unsupported", "read_task", "stop"]}},
-        "page_limit": {"type": ["integer", "null"], "minimum": 1}
+        "page_limit": {"type": ["integer", "null"], "minimum": 1},
+        "capability_boundaries": {"$ref": "#/$defs/capabilityBoundaries"}
       }
     },
     "manualEntry": {"type": "object", "additionalProperties": false, "required": ["enabled", "label_key"], "properties": {"enabled": {"type": "boolean"}, "label_key": {"type": ["string", "null"]}}},
-    "mcpAnnotations": {"type": "object", "additionalProperties": false, "required": ["readOnly", "destructive", "idempotent", "openWorld"], "properties": {"readOnly": {"type": "boolean"}, "destructive": {"type": "boolean"}, "idempotent": {"type": "boolean"}, "openWorld": {"type": "boolean"}}}
+    "mcpAnnotations": {"type": "object", "additionalProperties": false, "required": ["readOnly", "destructive", "idempotent", "openWorld"], "properties": {"readOnly": {"type": "boolean"}, "destructive": {"type": "boolean"}, "idempotent": {"type": "boolean"}, "openWorld": {"type": "boolean"}}},
+    "capabilityBoundaries": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["execution_mode", "requires_credentials", "not_supported"],
+      "properties": {
+        "execution_mode": {"enum": ["sync_read", "async_job", "local_inspect", "remote_mcp"]},
+        "requires_credentials": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "not_supported": {"type": "array", "items": {"$ref": "#/$defs/notSupportedScenario"}}
+      }
+    },
+    "notSupportedScenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scenario", "redirect_to"],
+      "properties": {
+        "scenario": {"type": "string", "minLength": 1},
+        "redirect_to": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1}
+      }
+    }
   }
 }

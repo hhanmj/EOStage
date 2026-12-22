@@ -1834,7 +1834,7 @@ pub fn model_tools() -> Vec<ToolDescription> {
         .filter(|tool| tool.effect == "read" && tool.confirmation == "none")
         .map(|tool| ToolDescription {
             name: tool.tool_id.clone(),
-            description: tool.description.clone(),
+            description: tool.llm_description(),
             parameters: input_schema(&tool.tool_id),
         })
         .collect();

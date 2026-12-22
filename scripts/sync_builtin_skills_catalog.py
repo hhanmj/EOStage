@@ -262,6 +262,71 @@ def collect_disk_files(skill_dir: Path) -> tuple[list[dict], int]:
     return files_meta, total_bytes
 
 
+PLUGIN_SKILLS_GLOB = "runtime/plugins/*/skills/*/SKILL.md"
+MAX_SKILL_LINES = 500
+CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]")
+AUTH_PREREQ_RE = re.compile(
+    r"\b(auth|authentication|credential|credentials|oauth|api\s+key|token|no\s+authentication)\b",
+    re.IGNORECASE,
+)
+OUT_OF_SCOPE_RE = re.compile(
+    r"\b(out\s+of\s+scope|out-of-scope|not\s+supported|do\s+not\s+use)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_boundaries_section(text: str) -> str | None:
+    lines = text.splitlines()
+    start_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^##\s+Boundaries\s*$", line):
+            start_idx = idx + 1
+            break
+    if start_idx is None:
+        return None
+    end_idx = len(lines)
+    for idx in range(start_idx, len(lines)):
+        if re.match(r"^##\s+", lines[idx]):
+            end_idx = idx
+            break
+    return "\n".join(lines[start_idx:end_idx]).strip()
+
+
+def check_plugin_skill_boundaries() -> int:
+    skill_paths = sorted(ROOT.glob(PLUGIN_SKILLS_GLOB))
+    if not skill_paths:
+        print(f"ERROR: No plugin SKILL.md files matched {PLUGIN_SKILLS_GLOB}")
+        return 1
+
+    errors: list[str] = []
+    for skill_path in skill_paths:
+        rel = skill_path.relative_to(ROOT).as_posix()
+        text = skill_path.read_text(encoding="utf-8")
+        line_count = len(text.splitlines())
+        if line_count > MAX_SKILL_LINES:
+            errors.append(f"{rel}: exceeds {MAX_SKILL_LINES} lines ({line_count} lines)")
+
+        boundaries = extract_boundaries_section(text)
+        if not boundaries:
+            errors.append(f"{rel}: missing non-empty '## Boundaries' section")
+            continue
+
+        if CJK_RE.search(boundaries):
+            errors.append(f"{rel}: '## Boundaries' section contains CJK characters (must be English only)")
+        if not AUTH_PREREQ_RE.search(boundaries):
+            errors.append(f"{rel}: '## Boundaries' section must declare auth prerequisites")
+        if not OUT_OF_SCOPE_RE.search(boundaries):
+            errors.append(f"{rel}: '## Boundaries' section must declare out-of-scope operations")
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}")
+        return 1
+
+    print(f"Verified '## Boundaries' sections across {len(skill_paths)} built-in plugin skills.")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sync scrubbed built-in skills and regenerate catalog.")
     parser.add_argument(
@@ -276,7 +341,15 @@ def main() -> None:
         default=False,
         help="Extract new skill files from hub plugin archives (default: treat ui/public/skills on disk as authoritative).",
     )
+    parser.add_argument(
+        "--check-boundaries",
+        action="store_true",
+        default=False,
+        help="Verify that every runtime/plugins/*/skills/*/SKILL.md declares an English '## Boundaries' section (auth prerequisites + out-of-scope operations) within 500 lines.",
+    )
     args = parser.parse_args()
+    if args.check_boundaries:
+        raise SystemExit(check_plugin_skill_boundaries())
     hub_plugins_dir = args.hub_dir.expanduser().resolve() / "plugins"
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))

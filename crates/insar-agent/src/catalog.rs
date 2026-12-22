@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use thiserror::Error;
@@ -7,11 +7,37 @@ mod generated {
     include!("generated_catalog.rs");
 }
 
+pub const RESERVED_REDIRECT_TARGETS: &[&str] = generated::RESERVED_REDIRECT_TARGETS;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Catalog {
     pub schema_version: u32,
     pub catalog_id: String,
     pub tools: Vec<Tool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    SyncRead,
+    AsyncJob,
+    LocalInspect,
+    RemoteMcp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct NotSupportedScenario {
+    pub scenario: String,
+    pub redirect_to: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CapabilityBoundaries {
+    pub execution_mode: ExecutionMode,
+    pub requires_credentials: Vec<String>,
+    pub not_supported: Vec<NotSupportedScenario>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +55,31 @@ pub struct Tool {
     pub redaction: Vec<String>,
     pub deterministic: bool,
     pub page_limit: Option<u32>,
+    pub capability_boundaries: CapabilityBoundaries,
+}
+
+impl Tool {
+    /// Assembles the LLM-facing tool description deterministically, appending
+    /// standardized `DO NOT USE FOR: <scenario> -> use <redirect_to>` clauses
+    /// for every declared negative capability boundary.
+    pub fn llm_description(&self) -> String {
+        assemble_tool_description(self)
+    }
+}
+
+pub fn assemble_tool_description(tool: &Tool) -> String {
+    let mut assembled = tool.description.trim().to_owned();
+    for entry in &tool.capability_boundaries.not_supported {
+        let scenario = entry.scenario.trim();
+        let redirect_to = entry.redirect_to.trim();
+        if !scenario.is_empty() && !redirect_to.is_empty() {
+            assembled.push_str("\nDO NOT USE FOR: ");
+            assembled.push_str(scenario);
+            assembled.push_str(" -> use ");
+            assembled.push_str(redirect_to);
+        }
+    }
+    assembled
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -142,6 +193,46 @@ pub fn validate(catalog: &Catalog) -> Result<(), CatalogError> {
             || tool.output_ref != "AgentCredentialCategoryOutput")
         {
             return Err(CatalogError::Invalid("credential projection".into()));
+        }
+        for cred_key in &tool.capability_boundaries.requires_credentials {
+            if cred_key.is_empty()
+                || cred_key.trim() != cred_key
+                || cred_key.contains('=')
+                || cred_key.contains(':')
+                || cred_key.chars().any(char::is_whitespace)
+            {
+                return Err(CatalogError::Invalid(format!(
+                    "{}: invalid credential key '{}'",
+                    tool.tool_id, cred_key
+                )));
+            }
+        }
+    }
+    for tool in &catalog.tools {
+        for entry in &tool.capability_boundaries.not_supported {
+            if entry.scenario.trim().is_empty() || entry.redirect_to.trim().is_empty() {
+                return Err(CatalogError::Invalid(format!(
+                    "{}: empty capability boundary entry",
+                    tool.tool_id
+                )));
+            }
+            if let Some(reason) = &entry.reason {
+                if reason.trim().is_empty() {
+                    return Err(CatalogError::Invalid(format!(
+                        "{}: empty capability boundary reason",
+                        tool.tool_id
+                    )));
+                }
+            }
+            let target = entry.redirect_to.as_str();
+            let valid_target = (seen.contains(target) && target != tool.tool_id.as_str())
+                || RESERVED_REDIRECT_TARGETS.contains(&target);
+            if !valid_target {
+                return Err(CatalogError::Invalid(format!(
+                    "{}: invalid redirect_to '{}'",
+                    tool.tool_id, target
+                )));
+            }
         }
     }
     if seen.len() != generated::TOOL_IDS.len()

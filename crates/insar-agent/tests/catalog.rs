@@ -225,3 +225,76 @@ fn no_tool_runs_commands_deletes_results_or_the_store_or_writes_credentials() {
         assert!(!action.description.to_ascii_lowercase().contains(word));
     }
 }
+
+#[test]
+fn rejects_invalid_redirect_to_targets_in_capability_boundaries() {
+    let base = catalog();
+    validate(&base).expect("embedded catalog should pass boundary validation");
+
+    for invalid_target in ["nonexistent_tool", "", "   ", "service_readiness"] {
+        let mut changed = base.clone();
+        // service_readiness is index 0; redirecting to itself or an unknown id must fail.
+        changed.tools[0].capability_boundaries.not_supported[0].redirect_to =
+            invalid_target.to_owned();
+        let err = validate(&changed).expect_err(&format!(
+            "redirect_to='{invalid_target}' must fail validation"
+        ));
+        assert!(
+            matches!(err, insar_agent::catalog::CatalogError::Invalid(_)),
+            "unexpected error variant: {err}"
+        );
+    }
+
+    for reserved in insar_agent::catalog::RESERVED_REDIRECT_TARGETS {
+        let mut changed = base.clone();
+        changed.tools[0].capability_boundaries.not_supported[0].redirect_to =
+            (*reserved).to_owned();
+        validate(&changed).expect("reserved redirect_to keyword must pass validation");
+    }
+
+    let mut bad_cred = base.clone();
+    bad_cred.tools[0]
+        .capability_boundaries
+        .requires_credentials
+        .push("cdse=secret".to_owned());
+    assert!(
+        validate(&bad_cred).is_err(),
+        "credential key containing '=' must be rejected"
+    );
+}
+
+#[test]
+fn llm_description_appends_do_not_use_for_clauses_deterministically() {
+    let catalog = catalog();
+    let search_start = catalog
+        .tools
+        .iter()
+        .find(|t| t.tool_id == "search_start")
+        .expect("search_start tool exists");
+
+    let first = search_start.llm_description();
+    let second = search_start.llm_description();
+    assert_eq!(first, second, "description assembly must be deterministic");
+    assert!(first.starts_with(search_start.description.trim()));
+
+    for entry in &search_start.capability_boundaries.not_supported {
+        let expected_clause = format!(
+            "DO NOT USE FOR: {} -> use {}",
+            entry.scenario, entry.redirect_to
+        );
+        assert!(
+            first.contains(&expected_clause),
+            "missing expected clause '{expected_clause}' in '{first}'"
+        );
+    }
+
+    let mut without_boundaries = search_start.clone();
+    without_boundaries
+        .capability_boundaries
+        .not_supported
+        .clear();
+    assert_eq!(
+        without_boundaries.llm_description(),
+        without_boundaries.description.trim()
+    );
+}
