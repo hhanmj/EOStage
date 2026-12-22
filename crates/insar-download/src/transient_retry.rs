@@ -104,6 +104,10 @@ pub(crate) fn classify_network_error_text(raw: &str) -> &'static str {
     if lower.contains("unexpected eof")
         || lower.contains("early eof")
         || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("connection aborted")
+        || lower.contains("incomplete message")
+        || lower.contains("channel closed")
         || lower.contains("broken pipe")
         || lower.contains("stream")
         || lower.contains("body error")
@@ -114,7 +118,9 @@ pub(crate) fn classify_network_error_text(raw: &str) -> &'static str {
         || lower.contains("network unreachable")
         || lower.contains("host is unreachable")
         || lower.contains("tcp connect")
-        || lower.contains("connect")
+        || lower.contains("error trying to connect")
+        || lower.contains("failed to connect")
+        || lower.contains("connect error")
     {
         return "connect";
     }
@@ -186,6 +192,22 @@ mod tests {
         assert_eq!(
             classify_network_error_text("unexpected EOF while reading stream"),
             "stream_interrupted"
+        );
+        assert_eq!(
+            classify_network_error_text("connection closed before message completed"),
+            "stream_interrupted"
+        );
+        assert_eq!(
+            classify_network_error_text("software caused connection abort (connection aborted)"),
+            "stream_interrupted"
+        );
+        assert_eq!(
+            classify_network_error_text("tcp connect error: connection refused"),
+            "connect"
+        );
+        assert_eq!(
+            classify_network_error_text("error trying to connect: network unreachable"),
+            "connect"
         );
         assert_eq!(
             classify_network_error_text("invalid peer certificate: UnknownIssuer"),

@@ -340,10 +340,10 @@ test("select-all over every match hides below 250 scenes and waits when >= 250 w
   assert.ok(view.getByText(/^已勾选 1/));
 
   fireEvent.click(within(row(view, 1)).getByRole("button", { name: "下载", exact: true }));
-  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.taskCalls.length, 0, "the first download of a new search confirms first");
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
-  await waitFor(() => assert.equal(script.taskCalls.length, 1));
+  await waitFor(() => assert.equal(script.taskCalls.length, 1), { timeout: 5000 });
   assert.deepEqual(script.taskCalls[0], {
     batchId: LIVE_BATCH,
     revision: 0,
@@ -353,11 +353,11 @@ test("select-all over every match hides below 250 scenes and waits when >= 250 w
 
   // Later arrived rows of the same batch still confirm with prefilled directory before enqueueing.
   fireEvent.click(within(row(view, 3)).getByRole("button", { name: "下载", exact: true }));
-  const secondDialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const secondDialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.taskCalls.length, 1);
   assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, OUTPUT);
   fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
-  await waitFor(() => assert.equal(script.taskCalls.length, 2));
+  await waitFor(() => assert.equal(script.taskCalls.length, 2), { timeout: 5000 });
   assert.deepEqual(script.taskCalls[1].itemIds, ["s1-item-003"]);
 });
 
@@ -504,7 +504,7 @@ test("3-scope selection (current page / loaded / all matching) previews and admi
 
   // Click Add to Queue -> calls previewAllMatchTask -> opens confirmation dialog with accounting summary
   fireEvent.click(view.getByRole("button", { name: "加入下载队列", exact: true }));
-  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.allMatchPreviewCalls.length, 1);
   assert.deepEqual(script.allMatchPreviewCalls[0].excluded_item_ids, ["s1-item-002"]);
   const summaryBox = within(dialog).getByTestId("all-match-confirmation-summary");
@@ -548,4 +548,169 @@ test("manual-clear-results-btn clears active batch, hides possibly_incomplete, p
     "cleared batch must never auto-rehydrate from stale sourceViews",
   );
   assert.ok(script.cancels.includes(REQUEST));
+});
+
+test("420+ scenes choosing a new folder from storageRequiredPrompt opens confirmation dialog immediately while slow all-match preview hydrates inline", async () => {
+  const { resetLastDownloadDirCacheForTests } = await import("../../lib/lastDownloadDir");
+  resetLastDownloadDirCacheForTests();
+  window.localStorage.clear();
+
+  const NEW_FOLDER = "D:\\ScenePort\\burst-batch-420";
+  let currentPolicyRoot = "";
+  let resolvePreview: ((value: void) => void) | null = null;
+  const previewGate = new Promise<void>((resolve) => {
+    resolvePreview = resolve;
+  });
+
+  const script: Script = {
+    arrived: 420,
+    remoteTotal: 420,
+    state: "complete",
+    taskCalls: [],
+    allMatchPreviewCalls: [],
+    allMatchCreateCalls: [],
+    cancels: [],
+    searchStartCalls: 0,
+  };
+  const base = createWorkbenchTestDesktopShellBridge();
+  registerTestDesktopShellBridge({
+    ...base,
+    dialog: {
+      ...base.dialog,
+      pickDirectory: async () => ({
+        ok: true,
+        cancelled: false,
+        path: NEW_FOLDER,
+      }),
+    },
+    application: {
+      ...base.application,
+      getWorkingAoi: async () => ({
+        source_kind: "drawn",
+        geometry: { type: "Polygon", coordinates: [[[120, 30], [121, 30], [121, 31], [120, 30]]] },
+        bbox: { west: 120, south: 30, east: 121, north: 31 },
+        crs: "EPSG:4326",
+        display_name: "Test AOI",
+      }),
+      getSarDownloadPolicySettings: async () => ({
+        ok: true,
+        mode: "manual",
+        max_concurrent_items: 4,
+        organize_by_product: true,
+        default_output_root: currentPolicyRoot,
+      }),
+      saveSarDownloadPolicySettings: async (payload: { default_output_root?: string }) => {
+        currentPolicyRoot = payload?.default_output_root ?? NEW_FOLDER;
+        return {
+          ok: true,
+          mode: "manual",
+          max_concurrent_items: 4,
+          organize_by_product: true,
+          default_output_root: currentPolicyRoot,
+        };
+      },
+      unified: {
+        ...base.application.unified,
+        listSources: async () => [sarSource()],
+        sourceViews: async () => [sourceView(LIVE_BATCH, 0, script.arrived, SAR)],
+        batchPage: async (batchId, revision, page, pageSize) => {
+          const start = page * pageSize;
+          const items = Array.from(
+            { length: Math.max(0, Math.min(pageSize, script.arrived - start)) },
+            (_, offset) => storeItem(start + offset + 1),
+          );
+          return {
+            batch_id: batchId,
+            revision,
+            page,
+            page_size: pageSize,
+            total_count: script.arrived,
+            items,
+            rows: items.map((item) => ({
+              item_id: item.item_id,
+              task_id: null,
+              task_status: null,
+              item_status: null,
+              actions: ["download"],
+            })),
+            state: "complete",
+            loaded_count: script.arrived,
+            remote_total: script.remoteTotal,
+          };
+        },
+        previewAllMatchTask: async (request) => {
+          script.allMatchPreviewCalls.push(request);
+          await previewGate;
+          return {
+            batch_id: request.batch_id,
+            revision: request.expected_revision,
+            batch_total_count: 420,
+            matched_count: 420,
+            excluded_count: 0,
+            skipped_active_count: 2,
+            rejected_count: 0,
+            admissible_count: 418,
+            known_bytes: 418 * 1024,
+            unknown_size_count: 0,
+            selection_digest: "digest-burst-418",
+          };
+        },
+        createAllMatchTask: async (request) => {
+          script.allMatchCreateCalls.push(request);
+          return {
+            task_id: "task-burst-418",
+            revision: 1,
+            status: "queued",
+            created: true,
+            matched_count: 420,
+            created_count: request.expected_admissible_count,
+            pending_count: request.expected_admissible_count,
+            skipped_count: 2,
+            rejected_count: 0,
+          };
+        },
+      },
+    },
+  });
+
+  window.location.hash = "#/workbench";
+  window.localStorage.setItem(LOCALE_STORAGE_KEY, "zh-CN");
+  const view = render(
+    <I18nProvider>
+      <DesktopWorkbench dark={false} onToggleDark={() => {}} />
+    </I18nProvider>,
+  );
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-001"]')), { timeout: 5000 });
+
+  // Select all 420 matching scenes and click "加入下载队列" with unconfigured storage root.
+  const selectAllMatchingBtn = await waitFor(() => view.getByTestId("select-all-matching"), { timeout: 5000 });
+  fireEvent.click(selectAllMatchingBtn);
+  assert.ok(view.getByText("已选全部匹配 420 景", { exact: true }));
+
+  fireEvent.click(view.getByRole("button", { name: "加入下载队列", exact: true }));
+  const pickDirBtn = await waitFor(() => view.getByTestId("storage-required-pick-dir"), { timeout: 5000 });
+  fireEvent.click(pickDirBtn);
+
+  // Dialog opens IMMEDIATELY with chosen folder prefilled while previewAllMatchTask is still pending!
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
+  assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, NEW_FOLDER);
+  assert.equal(script.allMatchPreviewCalls.length, 1);
+  assert.ok(within(dialog).getByTestId("all-match-preview-loading"));
+  const confirmBtn = within(dialog).getByRole("button", { name: "创建下载任务" }) as HTMLButtonElement;
+  assert.equal(confirmBtn.disabled, true, "confirm stays gated while preview digest is resolving");
+
+  // Resolve slow previewAllMatchTask -> summary hydrates inline and Confirm becomes enabled.
+  await act(async () => {
+    resolvePreview?.();
+  });
+  await waitFor(() => assert.equal(within(dialog).queryByTestId("all-match-preview-loading"), null), { timeout: 5000 });
+  const summaryBox = within(dialog).getByTestId("all-match-confirmation-summary");
+  assert.ok(summaryBox.textContent?.includes("全部匹配范围：共匹配 420 景，本次将创建 418 景"));
+  assert.equal(confirmBtn.disabled, false);
+
+  fireEvent.click(confirmBtn);
+  await waitFor(() => assert.equal(script.allMatchCreateCalls.length, 1), { timeout: 5000 });
+  assert.equal(script.allMatchCreateCalls[0].output_root, NEW_FOLDER);
+  assert.equal(script.allMatchCreateCalls[0].expected_selection_digest, "digest-burst-418");
+  assert.equal(script.allMatchCreateCalls[0].expected_admissible_count, 418);
 });

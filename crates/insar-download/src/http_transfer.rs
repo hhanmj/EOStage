@@ -41,10 +41,10 @@ use crate::file_core::{
 use crate::hdf5_range_transfer::parse_canonical_http_date;
 use crate::segment_planner::{
     accept_ranges_supports_bytes, parse_content_range, parse_entity_tag,
-    partition_half_open_ranges, plan_segments, validate_segment_response, EntityTag,
-    FrozenChecksumAlgorithm, FrozenChecksumEvidence, LastModified, MaximumSegmentPolicy,
+    partition_half_open_ranges, plan_segments, validate_probe_response, validate_segment_response,
+    EntityTag, FrozenChecksumAlgorithm, FrozenChecksumEvidence, LastModified, MaximumSegmentPolicy,
     RangeCapability, RemoteLength, SegmentLevel, SegmentPlan, SegmentPlanContext,
-    SegmentPlanningDecision, SegmentPlanningInput, SegmentResponseDecision,
+    SegmentPlanningDecision, SegmentPlanningInput, SegmentRange, SegmentResponseDecision,
     SegmentResponseEvidence, SegmentResponseStatus, StableObjectIdentity,
 };
 use crate::transfer_engine_prefs::{active_transfer_engine_prefs, normalize_per_file_segments};
@@ -925,6 +925,108 @@ fn apply_resolved_asset_access(
         Some(token) => asset.apply_request_access_with_bearer(builder, token.expose()),
         None => asset.apply_request_access(builder),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstPrewarmOutcome {
+    ExtractionTriggered { retry_after: Option<Duration> },
+    AlreadyWarm,
+    AuthRequired,
+    RateLimited { cooldown: Duration },
+    Cancelled,
+    Skipped(u16),
+}
+
+const BURST_PREWARM_WARM_STORAGE_DOMAINS: &[&str] = &[
+    "amazonaws.com",
+    "cloudfront.net",
+    "earthdatacloud.nasa.gov",
+    "blob.core.windows.net",
+    "storage.googleapis.com",
+];
+
+fn is_burst_auth_or_login_redirect_url(url: &Url) -> bool {
+    if let Some(host) = url.host_str() {
+        if crate::redirect_policy::dns_domain_matches(host, "urs.earthdata.nasa.gov")
+            || host.eq_ignore_ascii_case("auth.asf.alaska.edu")
+        {
+            return true;
+        }
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path.contains("/oauth/authorize")
+        || path.contains("/oauth/token")
+        || path == "/login"
+        || path.starts_with("/login/")
+        || path.ends_with("/login")
+        || path.contains("/signin")
+        || path.contains("/authn")
+    {
+        return true;
+    }
+    let mut has_client_id = false;
+    let mut has_redirect_uri = false;
+    for (key, _) in url.query_pairs() {
+        if key.eq_ignore_ascii_case("response_type") {
+            return true;
+        }
+        if key.eq_ignore_ascii_case("client_id") {
+            has_client_id = true;
+        }
+        if key.eq_ignore_ascii_case("redirect_uri") {
+            has_redirect_uri = true;
+        }
+    }
+    has_client_id && has_redirect_uri
+}
+
+pub(crate) fn classify_burst_prewarm_redirect(
+    target_url: &Url,
+    status: StatusCode,
+    location: Option<&str>,
+) -> BurstPrewarmOutcome {
+    let Some(raw_location) = location.map(str::trim).filter(|v| !v.is_empty()) else {
+        return BurstPrewarmOutcome::Skipped(status.as_u16());
+    };
+    let Ok(next_url) = target_url.join(raw_location) else {
+        let lower = raw_location.to_ascii_lowercase();
+        if lower.contains("urs.earthdata.nasa.gov")
+            || lower.contains("/oauth/authorize")
+            || lower.contains("/login")
+        {
+            return BurstPrewarmOutcome::AuthRequired;
+        }
+        return BurstPrewarmOutcome::Skipped(status.as_u16());
+    };
+    if is_burst_auth_or_login_redirect_url(&next_url) {
+        return BurstPrewarmOutcome::AuthRequired;
+    }
+    if next_url == *target_url
+        || !redirect_scheme_allowed(target_url, &next_url)
+        || !next_url.username().is_empty()
+        || next_url.password().is_some()
+    {
+        return BurstPrewarmOutcome::Skipped(status.as_u16());
+    }
+    if crate::redirect_policy::is_loopback_url(target_url)
+        && crate::redirect_policy::is_loopback_url(&next_url)
+    {
+        return BurstPrewarmOutcome::AlreadyWarm;
+    }
+    if next_url.scheme() == "https" && next_url.port_or_known_default() == Some(443) {
+        if let Some(host) = next_url.host_str() {
+            let is_storage = BURST_PREWARM_WARM_STORAGE_DOMAINS
+                .iter()
+                .any(|domain| crate::redirect_policy::dns_domain_matches(host, domain));
+            let is_asf_dist = crate::redirect_policy::dns_domain_matches(host, "asf.alaska.edu")
+                && !host.eq_ignore_ascii_case("auth.asf.alaska.edu")
+                && !crate::redirect_policy::same_origin(target_url, &next_url);
+            if is_storage || is_asf_dist {
+                return BurstPrewarmOutcome::AlreadyWarm;
+            }
+        }
+    }
+    BurstPrewarmOutcome::Skipped(status.as_u16())
 }
 
 const PART_BUF_WRITER_CAPACITY: usize = 8 * 1024 * 1024;
@@ -3382,15 +3484,15 @@ impl HttpTransfer {
         paused: &(dyn Fn() -> bool + Sync),
         progress: &mut dyn FnMut(TransferUpdate),
     ) -> Result<ResolvedTransferResult, AttemptError> {
-        let expected_size = if resolved_size_is_remote_authoritative(
-            auth_refresh_policy,
-            asset,
-            validation.burst,
-        ) {
+        let remote_size_authoritative =
+            resolved_size_is_remote_authoritative(auth_refresh_policy, asset, validation.burst);
+        let advisory_size_hint = request.expected_size.or(asset.expected_size());
+        let expected_size = if remote_size_authoritative {
             None
         } else {
-            request.expected_size.or(asset.expected_size())
+            advisory_size_hint
         };
+        let segmented_size_hint = expected_size.or(advisory_size_hint);
         let initial_url = asset.effective_url().clone();
         let classify_rejection = |resp: &Response| {
             let response_host_class = if asset
@@ -3484,19 +3586,23 @@ impl HttpTransfer {
             let mut prefetched_response: Option<Response> = None;
             if !is_stall_retry
                 && session.recovered_checkpoint.is_none()
-                && self.should_attempt_segmented(
+                && self.should_attempt_segmented_with_authority(
                     &request.destination,
                     &request.url,
                     expected_size,
+                    segmented_size_hint,
+                    remote_size_authoritative,
                     resume_from,
                     allow_resume_existing_meta,
                 )
             {
                 let expected_remote_validator = asset.remote_validator().clone();
-                match self.try_segmented_download(
+                match self.try_segmented_download_with_authority(
                     request,
                     final_destination,
                     expected_size,
+                    segmented_size_hint,
+                    remote_size_authoritative,
                     checksum,
                     validation,
                     attempt,
@@ -3801,10 +3907,15 @@ impl HttpTransfer {
                 }
                 Err(err) if err.stall_resume_offset.is_some() => {
                     let offset = err.stall_resume_offset.unwrap_or(0);
+                    let advanced_bytes = offset.saturating_sub(last_stall_bytes);
                     if offset > last_stall_bytes || !is_stall_retry {
                         zero_progress_stalls = 0;
                         last_stall_bytes = offset;
-                        stall_reconnects += 1;
+                        if is_stall_retry && advanced_bytes >= 256 * 1024 {
+                            stall_reconnects = 1;
+                        } else {
+                            stall_reconnects += 1;
+                        }
                     } else {
                         zero_progress_stalls += 1;
                     }
@@ -3816,7 +3927,9 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
-                    self.rebuild_after_transport_error();
+                    if zero_progress_stalls > 0 {
+                        self.rebuild_after_transport_error();
+                    }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
@@ -3835,6 +3948,138 @@ impl HttpTransfer {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    pub(crate) fn default_burst_auth_endpoints(&self) -> BurstAuthEndpoints {
+        BurstAuthEndpoints {
+            token_url: self.resolved_earthdata_session_endpoints.token_url.clone(),
+            authorize_url: self
+                .resolved_earthdata_session_endpoints
+                .authorize_url
+                .clone(),
+            cookie_scope_url: self
+                .resolved_earthdata_session_endpoints
+                .cookie_scope_url
+                .clone(),
+        }
+    }
+
+    pub(crate) fn has_burst_session_cookie(&self, endpoints: &BurstAuthEndpoints) -> bool {
+        self.cookie_jar
+            .cookies(&endpoints.cookie_scope_url)
+            .and_then(|value| value.to_str().ok().map(str::to_owned))
+            .is_some_and(|value| {
+                value.split(';').any(|cookie| {
+                    cookie
+                        .trim()
+                        .split_once('=')
+                        .is_some_and(|(name, content)| {
+                            name == "asf-urs" && !content.trim().is_empty()
+                        })
+                })
+            })
+    }
+
+    /// Sends a lightweight non-following `Range: bytes=0-0` probe against an
+    /// ASF Burst endpoint so cold assets enter asynchronous `202 Accepted` S3
+    /// extraction ahead of time without fetching S3 body bytes or touching disk.
+    pub fn prewarm_burst_extraction_once(
+        &self,
+        asset: &ResolvedAsset,
+        auth: Option<&TransferAuth>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<BurstPrewarmOutcome, String> {
+        let endpoints = self.default_burst_auth_endpoints();
+        self.prewarm_burst_extraction_once_with_endpoints(asset, auth, &endpoints, cancelled)
+    }
+
+    pub(crate) fn prewarm_burst_extraction_once_with_endpoints(
+        &self,
+        asset: &ResolvedAsset,
+        auth: Option<&TransferAuth>,
+        burst_endpoints: &BurstAuthEndpoints,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<BurstPrewarmOutcome, String> {
+        if cancelled() {
+            return Ok(BurstPrewarmOutcome::Cancelled);
+        }
+        let target_url = asset.effective_url();
+        if let Some(policy) = asset.host_policy() {
+            if !policy.allows_authenticated_request_url(target_url) {
+                return Ok(BurstPrewarmOutcome::Skipped(0));
+            }
+        } else if (matches!(
+            auth,
+            Some(TransferAuth::Bearer(_) | TransferAuth::Basic { .. })
+        ) || asset.auth_kind() != crate::asset_resolver::ResolvedAuthKind::None)
+            && !crate::redirect_policy::is_loopback_url(target_url)
+            && !crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1
+                .allows_authenticated_request_url(target_url)
+        {
+            return Ok(BurstPrewarmOutcome::Skipped(0));
+        }
+        if let Some(basic_auth @ TransferAuth::Basic { .. }) = auth {
+            if !self.has_burst_session_cookie(burst_endpoints) {
+                match self.establish_burst_session_cancellable(
+                    basic_auth,
+                    burst_endpoints,
+                    cancelled,
+                ) {
+                    Ok(()) => {}
+                    Err(_) if cancelled() => return Ok(BurstPrewarmOutcome::Cancelled),
+                    Err(_) => return Ok(BurstPrewarmOutcome::AuthRequired),
+                }
+            }
+        }
+        let client = self.range_client();
+        let builder = match auth {
+            Some(TransferAuth::Bearer(secret)) => asset
+                .apply_request_access_with_bearer(client.get(target_url.clone()), secret.expose()),
+            Some(TransferAuth::Basic { .. }) | Some(TransferAuth::None) => {
+                asset.apply_non_authorization_access(client.get(target_url.clone()))
+            }
+            None if asset.auth_kind() == crate::asset_resolver::ResolvedAuthKind::Basic => {
+                if !self.has_burst_session_cookie(burst_endpoints) {
+                    return Ok(BurstPrewarmOutcome::AuthRequired);
+                }
+                asset.apply_non_authorization_access(client.get(target_url.clone()))
+            }
+            None => asset.apply_request_access(client.get(target_url.clone())),
+        }
+        .header(RANGE, "bytes=0-0")
+        .header(ACCEPT_ENCODING, "identity");
+        let response = builder.send().map_err(|err| err.to_string())?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::transient_retry::parse_retry_after_header);
+        if status == StatusCode::ACCEPTED {
+            return Ok(BurstPrewarmOutcome::ExtractionTriggered { retry_after });
+        }
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| value.to_str().ok());
+            return Ok(classify_burst_prewarm_redirect(
+                target_url, status, location,
+            ));
+        }
+        if status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK {
+            return Ok(BurstPrewarmOutcome::AlreadyWarm);
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Ok(BurstPrewarmOutcome::AuthRequired);
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            let cooldown = retry_after
+                .unwrap_or(Duration::from_secs(30))
+                .max(Duration::from_secs(15));
+            return Ok(BurstPrewarmOutcome::RateLimited { cooldown });
+        }
+        Ok(BurstPrewarmOutcome::Skipped(status.as_u16()))
     }
 
     pub fn establish_burst_session(
@@ -4244,10 +4489,15 @@ impl HttpTransfer {
                 Ok(result) => return Ok(result),
                 Err(err) if err.stall_resume_offset.is_some() => {
                     let offset = err.stall_resume_offset.unwrap_or(0);
+                    let advanced_bytes = offset.saturating_sub(last_stall_bytes);
                     if offset > last_stall_bytes || !is_stall_retry {
                         zero_progress_stalls = 0;
                         last_stall_bytes = offset;
-                        stall_reconnects += 1;
+                        if is_stall_retry && advanced_bytes >= 256 * 1024 {
+                            stall_reconnects = 1;
+                        } else {
+                            stall_reconnects += 1;
+                        }
                     } else {
                         zero_progress_stalls += 1;
                     }
@@ -4259,7 +4509,9 @@ impl HttpTransfer {
                             zero_progress_stalls,
                         ));
                     }
-                    self.rebuild_after_transport_error();
+                    if zero_progress_stalls > 0 {
+                        self.rebuild_after_transport_error();
+                    }
                     self.stall_reconnect_count.fetch_add(1, Ordering::Relaxed);
                     progress(TransferUpdate::StallReconnect { attempt });
                     is_stall_retry = true;
@@ -5179,19 +5431,52 @@ impl HttpTransfer {
         resume_from: u64,
         allow_resume_existing_meta: bool,
     ) -> bool {
-        let Some(len) = expected_size else {
-            return false;
-        };
+        self.should_attempt_segmented_with_authority(
+            destination,
+            url,
+            expected_size,
+            expected_size,
+            false,
+            resume_from,
+            allow_resume_existing_meta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_attempt_segmented_with_authority(
+        &self,
+        destination: &Path,
+        url: &Url,
+        expected_size: Option<u64>,
+        size_hint: Option<u64>,
+        remote_size_authoritative: bool,
+        resume_from: u64,
+        allow_resume_existing_meta: bool,
+    ) -> bool {
         if allow_resume_existing_meta {
             let url_digest = part_url_sha256(url.as_str());
             return PartMetaCheckpoint::load(destination).is_some_and(|meta| {
                 meta.url_sha256 == url_digest
-                    && meta
-                        .segmented
-                        .as_ref()
-                        .is_some_and(|seg| seg.total_length == len && seg.is_valid_partition())
+                    && meta.segmented.as_ref().is_some_and(|seg| {
+                        seg.is_valid_partition()
+                            && match expected_size {
+                                Some(len) => seg.total_length == len,
+                                None => {
+                                    remote_size_authoritative
+                                        && seg.total_length
+                                            >= self.engine_config.segment_threshold_bytes
+                                }
+                            }
+                    })
             });
         }
+        let Some(len) = expected_size.or(if remote_size_authoritative {
+            size_hint
+        } else {
+            None
+        }) else {
+            return false;
+        };
         if resume_from > 0 {
             return false;
         }
@@ -5215,6 +5500,48 @@ impl HttpTransfer {
         allow_resume_existing_meta: bool,
         auth_refresh_policy: Option<AuthRefreshPolicyId>,
         expected_remote_validator: Option<&RemoteValidator>,
+        session: Option<&mut ResolvedTransferSession>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        paused: &(dyn Fn() -> bool + Sync),
+        progress: &mut dyn FnMut(TransferUpdate),
+        apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
+        redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
+    ) -> Result<SegmentedAttemptOutcome, AttemptError> {
+        self.try_segmented_download_with_authority(
+            request,
+            final_destination,
+            expected_size,
+            expected_size,
+            false,
+            checksum,
+            validation,
+            attempt,
+            allow_resume_existing_meta,
+            auth_refresh_policy,
+            expected_remote_validator,
+            session,
+            cancelled,
+            paused,
+            progress,
+            apply_access,
+            redirect_allowed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_segmented_download_with_authority(
+        &self,
+        request: &TransferRequest,
+        final_destination: &Path,
+        expected_size: Option<u64>,
+        size_hint: Option<u64>,
+        remote_size_authoritative: bool,
+        checksum: Option<&ExpectedChecksum>,
+        validation: CompletedArtifactValidationInvocation<'_>,
+        attempt: u32,
+        allow_resume_existing_meta: bool,
+        auth_refresh_policy: Option<AuthRefreshPolicyId>,
+        expected_remote_validator: Option<&RemoteValidator>,
         mut session: Option<&mut ResolvedTransferSession>,
         cancelled: &(dyn Fn() -> bool + Sync),
         paused: &(dyn Fn() -> bool + Sync),
@@ -5222,7 +5549,29 @@ impl HttpTransfer {
         apply_access: &(dyn Fn(RequestBuilder, &Url) -> RequestBuilder + Sync),
         redirect_allowed: &(dyn Fn(&Url, &Url) -> bool + Sync),
     ) -> Result<SegmentedAttemptOutcome, AttemptError> {
-        let Some(total_length) = expected_size else {
+        let probe_url_digest = part_url_sha256(request.url.as_str());
+        let resumed_total_from_meta =
+            if allow_resume_existing_meta && expected_size.is_none() && remote_size_authoritative {
+                PartMetaCheckpoint::load(&request.destination)
+                    .filter(|meta| meta.url_sha256 == probe_url_digest)
+                    .and_then(|meta| meta.segmented)
+                    .filter(|seg| {
+                        seg.is_valid_partition()
+                            && seg.total_length >= self.engine_config.segment_threshold_bytes
+                    })
+                    .map(|seg| seg.total_length)
+            } else {
+                None
+            };
+        let Some(mut total_length) =
+            expected_size
+                .or(resumed_total_from_meta)
+                .or(if remote_size_authoritative {
+                    size_hint
+                } else {
+                    None
+                })
+        else {
             return Ok(SegmentedAttemptOutcome::NotApplicable);
         };
         let prior_validator: Option<RemoteValidator> = session
@@ -5273,6 +5622,8 @@ impl HttpTransfer {
         });
         let minimum_segment_bytes = (self.engine_config.segment_threshold_bytes / 8).max(1);
 
+        let mut initial_direct_range_url: Option<Url> = None;
+        let is_resume_from_existing_meta = existing_meta.is_some();
         let (
             plan,
             initial_segments,
@@ -5391,10 +5742,16 @@ impl HttpTransfer {
             });
             (plan, segs, None, meta.etag, meta.last_modified)
         } else {
-            let provisional = partition_half_open_ranges(total_length, requested_level)
-                .map_err(|_| AttemptError::fatal())?;
-            let first_range = provisional[0];
-            let range_header = format!("bytes={}-{}", first_range.start, first_range.end - 1);
+            let probe_single_byte_for_authoritative_total =
+                remote_size_authoritative && expected_size.is_none();
+            let range_header = if probe_single_byte_for_authoritative_total {
+                "bytes=0-0".to_owned()
+            } else {
+                let provisional = partition_half_open_ranges(total_length, requested_level)
+                    .map_err(|_| AttemptError::fatal())?;
+                let first_range = provisional[0];
+                format!("bytes={}-{}", first_range.start, first_range.end - 1)
+            };
             let if_range = prior_validator.as_ref().and_then(if_range_value);
             let Some(probe_resp) = self.send_with_range_header(
                 &self.active_streaming_client(),
@@ -5477,20 +5834,35 @@ impl HttpTransfer {
                 .get(CONTENT_RANGE)
                 .and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range);
-            let remote_total = parsed_content_range
-                .and_then(|cr| cr.total)
-                .or(Some(total_length));
-            if remote_total != Some(total_length) {
-                return Err(AttemptError::integrity(
-                    false,
-                    IntegrityDiagnostic::for_response(
-                        IntegritySubtype::ExpectedRemoteTotalMismatch,
-                        status,
-                        0,
-                        Some(remote_total),
-                        IntegritySizeRelation::Mismatch,
-                    ),
-                ));
+            if probe_single_byte_for_authoritative_total {
+                let Some(authoritative_total) = parsed_content_range.and_then(|cr| cr.total) else {
+                    return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+                };
+                if authoritative_total < self.engine_config.segment_threshold_bytes {
+                    return Ok(SegmentedAttemptOutcome::FallbackSingleStream);
+                }
+                total_length = authoritative_total;
+                if probe_resp.url() != &request.url
+                    && redirect_allowed(&request.url, probe_resp.url())
+                {
+                    initial_direct_range_url = Some(probe_resp.url().clone());
+                }
+            } else {
+                let remote_total = parsed_content_range
+                    .and_then(|cr| cr.total)
+                    .or(Some(total_length));
+                if remote_total != Some(total_length) {
+                    return Err(AttemptError::integrity(
+                        false,
+                        IntegrityDiagnostic::for_response(
+                            IntegritySubtype::ExpectedRemoteTotalMismatch,
+                            status,
+                            0,
+                            Some(remote_total),
+                            IntegritySizeRelation::Mismatch,
+                        ),
+                    ));
+                }
             }
 
             let etag = parse_entity_tag(etag_raw.as_deref());
@@ -5518,7 +5890,12 @@ impl HttpTransfer {
                 etag,
                 last_modified,
             };
-            match validate_segment_response(&plan, &plan.ranges()[0], &evidence) {
+            let probe_decision = if probe_single_byte_for_authoritative_total {
+                validate_probe_response(&plan, &SegmentRange { start: 0, end: 1 }, &evidence)
+            } else {
+                validate_segment_response(&plan, &plan.ranges()[0], &evidence)
+            };
+            match probe_decision {
                 SegmentResponseDecision::AcceptSegment => {}
                 SegmentResponseDecision::RetrySameSegment => {
                     return Err(AttemptError::segment_range_retry());
@@ -5581,10 +5958,21 @@ impl HttpTransfer {
                     written: 0,
                 })
                 .collect();
-            (plan, segs, Some(probe_resp), etag_raw, lm_raw)
+            let reusable_zero_resp = if probe_single_byte_for_authoritative_total {
+                drop(probe_resp);
+                None
+            } else {
+                if probe_resp.url() != &request.url
+                    && redirect_allowed(&request.url, probe_resp.url())
+                {
+                    initial_direct_range_url = Some(probe_resp.url().clone());
+                }
+                Some(probe_resp)
+            };
+            (plan, segs, reusable_zero_resp, etag_raw, lm_raw)
         };
 
-        let is_resume = probe_response_for_zero.is_none();
+        let is_resume = is_resume_from_existing_meta;
         let initial_bytes_completed: u64 = initial_segments
             .iter()
             .map(|s| s.written.min(s.end.saturating_sub(s.start)))
@@ -5653,6 +6041,15 @@ impl HttpTransfer {
             attempt,
             bytes_completed: initial_bytes_completed,
         });
+        if remote_size_authoritative {
+            progress(TransferUpdate::Progress(TransferProgress {
+                bytes_completed: initial_bytes_completed,
+                total_bytes: Some(total_length),
+                attempt,
+            }));
+        }
+
+        let shared_direct_range_url = Arc::new(std::sync::RwLock::new(initial_direct_range_url));
 
         thread::scope(|scope| {
             let mut probe_zero = probe_response_for_zero.take();
@@ -5673,6 +6070,7 @@ impl HttpTransfer {
                 let worker_error = worker_error.clone();
                 let done_workers = done_workers.clone();
                 let observed_live_validator = Arc::clone(&observed_live_validator);
+                let shared_direct_url = Arc::clone(&shared_direct_range_url);
                 let plan_ref = &plan;
                 let dest_ref = &request.destination;
                 let url_ref = &request.url;
@@ -5692,6 +6090,7 @@ impl HttpTransfer {
                         plan_ref,
                         dest_ref,
                         url_ref,
+                        &shared_direct_url,
                         etag_ref,
                         lm_ref,
                         expected_remote_validator,
@@ -5888,6 +6287,7 @@ impl HttpTransfer {
         plan: &SegmentPlan,
         destination: &Path,
         initial_url: &Url,
+        direct_range_url: &std::sync::RwLock<Option<Url>>,
         expected_etag: Option<&str>,
         expected_lm: Option<&str>,
         expected_remote_validator: Option<&RemoteValidator>,
@@ -5981,15 +6381,60 @@ impl HttpTransfer {
                     resp
                 } else {
                     let range_header = format!("bytes={req_start}-{}", req_end - 1);
-                    let resp = match self.send_with_range_header(
+                    let cached_direct_url = direct_range_url
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let target_url = cached_direct_url.as_ref().unwrap_or(initial_url);
+                    let first_attempt = self.send_with_range_header(
                         &self.active_streaming_client(),
-                        initial_url,
+                        target_url,
                         Some(&range_header),
                         if_range,
                         cancelled,
                         |b, u| apply_access(b, u),
                         |a, b| redirect_allowed(a, b),
-                    ) {
+                    );
+                    let final_attempt = match first_attempt {
+                        Ok(Some(r))
+                            if cached_direct_url.is_some()
+                                && matches!(
+                                    r.status(),
+                                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                                ) =>
+                        {
+                            if let Some(stale_url) = cached_direct_url.as_ref() {
+                                let mut guard =
+                                    direct_range_url.write().unwrap_or_else(|e| e.into_inner());
+                                if guard.as_ref() == Some(stale_url) {
+                                    *guard = None;
+                                }
+                            }
+                            drop(r);
+                            let fallback = self.send_with_range_header(
+                                &self.active_streaming_client(),
+                                initial_url,
+                                Some(&range_header),
+                                if_range,
+                                cancelled,
+                                |b, u| apply_access(b, u),
+                                |a, b| redirect_allowed(a, b),
+                            );
+                            if let Ok(Some(ref refreshed_resp)) = fallback {
+                                if refreshed_resp.status() == StatusCode::PARTIAL_CONTENT
+                                    && refreshed_resp.url() != initial_url
+                                    && redirect_allowed(initial_url, refreshed_resp.url())
+                                {
+                                    let mut guard =
+                                        direct_range_url.write().unwrap_or_else(|e| e.into_inner());
+                                    *guard = Some(refreshed_resp.url().clone());
+                                }
+                            }
+                            fallback
+                        }
+                        other => other,
+                    };
+                    let resp = match final_attempt {
                         Ok(Some(resp)) => resp,
                         Ok(None) => {
                             pool.release_segment(seg_id, worker_id, false);
@@ -11043,6 +11488,828 @@ mod tests {
             "stall watchdog must emit ThroughputStalled update before reconnecting"
         );
         let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn parse_http_range_for_test(raw: &str, total: usize) -> Option<(usize, usize)> {
+        let spec = raw.strip_prefix("bytes=")?.trim();
+        let (start_s, end_s) = spec.split_once('-')?;
+        let start: usize = start_s.parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end_inclusive = if end_s.is_empty() {
+            total - 1
+        } else {
+            end_s.parse::<usize>().ok()?.min(total - 1)
+        };
+        (start <= end_inclusive).then_some((start, end_inclusive))
+    }
+
+    #[test]
+    fn burst_202_to_307_s3_runs_multisegment_despite_cmr_size_mismatch_and_reuses_direct_s3_url() {
+        use super::ProxyPolicy;
+        use crate::CredentialMaterial;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let s3_total: usize = 18 * 1024 * 1024;
+        let mut payload = vec![0_u8; s3_total];
+        payload[..8].copy_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        for (i, b) in payload[16..].iter_mut().enumerate() {
+            *b = ((i * 37 + 11) % 251) as u8;
+        }
+        let expected_payload = payload.clone();
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").expect("bind s3");
+        s3_listener.set_nonblocking(true).expect("nonblocking s3");
+        let s3_addr = s3_listener.local_addr().expect("s3 addr");
+        let s3_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let s3_leaked_auth = Arc::new(AtomicBool::new(false));
+        let s3_stop = Arc::new(AtomicBool::new(false));
+
+        let s3_ranges_srv = Arc::clone(&s3_ranges);
+        let s3_leaked_srv = Arc::clone(&s3_leaked_auth);
+        let s3_stop_srv = Arc::clone(&s3_stop);
+        let s3_server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !s3_stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match s3_listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let payload_clone = payload.clone();
+                let ranges_clone = Arc::clone(&s3_ranges_srv);
+                let leaked_clone = Arc::clone(&s3_leaked_srv);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut raw_headers = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        raw_headers.push(line);
+                    }
+                    if raw_headers.is_empty() {
+                        return;
+                    }
+                    let mut range_val: Option<String> = None;
+                    for h in &raw_headers {
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("authorization:") || lower.starts_with("cookie:") {
+                            leaked_clone.store(true, Ordering::Release);
+                        }
+                        if let Some(rest) = lower.strip_prefix("range:") {
+                            range_val = Some(rest.trim().to_owned());
+                        }
+                    }
+                    let mut out = reader.into_inner();
+                    if let Some(r) = range_val {
+                        ranges_clone.lock().unwrap().push(r.clone());
+                        if let Some((start, end_inc)) =
+                            parse_http_range_for_test(&r, payload_clone.len())
+                        {
+                            let slice = &payload_clone[start..=end_inc];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"burst-s3-etag-v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end_inc}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_clone.len(),
+                                slice.len()
+                            );
+                            let _ = out.write_all(hdr.as_bytes());
+                            let _ = out.write_all(slice);
+                            let _ = out.flush();
+                            return;
+                        }
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"burst-s3-etag-v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_clone.len()
+                    );
+                    let _ = out.write_all(hdr.as_bytes());
+                    let _ = out.write_all(&payload_clone);
+                    let _ = out.flush();
+                });
+            }
+        });
+
+        let asf_listener = TcpListener::bind("127.0.0.1:0").expect("bind asf");
+        asf_listener.set_nonblocking(true).expect("nonblocking asf");
+        let asf_addr = asf_listener.local_addr().expect("asf addr");
+        let asf_hits = Arc::new(AtomicUsize::new(0));
+        let asf_saw_bearer = Arc::new(AtomicBool::new(false));
+        let asf_saw_cookie = Arc::new(AtomicBool::new(false));
+        let asf_stop = Arc::new(AtomicBool::new(false));
+        let s3_presigned_url = format!(
+            "http://{s3_addr}/0.tiff?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef"
+        );
+
+        let asf_hits_srv = Arc::clone(&asf_hits);
+        let asf_bearer_srv = Arc::clone(&asf_saw_bearer);
+        let asf_cookie_srv = Arc::clone(&asf_saw_cookie);
+        let asf_stop_srv = Arc::clone(&asf_stop);
+        let asf_server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !asf_stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match asf_listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream);
+                let mut raw_headers = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    raw_headers.push(line);
+                }
+                if raw_headers.is_empty() {
+                    continue;
+                }
+                for h in &raw_headers {
+                    let lower = h.to_ascii_lowercase();
+                    if lower.contains("authorization: bearer fixture-earthdata-token") {
+                        asf_bearer_srv.store(true, Ordering::Release);
+                    }
+                    if lower.contains("cookie: asf-urs=fixture-session") {
+                        asf_cookie_srv.store(true, Ordering::Release);
+                    }
+                }
+                let hit = asf_hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                let mut out = reader.into_inner();
+                if hit == 1 {
+                    let _ = out.write_all(
+                        b"HTTP/1.1 202 Accepted\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {s3_presigned_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = out.write_all(resp.as_bytes());
+                }
+                let _ = out.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "insar-burst-s3-seg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let destination = dir.join("0.tiff");
+        let asf_origin = Url::parse(&format!("http://{asf_addr}/")).expect("asf origin");
+        let asf_url = format!("http://{asf_addr}/0.tiff");
+        let cmr_advisory_size = (s3_total as u64) - 1_234_567;
+
+        let options = TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(20),
+            timeout: Duration::from_secs(5),
+            chunk_size: 256 * 1024,
+            max_accepted_polls: 8,
+            accepted_poll_timeout: Duration::from_secs(10),
+        };
+        let transfer = HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct)
+            .expect("http transfer")
+            .with_per_file_segments(4)
+            .with_segment_threshold_bytes(16 * 1024 * 1024);
+        transfer
+            .cookie_jar
+            .add_cookie_str("asf-urs=fixture-session; Path=/", &asf_origin);
+
+        let request = TransferRequest::new(
+            "task-burst-seg",
+            "item-burst-seg",
+            &asf_url,
+            destination.clone(),
+            Some(cmr_advisory_size),
+        )
+        .expect("transfer request");
+        let mut asset = ResolvedAsset::new(&asf_url, ResolvedMethod::Get)
+            .expect("resolved asset")
+            .with_asset_role(AssetRole::Primary)
+            .with_host_policy(
+                crate::asset_resolver::ResolvedHostPolicy::EarthdataBurstLoopbackFixture,
+            )
+            .with_expected_size(Some(cmr_advisory_size))
+            .with_remote_response_size_authority();
+        CredentialMaterial::bearer("fixture-earthdata-token")
+            .expect("bearer material")
+            .apply_to(&mut asset)
+            .expect("apply bearer");
+        let mut session = transfer.resolved_session();
+
+        let outcome = transfer.download_resolved(
+            &request,
+            &asset,
+            AuthRefreshPolicyId::EarthdataBurstSessionV1,
+            &mut session,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        );
+
+        asf_stop.store(true, Ordering::Release);
+        s3_stop.store(true, Ordering::Release);
+        let _ = asf_server.join();
+        let _ = s3_server.join();
+
+        match outcome {
+            ResolvedTransferResult::Finished(res) => {
+                assert_eq!(
+                    res.outcome,
+                    DownloadOutcome::Completed,
+                    "failure={:?}",
+                    res.failure
+                );
+                assert_eq!(res.bytes_written, s3_total as u64);
+            }
+            other => panic!("expected Finished Completed, got {other:?}"),
+        }
+
+        let written = fs::read(&destination).expect("read completed tiff");
+        assert_eq!(written.len(), expected_payload.len());
+        assert_eq!(written, expected_payload);
+        assert_eq!(
+            transfer.segmented_transfers_count(),
+            1,
+            "Burst asset >16 MiB must transfer via multi-segment Range despite CMR advisory size mismatch"
+        );
+        assert!(
+            asf_saw_bearer.load(Ordering::Acquire) && asf_saw_cookie.load(Ordering::Acquire),
+            "ASF Burst endpoint must receive Earthdata credentials before S3 redirect"
+        );
+        assert!(
+            !s3_leaked_auth.load(Ordering::Acquire),
+            "Earthdata Bearer token and asf-urs cookie must never leak to presigned S3 host"
+        );
+        assert_eq!(
+            asf_hits.load(Ordering::Acquire),
+            2,
+            "ASF Burst endpoint should only be hit for 202 + initial 307 probe; segment workers must reuse direct S3 presigned URL"
+        );
+        let recorded_ranges = s3_ranges.lock().unwrap().clone();
+        assert_eq!(
+            recorded_ranges.first().map(String::as_str),
+            Some("bytes=0-0"),
+            "remote-authoritative Burst probe must start with bytes=0-0 to discover authoritative S3 total: {recorded_ranges:?}"
+        );
+        assert!(
+            recorded_ranges.len() >= 5,
+            "expected 1 single-byte probe + >=4 segment Range requests on S3, got {recorded_ranges:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prewarm_burst_redirect_classification_distinguishes_urs_oauth_from_object_storage() {
+        use super::{BurstPrewarmOutcome, StatusCode};
+        let asf_target = Url::parse("https://sentinel1-burst.asf.alaska.edu/0.tiff").unwrap();
+        let s3_signed = "https://extractor-main-extractorstagingbucket-efrxkhdd3zlp.s3.amazonaws.com/S1_301495_IW3_20141003T054235_VV_D5C8-BURST/0.tiff?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAFIXTURE%2F20260826%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20260826T120000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FIXTURE&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::FOUND,
+                Some(super::EARTHDATA_SESSION_ENDPOINT),
+            ),
+            BurstPrewarmOutcome::AuthRequired
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::FOUND,
+                Some(super::EARTHDATA_SESSION_COOKIE_SCOPE),
+            ),
+            BurstPrewarmOutcome::AuthRequired
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::FOUND,
+                Some("/oauth/authorize?splash=false"),
+            ),
+            BurstPrewarmOutcome::AuthRequired
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::TEMPORARY_REDIRECT,
+                Some(s3_signed),
+            ),
+            BurstPrewarmOutcome::AlreadyWarm
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::FOUND,
+                Some("https://10.0.0.1/internal"),
+            ),
+            BurstPrewarmOutcome::Skipped(302)
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(
+                &asf_target,
+                StatusCode::FOUND,
+                Some("https://metadata.google.internal/computeMetadata"),
+            ),
+            BurstPrewarmOutcome::Skipped(302)
+        );
+        assert_eq!(
+            super::classify_burst_prewarm_redirect(&asf_target, StatusCode::FOUND, None),
+            BurstPrewarmOutcome::Skipped(302)
+        );
+    }
+
+    #[test]
+    fn prewarm_burst_refuses_to_send_credentials_to_non_whitelisted_host_policy_url() {
+        use super::{BurstPrewarmOutcome, ProxyPolicy, TransferAuth};
+        let options = TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_millis(500),
+            chunk_size: 64 * 1024,
+            max_accepted_polls: 2,
+            accepted_poll_timeout: Duration::from_secs(1),
+        };
+        let transfer = HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct)
+            .expect("http transfer");
+        let bearer = TransferAuth::bearer("fixture-secret-token").expect("bearer");
+        let basic = TransferAuth::basic("fixture-user", "fixture-pass").expect("basic");
+
+        // Non-whitelisted domain with EarthdataAsfV1 host policy.
+        let untrusted_asset = ResolvedAsset::new(
+            "https://metadata.google.internal/computeMetadata",
+            ResolvedMethod::Get,
+        )
+        .expect("asset")
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1);
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&untrusted_asset, Some(&bearer), &|| false)
+                .expect("prewarm outcome"),
+            BurstPrewarmOutcome::Skipped(0)
+        );
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&untrusted_asset, Some(&basic), &|| false)
+                .expect("prewarm outcome"),
+            BurstPrewarmOutcome::Skipped(0)
+        );
+
+        // S3 distribution domain is also not an authenticated request host under EarthdataAsfV1.
+        let s3_asset = ResolvedAsset::new(
+            "https://extractor-main-extractorstagingbucket-efrxkhdd3zlp.s3.amazonaws.com/S1_301495_IW3_20141003T054235_VV_D5C8-BURST/0.tiff?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAFIXTURE%2F20260826%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20260826T120000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Security-Token=FIXTURE&X-Amz-Signature=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ResolvedMethod::Get,
+        )
+        .expect("s3 asset")
+        .with_host_policy(crate::asset_resolver::ResolvedHostPolicy::EarthdataAsfV1);
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&s3_asset, Some(&bearer), &|| false)
+                .expect("prewarm outcome"),
+            BurstPrewarmOutcome::Skipped(0)
+        );
+    }
+
+    #[test]
+    fn prewarm_burst_basic_auth_establishes_session_and_rejects_urs_302_as_auth_required() {
+        use super::{BurstPrewarmOutcome, ProxyPolicy, TransferAuth};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let token_should_succeed = Arc::new(AtomicBool::new(false));
+        let burst_redirect_to_urs = Arc::new(AtomicBool::new(true));
+        let burst_saw_cookie = Arc::new(AtomicBool::new(false));
+        let burst_leaked_basic = Arc::new(AtomicBool::new(false));
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let token_ok_srv = Arc::clone(&token_should_succeed);
+        let redirect_urs_srv = Arc::clone(&burst_redirect_to_urs);
+        let saw_cookie_srv = Arc::clone(&burst_saw_cookie);
+        let leaked_basic_srv = Arc::clone(&burst_leaked_basic);
+        let token_hits_srv = Arc::clone(&token_hits);
+        let stop_srv = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    lines.push(line);
+                }
+                if lines.is_empty() {
+                    continue;
+                }
+                let req_line = lines[0].clone();
+                let mut out = reader.into_inner();
+                if req_line.starts_with("POST /token ") {
+                    token_hits_srv.fetch_add(1, Ordering::AcqRel);
+                    if token_ok_srv.load(Ordering::Acquire) {
+                        let body = br#"{"access_token":"fixture-edl-token"}"#;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = out.write_all(hdr.as_bytes());
+                        let _ = out.write_all(body);
+                    } else {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                } else if req_line.starts_with("GET /authorize ") {
+                    let _ = out.write_all(
+                        b"HTTP/1.1 200 OK\r\nSet-Cookie: asf-urs=fixture-session; Path=/; HttpOnly\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if req_line.starts_with("GET /burst.tiff ") {
+                    for h in &lines[1..] {
+                        let lower = h.to_ascii_lowercase();
+                        if lower.contains("cookie: asf-urs=fixture-session") {
+                            saw_cookie_srv.store(true, Ordering::Release);
+                        }
+                        if lower.starts_with("authorization: basic") {
+                            leaked_basic_srv.store(true, Ordering::Release);
+                        }
+                    }
+                    if redirect_urs_srv.load(Ordering::Acquire) {
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            super::EARTHDATA_SESSION_ENDPOINT
+                        );
+                        let _ = out.write_all(hdr.as_bytes());
+                    } else {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = out.flush();
+            }
+        });
+
+        let options = TransferOptions {
+            max_attempts: 1,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(3),
+            chunk_size: 64 * 1024,
+            max_accepted_polls: 2,
+            accepted_poll_timeout: Duration::from_secs(2),
+        };
+        let mut transfer = HttpTransfer::new_with_proxy_policy(options, ProxyPolicy::Direct)
+            .expect("http transfer");
+        transfer
+            .set_resolved_earthdata_session_endpoints_for_test(
+                &format!("http://{addr}/token"),
+                &format!("http://{addr}/authorize"),
+                &format!("http://{addr}/"),
+            )
+            .expect("set test endpoints");
+        let basic = TransferAuth::basic("fixture-user", "fixture-pass").expect("basic");
+        let burst_asset =
+            ResolvedAsset::new(&format!("http://{addr}/burst.tiff"), ResolvedMethod::Get)
+                .expect("burst asset")
+                .with_host_policy(
+                    crate::asset_resolver::ResolvedHostPolicy::EarthdataBurstLoopbackFixture,
+                );
+
+        // 1. When Basic session establishment fails (401 on /token), prewarm returns AuthRequired.
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&burst_asset, Some(&basic), &|| false)
+                .expect("failed session prewarm"),
+            BurstPrewarmOutcome::AuthRequired
+        );
+
+        // 2. Allow session establishment, but Burst endpoint responds 302 -> URS OAuth login:
+        // must return AuthRequired (NOT AlreadyWarm), carry asf-urs cookie, and never leak Basic auth.
+        token_should_succeed.store(true, Ordering::Release);
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&burst_asset, Some(&basic), &|| false)
+                .expect("urs 302 prewarm"),
+            BurstPrewarmOutcome::AuthRequired
+        );
+        assert!(burst_saw_cookie.load(Ordering::Acquire));
+        assert!(!burst_leaked_basic.load(Ordering::Acquire));
+
+        // 3. Subsequent prewarm reuses established asf-urs cookie without hitting /token again and triggers 202.
+        let hits_before = token_hits.load(Ordering::Acquire);
+        burst_redirect_to_urs.store(false, Ordering::Release);
+        assert_eq!(
+            transfer
+                .prewarm_burst_extraction_once(&burst_asset, Some(&basic), &|| false)
+                .expect("202 prewarm"),
+            BurstPrewarmOutcome::ExtractionTriggered {
+                retry_after: Some(Duration::from_secs(1)),
+            }
+        );
+        assert_eq!(token_hits.load(Ordering::Acquire), hits_before);
+        assert!(!burst_leaked_basic.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn segmented_direct_range_url_clears_and_refreshes_across_workers_after_403_expiry() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Condvar;
+
+        let total_size: usize = 32 * 1024;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i * 19 + 7) % 251) as u8)
+            .collect();
+        let expected_payload = payload.clone();
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").expect("bind s3");
+        s3_listener.set_nonblocking(true).expect("nonblocking s3");
+        let s3_addr = s3_listener.local_addr().expect("s3 addr");
+
+        let v1_expired_403_hits = Arc::new(AtomicUsize::new(0));
+        let v2_206_hits = Arc::new(AtomicUsize::new(0));
+        let v2_ready_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let s3_stop = Arc::new(AtomicBool::new(false));
+
+        let v1_403_srv = Arc::clone(&v1_expired_403_hits);
+        let v2_206_srv = Arc::clone(&v2_206_hits);
+        let v2_ready_srv = Arc::clone(&v2_ready_pair);
+        let s3_stop_srv = Arc::clone(&s3_stop);
+        let s3_server = thread::spawn(move || {
+            let v1_probe_served = Arc::new(AtomicBool::new(false));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !s3_stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match s3_listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let payload_clone = payload.clone();
+                let v1_probe_clone = Arc::clone(&v1_probe_served);
+                let v1_403_clone = Arc::clone(&v1_403_srv);
+                let v2_206_clone = Arc::clone(&v2_206_srv);
+                let v2_ready_clone = Arc::clone(&v2_ready_srv);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut lines = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        lines.push(line);
+                    }
+                    if lines.is_empty() {
+                        return;
+                    }
+                    let req_line = &lines[0];
+                    let is_v1 = req_line.contains("sig=v1");
+                    let is_v2 = req_line.contains("sig=v2");
+                    let mut range_val = None;
+                    for h in &lines[1..] {
+                        let lower = h.to_ascii_lowercase();
+                        if let Some(rest) = lower.strip_prefix("range:") {
+                            range_val = Some(rest.trim().to_owned());
+                        }
+                    }
+                    let mut out = reader.into_inner();
+                    if is_v1 {
+                        if !v1_probe_clone.swap(true, Ordering::AcqRel) {
+                            let (start, end_inc) = range_val
+                                .as_deref()
+                                .and_then(|r| parse_http_range_for_test(r, payload_clone.len()))
+                                .expect("v1 probe range");
+                            let slice = &payload_clone[start..=end_inc];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nETag: \"s3-rotate-etag\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end_inc}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload_clone.len(),
+                                slice.len()
+                            );
+                            let _ = out.write_all(hdr.as_bytes());
+                            let head_len = slice.len().saturating_sub(1);
+                            let _ = out.write_all(&slice[..head_len]);
+                            let _ = out.flush();
+                            let (lock, cv) = &*v2_ready_clone;
+                            let mut guard = lock.lock().unwrap();
+                            let wait_deadline = Instant::now() + Duration::from_secs(3);
+                            while !*guard && Instant::now() < wait_deadline {
+                                let (next_guard, _) =
+                                    cv.wait_timeout(guard, Duration::from_millis(20)).unwrap();
+                                guard = next_guard;
+                            }
+                            drop(guard);
+                            let _ = out.write_all(&slice[head_len..]);
+                            let _ = out.flush();
+                        } else {
+                            v1_403_clone.fetch_add(1, Ordering::AcqRel);
+                            let _ = out.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                            let _ = out.flush();
+                        }
+                    } else if is_v2 {
+                        let hit_idx = v2_206_clone.fetch_add(1, Ordering::AcqRel) + 1;
+                        let (start, end_inc) = range_val
+                            .as_deref()
+                            .and_then(|r| parse_http_range_for_test(r, payload_clone.len()))
+                            .expect("v2 range");
+                        let slice = &payload_clone[start..=end_inc];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"s3-rotate-etag\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end_inc}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_clone.len(),
+                            slice.len()
+                        );
+                        let _ = out.write_all(hdr.as_bytes());
+                        if hit_idx == 1 {
+                            let first_chunk = 4096.min(slice.len());
+                            let _ = out.write_all(&slice[..first_chunk]);
+                            let _ = out.flush();
+                            thread::sleep(Duration::from_millis(15));
+                            {
+                                let (lock, cv) = &*v2_ready_clone;
+                                let mut guard = lock.lock().unwrap();
+                                *guard = true;
+                                cv.notify_all();
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                            let _ = out.write_all(&slice[first_chunk..]);
+                            let _ = out.flush();
+                        } else {
+                            let _ = out.write_all(slice);
+                            let _ = out.flush();
+                        }
+                    }
+                });
+            }
+        });
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").expect("bind origin");
+        origin_listener
+            .set_nonblocking(true)
+            .expect("nonblocking origin");
+        let origin_addr = origin_listener.local_addr().expect("origin addr");
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let origin_stop = Arc::new(AtomicBool::new(false));
+
+        let origin_hits_srv = Arc::clone(&origin_hits);
+        let origin_stop_srv = Arc::clone(&origin_stop);
+        let origin_server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !origin_stop_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                let stream = match origin_listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let hit = origin_hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                let sig = if hit == 1 { "v1" } else { "v2" };
+                let loc = format!("http://{s3_addr}/0.tiff?X-Amz-Signature=deadbeef&sig={sig}");
+                let mut out = reader.into_inner();
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = out.write_all(resp.as_bytes());
+                let _ = out.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "insar-s3-rotate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("temp dir");
+        let destination = dir.join("rotated.bin");
+        let origin_url = format!("http://{origin_addr}/rotated.bin");
+
+        let options = TransferOptions {
+            max_attempts: 2,
+            backoff: Duration::from_millis(10),
+            timeout: Duration::from_secs(5),
+            chunk_size: 2048,
+            max_accepted_polls: 4,
+            accepted_poll_timeout: Duration::from_secs(5),
+        };
+        let transfer = HttpTransfer::new_with_proxy_policy(options, super::ProxyPolicy::Direct)
+            .expect("http transfer")
+            .with_per_file_segments(2)
+            .with_segment_threshold_bytes(4096)
+            .with_min_split_chunk_bytes(2048);
+        let request = TransferRequest::new(
+            "task-rotate",
+            "item-rotate",
+            &origin_url,
+            destination.clone(),
+            Some(total_size as u64),
+        )
+        .expect("request");
+        let asset = ResolvedAsset::new(&origin_url, ResolvedMethod::Get)
+            .expect("asset")
+            .with_host_policy(
+                crate::asset_resolver::ResolvedHostPolicy::EarthdataBurstLoopbackFixture,
+            )
+            .with_expected_size(Some(total_size as u64));
+        let mut session = transfer.resolved_session();
+
+        let result = transfer.download_resolved(
+            &request,
+            &asset,
+            AuthRefreshPolicyId::EarthdataStandardV1,
+            &mut session,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        );
+
+        origin_stop.store(true, Ordering::Release);
+        s3_stop.store(true, Ordering::Release);
+        let _ = origin_server.join();
+        let _ = s3_server.join();
+
+        match result {
+            ResolvedTransferResult::Finished(res) => {
+                assert_eq!(
+                    res.outcome,
+                    DownloadOutcome::Completed,
+                    "failure={:?}",
+                    res.failure
+                );
+                assert_eq!(res.bytes_written, total_size as u64);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&destination).expect("read output"),
+            expected_payload
+        );
+        assert_eq!(
+            v1_expired_403_hits.load(Ordering::Acquire),
+            1,
+            "expired v1 direct_range_url must be cleared after first 403 so subsequent split segments do not hit 403 again"
+        );
+        assert_eq!(
+            origin_hits.load(Ordering::Acquire),
+            2,
+            "origin should only be hit twice (initial probe -> v1, single 403 fallback -> v2); subsequent split segment must reuse refreshed v2"
+        );
+        assert!(
+            v2_206_hits.load(Ordering::Acquire) >= 2,
+            "refreshed v2 direct_range_url must serve both the fallback segment and the dynamically split tail segment"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
