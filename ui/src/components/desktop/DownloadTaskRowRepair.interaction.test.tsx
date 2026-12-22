@@ -2060,3 +2060,129 @@ test("DownloadTaskRow anti-flash scene cache: uncached initial expand shows ligh
     assert.ok(isolatedView.queryByText("暂无分景明细") !== null);
   });
 });
+
+test("DownloadTaskRow renders real total size instead of 总量未知 for running multi-scene ASF SLC-BURST tasks with unmeasured XML sidecars, while NISAR pre-plan subset keeps planning copy", () => {
+  const burstTask: ApplicationTask = {
+    task_id: "burst-612-live-card",
+    revision: 2,
+    category: "scene_download",
+    name: "Sentinel-1 · Burst L1 · 612 景",
+    provider: "ASF",
+    source_provider_id: "asf.catalog",
+    dataset: "SLC-BURST",
+    status: "running",
+    done_bytes: 949_591_244, // 905.6 MB
+    total_bytes: null,
+    source_total_bytes: 87_617_332_838, // 81.6 GB
+    bytes_per_second: 52_428_800,
+    speed_formatted: "50.0 MB/s",
+    items_count: 1224,
+    items_unit: "files",
+    completed_items_count: 12,
+    scene_items: [
+      {
+        item_id: "ASF::SLC-BURST::S1_001::ASSET::tiff",
+        scene_id: "S1_001_IW2_VV.tiff",
+        status: "completed",
+        done_bytes: 158_230_118,
+        total_bytes: 158_230_118,
+        source_total_bytes: 158_230_118,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_001::ASSET::xml",
+        scene_id: "S1_001_IW2_VV.xml",
+        status: "queued",
+        done_bytes: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_002::ASSET::tiff",
+        scene_id: "S1_002_IW2_VV.tiff",
+        status: "running",
+        done_bytes: 75_000_000,
+        total_bytes: 158_230_118,
+        source_total_bytes: 158_230_118,
+        is_burst_asset: true,
+      },
+      {
+        item_id: "ASF::SLC-BURST::S1_002::ASSET::xml",
+        scene_id: "S1_002_IW2_VV.xml",
+        status: "queued",
+        done_bytes: 0,
+        total_bytes: null,
+        source_total_bytes: null,
+        is_burst_asset: true,
+      },
+    ],
+    card_summary: {
+      schema_version: 1,
+      is_burst_task: true,
+      burst_logical_count: 612,
+      burst_completed_count: 6,
+      single_scene_name: null,
+      nisar_band: null,
+      nisar_product_types: { values: [], total_unique_count: 0 },
+      nisar_polarizations: { values: [], total_unique_count: 0 },
+      nisar_frequencies: { values: [], total_unique_count: 0 },
+      nisar_orbit_pass: null,
+      nisar_track_frame: null,
+      nisar_is_subset: false,
+      subset_mode: null,
+      subset_bbox: null,
+      stitch_mode: null,
+      stitch_outcome: null,
+      dem_output_datum: null,
+      dem_output_format: null,
+    },
+  };
+
+  const burstView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={burstTask} />
+    </I18nProvider>,
+  );
+  const burstCardText = burstView.container.textContent ?? "";
+  assert.equal(
+    burstCardText.includes("总量未知"),
+    false,
+    `Running Burst card must not render 总量未知: ${burstCardText}`,
+  );
+  assert.ok(
+    burstCardText.includes("905.6 MB / 81.6 GB"),
+    `Expected running Burst card to render 905.6 MB / 81.6 GB, got: ${burstCardText}`,
+  );
+  burstView.unmount();
+
+  const nisarPrePlanTask: ApplicationTask = {
+    task_id: "nisar-subset-preplan-card",
+    revision: 1,
+    category: "scene_download",
+    name: "NISAR L-SAR GCOV 在线裁剪",
+    provider: "ASF",
+    source_provider_id: "asf.nisar",
+    task_type: "nisar_subset",
+    dataset: "nisar_hdf5_subset",
+    status: "running",
+    done_bytes: 0,
+    total_bytes: null,
+    source_total_bytes: 37_961_198_973,
+    items_count: 1,
+    completed_items_count: 0,
+    scene_ids: ["NISAR_L2_PR_GCOV_001_077_A_012_2005_DHDH_A_20261020T010203.h5"],
+  };
+  const nisarView = render(
+    <I18nProvider>
+      <DownloadTaskRow task={nisarPrePlanTask} />
+    </I18nProvider>,
+  );
+  const nisarText = nisarView.container.textContent ?? "";
+  assert.equal(
+    nisarText.includes("35.4 GB"),
+    false,
+    `NISAR pre-plan subset card must never leak full-scene source_total_bytes: ${nisarText}`,
+  );
+  nisarView.unmount();
+});

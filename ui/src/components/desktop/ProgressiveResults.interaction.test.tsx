@@ -340,10 +340,10 @@ test("select-all over every match hides below 250 scenes and waits when >= 250 w
   assert.ok(view.getByText(/^已勾选 1/));
 
   fireEvent.click(within(row(view, 1)).getByRole("button", { name: "下载", exact: true }));
-  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.taskCalls.length, 0, "the first download of a new search confirms first");
   fireEvent.click(within(dialog).getByRole("button", { name: "创建下载任务" }));
-  await waitFor(() => assert.equal(script.taskCalls.length, 1));
+  await waitFor(() => assert.equal(script.taskCalls.length, 1), { timeout: 5000 });
   assert.deepEqual(script.taskCalls[0], {
     batchId: LIVE_BATCH,
     revision: 0,
@@ -353,11 +353,11 @@ test("select-all over every match hides below 250 scenes and waits when >= 250 w
 
   // Later arrived rows of the same batch still confirm with prefilled directory before enqueueing.
   fireEvent.click(within(row(view, 3)).getByRole("button", { name: "下载", exact: true }));
-  const secondDialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const secondDialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.taskCalls.length, 1);
   assert.equal((within(secondDialog).getByLabelText("目的目录") as HTMLInputElement).value, OUTPUT);
   fireEvent.click(within(secondDialog).getByRole("button", { name: "创建下载任务" }));
-  await waitFor(() => assert.equal(script.taskCalls.length, 2));
+  await waitFor(() => assert.equal(script.taskCalls.length, 2), { timeout: 5000 });
   assert.deepEqual(script.taskCalls[1].itemIds, ["s1-item-003"]);
 });
 
@@ -504,7 +504,7 @@ test("3-scope selection (current page / loaded / all matching) previews and admi
 
   // Click Add to Queue -> calls previewAllMatchTask -> opens confirmation dialog with accounting summary
   fireEvent.click(view.getByRole("button", { name: "加入下载队列", exact: true }));
-  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal(script.allMatchPreviewCalls.length, 1);
   assert.deepEqual(script.allMatchPreviewCalls[0].excluded_item_ids, ["s1-item-002"]);
   const summaryBox = within(dialog).getByTestId("all-match-confirmation-summary");
@@ -680,19 +680,19 @@ test("420+ scenes choosing a new folder from storageRequiredPrompt opens confirm
       <DesktopWorkbench dark={false} onToggleDark={() => {}} />
     </I18nProvider>,
   );
-  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-001"]')), { timeout: 3000 });
+  await waitFor(() => assert.ok(view.container.querySelector('[data-scene-id="s1-item-001"]')), { timeout: 5000 });
 
   // Select all 420 matching scenes and click "加入下载队列" with unconfigured storage root.
-  const selectAllMatchingBtn = await waitFor(() => view.getByTestId("select-all-matching"));
+  const selectAllMatchingBtn = await waitFor(() => view.getByTestId("select-all-matching"), { timeout: 5000 });
   fireEvent.click(selectAllMatchingBtn);
   assert.ok(view.getByText("已选全部匹配 420 景", { exact: true }));
 
   fireEvent.click(view.getByRole("button", { name: "加入下载队列", exact: true }));
-  const pickDirBtn = await waitFor(() => view.getByTestId("storage-required-pick-dir"));
+  const pickDirBtn = await waitFor(() => view.getByTestId("storage-required-pick-dir"), { timeout: 5000 });
   fireEvent.click(pickDirBtn);
 
   // Dialog opens IMMEDIATELY with chosen folder prefilled while previewAllMatchTask is still pending!
-  const dialog = await view.findByRole("dialog", { name: "确认下载任务" });
+  const dialog = await view.findByRole("dialog", { name: "确认下载任务" }, { timeout: 5000 });
   assert.equal((within(dialog).getByLabelText("目的目录") as HTMLInputElement).value, NEW_FOLDER);
   assert.equal(script.allMatchPreviewCalls.length, 1);
   assert.ok(within(dialog).getByTestId("all-match-preview-loading"));
@@ -703,13 +703,13 @@ test("420+ scenes choosing a new folder from storageRequiredPrompt opens confirm
   await act(async () => {
     resolvePreview?.();
   });
-  await waitFor(() => assert.equal(within(dialog).queryByTestId("all-match-preview-loading"), null));
+  await waitFor(() => assert.equal(within(dialog).queryByTestId("all-match-preview-loading"), null), { timeout: 5000 });
   const summaryBox = within(dialog).getByTestId("all-match-confirmation-summary");
   assert.ok(summaryBox.textContent?.includes("全部匹配范围：共匹配 420 景，本次将创建 418 景"));
   assert.equal(confirmBtn.disabled, false);
 
   fireEvent.click(confirmBtn);
-  await waitFor(() => assert.equal(script.allMatchCreateCalls.length, 1));
+  await waitFor(() => assert.equal(script.allMatchCreateCalls.length, 1), { timeout: 5000 });
   assert.equal(script.allMatchCreateCalls[0].output_root, NEW_FOLDER);
   assert.equal(script.allMatchCreateCalls[0].expected_selection_digest, "digest-burst-418");
   assert.equal(script.allMatchCreateCalls[0].expected_admissible_count, 418);

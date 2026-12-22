@@ -333,6 +333,8 @@ interface AccountsMonitoringRuntimeMeta {
   geeFetchedAtMs: number;
   geeInvalidated: boolean;
   geeInFlight: Promise<void> | null;
+  geeMutationEpoch: number;
+  geeForceQueued: boolean;
   startupPrewarmed: boolean;
   startupPrewarmPromise: Promise<void> | null;
 }
@@ -366,6 +368,8 @@ function createEmptyAccountsMonitoringMeta(): AccountsMonitoringRuntimeMeta {
     geeFetchedAtMs: 0,
     geeInvalidated: false,
     geeInFlight: null,
+    geeMutationEpoch: 0,
+    geeForceQueued: false,
     startupPrewarmed: false,
     startupPrewarmPromise: null,
   };
@@ -521,66 +525,106 @@ async function fetchScopedAccountStatuses(scopeAtStart: unknown, force: boolean)
   await run;
 }
 
+function bumpScopedGeeMutationEpoch(expectedScope: unknown = resolveAccountsCacheScope()): number {
+  if (resolveAccountsCacheScope() !== expectedScope) {
+    return ensureScopedMonitoringMeta().geeMutationEpoch;
+  }
+  const meta = ensureScopedMonitoringMeta();
+  meta.geeMutationEpoch += 1;
+  meta.geeInvalidated = true;
+  if (meta.geeInFlight) {
+    meta.geeForceQueued = true;
+  }
+  return meta.geeMutationEpoch;
+}
+
 async function fetchScopedGeeStatus(scopeAtStart: unknown, force: boolean): Promise<void> {
   if (resolveAccountsCacheScope() !== scopeAtStart) return;
   const meta = ensureScopedMonitoringMeta();
   if (!force && isGeeStatusFresh(meta)) return;
   if (meta.geeInFlight) {
+    if (force) {
+      meta.geeForceQueued = true;
+      meta.geeInvalidated = true;
+    }
     await meta.geeInFlight;
     return;
   }
-  const run = queryOpenGeodata({ dataset: "gee_account_status" })
-    .then(async (res: any) => {
-      if (resolveAccountsCacheScope() !== scopeAtStart) return;
-      if (!res || !res.ok) return;
-      const isCfg = Boolean(res.configured ?? res.gee_ready);
-      const current = ensureScopedAccountsCache();
-      const nextPassive = { ...current.passiveAuthFailed };
-      if (!isCfg) {
-        delete nextPassive.gee;
-      }
-      const scopedMeta = ensureScopedMonitoringMeta();
-      scopedMeta.geeFetchedAtMs = Date.now();
-      scopedMeta.geeInvalidated = false;
-      updateAccountsSettingsCache(
-        {
-          geeConfigured: isCfg,
-          geeSecretMasked: isCfg ? true : current.geeSecretMasked,
-          geeProjectId:
-            res.project_id !== undefined && res.project_id !== null && String(res.project_id).length > 0
-              ? String(res.project_id)
-              : isCfg
-                ? current.geeProjectId
-                : "",
-          geeAuthMode:
-            res.auth_mode === "oauth_token" || res.auth_mode === "service_account"
-              ? res.auth_mode
-              : current.geeAuthMode,
-          geeClientEmail: isCfg && res.client_email ? String(res.client_email) : null,
-          passiveAuthFailed: nextPassive,
-          ...(!isCfg ? { geeQuota: null } : {}),
-        },
-        scopeAtStart,
-      );
-      if (isCfg) {
+  const run = (async () => {
+    try {
+      while (resolveAccountsCacheScope() === scopeAtStart) {
+        const loopMeta = ensureScopedMonitoringMeta();
+        loopMeta.geeForceQueued = false;
+        const requestEpoch = loopMeta.geeMutationEpoch;
+        let res: any = null;
         try {
-          const qs = await geeQuotaStatus(false);
-          if (resolveAccountsCacheScope() === scopeAtStart && isValidGeeQuotaSnapshot(qs)) {
-            updateAccountsSettingsCache({ geeQuota: qs }, scopeAtStart);
-          }
+          res = await queryOpenGeodata({ dataset: "gee_account_status" });
         } catch {
-          // ignore quota fetch errors during background sync
+          // ignore in browser fixture mode
+        }
+        if (resolveAccountsCacheScope() !== scopeAtStart) break;
+        const afterMeta = ensureScopedMonitoringMeta();
+        if (afterMeta.geeMutationEpoch !== requestEpoch || afterMeta.geeForceQueued) {
+          if (afterMeta.geeForceQueued) {
+            continue;
+          }
+          break;
+        }
+        if (res && res.ok) {
+          const isCfg = Boolean(res.configured ?? res.gee_ready);
+          const current = ensureScopedAccountsCache();
+          const nextPassive = { ...current.passiveAuthFailed };
+          if (!isCfg) {
+            delete nextPassive.gee;
+          }
+          afterMeta.geeFetchedAtMs = Date.now();
+          afterMeta.geeInvalidated = false;
+          updateAccountsSettingsCache(
+            {
+              geeConfigured: isCfg,
+              geeSecretMasked: isCfg ? true : current.geeSecretMasked,
+              geeProjectId:
+                res.project_id !== undefined && res.project_id !== null && String(res.project_id).length > 0
+                  ? String(res.project_id)
+                  : isCfg
+                    ? current.geeProjectId
+                    : "",
+              geeAuthMode:
+                res.auth_mode === "oauth_token" || res.auth_mode === "service_account"
+                  ? res.auth_mode
+                  : current.geeAuthMode,
+              geeClientEmail: isCfg && res.client_email ? String(res.client_email) : null,
+              passiveAuthFailed: nextPassive,
+              ...(!isCfg ? { geeQuota: null } : {}),
+            },
+            scopeAtStart,
+          );
+          if (isCfg) {
+            try {
+              const qs = await geeQuotaStatus(false);
+              if (
+                resolveAccountsCacheScope() === scopeAtStart &&
+                ensureScopedMonitoringMeta().geeMutationEpoch === requestEpoch &&
+                !ensureScopedMonitoringMeta().geeForceQueued &&
+                isValidGeeQuotaSnapshot(qs)
+              ) {
+                updateAccountsSettingsCache({ geeQuota: qs }, scopeAtStart);
+              }
+            } catch {
+              // ignore quota fetch errors during background sync
+            }
+          }
+        }
+        if (!ensureScopedMonitoringMeta().geeForceQueued) {
+          break;
         }
       }
-    })
-    .catch(() => {
-      // ignore in browser fixture mode
-    })
-    .finally(() => {
+    } finally {
       if (resolveAccountsCacheScope() === scopeAtStart) {
         ensureScopedMonitoringMeta().geeInFlight = null;
       }
-    });
+    }
+  })();
   meta.geeInFlight = run;
   await run;
 }
@@ -786,7 +830,7 @@ function ensureGlobalAccountsCacheListeners(): void {
       meta.statusesInvalidated = true;
     }
     if (!changedAccountId || changedAccountId === "gee") {
-      meta.geeInvalidated = true;
+      bumpScopedGeeMutationEpoch(accountsCacheScope);
     }
     if (!changedAccountId || changedAccountId === "gacos") {
       meta.gacosStaticHydrated = false;
@@ -891,6 +935,9 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const [geeFeedback, setGeeFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [geeQuota, setGeeQuota] = useState<GeeQuotaStatusResponse | null>(() => initialCache.geeQuota);
   const [geeRefreshingQuota, setGeeRefreshingQuota] = useState(false);
+  const geeProjectDirtyRef = useRef(false);
+  const geeAuthModeDirtyRef = useRef(false);
+  const geeSecretDirtyRef = useRef(false);
 
   const [tiandituExpanded, setTiandituExpanded] = useState(() => {
     if (typeof window === "undefined") return false;
@@ -1111,12 +1158,17 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
 
   const loadGeeQuota = useCallback(async (forceRefresh = false, manualToast = false) => {
     const scopeAtStart = resolveAccountsCacheScope();
+    const requestEpoch = ensureScopedMonitoringMeta().geeMutationEpoch;
     if (forceRefresh) {
       setGeeRefreshingQuota(true);
     }
     try {
       const qs = await geeQuotaStatus(forceRefresh);
-      if (isValidGeeQuotaSnapshot(qs)) {
+      if (
+        resolveAccountsCacheScope() === scopeAtStart &&
+        ensureScopedMonitoringMeta().geeMutationEpoch === requestEpoch &&
+        isValidGeeQuotaSnapshot(qs)
+      ) {
         updateAccountsSettingsCache({ geeQuota: qs }, scopeAtStart);
         if (accountsMountedRef.current) {
           setGeeQuota(qs);
@@ -1137,18 +1189,28 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
     }
   }, [t]);
 
-  const syncMountedFromScopedCache = useCallback((expectedScope: unknown) => {
+  const syncMountedStatusesFromScopedCache = useCallback((expectedScope: unknown) => {
     if (!accountsMountedRef.current || resolveAccountsCacheScope() !== expectedScope) return;
     const snap = getAccountsSettingsTabCacheSnapshot();
     setWired(snap.wired);
     setStatuses(snap.statuses);
     setPassiveAuthFailed(snap.passiveAuthFailed);
+  }, []);
+
+  const syncMountedGeeFromScopedCache = useCallback((expectedScope: unknown) => {
+    if (!accountsMountedRef.current || resolveAccountsCacheScope() !== expectedScope) return;
+    const snap = getAccountsSettingsTabCacheSnapshot();
+    setPassiveAuthFailed(snap.passiveAuthFailed);
     setGeeConfigured(snap.geeConfigured);
-    setGeeSecretMasked((prev) => (snap.geeConfigured ? true : prev));
-    if (snap.geeProjectId || !snap.geeConfigured) {
+    if (!geeSecretDirtyRef.current) {
+      setGeeSecretMasked((prev) => (snap.geeConfigured ? true : prev));
+    }
+    if (!geeProjectDirtyRef.current && (snap.geeProjectId || !snap.geeConfigured)) {
       setGeeProjectId(snap.geeProjectId);
     }
-    setGeeAuthMode(snap.geeAuthMode);
+    if (!geeAuthModeDirtyRef.current) {
+      setGeeAuthMode(snap.geeAuthMode);
+    }
     setGeeClientEmail(snap.geeClientEmail);
     setGeeQuota(snap.geeConfigured ? snap.geeQuota : null);
   }, []);
@@ -1156,14 +1218,14 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
   const loadGeeStatus = useCallback(async (force = true) => {
     const scopeAtStart = resolveAccountsCacheScope();
     await fetchScopedGeeStatus(scopeAtStart, force);
-    syncMountedFromScopedCache(scopeAtStart);
-  }, [syncMountedFromScopedCache]);
+    syncMountedGeeFromScopedCache(scopeAtStart);
+  }, [syncMountedGeeFromScopedCache]);
 
   const loadStatuses = useCallback(async (force = true) => {
     const scopeAtStart = resolveAccountsCacheScope();
     await fetchScopedAccountStatuses(scopeAtStart, force);
-    syncMountedFromScopedCache(scopeAtStart);
-  }, [syncMountedFromScopedCache]);
+    syncMountedStatusesFromScopedCache(scopeAtStart);
+  }, [syncMountedStatusesFromScopedCache]);
 
   const otgAutoSave = useAutoSaveDraft({
     draftKey: otgKey,
@@ -1994,7 +2056,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                       type="text"
                       placeholder={t("accounts.gee.projectIdPlaceholder")}
                       value={geeProjectId}
-                      onChange={(e) => setGeeProjectId(e.currentTarget.value)}
+                      onChange={(e) => {
+                        geeProjectDirtyRef.current = true;
+                        setGeeProjectId(e.currentTarget.value);
+                      }}
                       disabled={geeBusy}
                       className="eo-settings-input w-full font-sans text-[13px] disabled:opacity-50"
                     />
@@ -2009,7 +2074,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         <button
                           type="button"
                           data-testid="gee-auth-mode-sa"
-                          onClick={() => setGeeAuthMode("service_account")}
+                          onClick={() => {
+                            geeAuthModeDirtyRef.current = true;
+                            setGeeAuthMode("service_account");
+                          }}
                           className={`rounded-sp-xs px-3 py-1 text-[13px] cursor-pointer ${
                             geeAuthMode === "service_account"
                               ? "bg-sp-surface text-sp-text font-semibold shadow-xs"
@@ -2021,7 +2089,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         <button
                           type="button"
                           data-testid="gee-auth-mode-oauth"
-                          onClick={() => setGeeAuthMode("oauth_token")}
+                          onClick={() => {
+                            geeAuthModeDirtyRef.current = true;
+                            setGeeAuthMode("oauth_token");
+                          }}
                           className={`rounded-sp-xs px-3 py-1 text-[13px] cursor-pointer ${
                             geeAuthMode === "oauth_token"
                               ? "bg-sp-surface text-sp-text font-semibold shadow-xs"
@@ -2045,6 +2116,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         }
                         value={geeDisplaySecret}
                         onChange={(e) => {
+                          geeSecretDirtyRef.current = true;
                           const raw = e.currentTarget.value;
                           const nextSecret = geeSecretMasked ? raw.replaceAll("•", "") : raw;
                           if (geeSecretMasked) {
@@ -2059,6 +2131,7 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                                 (typeof parsed?.quota_project_id === "string" && parsed.quota_project_id.trim()) ||
                                 "";
                               if (inferredPid) {
+                                geeProjectDirtyRef.current = true;
                                 setGeeProjectId(inferredPid);
                               }
                             } catch {
@@ -2112,6 +2185,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                             sql: secretToSave,
                           });
                           if (res && res.ok) {
+                            bumpScopedGeeMutationEpoch();
+                            geeProjectDirtyRef.current = false;
+                            geeAuthModeDirtyRef.current = false;
+                            geeSecretDirtyRef.current = false;
                             updateAccountsSettingsCache({
                               geeConfigured: true,
                               geeSecretMasked: true,
@@ -2127,9 +2204,8 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                                   ? String(res.message || res.message_zh || t("accounts.gee.savedDefaultMsg"))
                                   : t("accounts.gee.savedDefaultMsg"),
                             });
-                            await loadGeeStatus();
-                            await loadGeeQuota(true);
                             dispatchCredentialsChangedEvent("gee");
+                            void loadGeeQuota(true);
                           } else {
                             setGeeFeedback({
                               ok: false,
@@ -2201,6 +2277,10 @@ export function AccountsSettingsTab({ cdsePanel, earthdataPanel, bhoonidhiPanel,
                         try {
                           const res: any = await queryOpenGeodata({ dataset: "gee_account_clear" });
                           if (res && res.ok) {
+                            bumpScopedGeeMutationEpoch();
+                            geeProjectDirtyRef.current = false;
+                            geeAuthModeDirtyRef.current = false;
+                            geeSecretDirtyRef.current = false;
                             updateAccountsSettingsCache({
                               geeConfigured: false,
                               geeQuota: null,

@@ -50,6 +50,7 @@ import {
   isDownloadSpeedStale,
   isNisarSubsetTaskLike,
   pauseReasonLine,
+  resolveTaskEffectiveTotalBytes,
   STALE_SPEED_IDLE_MS,
   taskCardSizeLine,
 } from "../../shell/api/taskCardLogic.ts";
@@ -435,7 +436,16 @@ export function DownloadTaskRow({
   onInstallRuntimeComponents,
 }: TaskCardProps) {
   const { t } = useI18n();
-  const eta = useTaskEta(task);
+  const initialEffectiveTotalBytes = resolveTaskEffectiveTotalBytes(
+    isSentinel1BurstTask(task) && !task.card_summary?.is_burst_task
+      ? { ...task, dataset: task.dataset || "SLC-BURST" }
+      : task,
+  );
+  const eta = useTaskEta(
+    initialEffectiveTotalBytes !== null && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+      ? { ...task, total_bytes: initialEffectiveTotalBytes }
+      : task,
+  );
   const panelId = useId();
   const [actionError, setActionError] = useState<string | null>(null);
   const [itemBusyKey, setItemBusyKey] = useState<string | null>(null);
@@ -1453,12 +1463,21 @@ export function DownloadTaskRow({
     ? formatReadableSceneId(rawSingleSceneName)
     : null;
 
+  const effectiveTotalBytes = !isNisarSubsetTask
+    ? resolveTaskEffectiveTotalBytes(
+        isBurstTask && !task.card_summary?.is_burst_task
+          ? { ...task, dataset: task.dataset || "SLC-BURST" }
+          : task,
+      )
+    : typeof task.total_bytes === "number" && task.total_bytes > 0
+      ? task.total_bytes
+      : null;
   const hasTotalBytes =
-    typeof task.total_bytes === "number" &&
-    task.total_bytes > 0 &&
+    typeof effectiveTotalBytes === "number" &&
+    effectiveTotalBytes > 0 &&
     task.bytes_reported !== false;
   const percent = hasTotalBytes
-    ? Math.min(100, Math.round((task.done_bytes / task.total_bytes!) * 100))
+    ? Math.min(100, Math.round((task.done_bytes / effectiveTotalBytes!) * 100))
     : null;
   const runningSceneItems = sceneItems?.filter((item) => item.status === "running") ?? [];
   const hasActiveSpeed =
@@ -1541,7 +1560,7 @@ export function DownloadTaskRow({
     task.status === "running" &&
     task.category !== "dem_convert" &&
     !hasActiveSpeed &&
-    ((hasTotalBytes && task.done_bytes >= task.total_bytes!) || allRunningItemsFinalizing);
+    ((hasTotalBytes && task.done_bytes >= effectiveTotalBytes!) || allRunningItemsFinalizing);
 
   const progressFillClass =
     task.status === "completed"
@@ -1639,7 +1658,9 @@ export function DownloadTaskRow({
         ? { ...task, total_bytes: task.done_bytes }
         : isNisarSubsetTask && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
           ? { ...task, source_total_bytes: null }
-          : task;
+          : !isNisarSubsetTask && effectiveTotalBytes !== null && !(typeof task.total_bytes === "number" && task.total_bytes > 0)
+            ? { ...task, total_bytes: effectiveTotalBytes }
+            : task;
     const sizeText = isPrePlanSubset
       ? taskEstimatedBytes && taskEstimatedBytes > 0
         ? t("shared.taskCard.planningSubsetWithEstimate", {

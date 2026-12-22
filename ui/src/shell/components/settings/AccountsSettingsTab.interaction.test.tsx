@@ -1361,3 +1361,230 @@ test("Platform-tier silent account monitoring: static local hydrates once, sessi
   });
   assert.equal(mount3.queryByTestId("account-passive-auth-warning-bhoonidhi"), null);
 });
+
+test("forced GEE refreshes after save/clear discard stale in-flight status responses and run a fresh post-mutation status fetch", async () => {
+  const fixture = createAccountSettingsFixture();
+  setAccountsMonitoringTtlForTests(300_000);
+
+  let backendConfigured = false;
+  let backendProjectId = "";
+  let backendAuthMode: "service_account" | "oauth_token" = "service_account";
+  let backendClientEmail: string | null = null;
+  let geeStatusCallCount = 0;
+
+  const pendingStatusResolvers: Array<() => void> = [];
+  let holdNextStatus = true;
+
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    if (req.dataset === "gee_account_status") {
+      geeStatusCallCount += 1;
+      const snapshotAtRequestStart = {
+        ok: true,
+        configured: backendConfigured,
+        gee_ready: backendConfigured,
+        has_secret: backendConfigured,
+        project_id: backendProjectId,
+        auth_mode: backendAuthMode,
+        client_email: backendClientEmail,
+      };
+      if (holdNextStatus) {
+        holdNextStatus = false;
+        await new Promise<void>((resolve) => {
+          pendingStatusResolvers.push(resolve);
+        });
+      }
+      return snapshotAtRequestStart;
+    }
+    if (req.dataset === "gee_account_save") {
+      backendConfigured = true;
+      backendProjectId = String(req.code ?? "");
+      backendAuthMode = req.keyword === "oauth_token" ? "oauth_token" : "service_account";
+      backendClientEmail =
+        backendAuthMode === "service_account"
+          ? `bot@${backendProjectId}.iam.gserviceaccount.com`
+          : null;
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        project_id: backendProjectId,
+        auth_mode: backendAuthMode,
+        client_email: backendClientEmail,
+      };
+    }
+    if (req.dataset === "gee_account_clear") {
+      backendConfigured = false;
+      backendProjectId = "";
+      backendClientEmail = null;
+      return { ok: true, configured: false };
+    }
+    if (req.dataset === "gee_quota_status") {
+      return { ok: false };
+    }
+    return { ok: true };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  // 1. Mount starts initial gee_account_status #1 (captured unconfigured snapshot) and holds it in-flight.
+  const view = render(<AccountsSettingsTab />);
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 1);
+    assert.equal(pendingStatusResolvers.length, 1);
+  });
+
+  // 2. While pre-save status #1 is still pending, user saves new GEE credentials.
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  fireEvent.click(view.getByTestId("gee-auth-mode-oauth"));
+  fireEvent.change(view.getByTestId("gee-project-id"), {
+    target: { value: "ee-post-save-winner" },
+  });
+  fireEvent.change(view.getByTestId("gee-secret-input"), {
+    target: { value: "synthetic-oauth-token-after-save" },
+  });
+  fireEvent.click(view.getByTestId("gee-account-save-btn"));
+
+  const geeCard = view.container.querySelector("#account-card-gee") as HTMLElement;
+  await waitFor(() => {
+    assert.ok(within(geeCard).getByText("已配置"));
+  });
+
+  // 3. Now let stale pre-save status #1 (configured: false) settle AFTER save completed:
+  //    stale snapshot must be discarded and a fresh post-save gee_account_status #2 must run and win.
+  await act(async () => {
+    pendingStatusResolvers.shift()?.();
+  });
+
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 2, "must issue a post-save gee_account_status request after stale in-flight settles");
+  });
+  assert.ok(within(geeCard).getByText("已配置"));
+  assert.equal((view.getByTestId("gee-project-id") as HTMLInputElement).value, "ee-post-save-winner");
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeConfigured, true);
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeProjectId, "ee-post-save-winner");
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeAuthMode, "oauth_token");
+
+  // 4. Repeat for Clear while a pre-clear status request (captured configured: true) is held in-flight!
+  holdNextStatus = true;
+  await act(async () => {
+    notifyAccountAuthInvalidated("gee");
+  });
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 3);
+    assert.equal(pendingStatusResolvers.length, 1);
+  });
+
+  fireEvent.click(view.getByTestId("gee-account-clear-btn"));
+  await waitFor(() => {
+    assert.ok(within(geeCard).getByText("未配置"));
+  });
+
+  // Stale pre-clear status #3 (configured: true) settles AFTER clear -> must not resurrect configured state;
+  // post-clear status #4 runs and confirms configured: false.
+  await act(async () => {
+    pendingStatusResolvers.shift()?.();
+  });
+  await waitFor(() => {
+    assert.equal(geeStatusCallCount, 4);
+  });
+  assert.ok(within(geeCard).getByText("未配置"));
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeConfigured, false);
+  assert.equal(getAccountsSettingsTabCacheSnapshot().geeProjectId, "");
+});
+
+test("passive auth failure or status refresh for unrelated accounts preserves in-progress GEE project ID and auth mode edits", async () => {
+  const fixture = createAccountSettingsFixture();
+  let earthdataState: "logged_in" | "credentials_missing" = "logged_in";
+  let sessionStatusesCalls = 0;
+  const savedGeeRequests: Record<string, unknown>[] = [];
+
+  (fixture.bridge.application as any).unified = {
+    accountSessionStatuses: async () => {
+      sessionStatusesCalls += 1;
+      return [
+        { provider: "cdse", state: "logged_in" },
+        { provider: "earthdata", state: earthdataState },
+        { provider: "bhoonidhi", state: "credentials_missing" },
+        { provider: "usgs_m2m", state: "credentials_missing" },
+        { provider: "mpc", state: "not_required" },
+        { provider: "opentopography", state: "credentials_missing" },
+        { provider: "gacos", state: "credentials_missing" },
+      ];
+    },
+  };
+  (fixture.bridge.application as any).openGeodataQuery = async (req: Record<string, unknown>) => {
+    if (req.dataset === "gee_account_status") {
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        has_secret: true,
+        project_id: "ee-persisted-old",
+        auth_mode: "service_account",
+        client_email: "old-sa@ee-persisted-old.iam.gserviceaccount.com",
+      };
+    }
+    if (req.dataset === "gee_account_save") {
+      savedGeeRequests.push(req);
+      return {
+        ok: true,
+        configured: true,
+        gee_ready: true,
+        project_id: req.code,
+        auth_mode: req.keyword,
+        client_email: null,
+      };
+    }
+    if (req.dataset === "gee_quota_status") {
+      return { ok: false };
+    }
+    return { ok: true };
+  };
+  registerTestDesktopShellBridge(fixture.bridge);
+
+  const view = render(<AccountsSettingsTab />);
+  const earthdataCard = view.container.querySelector("#account-card-earthdata") as HTMLElement;
+  await waitFor(() => {
+    assert.ok(within(earthdataCard).getByText("已配置"));
+  });
+
+  // Expand GEE card and verify initial persisted values hydrated.
+  fireEvent.click(view.getByTestId("gee-account-expand-btn"));
+  const projectInput = view.getByTestId("gee-project-id") as HTMLInputElement;
+  const oauthModeBtn = view.getByTestId("gee-auth-mode-oauth");
+  const secretInput = view.getByTestId("gee-secret-input") as HTMLTextAreaElement;
+  await waitFor(() => {
+    assert.equal(projectInput.value, "ee-persisted-old");
+  });
+
+  // User edits GEE Project ID, switches Auth Mode to OAuth Token, and enters a new token.
+  fireEvent.change(projectInput, { target: { value: "ee-edited-in-progress" } });
+  fireEvent.click(oauthModeBtn);
+  fireEvent.change(secretInput, { target: { value: "synthetic-oauth-draft-token-42" } });
+  assert.equal(projectInput.value, "ee-edited-in-progress");
+  assert.ok(oauthModeBtn.className.includes("font-semibold"));
+
+  // While user is mid-edit, Earthdata experiences a passive 401 auth failure -> triggers loadStatuses(true).
+  earthdataState = "credentials_missing";
+  const statusesBefore = sessionStatusesCalls;
+  await act(async () => {
+    notifyAccountAuthInvalidated("earthdata");
+  });
+  await waitFor(() => {
+    assert.equal(sessionStatusesCalls, statusesBefore + 1);
+    assert.ok(within(earthdataCard).getByText("未配置"));
+  });
+
+  // GEE dirty form edits MUST remain completely intact (not reset to ee-persisted-old / service_account).
+  assert.equal(projectInput.value, "ee-edited-in-progress");
+  assert.ok(oauthModeBtn.className.includes("font-semibold"));
+  assert.equal(secretInput.value, "synthetic-oauth-draft-token-42");
+
+  // Submitting Save sends the consistent edited project ID, auth mode, and secret.
+  fireEvent.click(view.getByTestId("gee-account-save-btn"));
+  await waitFor(() => {
+    assert.equal(savedGeeRequests.length, 1);
+  });
+  assert.equal(savedGeeRequests[0]!.code, "ee-edited-in-progress");
+  assert.equal(savedGeeRequests[0]!.keyword, "oauth_token");
+  assert.equal(savedGeeRequests[0]!.sql, "synthetic-oauth-draft-token-42");
+});
