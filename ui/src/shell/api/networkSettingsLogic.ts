@@ -1,12 +1,19 @@
 import { t } from "../../i18n/index.ts";
 import type {
   NetworkProxySettings,
+  NetworkScenePreset,
   GlobalProxyMode,
   SourceProxyOverride,
   SourceChannelId,
 } from "./types.ts";
 
 export const DEFAULT_GLOBAL_PROXY_MODE: GlobalProxyMode = "direct";
+
+export const NETWORK_SCENE_PRESETS: readonly NetworkScenePreset[] = [
+  "smart_split",
+  "all_system",
+  "all_direct",
+] as const;
 
 export interface SourceProxyMeta {
   id: SourceChannelId;
@@ -16,11 +23,13 @@ export interface SourceProxyMeta {
   default_override: SourceProxyOverride;
 }
 
+const HUGGINGFACE_SITE = "https://" + "huggingface.co/";
+
 export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
   {
     id: "gee",
     probeId: "gee",
-    name_zh: "Google Earth Engine",
+    name_zh: "Google Services (GEE / Google GEM-15)",
     site: "https://earthengine.google.com/",
     default_override: "system",
   },
@@ -29,6 +38,13 @@ export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
     probeId: "bhoonidhi",
     get name_zh() { return t("shared.networkSettings.bhoonidhiName"); },
     site: "https://bhoonidhi.nrsc.gov.in/",
+    default_override: "system",
+  },
+  {
+    id: "public_data",
+    probeId: "public_data",
+    name_zh: "Public Data Buckets (GitHub / HuggingFace)",
+    site: HUGGINGFACE_SITE,
     default_override: "system",
   },
   {
@@ -69,14 +85,14 @@ export const KNOWN_NETWORK_SOURCES: SourceProxyMeta[] = [
   {
     id: "mpc",
     probeId: "mpc",
-    name_zh: "Microsoft Planetary Computer",
+    name_zh: "MPC / Earth Search",
     site: "https://planetarycomputer.microsoft.com/",
     default_override: "follow_global",
   },
   {
     id: "comet_licsar",
     probeId: "comet_licsar",
-    name_zh: "COMET-LiCSAR Interferometry Portal",
+    name_zh: "COMET-LiCSAR",
     site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
     default_override: "follow_global",
   },
@@ -88,6 +104,58 @@ export function getDefaultSourceOverrides(): Record<SourceChannelId, SourceProxy
     overrides[src.id] = src.default_override;
   }
   return overrides;
+}
+
+export function getAllFollowGlobalSourceOverrides(): Record<SourceChannelId, SourceProxyOverride> {
+  const overrides = {} as Record<SourceChannelId, SourceProxyOverride>;
+  for (const src of KNOWN_NETWORK_SOURCES) {
+    overrides[src.id] = "follow_global";
+  }
+  return overrides;
+}
+
+export function applyNetworkScenePreset(preset: NetworkScenePreset): {
+  global_mode: GlobalProxyMode;
+  source_overrides: Record<SourceChannelId, SourceProxyOverride>;
+} {
+  switch (preset) {
+    case "smart_split":
+      return {
+        global_mode: "direct",
+        source_overrides: getDefaultSourceOverrides(),
+      };
+    case "all_system":
+      return {
+        global_mode: "system",
+        source_overrides: getAllFollowGlobalSourceOverrides(),
+      };
+    case "all_direct":
+      return {
+        global_mode: "direct",
+        source_overrides: getAllFollowGlobalSourceOverrides(),
+      };
+  }
+}
+
+export function detectActiveNetworkScenePreset(
+  globalMode: GlobalProxyMode,
+  overrides?: Record<string, string | undefined> | null,
+): NetworkScenePreset | null {
+  const normalized = normalizeSourceOverrides(overrides);
+  const allSystem = KNOWN_NETWORK_SOURCES.every(
+    (src) => resolveEffectiveChannelMode(globalMode, normalized[src.id]) === "system",
+  );
+  if (allSystem) return "all_system";
+  const allDirect = KNOWN_NETWORK_SOURCES.every(
+    (src) => resolveEffectiveChannelMode(globalMode, normalized[src.id]) === "direct",
+  );
+  if (allDirect) return "all_direct";
+  const smartSplit = KNOWN_NETWORK_SOURCES.every((src) => {
+    const expected: GlobalProxyMode = src.default_override === "system" ? "system" : "direct";
+    return resolveEffectiveChannelMode(globalMode, normalized[src.id]) === expected;
+  });
+  if (smartSplit) return "smart_split";
+  return null;
 }
 
 export function normalizeSourceOverrides(
@@ -386,4 +454,309 @@ export const TEST_ENDPOINTS = [
     name: "COMET-LiCSAR Interferometry Portal",
     site: "https://comet.nerc.ac.uk/COMET-LiCS-portal/",
   },
+  {
+    id: "public_data",
+    name: "Public Data Buckets (GitHub / HuggingFace)",
+    site: HUGGINGFACE_SITE,
+  },
 ];
+
+const KNOWN_CHANNEL_SET = new Set<string>(KNOWN_NETWORK_SOURCES.map((s) => s.id));
+
+function matchChannelByUrlOrHost(text: string): SourceChannelId | null {
+  const lower = text.toLowerCase();
+  if (
+    lower.includes("earthengine.googleapis.com") ||
+    lower.includes("earthengine.google.com") ||
+    lower.includes("storage.googleapis.com")
+  ) {
+    return "gee";
+  }
+  if (lower.includes("bhoonidhi") || lower.includes("nrsc.gov.in")) {
+    return "bhoonidhi";
+  }
+  if (
+    lower.includes("huggingface.co") ||
+    lower.includes(".hf.co") ||
+    lower.includes("//hf.co") ||
+    lower.includes("githubusercontent.com") ||
+    lower.includes("github.com")
+  ) {
+    return "public_data";
+  }
+  if (
+    lower.includes("earthdata.nasa.gov") ||
+    lower.includes("asf.alaska.edu") ||
+    lower.includes("lpdaac.usgs.gov")
+  ) {
+    return "earthdata";
+  }
+  if (lower.includes("dataspace.copernicus.eu")) {
+    return "cdse";
+  }
+  if (
+    lower.includes("m2m.cr.usgs.gov") ||
+    lower.includes("earthexplorer.usgs.gov") ||
+    lower.includes("earthquake.usgs.gov")
+  ) {
+    return "usgs_m2m";
+  }
+  if (
+    lower.includes("opentopography.org") ||
+    lower.includes("opentopo.sdsc.edu") ||
+    lower.includes("copernicus-dem-")
+  ) {
+    return "dem";
+  }
+  if (lower.includes("gacos.net")) {
+    return "gacos";
+  }
+  if (
+    lower.includes("planetarycomputer.microsoft.com") ||
+    lower.includes("earth-search.aws.element84.com") ||
+    lower.includes("blob.core.windows.net")
+  ) {
+    return "mpc";
+  }
+  if (lower.includes("jasmin.ac.uk") || lower.includes("comet.nerc.ac.uk")) {
+    return "comet_licsar";
+  }
+  return null;
+}
+
+function matchChannelByToken(raw?: string | null): SourceChannelId | null {
+  if (!raw || typeof raw !== "string") return null;
+  const token = raw.trim().toLowerCase();
+  if (!token) return null;
+  if (KNOWN_CHANNEL_SET.has(token)) return token as SourceChannelId;
+
+  if (
+    token.startsWith("science.gee.") ||
+    token === "google_earth_engine" ||
+    token === "earthengine" ||
+    token === "gem15" ||
+    token === "gem15_public" ||
+    token === "gem15_dtm" ||
+    token === "gem15_dsm" ||
+    token === "google_gem15" ||
+    token === "dem.gem15-dtm.v1" ||
+    token === "dem.gem15-dsm.v1" ||
+    token.includes("gem15") ||
+    token.includes("gem-15")
+  ) {
+    return "gee";
+  }
+  if (
+    token === "fabdem" ||
+    token === "fabdem_public" ||
+    token === "dem.fabdem.v1" ||
+    token === "public_data_buckets" ||
+    token === "gem_active_faults" ||
+    token === "gaf_db" ||
+    token === "geodesy.gem.active-faults.v1" ||
+    token === "huggingface" ||
+    token === "github" ||
+    token.includes("fabdem") ||
+    token.includes("active-faults") ||
+    token.includes("active_faults")
+  ) {
+    return "public_data";
+  }
+  if (
+    token === "isro" ||
+    token === "isro_bhoonidhi" ||
+    token === "nisar_s" ||
+    token === "science.nisar.s.ssar.rslc.v1" ||
+    token.includes("bhoonidhi") ||
+    token.includes("eos04") ||
+    token.includes("eos-04")
+  ) {
+    return "bhoonidhi";
+  }
+  if (
+    token === "asf" ||
+    token === "nasa_earthdata" ||
+    token === "lpdaac" ||
+    token === "nisar_dem_asf" ||
+    token === "asf_sentinel1" ||
+    token === "asf_nisar" ||
+    token === "dem.nisar-dem.v1" ||
+    token === "dem.aster-gdem.v3" ||
+    token === "science.nisar.l.rslc.provisional.v1" ||
+    token === "science.sentinel-1.standard.v1" ||
+    token === "science.sentinel-1.slc-burst.v1" ||
+    token === "science.alos-2.palsar-2.scansar-l1.1.v1" ||
+    token === "science.alos.palsar.v1" ||
+    token === "science.ers-1-2.sar.v1" ||
+    token === "science.jers-1.sar.v1" ||
+    token === "science.radarsat-1.sar.v1" ||
+    token === "science.seasat.sar.v1" ||
+    token === "science.hls.l30.v2" ||
+    token === "science.hls.s30.v2" ||
+    token === "science.opera.disp-s1.v1" ||
+    token === "science.aria.s1-gunw.v1" ||
+    token === "ionospheric.igs.gim.v1" ||
+    token === "science.modis.ndvi.v1" ||
+    token === "science.nasa.black-marble.v1" ||
+    token === "science.nasa.emit.l2a.v1" ||
+    token === "science.nasa.ecostress.l2t.v1"
+  ) {
+    return "earthdata";
+  }
+  if (
+    token === "copernicus" ||
+    token === "science.sentinel-2.l2a.v1" ||
+    token === "science.sentinel-2.l1c.v1" ||
+    token === "science.sentinel-3.standard.v1" ||
+    token === "orbit.sentinel-1.poeorb.v1" ||
+    token === "atmospheric.sentinel-5p.l2.v1"
+  ) {
+    return "cdse";
+  }
+  if (
+    token === "usgs" ||
+    token === "earthexplorer" ||
+    token === "m2m" ||
+    token === "science.landsat.c2-l2.v1" ||
+    token === "event.usgs.earthquake.v1"
+  ) {
+    return "usgs_m2m";
+  }
+  if (
+    token === "planetary_computer" ||
+    token === "planetarycomputer" ||
+    token === "earth_search" ||
+    token === "element84" ||
+    token.startsWith("science.mpc.") ||
+    token === "science.esa.worldcover.v1" ||
+    token === "science.jrc.gsw.v1" ||
+    token === "science.alos.palsar-mosaic.v1"
+  ) {
+    return "mpc";
+  }
+  if (
+    token === "opentopography" ||
+    token === "copernicus_aws" ||
+    token === "copernicus_dem" ||
+    token === "cop30" ||
+    token === "cop90" ||
+    token === "dem.cop30.v1" ||
+    token === "dem.cop90.v1" ||
+    token === "dem.nasadem.v1" ||
+    token === "dem.srtm-gl3.v1" ||
+    token === "dem.srtm-gl1.v1" ||
+    token === "dem.aw3d30.v1" ||
+    token === "dem.srtm-gl1-ellipsoidal.v1" ||
+    token === "dem.aw3d30-ellipsoidal.v1"
+  ) {
+    return "dem";
+  }
+  if (token === "atmospheric.gacos.ztd.v1" || token.includes("gacos")) {
+    return "gacos";
+  }
+  if (
+    token === "licsar" ||
+    token === "comet.licsar.portal" ||
+    token === "sar.comet.licsar.interferogram.v1" ||
+    token === "science.comet.licsar.v1" ||
+    token === "open_geodata.comet_licsar" ||
+    token.includes("licsar")
+  ) {
+    return "comet_licsar";
+  }
+  return null;
+}
+
+export interface NetworkChannelLookupContext {
+  channelId?: string | null;
+  demSource?: string | null;
+  providerId?: string | null;
+  datasetId?: string | null;
+  resourceId?: string | null;
+  errorText?: string | null;
+}
+
+export function resolveNetworkChannelForContext(
+  ctx: NetworkChannelLookupContext,
+): SourceChannelId | null {
+  if (ctx.channelId) {
+    const direct = matchChannelByToken(ctx.channelId);
+    if (direct) return direct;
+  }
+  if (ctx.errorText) {
+    const fromUrl = matchChannelByUrlOrHost(ctx.errorText);
+    if (fromUrl) return fromUrl;
+  }
+  for (const specific of [ctx.datasetId, ctx.resourceId, ctx.demSource]) {
+    const matched = matchChannelByToken(specific);
+    if (matched === "gee" || matched === "public_data") {
+      return matched;
+    }
+  }
+  for (const candidate of [
+    ctx.demSource,
+    ctx.providerId,
+    ctx.datasetId,
+    ctx.resourceId,
+  ]) {
+    const matched = matchChannelByToken(candidate);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+const NON_TRANSPORT_CODE_RE =
+  /(?:^DL00[1234]$|_AUTH_|_UNAUTHORIZED$|_FORBIDDEN$|_LOGIN_REQUIRED$|_CREDENTIALS_MISSING$|INVALID_ARGUMENT|VALIDATION|^AOI_|^DISK_|^STORAGE_|NOT_WRITABLE|CANCELLED|CANCELED)/i;
+
+const NON_TRANSPORT_MESSAGE_RE =
+  /(?:\b401\b|\b403\b|\b404\b|\b429\b|unauthorized|forbidden|未登录|需要登录|凭据缺失|账号未配置|空间不足|磁盘不可写|已取消|参数无效|请选择研究区|ログインが必要|認証失敗)/i;
+
+const TRANSPORT_CODE_RE =
+  /(?:^DL005$|TIMEOUT|TRANSPORT|NETWORK|CONNECT|TLS|SSL|DNS|UNREACHABLE|UPSTREAM_UNAVAILABLE|CONNECTION_RESET|EOF)/i;
+
+const TRANSPORT_MESSAGE_RE =
+  /(?:dns|failed to lookup address|nodename nor servname|name or service not known|no such host|getaddrinfo|域名解析|无法解析|connection reset|tcp reset|econnreset|econnrefused|connection refused|connection closed before message|unexpected eof|broken pipe|network is unreachable|no route to host|error sending request|client error \(connect\)|tcp connect error|连接重置|连接被重置|连接失败|连接中断|拒绝连接|网络不可达|无法连接|无法建立连接|连接暂时失败|服务不可达|timed?\s*out|etimedout|deadline elapsed|超时|タイムアウト|tls|ssl|handshake|certificate|invalid peer certificate|unexpected message|握手失败|证书|ハンドシェイク|接続できません|ネットワークに到達)/i;
+
+export function isNetworkTransportFailure(input: {
+  codes?: readonly (string | null | undefined)[] | null;
+  message?: string | null;
+}): boolean {
+  const codes = (input.codes ?? [])
+    .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+    .map((c) => c.trim());
+  const msg = typeof input.message === "string" ? input.message.trim() : "";
+
+  if (codes.some((c) => NON_TRANSPORT_CODE_RE.test(c))) {
+    return false;
+  }
+  if (msg && NON_TRANSPORT_MESSAGE_RE.test(msg) && !/tls|ssl|dns|handshake|reset|econn/i.test(msg)) {
+    return false;
+  }
+  if (codes.some((c) => TRANSPORT_CODE_RE.test(c))) {
+    return true;
+  }
+  if (msg && TRANSPORT_MESSAGE_RE.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldOfferSwitchToSystemProxyRetry(params: {
+  globalMode: GlobalProxyMode;
+  sourceOverrides?: Record<string, string | undefined> | null;
+  channelId: SourceChannelId | null;
+  codes?: readonly (string | null | undefined)[] | null;
+  message?: string | null;
+}): boolean {
+  if (!params.channelId) return false;
+  const normalized = normalizeSourceOverrides(params.sourceOverrides);
+  const effective = resolveEffectiveChannelMode(
+    params.globalMode,
+    normalized[params.channelId],
+  );
+  if (effective !== "direct") return false;
+  return isNetworkTransportFailure({
+    codes: params.codes,
+    message: params.message,
+  });
+}

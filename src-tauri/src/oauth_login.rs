@@ -142,7 +142,7 @@ pub fn build_http_client_for_channel(
         .user_agent(format!("EOStage/{}", env!("CARGO_PKG_VERSION")));
     let policy = match channel {
         Some(ch) => insar_core::resolve_channel_proxy(&settings, ch),
-        None => insar_core::resolve_global_proxy(&settings),
+        None => insar_core::resolve_ai_model_proxy(&settings),
     };
     builder = match policy {
         insar_core::ResolvedProxyPolicy::System => builder,
