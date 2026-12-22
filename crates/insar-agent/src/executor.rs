@@ -502,13 +502,16 @@ fn strip_internal_extension_keys(input: &Value) -> Value {
     let mut clean = input.clone();
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("_eostage_approval_plan_id");
+        obj.remove("_eostage_session_id");
+        obj.remove("_eostage_run_id");
         obj.remove("event_id");
     }
     clean
 }
 
 /// Computes a lowercase hex SHA-256 digest over canonicalized host extension
-/// arguments (excluding `_eostage_approval_plan_id` and `event_id`), allowing
+/// arguments (excluding host identity/internal keys such as
+/// `_eostage_approval_plan_id`, `_eostage_session_id` and `event_id`), allowing
 /// persisted approval plans to bind exact invocation parameters without storing
 /// unredacted host paths inside `plan_json`.
 pub fn extension_input_sha256(input: &Value) -> Result<String, &'static str> {

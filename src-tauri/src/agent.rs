@@ -107,6 +107,15 @@ impl DesktopGeeAgentService {
     }
 }
 
+fn host_session_scope_from_input(input: &Value) -> Option<String> {
+    input
+        .get("_eostage_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sid| crate::gee_cloud_suite::is_safe_artifact_segment(sid))
+        .map(str::to_owned)
+}
+
 fn collect_lon_lat_points(val: &Value, pts: &mut Vec<(f64, f64)>) {
     if let Some(arr) = val.as_array() {
         if let (Some(lon), Some(lat)) = (
@@ -1249,9 +1258,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         tools
     }
     fn application_validate_extension_tool(&self, tool_id: &str, input: &Value) -> Option<Value> {
+        let host_session_id = host_session_scope_from_input(input);
         let mut clean = input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         match tool_id {
             "geo_vector_prepare" => {
@@ -1262,6 +1274,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
                         &app_data_dir,
                         configured_root.as_deref(),
                         &clean,
+                        host_session_id.as_deref(),
                     )
                 {
                     return Some(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1347,9 +1360,12 @@ impl UnifiedApplication for DesktopGeeAgentService {
         if tool_id != "geo_vector_prepare" {
             return Ok(None);
         }
+        let host_session_id = host_session_scope_from_input(host_input);
         let mut clean = host_input.clone();
         if let Some(obj) = clean.as_object_mut() {
             obj.remove("_eostage_approval_plan_id");
+            obj.remove("_eostage_session_id");
+            obj.remove("_eostage_run_id");
         }
         let Some(app_data_dir) = self.inner.data_root() else {
             return Err(crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
@@ -1364,6 +1380,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             &app_data_dir,
             configured_root.as_deref(),
             &clean,
+            host_session_id.as_deref(),
         ) {
             Ok(sha256) => {
                 let mut ann = serde_json::Map::new();
@@ -1489,6 +1506,7 @@ impl UnifiedApplication for DesktopGeeAgentService {
             tool_id,
             "geo_vector_prepare" | "geo_vector_inspect_tile" | "geo_vector_vectorize"
         ) {
+            let host_session_id = host_session_scope_from_input(input);
             let clean_input = if matches!(tool_id, "geo_vector_prepare" | "geo_vector_vectorize") {
                 match self.verify_persisted_extension_approval(tool_id, input) {
                     Ok(v) => v,
@@ -1497,6 +1515,11 @@ impl UnifiedApplication for DesktopGeeAgentService {
             } else {
                 input.clone()
             };
+            let mut handler_input = clean_input;
+            if let Some(obj) = handler_input.as_object_mut() {
+                obj.remove("_eostage_session_id");
+                obj.remove("_eostage_run_id");
+            }
             let Some(app_data_dir) = self.inner.data_root() else {
                 return Some(Err(ErrorClass::Internal));
             };
@@ -1507,18 +1530,19 @@ impl UnifiedApplication for DesktopGeeAgentService {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_prepare(
                         &app_data_dir,
                         configured_root.as_deref(),
-                        &clean_input,
+                        &handler_input,
+                        host_session_id.as_deref(),
                     )
                 }
                 "geo_vector_inspect_tile" => {
                     crate::geodata_tools::geo_vector_agent::handle_geo_vector_inspect_tile(
                         &app_data_dir,
-                        &clean_input,
+                        &handler_input,
                     )
                 }
                 _ => crate::geodata_tools::geo_vector_agent::handle_geo_vector_vectorize(
                     &app_data_dir,
-                    &clean_input,
+                    &handler_input,
                 ),
             };
             return Some(Ok(result));

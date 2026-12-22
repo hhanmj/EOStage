@@ -344,4 +344,19 @@ fn agent_cloud_audit_session_scope_cleanup_and_script_gate_boundary() {
         !loader.contains("ARTIFACT_CACHE"),
         "session artifact loader must not resolve deleted/truncated artifacts from the cache"
     );
+
+    // Round-2: geo_vector_prepare resolves downloaded GEE artifacts via the session store.
+    let geo_vector = include_str!("../src/geo_vector_agent.rs");
+    assert!(geo_vector.contains("load_session_gee_artifact(app_data_dir, sid, art_id)"));
+    assert!(geo_vector.contains("GEE_ARTIFACT_INVALID_SESSION_ID"));
+    assert!(agent.contains("host_session_scope_from_input(input)"));
+    assert!(agent.contains("handle_geo_vector_prepare("));
+
+    // Round-2: cross-turn card artifact event survives truncation via created_at_event_seq.
+    assert!(session.contains("fn event_survives_truncate("));
+    assert!(session.contains("event_survives_truncate(&event, before_seq)"));
+    assert!(session.contains("fn attach_session_identity("));
+    let executor = include_str!("../../crates/insar-agent/src/executor.rs");
+    assert!(executor.contains("obj.remove(\"_eostage_session_id\");"));
+    assert!(executor.contains("obj.remove(\"_eostage_run_id\");"));
 }

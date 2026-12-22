@@ -1364,6 +1364,23 @@ fn delete_session_artifacts_dir(root: &Path, session_id: &str) -> Result<(), Hos
     Ok(())
 }
 
+/// An appended `workspace_sync(artifact_registered)` event may belong to an
+/// earlier turn (cross-turn confirmation card approval): it carries
+/// `created_at_event_seq` naming the originating kept turn, so truncating a
+/// later turn must keep this event and its artifact file.
+fn event_survives_truncate(event: &StreamEvent, before_seq: u64) -> bool {
+    if event.seq < before_seq {
+        return true;
+    }
+    event.kind == "workspace_sync"
+        && event.payload.get("action").and_then(Value::as_str) == Some("artifact_registered")
+        && event
+            .payload
+            .get("created_at_event_seq")
+            .and_then(Value::as_u64)
+            .is_some_and(|created_at| created_at < before_seq)
+}
+
 fn collect_artifact_ids_from_events(events: &[StreamEvent]) -> HashSet<String> {
     let mut ids = HashSet::new();
     for event in events {
@@ -6793,6 +6810,22 @@ fn prepare_host_extension_args(tool_name: &str, ext_args: &Value, user_text: &st
     host_ext_args
 }
 
+/// Attaches the host-authoritative session identity to extension tool arguments.
+/// `prepare_host_extension_args` strips any model-supplied values first, so only
+/// this host injection can populate these keys; the approval digest ignores them.
+fn attach_session_identity(input: &mut Value, session_id: &str, run_id: &str) {
+    if let Some(obj) = input.as_object_mut() {
+        obj.insert(
+            "_eostage_session_id".to_owned(),
+            Value::String(session_id.to_owned()),
+        );
+        obj.insert(
+            "_eostage_run_id".to_owned(),
+            Value::String(run_id.to_owned()),
+        );
+    }
+}
+
 struct TurnDispatcher<S, M> {
     inner: Arc<TurnDispatcherInner<S, M>>,
 }
@@ -7842,6 +7875,7 @@ where
         }
         let mut host_ext_args =
             prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
+        attach_session_identity(&mut host_ext_args, &self.session_id, &self.run_id);
         let persist_auto_extension_approval = |mode: PermissionMode,
                                                base_host_args: &Value|
          -> Result<(String, Value), Value> {
@@ -8030,8 +8064,9 @@ where
         let validate_ext_args_or_fail = || -> Option<Value> {
             let invalid_err = validate_extension_tool_args_before_approval(&call.name, &ext_args)
                 .or_else(|| {
-                let preflight_args =
+                let mut preflight_args =
                     prepare_host_extension_args(&call.name, &ext_args, &self.local.user_text);
+                attach_session_identity(&mut preflight_args, &self.session_id, &self.run_id);
                 self.host
                     .service
                     .application_validate_extension_tool(&call.name, &preflight_args)
@@ -8234,16 +8269,7 @@ where
             let ledger = lock(&self.source_ledger);
             resolve_web_fetch_source_target(&ledger, &mut host_ext_args);
         }
-        if let Some(obj) = host_ext_args.as_object_mut() {
-            obj.insert(
-                "_eostage_session_id".to_owned(),
-                Value::String(self.session_id.clone()),
-            );
-            obj.insert(
-                "_eostage_run_id".to_owned(),
-                Value::String(self.run_id.clone()),
-            );
-        }
+        attach_session_identity(&mut host_ext_args, &self.session_id, &self.run_id);
         if let Some(ext_outcome) = self
             .host
             .service
@@ -10197,7 +10223,7 @@ where
                     continue;
                 }
                 let event: StreamEvent = serde_json::from_str(&line)?;
-                if event.seq < before_seq {
+                if event_survives_truncate(&event, before_seq) {
                     kept.push(event);
                 } else {
                     if event.seq == before_seq
@@ -14106,6 +14132,7 @@ where
                 }
                 let mut host_ext_input =
                     prepare_host_extension_args(tool_id, &input, &local.user_text);
+                attach_session_identity(&mut host_ext_input, session_id, run_id);
                 if let Some(err) = validate_extension_tool_args_before_approval(tool_id, &input)
                     .or_else(|| {
                         self.service
@@ -15550,6 +15577,7 @@ where
                             &clean_step_input,
                             &parked.state.local.user_text,
                         );
+                        attach_session_identity(&mut exec_input, &session_id, &run_id);
                         if let Some(obj) = exec_input.as_object_mut() {
                             if let Some(ann) =
                                 step.get("host_annotations").and_then(Value::as_object)

@@ -162,6 +162,7 @@ fn resolve_prepare_source_path(
     default_output_root: Option<&str>,
     input: &Value,
     existing_job_dir: Option<&Path>,
+    session_id: Option<&str>,
 ) -> Result<PathBuf, String> {
     if let Some(art_id) = input
         .get("gee_artifact_id")
@@ -172,7 +173,15 @@ fn resolve_prepare_source_path(
         if !is_valid_opaque_id(art_id) {
             return Err("INVALID_GEE_ARTIFACT_ID: gee_artifact_id 格式无效".to_owned());
         }
-        let rec = crate::gee_cloud_suite::load_gee_artifact(app_data_dir, art_id)?;
+        // Agent sessions store GEE artifacts strictly under sessions/{sid}/artifacts;
+        // resolve them through the session-scoped store with NO global fallback.
+        let rec = match session_id {
+            Some(sid) if crate::gee_cloud_suite::is_safe_artifact_segment(sid) => {
+                crate::gee_cloud_suite::load_session_gee_artifact(app_data_dir, sid, art_id)?
+            }
+            Some(_) => return Err("GEE_ARTIFACT_INVALID_SESSION_ID".to_owned()),
+            None => crate::gee_cloud_suite::load_gee_artifact(app_data_dir, art_id)?,
+        };
         let out_path = rec
             .output_path
             .as_deref()
@@ -287,32 +296,36 @@ pub(crate) fn validate_geo_vector_prepare_input(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
+    session_id: Option<&str>,
 ) -> Result<(), String> {
     if input.get("_eostage_validated_source_sha256").is_some() {
         return Err(
             "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段".to_owned(),
         );
     }
-    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input).map(|_| ())
+    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input, session_id)
+        .map(|_| ())
 }
 
 pub(crate) fn compute_validated_prepare_source_sha256(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
+    session_id: Option<&str>,
 ) -> Result<String, String> {
     if input.get("_eostage_validated_source_sha256").is_some() {
         return Err(
             "UNSAFE_INTERNAL_PARAM: _eostage_validated_source_sha256 为宿主内部保留字段".to_owned(),
         );
     }
-    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
+    validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input, session_id)
 }
 
 fn validate_geo_vector_prepare_input_core(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
+    session_id: Option<&str>,
 ) -> Result<String, String> {
     if let Some(ov_bounds_val) = input.get("override_bounds") {
         let bounds = serde_json::from_value::<[f64; 4]>(ov_bounds_val.clone()).map_err(|_| {
@@ -368,6 +381,7 @@ fn validate_geo_vector_prepare_input_core(
         default_output_root,
         input,
         existing_job_dir.as_deref(),
+        session_id,
     )?;
     // Reject disguised VRT XML header, validate structural integrity + band count, and compute SHA-256
     // from ONE single O_NOFOLLOW open file handle BEFORE persisting approval.
@@ -998,6 +1012,7 @@ pub(crate) fn handle_geo_vector_prepare(
     app_data_dir: &Path,
     default_output_root: Option<&str>,
     input: &Value,
+    session_id: Option<&str>,
 ) -> Value {
     let requested_job_id = input
         .get("job_id")
@@ -1032,6 +1047,7 @@ pub(crate) fn handle_geo_vector_prepare(
         default_output_root,
         input,
         is_existing_retry.then_some(job_dir.as_path()),
+        session_id,
     ) {
         Ok(p) => p,
         Err(err) => {
@@ -1043,7 +1059,7 @@ pub(crate) fn handle_geo_vector_prepare(
         }
     };
     if let Err(err) =
-        validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input)
+        validate_geo_vector_prepare_input_core(app_data_dir, default_output_root, input, session_id)
     {
         return crate::gee_cloud_suite::sanitize_for_agent_trace(&json!({
             "ok": false,
@@ -1738,6 +1754,95 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_source_resolves_session_scoped_gee_artifact_without_global_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "eostage_gv_session_artifact_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source_tif = root.join("session_gee_download.tif");
+        fs::write(&source_tif, b"II*\0\x08\0\0\0").unwrap();
+
+        let make_record = |artifact_id: &str| crate::gee_cloud_suite::GeeArtifactRecord {
+            artifact_id: artifact_id.to_owned(),
+            title: "Session GeoTIFF".to_owned(),
+            dataset_id: "COPERNICUS/S2_SR_HARMONIZED".to_owned(),
+            operation: "chunked_download".to_owned(),
+            bbox: [117.1, 31.7, 117.3, 31.9],
+            start_date: Some("2025-05-01".to_owned()),
+            end_date: Some("2025-09-30".to_owned()),
+            preview_data_url: None,
+            before_preview_data_url: None,
+            after_preview_data_url: None,
+            tile_url_template: None,
+            before_tile_url_template: None,
+            after_tile_url_template: None,
+            output_path: Some(source_tif.to_string_lossy().into_owned()),
+            size_bytes: Some(1024),
+            vis_min: 0.0,
+            vis_max: 1.0,
+            palette: vec![],
+            unit: "NDVI".to_owned(),
+            stats: json!({"mean": 0.4}),
+            data_layer_record: None,
+            created_at: 1_750_000_000,
+        };
+
+        let session_artifact = make_record("gee-art-gv-session-1");
+        crate::gee_cloud_suite::store_session_gee_artifact(&root, "sess-gv", session_artifact)
+            .expect("store session artifact");
+
+        // Same session resolves the agent-downloaded GEE artifact.
+        let resolved = resolve_prepare_source_path(
+            &root,
+            None,
+            &json!({"gee_artifact_id": "gee-art-gv-session-1"}),
+            None,
+            Some("sess-gv"),
+        )
+        .expect("same-session gee_artifact_id must resolve");
+        assert_eq!(resolved, source_tif);
+
+        // Another session cannot read it.
+        assert!(resolve_prepare_source_path(
+            &root,
+            None,
+            &json!({"gee_artifact_id": "gee-art-gv-session-1"}),
+            None,
+            Some("sess-other"),
+        )
+        .is_err());
+
+        // No-session (global/manual) lookup must not see the session-only artifact.
+        assert!(resolve_prepare_source_path(
+            &root,
+            None,
+            &json!({"gee_artifact_id": "gee-art-gv-session-1"}),
+            None,
+            None,
+        )
+        .is_err());
+
+        // A legacy global artifact must not leak into a session-scoped read.
+        crate::gee_cloud_suite::store_gee_artifact(&root, make_record("gee-art-gv-global-1"));
+        assert!(resolve_prepare_source_path(
+            &root,
+            None,
+            &json!({"gee_artifact_id": "gee-art-gv-global-1"}),
+            None,
+            Some("sess-gv"),
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

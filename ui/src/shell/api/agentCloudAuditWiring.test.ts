@@ -24,6 +24,29 @@ test("P0-1: DesktopAgentWorkbench replays session artifacts when loading a finis
   );
   assert.ok(loadBody.includes("readSessionArtifact"), "replay must read session-scoped artifacts via IPC");
   assert.ok(
+    loadBody.includes("lastProcessedWorkspaceSeqRef.current = maxLoadedSeq;"),
+    "loadSessionHistory must align lastProcessedWorkspaceSeqRef regardless of runningRun",
+  );
+  assert.ok(
+    loadBody.includes("cursorRef.current = maxLoadedSeq;"),
+    "loadSessionHistory must set the stream cursor to the loaded history max seq",
+  );
+  assert.ok(
+    !loadBody.includes("if (!runningRun && typeof readSessionArtifact"),
+    "artifact replay must also run when a runningRun exists",
+  );
+  const openHookStart = source.indexOf("onOpenSession: () => {");
+  assert.ok(openHookStart > 0, "onOpenSession callback must exist");
+  const openHookBody = source.slice(openHookStart, openHookStart + 900);
+  assert.ok(
+    openHookBody.includes("lastProcessedWorkspaceSeqRef.current = 0"),
+    "onOpenSession must reset lastProcessedWorkspaceSeqRef for the target session",
+  );
+  assert.ok(
+    openHookBody.includes("cursorRef.current = 0"),
+    "onOpenSession must reset the stream cursor for the target session",
+  );
+  assert.ok(
     source.includes("hasHydratedSessionArtifact(targetWsId, artId, eventSeq)"),
     "live workspace_sync hydration must dedupe by artifact id + createdAtEventSeq",
   );
@@ -61,6 +84,39 @@ test("P1-3: fixture edit-resend truncates cloud layers and session delete resets
   assert.ok(
     fixtureBranch.includes("truncateWorkspaceGeeLayersFromSeq(agentMapWorkspaceId, beforeSeq)"),
     "fixture edit-resend must roll back cloud layers from the edited turn seq",
+  );
+
+  const geoVectorAgent = fs.readFileSync(
+    path.resolve(REPO_UI, "../../src-tauri/src/geo_vector_agent.rs"),
+    "utf8",
+  );
+  assert.ok(
+    geoVectorAgent.includes("load_session_gee_artifact(app_data_dir, sid, art_id)"),
+    "geo_vector_prepare must resolve agent-downloaded GEE artifacts through the session store",
+  );
+  assert.ok(
+    geoVectorAgent.includes("GEE_ARTIFACT_INVALID_SESSION_ID"),
+    "geo_vector_prepare must fail closed on invalid session scope instead of using the global store",
+  );
+  assert.ok(
+    !geoVectorAgent.includes("load_gee_artifact(app_data_dir, art_id).or_else"),
+    "session-scoped geo_vector_prepare must not fall back to the global artifact store",
+  );
+  const agentSource = fs.readFileSync(
+    path.resolve(REPO_UI, "../../src-tauri/src/agent.rs"),
+    "utf8",
+  );
+  assert.ok(
+    agentSource.includes("host_session_scope_from_input(input)"),
+    "desktop extension handlers must extract host session scope for geo_vector_prepare",
+  );
+  const sessionSource = fs.readFileSync(
+    path.resolve(REPO_UI, "../../crates/insar-agent/src/session.rs"),
+    "utf8",
+  );
+  assert.ok(
+    sessionSource.includes("event_survives_truncate(&event, before_seq)"),
+    "session_truncate must keep cross-turn artifact events by created_at_event_seq",
   );
 
   const desktop = readUi("components/desktop/DesktopWorkbench.tsx");

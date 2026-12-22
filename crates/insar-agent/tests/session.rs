@@ -18197,3 +18197,85 @@ fn run_cancel_during_blocking_builtin_read_takes_over_within_bounded_time_and_pr
         cancelled_after.len()
     );
 }
+
+#[test]
+fn cross_turn_card_artifact_survives_truncation_of_later_turn() {
+    let f = fixture("agent2-cross-turn-artifact", vec![]);
+    f.replay.turns.lock().unwrap().extend([
+        text_turn(json!({"text": "第一轮完成", "claims": []})),
+        text_turn(json!({"text": "第二轮完成", "claims": []})),
+    ]);
+    let run1 = f
+        .host
+        .send(&f.session, "第一轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 1);
+    let _run2 = f
+        .host
+        .send(&f.session, "第二轮", SendContext::default())
+        .unwrap();
+    events_of(&f, "conclusion", 2);
+
+    let page = f.host.stream_poll(&f.session, 0).unwrap();
+    let turn1_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第一轮"
+        })
+        .expect("turn 1 user message")
+        .seq;
+    let turn2_seq = page
+        .events
+        .iter()
+        .find(|e| {
+            e.kind == "message" && e.payload["role"] == "user" && e.payload["text"] == "第二轮"
+        })
+        .expect("turn 2 user message")
+        .seq;
+
+    let artifacts_dir = f.root.join("sessions").join(&f.session).join("artifacts");
+    fs::create_dir_all(&artifacts_dir).unwrap();
+    let artifact_path = artifacts_dir.join("gee-art-crossturn.json");
+    fs::write(&artifact_path, br#"{"artifact_id":"gee-art-crossturn"}"#).unwrap();
+
+    // User approves turn 1's confirmation card AFTER turn 2 completed: the
+    // appended workspace_sync event lands after turn 2 but points back to turn 1.
+    let appended_seq = f
+        .host
+        .register_session_artifact_event(
+            &f.session,
+            "gee-art-crossturn",
+            "index",
+            Some(turn1_seq),
+            Some(&run1),
+        )
+        .unwrap();
+    assert!(appended_seq > turn2_seq, "{appended_seq} <= {turn2_seq}");
+
+    // Truncating turn 2 must keep the kept-turn artifact (disk + event).
+    f.host
+        .session_truncate(&f.session, turn2_seq, false)
+        .unwrap();
+    assert!(
+        artifact_path.is_file(),
+        "truncating a later turn must not delete an earlier turn's approved artifact"
+    );
+    let after = f.host.stream_poll(&f.session, 0).unwrap();
+    assert!(
+        after.events.iter().any(|e| {
+            e.seq == appended_seq
+                && e.kind == "workspace_sync"
+                && e.payload["action"] == "artifact_registered"
+                && e.payload["created_at_event_seq"] == json!(turn1_seq)
+        }),
+        "cross-turn artifact registration event must survive later-turn truncation: {:?}",
+        after.events
+    );
+
+    // Truncating away the originating turn drops both the event and artifact.
+    f.host
+        .session_truncate(&f.session, turn1_seq, false)
+        .unwrap();
+    assert!(!artifact_path.exists());
+}

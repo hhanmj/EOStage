@@ -1463,6 +1463,9 @@ function saveStoredSessionDraft(key: string, value: string): void {
   // 3. 会话列表状态（真实模式取自 bridge.agent.sessionsList）
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([]);
   const lastProcessedWorkspaceSeqRef = useRef<number>(0);
+  // Active session whose history has finished loading; while it does not match
+  // `activeSessionId`, events from a previous session must not replay as live.
+  const loadedHistorySessionRef = useRef<string>("");
   const [liveDelta, setLiveDelta] = useState<{
     runId: string;
     stepIndex: number;
@@ -1489,11 +1492,24 @@ function saveStoredSessionDraft(key: string, value: string): void {
     onOpenSession: () => {
       setPendingSessionMode(null);
       setLiveDelta(null);
+      // A different session has its own seq space: reset both cursors and drop
+      // the previous session's events before loadSessionHistory loads the new
+      // history, so switching from a high-seq session never drops a low-seq
+      // session's artifacts/live events, stale events from the previous session
+      // never replay under the new activeSessionId, and switching into a
+      // running multi-turn session never replays old turns as live events.
+      cursorRef.current = 0;
+      lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
+      setEvents([]);
+      setRuns([]);
+      setActiveRunId(null);
     },
     onNewChat: () => {
       createdSessionPendingSendRef.current = null;
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       sessionDraftsRef.current["__new__"] = "";
       saveStoredSessionDraft("__new__", "");
       setInputTextState("");
@@ -1572,6 +1588,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
 
   useEffect(() => {
     if (events.length === 0) return;
+    if (activeSessionId && loadedHistorySessionRef.current !== activeSessionId) return;
     let maxSeq = lastProcessedWorkspaceSeqRef.current;
     for (const ev of events) {
       if (typeof ev.seq !== "number" || ev.seq <= lastProcessedWorkspaceSeqRef.current) {
@@ -3340,6 +3357,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
         (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
         0
       );
+      loadedHistorySessionRef.current = sessionId;
       setEvents(fixtureEvents);
       cursorRef.current = fixtureEvents.length;
       setRuns(fixtureRunsFactory(sessionId));
@@ -3352,6 +3370,7 @@ function saveStoredSessionDraft(key: string, value: string): void {
       setRuns([]);
       cursorRef.current = 0;
       lastProcessedWorkspaceSeqRef.current = 0;
+      loadedHistorySessionRef.current = "";
       return;
     }
 
@@ -3370,20 +3389,25 @@ function saveStoredSessionDraft(key: string, value: string): void {
       const runList = await bridge.agent.runsList(sessionId);
       if (!sessionGuard.stillCurrent(token)) return;
       const runningRun = runList.find((r) => r.status === "running");
-      if (!runningRun) {
-        lastProcessedWorkspaceSeqRef.current = page.events.reduce(
-          (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
-          0
-        );
-      }
+      const maxLoadedSeq = page.events.reduce(
+        (acc, e) => (typeof e.seq === "number" && e.seq > acc ? e.seq : acc),
+        0
+      );
+      // Align both cursors to the loaded history tail regardless of runningRun:
+      // historical events are replayed silently below, and only genuinely newer
+      // streaming events (ev.seq > maxLoadedSeq) may later be processed live.
+      lastProcessedWorkspaceSeqRef.current = maxLoadedSeq;
+      cursorRef.current = maxLoadedSeq;
+      loadedHistorySessionRef.current = sessionId;
       setEvents(page.events);
-      cursorRef.current = page.cursor;
       setRuns(runList);
 
-      // Reopened finished session: replay persisted artifacts into `agent:<sid>`
-      // (the incremental workspace_sync effect skips historical seqs above).
+      // Replay persisted artifacts from the loaded history into `agent:<sid>`
+      // (idempotent, autoZoom off, no forced panel open / chat re-emission).
+      // This also runs for a running session so switching sessions never loses
+      // artifacts already persisted in earlier turns or the active run.
       const readSessionArtifact = bridge?.agent?.readSessionArtifact;
-      if (!runningRun && typeof readSessionArtifact === "function") {
+      if (typeof readSessionArtifact === "function") {
         void hydrateSessionArtifactsOnLoad({
           sessionId,
           events: page.events,
